@@ -9,6 +9,7 @@ import { t } from "../i18n";
 import { errorSignature, IMAGE_LIMIT_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
 import { foldCompactions, isCompaction, isCompactionCommand } from "./compaction";
 import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
+import { IMAGE_EXTS, isImagePath } from "./files";
 import { injectedOf } from "./injected";
 import { markModelChanges, type ModelChange } from "./model-change";
 import { sourceKey, sourceOf, userSourceSentinel } from "./message-source";
@@ -64,11 +65,25 @@ export interface UserMessage {
   beforeCompact?: boolean;
   /** Belongs to a retired segment before an engine or machine switch (Item.retired_segment, #18238). */
   retiredSegment?: boolean;
+  /** Persona passed it to an Agent that holds another conversation's task (parseUserText, #24254). */
+  side?: SideRequest;
 }
+
+/** A message the hub wrapped as a side conversation (server/internal/prompts/assistant/side_conversation.md): a separate
+ *  request to an Agent that holds another conversation's task. `note` is what the hub told the Agent about it ("" when
+ *  the text carries only the marker). */
+export interface SideRequest {
+  note: string;
+}
+
+/** The context kind of the hub's side-conversation note, and its standalone marker (prompts/message_source.go reads
+ *  either as a side conversation). The marker is for the Agent and is never drawn, wherever it is in the text. */
+export const SIDE_REQUEST_KIND = "side-conversation";
+const SIDE_MARKER = /<persona-side-conversation\s*\/>[^\S\n]*\n?/g;
 
 /** A <persona-file kind="video" path="…" name="…" size="…" duration="…"/> in a message (docs/protocol/protocol.md "Sending video"). */
 export interface AttachedFile {
-  kind: string; // video | audio | file
+  kind: string; // video | audio | image | file
   path: string; // on the session's machine
   name: string;
   size?: number;
@@ -192,13 +207,12 @@ export function tagAttrs(attrs: string): Record<string, string> {
 
 const VIDEO = ["mp4", "m4v", "mov", "webm", "mkv"];
 const AUDIO = ["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus"];
-const IMAGE = ["png", "jpg", "jpeg", "gif", "webp", "heic", "svg"];
 const DOCS = ["pdf", "docx", "doc", "pptx", "ppt", "xlsx", "xls", "rtf", "csv", "ipynb", "html", "zip", "key", "pages", "numbers"];
 
 /** What a file is for its card: video / audio play in place, the rest open in the viewer. */
 export function mediaKindOf(path: string): string {
   const ext = path.split(".").pop()?.toLowerCase() ?? "";
-  return VIDEO.includes(ext) ? "video" : AUDIO.includes(ext) ? "audio" : IMAGE.includes(ext) ? "image" : "file";
+  return VIDEO.includes(ext) ? "video" : AUDIO.includes(ext) ? "audio" : isImagePath(path) ? "image" : "file";
 }
 
 /**
@@ -206,7 +220,7 @@ export function mediaKindOf(path: string): string {
  * they exist on the machine. Code files are left to the path links in the text.
  */
 export function replyPaths(text: string): string[] {
-  const exts = [...VIDEO, ...AUDIO, ...IMAGE, ...DOCS].join("|");
+  const exts = [...VIDEO, ...AUDIO, ...IMAGE_EXTS, ...DOCS].join("|");
   // i18n-ignore: CJK punctuation around paths in the agent's reply
   const re = new RegExp(`(?:^|[\\s\`'"(（「:：])((?:~/|/(?!/))[^\\s\`'"()（）<>「」，。；！？]*\\.(?:${exts}))(?=$|[\\s\`'")）」，。；！？.,:;!?])`, "gim");
   const out: string[] = [];
@@ -247,14 +261,20 @@ export function isInterjectContext(attrs: { kind?: string; title?: string }): bo
   return (attrs.kind ?? "context") === "context" && attrs.title === INTERJECT_TITLE;
 }
 
-export function parseUserText(raw: string): { text: string; inlineTrailer?: string; contexts: Context[]; files: AttachedFile[]; photos: string[] } {
+export function parseUserText(raw: string): { text: string; inlineTrailer?: string; contexts: Context[]; files: AttachedFile[]; photos: string[]; side?: SideRequest } {
   const contexts: Context[] = [];
+  let side: SideRequest | undefined;
   const files: AttachedFile[] = [];
   const photos: string[] = [];
   let text = replaceContextBlocks(withoutViewErrors(raw), (block) => {
     const { kind, title, url, ...rest } = tagAttrs(block.attrs);
     if (kind === "skill-instructions" || isInterjectContext({ kind, title })) return "";
     const words = unescapeContextBody(block.body).trim();
+    // the hub's note for the Agent: the bubble's label says what it means, never a quote the owner picked
+    if (kind === SIDE_REQUEST_KIND) {
+      side = { note: side?.note || words };
+      return "";
+    }
     contexts.push({ kind: kind ?? "context", title, url, text: kind === "forward" ? splitInlineTrailer(words).text : words, ...(Object.keys(rest).length ? { attrs: rest } : {}) });
     return "";
   });
@@ -279,7 +299,14 @@ export function parseUserText(raw: string): { text: string; inlineTrailer?: stri
     })
     .replace(/\[Image #\d+\]\s?/g, "")
     .trim();
-  return { ...splitInlineTrailer(text), contexts, files, photos };
+  if (text.includes("<persona-side-conversation")) {
+    const bare = text.replace(SIDE_MARKER, "");
+    if (bare !== text) {
+      side ??= { note: "" };
+      text = bare.trim();
+    }
+  }
+  return { ...splitInlineTrailer(text), contexts, files, photos, ...(side ? { side } : {}) };
 }
 
 function isUserMessage(i: Item) {
@@ -356,6 +383,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
           if (sw) cur.engineSwitch ??= sw;
           else cur.user!.contexts.push(c);
         }
+        if (p.side && !cur.user!.side?.note) cur.user!.side = p.side;
         if (p.files.length) cur.user!.files = [...(cur.user!.files ?? []), ...p.files];
         if (p.photos.length) cur.user!.photos = [...new Set([...(cur.user!.photos ?? []), ...p.photos])];
       }
@@ -983,8 +1011,9 @@ export type ChatLine =
     activity?: true; start?: string; until?: string }
   /** A message (or none), one work row for what the agent did after it, the agent's last words. */
   | { kind: "segment"; id: string; seg: Segment; live: boolean }
-  /** A notice of its own line, such as a wake, an interruption or a /compact command. */
-  | { kind: "notice"; id: string; item: Item }
+  /** A notice of its own line, such as a wake, an interruption or a /compact command. `onDivider`: an upstream
+   *  refusal whose switch the exchange's model divider already says (lib/model-change.ts, #23233). */
+  | { kind: "notice"; id: string; item: Item; onDivider?: true }
   /** Where the context was compacted: a divider across the chat (lib/compaction.ts). */
   | { kind: "compact"; id: string; item: Item }
   /** One or more "while you were away" recaps in a row. */

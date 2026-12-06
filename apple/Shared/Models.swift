@@ -1426,6 +1426,10 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// The launcher / model / effort picked for this assistant conversation (#5033, `model_pick`); nil: it follows the
     /// Main chat default or keeps what it runs. Only the manager names it, on assistant conversations.
     var modelPick: ModelPick? = nil
+    /// Pending terminal launcher/engine switch scheduled to run on the next owner composer message (`pending_switch`).
+    var pendingSwitch: AgentPendingSwitchFields? = nil
+    /// Earlier engine legs for a terminal Agent that switched between Claude Code and Codex (`engine_history`).
+    var engineHistory: [AgentEngineLegFields]? = nil
     /// What the model saw in the agent's latest reply, and the model's window (#3289, node: `context_tokens` /
     /// `context_window`, #2430); nil while the node cannot tell (no reply yet, a window it does not know, an older node).
     var contextTokens: Int? = nil
@@ -1897,6 +1901,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case hiddenByDirectory = "hidden_by_directory"
         case serviceTier = "service_tier", serviceTiers = "service_tiers"
         case modelPick = "model_pick"
+        case pendingSwitch = "pending_switch", engineHistory = "engine_history"
         case canFork = "can_fork"
         case sourceKind = "source_kind", sourceThreadID = "source_thread_id", sourceInstanceID = "source_instance_id",
              parentThreadID = "parent_thread_id", readOnlyReason = "read_only_reason"
@@ -1985,6 +1990,8 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         serviceTiers = try c.decodeIfPresent([SessionServiceTier].self, forKey: .serviceTiers)
         // The conversation's own pick (#5033): an odd one never drops the session, which then follows its default.
         modelPick = (try? c.decodeIfPresent(ModelPick.self, forKey: .modelPick)).flatMap { $0 }
+        pendingSwitch = (try? c.decodeIfPresent(AgentPendingSwitchFields.self, forKey: .pendingSwitch)).flatMap { $0 }
+        engineHistory = (try? c.decodeIfPresent([AgentEngineLegFields].self, forKey: .engineHistory)).flatMap { $0.isEmpty ? nil : $0 }
         contextTokens = try? c.decodeIfPresent(Int.self, forKey: .contextTokens) // an odd one never drops the session
         contextWindow = try? c.decodeIfPresent(Int.self, forKey: .contextWindow)
         promptCache = (try? c.decodeIfPresent(PromptCache.self, forKey: .promptCache)).flatMap { $0 }
@@ -2567,7 +2574,30 @@ nonisolated extension Session {
         row.modelRestore = old.modelRestore
         row.compaction = old.compaction
         row.asks = old.asks
+        if row.pendingSwitch == nil { row.pendingSwitch = old.pendingSwitch }
+        if row.engineHistory == nil { row.engineHistory = old.engineHistory }
         return row
+    }
+
+    /// True when the row is a complete snapshot rather than a `summary=1` list summary.
+    nonisolated var isCompleteRow: Bool { listWaiting == nil }
+
+    /// Projection of this row onto the wire contract consumed by `PersonaAgentSwitch`.
+    nonisolated var agentSwitchFields: AgentSwitchSessionFields {
+        AgentSwitchSessionFields(
+            sessionId: SessionID(sessionID),
+            machineId: machineID.isEmpty ? nil : MachineID(machineID),
+            agent: agent.flatMap { $0.isEmpty ? nil : AgentSwitchEngine(rawValue: $0) },
+            launcher: launcher,
+            starting: starting,
+            pendingSwitch: pendingSwitch,
+            engineHistory: engineHistory,
+            paneId: paneID,
+            sourceKind: sourceKind,
+            assistant: assistant,
+            agentSurface: agentSurface,
+            host: host
+        )
     }
 }
 
@@ -3755,6 +3785,7 @@ nonisolated struct SenderOption: Codable, Hashable, Sendable, Identifiable {
 /// The context the assistant filled in when it left a question to the user (`Interaction.delegate`, the hub's
 /// proto.Delegate). Every field may be missing; an odd one never drops the card.
 nonisolated struct Delegate: Codable, Hashable, Sendable {
+    var links: [TodoCardLink]?
     var what: String?
     var whyNow: String?
     /// For a card with options, an option's exact label (several questions: their answers joined by `；`).
@@ -3764,12 +3795,13 @@ nonisolated struct Delegate: Codable, Hashable, Sendable {
     var deadline: Date?
 
     enum CodingKeys: String, CodingKey {
-        case what, recommend, cost, reason, deadline
+        case what, recommend, cost, reason, deadline, links
         case whyNow = "why_now"
     }
 
     init(what: String? = nil, whyNow: String? = nil, recommend: String? = nil, cost: String? = nil, reason: String? = nil,
-         deadline: Date? = nil) {
+         deadline: Date? = nil, links: [TodoCardLink]? = nil) {
+        self.links = links
         self.what = what
         self.whyNow = whyNow
         self.recommend = recommend
@@ -3780,6 +3812,7 @@ nonisolated struct Delegate: Codable, Hashable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try? decoder.container(keyedBy: CodingKeys.self)
+        links = (try? c?.decodeIfPresent([TodoCardLink].self, forKey: .links)).flatMap { $0 }
         what = (try? c?.decodeIfPresent(String.self, forKey: .what)).flatMap { $0 }
         whyNow = (try? c?.decodeIfPresent(String.self, forKey: .whyNow)).flatMap { $0 }
         recommend = (try? c?.decodeIfPresent(String.self, forKey: .recommend)).flatMap { $0 }

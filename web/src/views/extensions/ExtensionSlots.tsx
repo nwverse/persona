@@ -5,9 +5,9 @@
 import { Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { PAGES_INDEX, PAGES_UI, uiIcon, type UIIcon, type UITone } from "../../lib/extension-ui-slots";
 import type { UIPush } from "../../lib/extension-ui";
-import { useExtensionPlace } from "../../lib/extension-slots";
+import { useExtensionPlaceLookup, useExtensionSlot } from "../../lib/extension-slots";
 import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
-import { navigate, stripExtensionState, type Route } from "../../lib/router";
+import { navigate, routeAt, stripExtensionState, type Route } from "../../lib/router";
 import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
 import { t } from "../../i18n";
 import { Button, cx, IconButton, Loading } from "../../ui/atoms";
@@ -32,8 +32,8 @@ export const navIcon = (icon?: string): IconName => NAV_ICON[uiIcon(icon)];
 /** A badge's tone as the sidebar's badge colors. */
 export const BADGE_TONE: Record<UITone, "red" | "orange" | "green" | "neutral"> = { danger: "red", caution: "orange", positive: "green", neutral: "neutral" };
 
-/** Where an extension's page opens: its own route (a nav_page, or a plugin_page a card opens). */
-export const pageRoute = (extension: string, ui: string): Route => ({ name: "extension", extension, ui });
+/** Where an extension's full page opens. */
+export const pageRoute = (extension: string, ui: string, state?: string): Route => ({ name: "extension", extension, ui, ...(state ? { state } : {}) });
 
 /** The extension's name where it is written beside a place's title (a page's top bar, an Overview card's and a
  *  machine section's heading): nothing when it only says the title again ("Example Example", #3115, #10940), compared
@@ -47,7 +47,9 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
   const picked = useChosenManager();
   const knownDefault = useKnownDefault();
   const slotManager = picked ?? undefined;
-  const place = useExtensionPlace(extension, ui, slotManager);
+  const findPlace = useExtensionPlaceLookup(slotManager);
+  const navPages = useExtensionSlot("nav_page", slotManager);
+  const place = findPlace(extension, ui);
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, () => "offline");
   const [n, setN] = useState(0);
   const active = picked ?? knownDefault;
@@ -76,6 +78,18 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
   // title that Persona keeps it, in the app's words at every width: the page's own words cannot pass for the app's.
   const pages = extension === PAGES_UI;
   const owned = pages && ui !== PAGES_INDEX;
+  const isNavPage = place?.placement === "nav_page" || (pages && ui === PAGES_INDEX) || navPages.some((p) => p.extension === extension && p.id === ui);
+  const fallbackUi = place?.fallback_ui && place.fallback_ui !== ui ? place.fallback_ui : undefined;
+  const parentUi = fallbackUi ?? navPages.find((p) => p.extension === extension && p.id !== ui)?.id;
+  const isSubpage = !isNavPage && (place?.placement === "extension_page" || place?.placement === "plugin_page" || Boolean(parentUi));
+  const goBack = useCallback(() => {
+    const previous = (history.state as { extensionBack?: unknown } | null)?.extensionBack;
+    if (typeof previous === "string" && previous.startsWith("/") && !previous.startsWith("//") && routeAt(previous) && history.length > 1) {
+      history.back();
+      return;
+    }
+    navigate(parentUi ? pageRoute(extension, parentUi) : { name: "persona" });
+  }, [extension, parentUi]);
   // the title its view gave, for the page and assistant it was given for (this page stays mounted from one page to the next)
   const at = `${switchKey}\0${extension}/${ui}`;
   const [drawn, setDrawn] = useState<{ at: string; title?: string }>();
@@ -86,14 +100,15 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
   const name = owned ? undefined : nameBesideTitle(place?.extension_name, title);
   // one heading, under which a Dashboards page adds its ownership line
   const heading = <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{title}</h1>;
-  // the index opens a page as a page of its own (its title, its ownership line, its address), not on its own stack
+  // Custom bundles and links to a Dashboards page use the full page route.
   const openPage = useCallback(
     (p: UIPush) => {
-      if (!p.ui || p.ui === ui || p.state) return false;
-      navigate(pageRoute(extension, p.ui));
+      if (!p.ui || p.ui === ui) return false;
+      if (pages ? p.state : !findPlace(extension, p.ui)?.web_bundle) return false;
+      navigate(pageRoute(extension, p.ui, p.state));
       return true;
     },
-    [extension, ui],
+    [extension, ui, pages, findPlace],
   );
   // a code review or a file browser (UI version 4), a dashboard of columns (8), and interactive canvases (10–12: graph,
   // scene, map) take the page's whole width; everything else stays a column
@@ -113,6 +128,7 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
     <div className="flex h-full flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("extensions-extensionslots.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
+        {isSubpage && <IconButton icon="arrowLeft" label={t("extensions-extensionslots.back")} onClick={goBack} />}
         <span className="flex size-7 shrink-0 items-center justify-center rounded-[8px] bg-field text-ink-2">
           <NavPageIcon
             icon={navIcon(place?.icon ?? (pages ? "chart" : undefined))}
@@ -150,7 +166,8 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
               missingView={missingView}
               onWide={onWide}
               remember
-              {...(pages ? { onTitle, openPage } : {})}
+              openPage={openPage}
+              onTitle={pages ? onTitle : undefined}
             />
           </Suspense>
         </div>

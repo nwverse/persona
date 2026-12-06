@@ -7,7 +7,7 @@ import type { AgentSession } from "../lib/agents";
 import { chooseAgentRowStyle } from "../lib/agents-display";
 import type { Session } from "../lib/types";
 import { setAgentDetails } from "../lib/context-usage";
-import { shortTime } from "../lib/format";
+import { when } from "../lib/format";
 import { stateCount, stateName } from "../lib/state-labels";
 import type { RowHoverDetail } from "./SidebarRowHover";
 import { AgentRow, PersonaRow, SessionRow } from "./Sidebar";
@@ -111,18 +111,20 @@ describe("an agent's row", () => {
   });
 });
 
+// the row's end is <When> (#23321): its words in an aria-hidden span, the exact time for screen readers after it
+const time = (html: string) => html.match(/<time [^>]*><span aria-hidden="true">([^<]*)<\/span>/)?.[1];
+
 describe("where an agent was opened, as a mark at its row's end (#2526)", () => {
   const render = (patch: Partial<Session>, extra = {}) => renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...session, ...patch }} active={false} {...extra} />);
   const mark = (html: string) => html.match(/<span data-source="[^"]*"[^>]*>.*?<\/span>/)?.[0];
   const at = "2026-11-20T08:00:00Z";
-  const time = (html: string) => html.match(/<time [^>]*>([^<]*)<\/time>/)?.[1];
   it("draws no mark for a terminal pane, most rows being one: its row ends in when it last moved", () => {
     const html = render({ pane_id: "w1:p1", updated_at: at });
     expect(mark(html)).toBeUndefined();
     expect(html).not.toContain("在标签页中");
     expect(html).not.toMatch(/>终端</);
-    expect(time(html)).toBe(shortTime(at));
-    expect(html).toMatch(/<time [^>]*>[^<]*<\/time><\/a>/); // the row's last thing
+    expect(time(html)).toBe(when(at));
+    expect(html).toMatch(/<time [^>]*>(?:<span[^>]*>[^<]*<\/span>)+<\/time><\/a>/); // the row's last thing
     expect(link(html)).not.toContain(" title=");
   });
   it("draws a desktop app's own chat as a window, in its own color", () => {
@@ -157,7 +159,7 @@ describe("where an agent was opened, as a mark at its row's end (#2526)", () => 
     expect(awaiting).toMatch(new RegExp(`text-green[^"]*">${stateName("awaits_reply")}</span></a>`));
     expect(time(awaiting)).toBeUndefined();
     // nothing waits: the Lark group keeps its mark, a link to its topic, then the time
-    expect(render(lark)).toMatch(/data-source="feishu" role="link"[\s\S]*<time [^>]*>[^<]+<\/time><\/a>/);
+    expect(render(lark)).toMatch(/data-source="feishu" role="link"[\s\S]*<time [^>]*>(?:<span[^>]*>[^<]+<\/span>)+<\/time><\/a>/);
     expect(render({ pane_id: "w1:p1" })).not.toContain("data-row-age");
   });
   it("draws none for other sources, Persona's conversations and a tab with several panes", () => {
@@ -320,13 +322,13 @@ describe("Persona's main row", () => {
 
 describe("a 常驻 lead row (#6214 keepTrailing)", () => {
   const lead: Session = { machine_id: "hub", session_id: "lead-a", title: "增长", cwd: "/", status: "idle", state: "idle", assistant: true };
-  const props = { s: lead, k: "j:lead-a", reg: () => () => {}, hover: () => {}, to: { name: "session", mid: "hub", sid: "lead-a" } as const, go: () => () => {}, onMenu: () => {}, hint: "在做 1 · 等你 1", hintFull: true, showState: false, keepTrailing: true };
+  const props = { s: lead, k: "j:lead-a", reg: () => () => {}, hover: () => {}, to: { name: "session", mid: "hub", sid: "lead-a" } as const, go: () => () => {}, onMenu: () => {}, hint: "进行中 1 · 需要你 1", hintFull: true, showState: false, keepTrailing: true };
   it("keeps its counts visible on hover and gives the ⋯ an in-flow slot instead of an overlay", () => {
     const html = renderToStaticMarkup(<SessionRow {...props} active={false} />);
     // the direction's name stays in the row even with no second line; the menu never replaces it
     expect(html).toContain("增长");
     // the counts never carry the hover-hiding class
-    const counts = html.match(/<span[^>]*>在做 1 · 等你 1<\/span>/)![0];
+    const counts = html.match(/<span[^>]*>进行中 1 · 需要你 1<\/span>/)![0];
     expect(counts).not.toContain("group-hover/row:invisible");
     // the ⋯ is an in-flow fader, not an absolute overlay covering the words
     const button = html.match(/<button [^>]*aria-label="Agent 操作"[^>]*>/)![0];
@@ -368,7 +370,7 @@ describe("a session's associated tab name (#7595)", () => {
     const first = render(named);
     expect(first).not.toContain(tabName("Release Review"));
     expect(first).not.toContain("Release Review");
-    expect(first).toContain(`>${shortTime(named.updated_at)}</time>`);
+    expect(time(first)).toBe(when(named.updated_at));
     expect(first).not.toMatch(/>[^<]*Project[^<]*</);
     expect(hoverTab()).toBe("Release Review");
 

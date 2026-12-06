@@ -474,9 +474,23 @@ final class ChatStore {
     }
     /// The latest history read answered 404/not_found: its error replaces the first-page loading placeholder.
     var historyNotFound = false
+    /// Window metadata published atomically alongside `blocks`, so `ChatView` evaluates feed gating and cutoffs
+    /// against the exact transcript generation currently rendered rather than live `items` / `hasMore` mutated ahead
+    /// of an asynchronous rebuild.
+    nonisolated struct BlocksWindowSnapshot: Equatable, Sendable {
+        var hasItems: Bool = false
+        var earliestTimestamp: Date? = nil
+        var hasMore: Bool = false
+        var loadedOnce: Bool = false
+        var anchored: Bool = false
+        var partial: Bool = false
+    }
+
     /// True only after an authoritative non-fallback newest tail page or backlog has committed.
     /// Never set by disk cache, degraded fallback snapshots, or single incremental WebSocket pushes.
     private(set) var anchored = false
+    /// Snapshot of transcript window flags matching the currently published `blocks`.
+    private(set) var blocksWindow = BlocksWindowSnapshot()
     /// True when the latest committed page was a degraded fallback snapshot (`fallback == true`).
     private(set) var partial = false
     /// Optional detail line for the pinned `/items` error banner when distinct from the classified headline.
@@ -491,6 +505,31 @@ final class ChatStore {
     /// Whether the pinned `/items` error banner should stay visible above the chat transcript.
     var shouldShowItemsLoadError: Bool {
         pageErrorKind != nil && !historyNotFound && (items.isEmpty || !anchored)
+    }
+
+    /// True when an unanchored initial read has settled into an offline/failure or degraded-fallback state with no
+    /// automatic retry pending, so available feed cards can render against the fallback or cached window instead of
+    /// staying hidden indefinitely.
+    var unanchoredFeedSettled: Bool {
+        guard !blocksWindow.anchored, !autoRetryPending else { return false }
+        return pageErrorKind != nil || historyNotFound || blocksWindow.partial
+    }
+
+    private static func makeBlocksWindow(
+        items: [Item],
+        hasMore: Bool,
+        loadedOnce: Bool,
+        anchored: Bool,
+        partial: Bool
+    ) -> BlocksWindowSnapshot {
+        BlocksWindowSnapshot(
+            hasItems: !items.isEmpty,
+            earliestTimestamp: items.lazy.compactMap(\.ts).first(where: \.isMeaningful),
+            hasMore: hasMore,
+            loadedOnce: loadedOnce,
+            anchored: anchored,
+            partial: partial
+        )
     }
 
     func recordItemsLoadError(_ failure: ItemsLoadFailure, historyNotFound: Bool = false) {
@@ -556,6 +595,10 @@ final class ChatStore {
     @ObservationIgnored private(set) var writtenAt: [String: Date] = [:]
     /// A pending message's real copy arrived and its bubble went (the app saves its outbox).
     @ObservationIgnored var onArrived: (() -> Void)?
+    /// IDs of pending messages removed because their transcript copy arrived (for outbox receipt reconciliation).
+    @ObservationIgnored var onArrivedIDs: (([UUID]) -> Void)?
+    /// Client message IDs observed on newly added transcript items (even on a successor session after engine switch).
+    @ObservationIgnored var onEchoClientMsgIDs: (([String]) -> Void)?
     /// A queued message taken back out of the agent (Take Back to Edit, Delete) never reaches the transcript. Its sent bubble, hidden
     /// while the queue strip showed it, came back at the end of the chat as if it had gone out again, and stayed while
     /// the agent worked. Drops that bubble: the oldest sent one with those words. Returns whether one went.
@@ -664,6 +707,7 @@ final class ChatStore {
             covered = cached.covered ?? (cached.items.last?.seq ?? 0)
             rows = ChatStore.buildRows(items)
             blocks = ChatBlock.build(rows)
+            blocksWindow = Self.makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
             tasks = TaskIndex.build(items)
             syncPromptMarkers()
             version += 1
@@ -765,6 +809,7 @@ final class ChatStore {
         // Old rows and streaming text must leave in this pass, ahead of the asynchronous rebuild.
         rows = []
         blocks = []
+        blocksWindow = BlocksWindowSnapshot()
         images = []
         tasks = TaskIndex()
         settled = nil
@@ -971,6 +1016,7 @@ final class ChatStore {
         loadedOnce = false
         backlogBuilt = false
         anchored = false
+        blocksWindow = BlocksWindowSnapshot()
         partial = false
         historyNotFound = false
         syncPromptMarkers()
@@ -989,7 +1035,7 @@ final class ChatStore {
         #endif
     }
 
-    private func mergeNative(_ new: [Item], backlog: Bool = false, hasMore: Bool? = nil, fallback: Bool = false, authoritative: Bool? = nil) {
+    private func mergeNative(_ new: [Item], backlog: Bool = false, hasMore: Bool? = nil, fallback: Bool = false, authoritative: Bool? = nil, publishUnchangedWindow: Bool = true) {
         let new = new.publicRefusals()
         let commitsAuthoritative = !fallback && (authoritative ?? backlog)
         if commitsAuthoritative {
@@ -1084,14 +1130,25 @@ final class ChatStore {
         }
         if backlog && !fallback { loadedOnce = true }
         guard changed else {
-            if backlog, !rebuildScheduled, !backlogBuilt { backlogBuilt = true } // nothing new: the built lines have it all
+            if backlog, !fallback, !rebuildScheduled, !backlogBuilt { backlogBuilt = true } // nothing new: the built lines have it all
+            if publishUnchangedWindow, !rebuildScheduled {
+                blocksWindow = Self.makeBlocksWindow(
+                    items: self.items,
+                    hasMore: self.hasMore,
+                    loadedOnce: self.loadedOnce,
+                    anchored: self.anchored,
+                    partial: self.partial
+                )
+            }
             return
         }
         if !pending.isEmpty { // the real message arrived: drop the local copy, one per message
             let before = pending.count
+            var arrivedIDs: [UUID] = []
             for it in added {
                 if let i = pending.firstIndex(where: { PendingMessage.arrived($0, as: it) }) {
                     let p = pending.remove(at: i)
+                    arrivedIDs.append(p.id)
                     if sendFeedback?.id == p.id { sendFeedback?.echo(sequence: it.seq) }
                     if let at = p.createdAt {
                         if writtenAt.count >= 500 { writtenAt = writtenAt.filter { $0.value > at.addingTimeInterval(-86400) } }
@@ -1100,8 +1157,13 @@ final class ChatStore {
                     arriving.append(p)
                 }
             }
-            if pending.count != before { onArrived?() }
+            if pending.count != before {
+                onArrived?()
+                onArrivedIDs?(arrivedIDs)
+            }
         }
+        let echoedClientIDs = added.compactMap(\.clientMsgID)
+        if !echoedClientIDs.isEmpty { onEchoClientMsgIDs?(echoedClientIDs) }
         if var feedback = sendFeedback, feedback.phase != .finished {
             for item in added {
                 feedback.echo(item)
@@ -1404,6 +1466,7 @@ final class ChatStore {
                 }
                 // No item changed since the snapshot (same revision): these blocks hold everything loaded so far.
                 if self.backlogBuilt != self.loadedOnce { self.backlogBuilt = self.loadedOnce }
+                self.blocksWindow = Self.makeBlocksWindow(items: items, hasMore: self.hasMore, loadedOnce: self.loadedOnce, anchored: self.anchored, partial: self.partial)
                 self.settled = built.settled
                 if images.map(\.identity) != self.images.map(\.identity) { self.images = images }
                 if tasks != self.tasks { self.tasks = tasks }
@@ -1494,8 +1557,8 @@ final class ChatStore {
             clearItemsLoadError()
         }
         if let h = span.history { history = h }
-        mergeNative(latest, backlog: !fallback && span.clearFloorSeq != nil, fallback: fallback, authoritative: !fallback)
-        mergeNative(keep, fallback: fallback, authoritative: false)
+        mergeNative(latest, backlog: !fallback && span.clearFloorSeq != nil, fallback: fallback, authoritative: !fallback, publishUnchangedWindow: false)
+        mergeNative(keep, fallback: fallback, authoritative: false, publishUnchangedWindow: false)
         if !fallback {
             covered = span.to ?? lastSeq
         }
@@ -2218,10 +2281,17 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     var reuseImagesFromItemID: String? = nil
     /// Draft text to clear in a terminal Claude input box on Phase-2 send or retry (`clear_draft`, #18238).
     var editClearDraft: String? = nil
+    /// Serialized `PersonaAgentSwitch.SwitchSendIntent` captured at send time (`planSend`); optional for older outbox entries.
+    var switchIntent: Data? = nil
+    /// Waiting locally while a pending engine switch write or complete-row reconciliation settles (`.waitForSwitch`).
+    var waitsForSwitch: Bool? = nil
+    /// Persisted once the handoff send has been dispatched to the Hub so reconnect/relaunch checks receipts before retry.
+    var switchDispatched: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id, text, images, state, failure, failureCode, inboxHandOff, createdAt, mayHaveArrived, refused, via, queuedMode, requiredEffort
         case editGroupID, reuseImagesFromItemID, editClearDraft
+        case switchIntent, waitsForSwitch, switchDispatched
     }
 
     /// Only on this phone as far as it knows: failed, or waiting for the network. Deleting it (its long press, its mark's

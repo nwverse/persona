@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -327,6 +328,51 @@ func TestWebPushFollowsTheBrowsersSettings(t *testing.T) {
 	}
 }
 
+func TestWebPushUsesRegistrationPreferencesForSubscriptionCredential(t *testing.T) {
+	const credential, registration = "credential-id", "push-registration-id"
+	f := newFakePushService(t)
+	h := webPushHub(t, f)
+	disablePushGradingForTest(t, h.push)
+	b := f.browser(t, "/push/credential-prefs")
+	subscribe(t, h, h.routes(), "browser-client-id", b, "")
+	h.push.web.mu.Lock()
+	s := h.push.web.subs["browser-client-id"]
+	s.Credential = credential
+	h.push.web.subs["browser-client-id"] = s
+	h.push.web.mu.Unlock()
+	requireNoError(t, h.push.register(Device{DeviceID: registration, CredentialID: credential, Credential: credential}))
+	h.push.now = func() time.Time { return time.Date(2026, time.December, 5, 12, 0, 0, 0, time.UTC) }
+	payload := notifyPayload(notifyRequest{Title: "notice"}, "", "")
+	build := func(i18n.Lang) map[string]any { return payload }
+	input := pushWants{Kind: "input"}.fn()
+
+	requireNoError(t, h.push.setPrefs(registration, NotifyPrefs{Input: false}))
+	h.notifyWSFrom("manager", kindAlert, build, input, quietNone)
+	f.none(t)
+
+	requireNoError(t, h.push.setPrefs(registration, NotifyPrefs{Input: true, MutedManagers: []string{"manager"}}))
+	h.notifyWSFrom("manager", kindAlert, build, input, quietNone)
+	f.none(t)
+
+	requireNoError(t, h.push.setPrefs(registration, NotifyPrefs{Input: true,
+		Quiet: QuietHours{Enabled: true, Start: "00:00", End: "23:59", TZ: "UTC"}}))
+	h.notifyWSFrom("manager", kindAlert, build, input, quietHush)
+	if msg := webOpened(t, b, f.next(t)); msg["quiet"] != true {
+		t.Fatalf("quiet-hours Web Push = %v", msg)
+	}
+
+	// An open socket for the same browser receives one live copy, suppressing both Web Push and an offline ring.
+	page := &client{device: credential, out: make(chan []byte, 8)}
+	addTestClient(h, page)
+	h.onClientMessage(context.Background(), page, []byte(`{"type":"client_hello","device_id":"browser-client-id","features":["ws_notify"]}`))
+	<-page.out // client_hello_ack
+	requireNoError(t, h.push.setPrefs(registration, NotifyPrefs{Input: true}))
+	h.notifyWSFrom("manager", kindAlert, build, input, quietNone)
+	f.none(t)
+	requireEqual(t, len(ringDecoded(t, ringSent(page))), 1, "live notifications")
+	requireEqual(t, len(h.rings.devices[credential].events), 0, "retained duplicate notifications")
+}
+
 // A push is written in the language the browser subscribed in.
 func TestWebPushIsWrittenInTheBrowsersLanguage(t *testing.T) {
 	f := newFakePushService(t)
@@ -452,8 +498,7 @@ func TestWebPushDispatchFinishesAnOlderAlertBeforeANewerOne(t *testing.T) {
 	}
 }
 
-// A nonretryable refusal and a Gone response both finish the old delivery. A newer alert already queued for that
-// subscription still goes out (in the Gone case, with the subscription snapshot it was dispatched with).
+// A terminal response releases the FIFO. Gone also retires the subscription.
 func TestWebPushDispatchAdvancesAfterTerminalFailure(t *testing.T) {
 	for _, status := range []int{http.StatusBadRequest, http.StatusGone} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
@@ -478,9 +523,6 @@ func TestWebPushDispatchAdvancesAfterTerminalFailure(t *testing.T) {
 			}
 			notifyWebAlert(t, h, mux, "new", "progress")
 			close(hold)
-			if title := webOpened(t, b, f.next(t))["title"]; title != "new" {
-				t.Fatalf("alert after terminal failure %v", title)
-			}
 			var got []outcome
 			for len(got) < 2 {
 				select {
@@ -490,13 +532,53 @@ func TestWebPushDispatchAdvancesAfterTerminalFailure(t *testing.T) {
 					t.Fatal("a terminal failure left the queue blocked")
 				}
 			}
-			if got[0].status != status || got[0].err == nil || got[1].status != http.StatusCreated || got[1].err != nil {
-				t.Fatalf("outcomes %+v; want old %d then new 201", got, status)
+			requireThat(t, got[0].status == status && got[0].err != nil, "first outcome %+v", got[0])
+			if status == http.StatusGone {
+				requireErrorIs(t, got[1].err, errWebPushRetired)
+				requireEqual(t, len(f.got), 0, "additional provider requests")
+			} else {
+				requireThat(t, got[1].status == http.StatusCreated && got[1].err == nil, "second outcome %+v", got[1])
+				requireEqual(t, webOpened(t, b, f.next(t))["title"], any("new"), "next notification")
 			}
 			_, subscribed := h.push.web.get("web-terminal")
 			if subscribed == (status == http.StatusGone) {
 				t.Fatalf("after %d, subscribed = %v", status, subscribed)
 			}
+		})
+	}
+}
+
+func TestNotifyWebPushRechecksBeforeQueuedDeliveryAndRetry(t *testing.T) {
+	for _, retire := range []string{"sign out", "revoke credential"} {
+		t.Run(retire, func(t *testing.T) {
+			f := newFakePushService(t)
+			w := webPushHub(t, f).push.web
+			b := f.browser(t, "/push/held")
+			var revoked atomic.Bool
+			w.revoked = func(string) bool { return revoked.Load() }
+			w.retryWaits = []time.Duration{0}
+			results := make(chan error, 2)
+			w.sent = func(_ string, _ int, err error) { results <- err }
+			requireNoError(t, w.subscribe(webSub{Device: "browser", Credential: "previous", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth}))
+			sub, _ := w.get("browser")
+			m := webpush.Message{TTL: webPushTTL}
+			hold := f.hold("/push/held")
+			release := sync.OnceFunc(func() { close(hold) })
+			defer release()
+			f.answer(http.StatusServiceUnavailable)
+			requireThat(t, w.dispatchCurrent(sub, []byte("first"), m), "first push refused")
+			f.next(t)
+			requireThat(t, w.dispatchCurrent(sub, []byte("queued"), m), "second push refused")
+			if retire == "sign out" {
+				w.signedOut(sub.Credential)
+			} else {
+				revoked.Store(true)
+			}
+			release()
+			for range 2 {
+				requireErrorIs(t, receiveWithin(t, results, 5*time.Second, "delivery outcome"), errWebPushRetired)
+			}
+			requireEqual(t, len(f.got), 0, "provider requests after retirement")
 		})
 	}
 }
@@ -599,8 +681,6 @@ func TestWebPushDispatchDoesNotBlockAnotherSubscription(t *testing.T) {
 			if rotated {
 				otherDevice = "web-one"
 			}
-			subscribe(t, h, mux, otherDevice, otherBrowser, "")
-			other, _ := h.push.web.get(otherDevice)
 			hold := f.hold("/push/blocked")
 			outcomes := make(chan int, 2)
 			h.push.web.sent = func(_ string, status int, _ error) { outcomes <- status }
@@ -610,6 +690,8 @@ func TestWebPushDispatchDoesNotBlockAnotherSubscription(t *testing.T) {
 			if title := webOpened(t, blockedBrowser, f.next(t))["title"]; title != "old" {
 				t.Fatalf("blocked alert %v", title)
 			}
+			subscribe(t, h, mux, otherDevice, otherBrowser, "")
+			other, _ := h.push.web.get(otherDevice)
 			h.push.web.dispatch(other, []byte(`{"kind":"alert","id":"progress","title":"other"}`), message)
 			var r pushedRequest
 			select {

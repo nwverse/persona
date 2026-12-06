@@ -14,6 +14,7 @@ type WebBundleReviewJobID string
 type WebBundleReviewRunID string
 type WebBundleReceiptID string
 type WebBundleGrantID string
+type WebBundleReviewModelID string
 
 type WebBundleAvailability string
 
@@ -64,7 +65,7 @@ type WebBundleReviewBinding struct {
 	ActivationID WebBundleActivationID `json:"activation_id"`
 	Digest       PageDigest            `json:"digest"`
 	JobID        WebBundleReviewJobID  `json:"job_id"`
-	MachineID    wireids.MachineID     `json:"machine_id"`
+	MachineID    wireids.MachineID     `json:"machine_id"` // empty for a review executed entirely by Identity.Manager
 	SessionID    wireids.SessionID     `json:"session_id"`
 	RunID        WebBundleReviewRunID  `json:"run_id"`
 }
@@ -145,6 +146,38 @@ type WebBundleIntent struct {
 	Digest       PageDigest   `json:"digest"`
 }
 
+type WebBundleReviewerSelection struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model,omitempty"`
+	Effort   string `json:"effort,omitempty"`
+}
+
+type WebBundleReviewModel struct {
+	ID            WebBundleReviewModelID `json:"id"`
+	Name          string                 `json:"name,omitempty"`
+	Efforts       []string               `json:"efforts,omitempty"`
+	DefaultEffort string                 `json:"default_effort,omitempty"`
+	NoEffort      bool                   `json:"no_effort,omitempty"`
+	Default       bool                   `json:"default,omitempty"`
+}
+
+type WebBundleReviewOption struct {
+	WebBundleReviewerSelection
+	Label     string                 `json:"label"`
+	Default   bool                   `json:"default,omitempty"`
+	Agent     string                 `json:"agent,omitempty"`
+	Direct    bool                   `json:"direct,omitempty"`
+	MachineID wireids.MachineID      `json:"machine_id,omitempty"`
+	Models    []WebBundleReviewModel `json:"models,omitempty"`
+}
+
+// WebBundleReviewRequest preserves the page binding accepted from existing
+// clients. When omitted, the Hub binds the review to the current activation.
+type WebBundleReviewRequest struct {
+	WebBundleIntent
+	Reviewer *WebBundleReviewerSelection `json:"reviewer,omitempty"`
+}
+
 type WebBundleGrant struct {
 	ID WebBundleGrantID `json:"id"`
 	WebBundleIntent
@@ -156,24 +189,25 @@ type WebBundleGrant struct {
 type WebBundleStatus struct {
 	Identity PageSnapshotIdentity `json:"identity"`
 	WebBundleIntent
-	ActivationID          WebBundleActivationID `json:"activation_id"`
-	Entry                 string                `json:"entry"`
-	ExtensionName         string                `json:"extension_name,omitempty"`
-	PageTitle             string                `json:"page_title,omitempty"`
-	Tier                  WebBundleTier         `json:"tier"`
-	State                 WebBundleAvailability `json:"state"`
-	Publisher             string                `json:"publisher"`
-	Files                 []PageSnapshotFile    `json:"files"`
-	UpgradeDiff           []PageFileChange      `json:"upgrade_diff"`
-	UpgradeActions        PageActionDiff        `json:"upgrade_actions,omitzero"`
-	StaticScanSummary     StaticScanSummary     `json:"static_scan_summary"`
-	ActionContract        PageActionContract    `json:"action_contract"`
-	BackendArtifactDigest PageDigest            `json:"backend_artifact_digest,omitempty"`
-	Receipt               *WebBundleReceipt     `json:"receipt,omitempty"`
-	Grant                 *WebBundleGrant       `json:"grant,omitempty"`
-	ReviewJobID           WebBundleReviewJobID  `json:"review_job_id,omitempty"`
-	ReviewExpiresAt       time.Time             `json:"review_expires_at,omitzero"`
-	RiskReport            string                `json:"risk_report"`
+	ActivationID          WebBundleActivationID   `json:"activation_id"`
+	Entry                 string                  `json:"entry"`
+	ExtensionName         string                  `json:"extension_name,omitempty"`
+	PageTitle             string                  `json:"page_title,omitempty"`
+	Tier                  WebBundleTier           `json:"tier"`
+	State                 WebBundleAvailability   `json:"state"`
+	Publisher             string                  `json:"publisher"`
+	Files                 []PageSnapshotFile      `json:"files"`
+	UpgradeDiff           []PageFileChange        `json:"upgrade_diff"`
+	UpgradeActions        PageActionDiff          `json:"upgrade_actions,omitzero"`
+	StaticScanSummary     StaticScanSummary       `json:"static_scan_summary"`
+	ActionContract        PageActionContract      `json:"action_contract"`
+	BackendArtifactDigest PageDigest              `json:"backend_artifact_digest,omitempty"`
+	Receipt               *WebBundleReceipt       `json:"receipt,omitempty"`
+	Grant                 *WebBundleGrant         `json:"grant,omitempty"`
+	ReviewJobID           WebBundleReviewJobID    `json:"review_job_id,omitempty"`
+	ReviewExpiresAt       time.Time               `json:"review_expires_at,omitzero"`
+	ReviewOptions         []WebBundleReviewOption `json:"review_options,omitempty"`
+	RiskReport            string                  `json:"risk_report"`
 }
 
 type WebBundleOperation string
@@ -211,16 +245,19 @@ func WebBundleRoute(pattern string) WebBundleOperation {
 const HeaderWebBundleOwnerProof = "X-Persona-Web-Bundle-Owner-Proof"
 
 const (
-	CodeWebBundleOwner     = "web_bundle_owner_required"
-	CodeWebBundleNotFound  = "web_bundle_not_found"
-	CodeWebBundleStale     = "web_bundle_stale"
-	CodeWebBundleNeedsPass = "web_bundle_needs_pass"
+	CodeWebBundleOwner           = "web_bundle_owner_required"
+	CodeWebBundleNotFound        = "web_bundle_not_found"
+	CodeWebBundleStale           = "web_bundle_stale"
+	CodeWebBundleNeedsPass       = "web_bundle_needs_pass"
+	CodeWebBundleInvalidReviewer = "web_bundle_invalid_reviewer"
 )
 
 type WebBundleOwnerCommand struct {
-	Proof     string            `json:"proof"`
-	MachineID wireids.MachineID `json:"machine_id,omitempty"`
-	Current   *PageSnapshot     `json:"current,omitempty"`
+	Proof        string                      `json:"proof"`
+	MachineID    wireids.MachineID           `json:"machine_id,omitempty"`
+	RunOnManager bool                        `json:"run_on_manager,omitempty"`
+	Reviewer     *WebBundleReviewerSelection `json:"reviewer,omitempty"`
+	Current      *PageSnapshot               `json:"current,omitempty"`
 }
 
 type WebBundleOwnerReply struct {

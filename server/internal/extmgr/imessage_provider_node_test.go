@@ -17,7 +17,14 @@ import (
 // imessageNodeScopeHub builds the fixture hub for the node-scope tests: the built-in iMessage module is switched off
 // so the package row owns the imessage id on every build tag (on a build with the reader the production hand-off
 // allowance is wired in T16271-8), a darwin/arm64 fake Mac records the RPCs it is asked, and the Mac id "mac" is
-// picked in the package configuration. official selects the approved official row or a non-official local row.
+// picked in the package configuration. official selects the approved official row or a non-official local row. The
+// harness also runs applyIMessage as a real manager startup does after attaching extensions, so the providerReader
+// bridge (and its Hand-to-Persona state the T16271-7 nodes.call gate reads) exists.
+//
+// Since T16271-8 lists imessage in modapi.ExtensionModules, the modules switch Off that models a build without the
+// compiled-in reader also installs the modules-row hold that dormants the installed package row (the behaviour the
+// hand-off tests cover). These node-scope tests exercise the package row itself, so activateIMessageNodeRow releases
+// that one test hold, reloads the seeded row and runs the same connector reconcile the startup attach loop runs.
 func imessageNodeScopeHub(t *testing.T, official bool) (*Manager, *Machine, func() []browserCallSeen) {
 	t.Helper()
 	h, _ := imessageMarketHub(t)
@@ -26,19 +33,39 @@ func imessageNodeScopeHub(t *testing.T, official bool) (*Manager, *Machine, func
 	cfg := `{"machines":["mac"]}`
 	if official {
 		withOfficialIMessage(t, h, cfg)
-		return h, m, seen
+	} else {
+		key := newMarketKey(t)
+		useOfficialMarket(t, "github:example/plugins", key.text)
+		dir := imessagePackageDir(t, imessageTestVersion)
+		placeIMessagePackage(t, h, dir, imessageTestVersion)
+		row := officialIMessageRow(imessageTestMarket, false, cfg)
+		row.Origin, row.MarketKey = "", "" // a local upload of the same id: never the approved provider
+		if err := h.store.(extension.Store).PutExtension(context.Background(), row); err != nil {
+			t.Fatal(err)
+		}
+		restartExtensions(h)
 	}
-	key := newMarketKey(t)
-	useOfficialMarket(t, "github:example/plugins", key.text)
-	dir := imessagePackageDir(t, imessageTestVersion)
-	placeIMessagePackage(t, h, dir, imessageTestVersion)
-	row := officialIMessageRow(imessageTestMarket, false, cfg)
-	row.Origin, row.MarketKey = "", "" // a local upload of the same id: never the approved provider
-	if err := h.store.(extension.Store).PutExtension(context.Background(), row); err != nil {
-		t.Fatal(err)
-	}
-	restartExtensions(h)
+	activateIMessageNodeRow(t, h)
+	h.applyIMessage()
+	t.Cleanup(func() {
+		if err := h.imessageSettingsMu.lock(context.Background()); err == nil {
+			h.replaceIMessageProviderLocked(nil)
+			h.imessageSettingsMu.unlock()
+		}
+	})
 	return h, m, seen
+}
+
+// activateIMessageNodeRow makes the fixture's seeded imessage package row the active registry row after the
+// modules-off hold dormant it during the restart reload, and registers its connector through the startup reconcile.
+func activateIMessageNodeRow(t *testing.T, h *Manager) {
+	t.Helper()
+	reg := h.extensions.reg
+	reg.HoldModule(imessagewire.ID, false)
+	if err := reg.Load(context.Background()); err != nil {
+		t.Fatalf("reload the imessage node row: %v", err)
+	}
+	h.extensions.apply(context.Background(), imessageExtensionID)
 }
 
 func setBuiltinHandoffs(m *Machine, ids ...string) {

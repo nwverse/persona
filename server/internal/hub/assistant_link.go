@@ -64,6 +64,9 @@ var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() 
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
 		switch pattern {
+		case assistantwire.RouteSettingsCopyPreview, assistantwire.RouteSettingsCopy:
+			api.HandleFunc(pattern, h.forwardSettingsCopy)
+			continue
 		case assistantwire.RouteTaskList:
 			api.HandleFunc(pattern, h.mergeTaskList)
 			continue
@@ -215,7 +218,7 @@ type assistantLink struct{ h *Hub }
 // "manager.json").
 func (l assistantLink) Hello(ctx context.Context) (assistantwire.Hello, error) {
 	out := l.helloBase()
-	out.QuietPush, out.PushGradingCards = l.h.pushGradingForHello(ctx, assistantwire.AssistantID)
+	out.QuietPush, out.PushGradingCards, out.PushGrading = l.h.pushGradingForHello(ctx, assistantwire.AssistantID)
 	return out, nil
 }
 
@@ -223,12 +226,16 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	h := l.h
 	// SecretHandoffGate: this hub checks who approves a hand-off card (secret_handoff.go). ArchivedApart: it takes a
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go).
-	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true}
+	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true,
+		WebBundleReviewSelection: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
 	if p, ok := h.pinsEvent(); ok { // the hub's pins, for Agents Highlights ranking (fleet_link.go)
 		out.Pins = p.Pins
+	}
+	if d, ok := h.deletedSessionsEvent(); ok { // the hub's session deletion notes (fleet_link.go, #21216)
+		out.DeletedSessions = d.Deleted
 	}
 	if h.cfg == nil {
 		return out
@@ -244,13 +251,13 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	return out
 }
 
-func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assistantwire.PushGradingCards) {
+func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assistantwire.PushGradingCards, *assistantwire.PushGradingSnapshot) {
 	if h == nil || h.push == nil {
-		return false, nil
+		return false, nil, nil
 	}
-	cfg, _ := h.push.effectiveGradingFor(ctx, id)
+	cfg, baseCfg := h.push.effectiveGradingFor(ctx, id)
 	if !cfg.Enabled {
-		return false, nil
+		return false, nil, nil
 	}
 	reasons := slices.Clone(cfg.Cards.EscalateReasons)
 	if reasons == nil {
@@ -263,6 +270,9 @@ func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assist
 		HoldAcceptance:  cfg.Cards.HoldAcceptance,
 		DecisionLevel:   cfg.Cards.DecisionLevel,
 		ReportLevel:     cfg.Cards.ReportLevel,
+	}, &assistantwire.PushGradingSnapshot{
+		Effective: wirePushGradingEffective(cfg),
+		Base:      wirePushGradingEffective(baseCfg),
 	}
 }
 
@@ -607,7 +617,7 @@ func busCodedError(err error) error {
 // managerHelloFor builds manager.hello's answer for manager id with its placement and per-manager effective push grading.
 func (h *Hub) managerHelloFor(ctx context.Context, id string) assistantwire.Hello {
 	hello := h.placedFor(assistantLink{h}.helloBase(), id)
-	hello.QuietPush, hello.PushGradingCards = h.pushGradingForHello(ctx, id)
+	hello.QuietPush, hello.PushGradingCards, hello.PushGrading = h.pushGradingForHello(ctx, id)
 	return hello
 }
 
@@ -616,6 +626,7 @@ func (h *Hub) assistantHelloFor(ctx context.Context, id string) assistantwire.He
 	hello := h.managerHelloFor(ctx, id)
 	hello.Mutes = h.mutesFor(id, assistantwire.FleetMutes{Mutes: hello.Mutes}).Mutes // its own machines' only, as fleet.mutes (fleet_link.go)
 	hello.Pins = h.pinsFor(id, assistantwire.FleetPins{Pins: hello.Pins}).Pins       // its own machines' only, as fleet.pins (fleet_link.go)
+	hello.DeletedSessions = h.deletedSessionsFor(id, assistantwire.FleetDeletedSessions{Deleted: hello.DeletedSessions}).Deleted
 	raw, _ := json.Marshal(updatedHello(hello))
 	a := h.assistantOf(id)
 	a.helloMu.Lock()
@@ -723,6 +734,7 @@ func (h *Hub) managerUpdated(id string) {
 func updatedHello(hello assistantwire.Hello) assistantwire.Hello {
 	hello.Mutes = nil
 	hello.Pins = nil
+	hello.DeletedSessions = nil
 	return hello
 }
 

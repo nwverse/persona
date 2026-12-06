@@ -4,8 +4,8 @@
 // One panel at a time: opening from outside replaces it and clears the back stack; drilling in from inside the active
 // side panel pushes the previous panel onto a bounded back stack. Session panels close when the page moves to another
 // conversation; a link, a task and an Agent stay until closed (they are not tied to the conversation they came from).
-import { createContext, useContext, useSyncExternalStore } from "react";
-import type { DiffScope } from "./comments";
+import { createContext, useContext, useEffect, useSyncExternalStore } from "react";
+import type { DiffScope, MarkdownAnchor } from "./comments";
 import { followSubagentLink } from "./subagent-link";
 
 /** Maximum number of previous panels kept in the side-panel back stack. */
@@ -73,12 +73,12 @@ export type Panel =
   | { kind: "changes"; mid: string; sid: string; turn?: string; at?: { path: string; call?: string } }
   /** `sid`: the session whose message box takes the comments made in it (else the one last used). `readOnly`: suppress
    *  edit and Show-in-Files write entries (for read-only archive views such as disabled Health data). */
-  | { kind: "file"; mid: string; path: string; cwd?: string; line?: number; to?: number; sid?: string; readOnly?: boolean; navigationId?: string }
+  | { kind: "file"; mid: string; path: string; cwd?: string; line?: number; to?: number; sid?: string; readOnly?: boolean; navigationId?: string; markdown?: MarkdownAnchor }
   /** `manager`: the chat's it was opened from, which reads it (none: the default's). */
   | { kind: "link"; url: string; title?: string; manager?: string }
   /** A task of a conversation, opened from it while Agents open in the side panel (lib/agent-open.ts, #5424): its
-   *  Agent's chat (docs/assistant/unified-entry.md "Task details"). */
-  | { kind: "task"; todo: string; agent?: TaskPanelAgent }
+   *  Agent's chat (docs/assistant/unified-entry.md "Task details"). `manager` scopes ids shared by assistants. */
+  | { kind: "task"; todo: string; manager?: string; agent?: TaskPanelAgent }
   | { kind: "conversation-tasks"; mid: string; sid: string; manager: string }
   /** An Agent opened from a conversation while Agents open in the side panel (#5424), one no task stands for (#1113)
    *  included: its chat. */
@@ -110,7 +110,11 @@ export type Panel =
   | { kind: "screen"; mid: string }
   /** An Inbox chat item's conversation (views/inbox/chat-panel.ts): the item page hands the chat over by its item key
    *  (lib/inbox.ts itemKey) and the panel draws it, beside the item instead of under it (the owner, 2026-12-01). */
-  | { kind: "inbox-chat"; key: string };
+  | { kind: "inbox-chat"; key: string }
+  /** A waiting card's Details (views/chat/card-details.ts, #24195): what its fold holds, drawn beside the chat so the
+   *  card and its answers stay in view (DESIGN_SYSTEM 3.10.1: a fold in the bottom decision area opens a panel). The
+   *  card hands it over by key and draws it there itself; the panel closes when the card goes. */
+  | { kind: "card-details"; key: string };
 
 /** Files and Git state belongs to a directory even when that workspace has no Agent/session ID. */
 export function directoryPanelKey(panel: { mid: string; sid: string; cwd: string }): string {
@@ -176,13 +180,15 @@ function panelTargetKey(p: Panel): string {
     case "link":
       return `link:${p.manager ?? ""}:${p.url}`;
     case "task":
-      return `task:${p.todo}`;
+      return `task:${p.manager ?? ""}:${p.todo}`;
     case "conversation-tasks":
       return `conversation-tasks:${p.manager}:${p.mid}/${p.sid}`;
     case "usage":
       return "usage";
     case "inbox-chat":
       return `inbox-chat:${p.key}`;
+    case "card-details":
+      return `card-details:${p.key}`;
     case "screen":
       return `screen:${p.mid}`;
   }
@@ -285,4 +291,24 @@ export function usePanel(): Panel | null {
 
 export function usePanelCanGoBack(): boolean {
   return useSyncExternalStore(sub, canGoBack, canGoBack);
+}
+
+let hosts = 0;
+const hosted = () => hosts > 0;
+
+/** The page draws the side panel (App's SidePanelHost), so a card can hand its Details to it (views/chat/CardDetails.tsx);
+ *  where nothing does (a card drawn on its own), a card shows them in a sheet instead. */
+export function useSidePanelHost() {
+  useEffect(() => {
+    hosts += 1;
+    emit();
+    return () => {
+      hosts -= 1;
+      emit();
+    };
+  }, []);
+}
+
+export function useSidePanelHosted(): boolean {
+  return useSyncExternalStore(sub, hosted, hosted);
 }

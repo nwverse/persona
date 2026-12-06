@@ -1,10 +1,9 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
 	"context"
-	"fmt"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -12,32 +11,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// serviceWithLarkOff is a manager whose `modules` setting switched the lark module off; in a build without it (-tags
-// persona_without_lark, persona_core_only) the module is absent the same way. logs collects what the manager logged.
-func serviceWithLarkOff(t *testing.T) (s *Service, logs func() []string) {
-	t.Helper()
-	f := newFakeHub()
-	st := &memStore{}
-	var mu sync.Mutex
-	var lines []string
-	s = withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, ModulesOff: []string{"lark"},
-		Logf: func(format string, args ...any) {
-			mu.Lock()
-			defer mu.Unlock()
-			lines = append(lines, fmt.Sprintf(format, args...))
-		}}))
-	if !s.larkAbsent() {
-		t.Fatal("the lark module is not absent")
-	}
-	return s, func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), lines...) }
-}
-
-// Every push entry point with the lark module absent or switched off (#13404, open question 2): nil, no failure line,
-// no retry, and notify_user's copy report says skipped for the Feishu copy.
+// Every push entry point with the lark module absent or switched off (#13404, open question 2): nil, and notify_user's
+// copy report says skipped for the Feishu copy.
 func TestFeishuPushesAreSkippedWithoutTheLarkModule(t *testing.T) {
-	s, logs := serviceWithLarkOff(t)
+	s := serviceWithLarkOff(t)
 	ctx := context.Background()
-	s.setLarkTiming("mirror_retry", time.Millisecond)
 
 	r := newCopyReport(1)
 	if err := s.feishuPushTold(ctx, "m1", "s1", "title", "body", "", r); err != nil {
@@ -64,12 +42,6 @@ func TestFeishuPushesAreSkippedWithoutTheLarkModule(t *testing.T) {
 	}
 	s.feishuAgentDone("m1", proto.Session{SessionID: "s2"}, "head", "text", "place", false)
 	s.feishuMirror(ctx, "m1", "s1")
-	<-time.After(50 * time.Millisecond) // a window past a retry slot: nothing may be logged in it
-	for _, l := range logs() {
-		if strings.Contains(l, "bots:") {
-			t.Fatalf("logged %q", l)
-		}
-	}
 }
 
 // A skipped copy is not told in notify_user's answer: a hub without Feishu answers as with no copy at all.

@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
@@ -165,7 +166,7 @@ type durableDeletionCountingStore struct {
 }
 
 func newDurableDeletionCountingStore() *durableDeletionCountingStore {
-	return &durableDeletionCountingStore{memStore: &memStore{vals: map[string][]byte{}}}
+	return &durableDeletionCountingStore{memStore: &memStore{}}
 }
 
 func (st *durableDeletionCountingStore) Setting(ctx context.Context, key string, v any) (bool, error) {
@@ -1629,7 +1630,7 @@ func (st *ownerBuiltinTestStore) PutSettings(ctx context.Context, values map[str
 	return nil
 }
 
-func (st *ownerBuiltinTestStore) CompareSetting(_ context.Context, key string, revision int64, value any) (bool, error) {
+func (st *ownerBuiltinTestStore) CompareSetting(ctx context.Context, key string, revision int64, value any) (bool, error) {
 	if st.down() {
 		return false, errors.New("database unavailable")
 	}
@@ -1637,25 +1638,23 @@ func (st *ownerBuiltinTestStore) CompareSetting(_ context.Context, key string, r
 	if err != nil {
 		return false, err
 	}
-	st.memStore.mu.Lock()
-	defer st.memStore.mu.Unlock()
-	var current struct {
-		Revision int64 `json:"revision"`
-	}
-	if len(st.memStore.vals[key]) > 0 {
-		if err := json.Unmarshal(st.memStore.vals[key], &current); err != nil {
-			return false, err
+	written := false
+	_, err = st.memStore.UpdateSetting(ctx, key, func(stored json.RawMessage) (json.RawMessage, error) {
+		var current struct {
+			Revision int64 `json:"revision"`
 		}
-	}
-	if current.Revision != revision {
-		return false, nil
-	}
-	if st.memStore.vals == nil {
-		st.memStore.vals = map[string][]byte{}
-	}
-	st.memStore.vals[key] = raw
-	st.memStore.puts++
-	return true, nil
+		if len(stored) > 0 {
+			if err := json.Unmarshal(stored, &current); err != nil {
+				return nil, err
+			}
+		}
+		if current.Revision != revision {
+			return nil, nil
+		}
+		written = true
+		return raw, nil
+	})
+	return written && err == nil, err
 }
 
 func ownerBuiltinService(t *testing.T) (*Service, *fakeHub, *downStore, *ownerActionBook) {
@@ -1918,9 +1917,9 @@ func newOwnerStyleHub(t *testing.T) (*inboxHub, *kb.Engine, *ownerStyleMemLedger
 		s.knowledge.End()
 	})
 	in.svc = s
-	setModel(t, s, purposeTranslate, ModelBinding{Provider: "legacy.kb"})
+	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
 	h := &inboxHub{Service: s, f: f, in: in, st: mem}
-	h.inbox.init()
+	h.Service.inbox.init()
 	e := kbEng(t, s)
 	return h, e, ledger
 }
@@ -2001,17 +2000,6 @@ func (d *dispatchPolicyHarness) send(t *testing.T, from, to, args string) string
 	return res.Content[0].Text
 }
 
-// handoverLogs are the log lines about hand-over id.
-func (d *dispatchPolicyHarness) handoverLogs(id string) []string {
-	var out []string
-	for _, line := range strings.Split(d.log(), "\n") {
-		if strings.HasPrefix(line, "hand-over "+id+" ") {
-			out = append(out, line)
-		}
-	}
-	return out
-}
-
 // relayTries records the once_id of every assistant.send try into conversation to.
 // countingRelayStore wraps memStore to count PutSetting calls on relayKey and inspect its serialized size.
 type countingRelayStore struct {
@@ -2040,9 +2028,8 @@ func (c *countingRelayStore) relayWrites() int {
 }
 
 func (c *countingRelayStore) relayRaw() []byte {
-	c.memStore.mu.Lock()
-	defer c.memStore.mu.Unlock()
-	return slices.Clone(c.memStore.vals[relayKey])
+	stored, _ := c.memStore.Raw(relayKey)
+	return slices.Clone(stored)
 }
 
 func requestSendParams(t *testing.T, s *Service, machine, id string, params map[string]any) (map[string]any, error) {
@@ -2395,14 +2382,14 @@ func stubStartDefaults(s *Service, fn func(StartFacts) (StartDefaults, bool)) (s
 }
 
 // saveTiers makes a model profile with these tiers in use.
-func saveTiers(t *testing.T, s *Service, tiers map[string]ModelTier) {
+func saveTiers(t *testing.T, s *Service, tiers map[string]models.ModelTier) {
 	t.Helper()
 	ctx := context.Background()
-	ps := modelProfiles{Revision: 1, Profiles: []ModelProfile{{ID: "p", Name: "P", Tiers: tiers}}}
-	if err := s.store().PutSetting(ctx, modelProfilesKey, ps); err != nil {
+	ps := models.ModelProfiles{Revision: 1, Profiles: []models.ModelProfile{{ID: "p", Name: "P", Tiers: tiers}}}
+	if err := s.store().PutSetting(ctx, models.ModelProfilesKey, ps); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.store().PutSetting(ctx, modelProfileStateKey, modelProfileState{Active: "p"}); err != nil {
+	if err := s.store().PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: "p"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -2428,7 +2415,7 @@ func defaultsTask() PlanTask {
 func defaultsHub(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
 	s, f := launcherFitHub(t)
-	saveTiers(t, s, map[string]ModelTier{
+	saveTiers(t, s, map[string]models.ModelTier{
 		"deep":  {Launcher: "gateway", Model: "gw-deep", Effort: "high"},
 		"quick": {Launcher: "gateway", Model: "gw-quick"},
 		"plain": {Launcher: "claude", Model: "claude-plain"},

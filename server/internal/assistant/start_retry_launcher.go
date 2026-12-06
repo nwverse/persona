@@ -8,6 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -46,7 +49,7 @@ const retryWithMax = 3
 // computer that is offline or a link that dropped is not the launcher's, nor is Claude Code missing (every Claude Code
 // launcher needs it), nor the request's own refusal.
 func launcherSpecificFailure(err error) bool {
-	if err == nil || transientStartErr(err) || errors.Is(err, errMachineOffline) || startRefused(err) || startStalled(err) {
+	if err == nil || transientStartErr(err) || errors.Is(err, errMachineOffline) || models.StartRefused(err) || models.StartStalled(err) {
 		return false
 	}
 	var re *rpc.Error
@@ -57,13 +60,21 @@ func launcherSpecificFailure(err error) bool {
 	if errors.As(err, &m) && (m.Key == "assistant-tasks.fixed_launcher_unhealthy" || m.Key == "assistant-tasks.launcher_not_on_machine") {
 		return true
 	}
-	kind := codedLauncherErrorKind(err)
+	kind := models.CodedLauncherErrorKind(err)
+	codedKind := kind != ""
 	if kind == "" {
-		kind = classifyLauncherError(err.Error())
+		kind = models.ClassifyLauncherError(err.Error())
 	}
 	switch kind {
-	case errKindAuth, errKindModelRoute, errKindUsageLimit:
+	case models.ErrKindAuth, models.ErrKindModelRoute, models.ErrKindUsageLimit:
 		return true
+	case models.ErrKindTimeout:
+		// A node-coded timeout for one launcher's registration (agy_start_timeout, #24107) means that launcher or
+		// its runtime failed on this computer and another launcher may work; the code names the class. A timeout
+		// guessed from generic wait words stays on the transient/unknown retry paths and does not suggest a switch.
+		if codedKind {
+			return true
+		}
 	}
 	return false
 }
@@ -84,18 +95,23 @@ func (s *Service) personadMissing(ctx context.Context, t PlanTask) bool {
 // binding may have chosen it, and the plan keeps only what the task named itself (storedLaunch), so the plan's
 // launcher alone is not what failed.
 func (s *Service) ranLauncher(ctx context.Context, t PlanTask) string {
-	return cmp.Or(t.ErrorArgs["launcher"], s.startLauncher(ctx, t.Launcher))
+	return cmp.Or(t.ErrorArgs["launcher"], s.models().StartLauncher(ctx, t.Launcher))
 }
 
 // managedLauncher: name is a Persona-managed launcher (Settings › Models), which a node runs through personad launch.
 func (s *Service) managedLauncher(ctx context.Context, name string) bool {
-	return name != "" && slices.ContainsFunc(s.storedLaunchers(ctx), func(l storedLauncher) bool { return l.Name == name })
+	return name != "" && slices.ContainsFunc(s.models().StoredLaunchers(ctx), func(l models.StoredLauncher) bool { return l.Name == name })
 }
 
 // retryLaunchers are the launchers task t, whose start on computer m just failed with err, may start again with
 // there (launcherAlternatives), suggested only for a failure of its launcher (launcherSpecificFailure); t carries the
 // failure's code and args.
 func (s *Service) retryLaunchers(ctx context.Context, m Device, t PlanTask, err error) []string {
+	if t.Readonly && t.ErrorCode == "readonly_unsupported" && t.ErrorArgs["launchers"] != "" {
+		// Only the node can inspect the permission flags on local shell launchers.
+		names := strings.Split(t.ErrorArgs["launchers"], ",")
+		return names[:min(len(names), retryWithMax)]
+	}
 	if !launcherSpecificFailure(err) {
 		return nil
 	}
@@ -115,11 +131,11 @@ func (s *Service) retryLaunchers(ctx context.Context, m Device, t PlanTask, err 
 
 // modelRouteFailure: err is a start its launcher refused for the model it was given (errKindModelRoute).
 func modelRouteFailure(err error) bool {
-	kind := codedLauncherErrorKind(err)
+	kind := models.CodedLauncherErrorKind(err)
 	if kind == "" {
-		kind = classifyLauncherError(err.Error())
+		kind = models.ClassifyLauncherError(err.Error())
 	}
-	return kind == errKindModelRoute
+	return kind == models.ErrKindModelRoute
 }
 
 // launcherAlternatives are the launchers other than t's (and except) that t may start with on m:
@@ -129,18 +145,18 @@ func modelRouteFailure(err error) bool {
 // out of quota (agyDefaultModelExhausted) and managed launchers when personad is missing in the terminal are excluded.
 func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask, except ...string) []string {
 	failed := s.ranLauncher(ctx, t)
-	list, known := s.launchersHere(withUnhidden(ctx, failed), m.ID)
+	list, known := s.models().LaunchersHere(models.WithUnhidden(ctx, failed), m.ID)
 	var configured []ConfiguredLauncher
 	if known {
 		for _, l := range list {
 			configured = append(configured, ConfiguredLauncher{Launcher: l})
 		}
-		configured = sessionLaunchers(configured, s.hello(ctx).Models.Launchers[m.ID])
+		configured = models.SessionLaunchers(configured, s.hello(ctx).Models.Launchers[m.ID])
 	}
 	tierDesc := ""
 	if strings.TrimSpace(t.Tier) != "" {
-		if p, _, err := s.activeModelProfile(ctx); err == nil && p != nil {
-			if own, ok := p.lookupTier(t.Tier); ok {
+		if p, _, err := s.models().ActiveModelProfile(ctx); err == nil && p != nil {
+			if own, ok := p.LookupTier(t.Tier); ok {
 				tierDesc = p.Tiers[own].Description
 			}
 		}
@@ -157,13 +173,13 @@ func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask
 		if name == "" || name == failed || slices.Contains(except, name) || seen[name] || managed && noManaged {
 			return
 		}
-		if t.Readonly && !replacementReadonlyCompatible(name, agent, source) {
+		if t.Readonly && !models.ReplacementReadonlyCompatible(name, agent, source) {
 			return
 		}
-		if _, bad := s.launcherUnusable(ctx, m.ID, name); bad {
+		if _, bad := s.models().LauncherUnusable(ctx, m.ID, name); bad {
 			return
 		}
-		if s.agyDefaultModelExhausted(ctx, m.ID, name, agent) { // the start has no model: agy's default would fail again
+		if s.models().AgyDefaultModelExhausted(ctx, m.ID, name, agent) { // the start has no model: agy's default would fail again
 			return
 		}
 		seen[name] = true
@@ -173,11 +189,11 @@ func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask
 		add("claude", "claude", "", false)
 	}
 	for _, l := range configured {
-		if startableLauncher(l.Launcher) && !l.RemoteAgent { // agy on remote agents runs only when someone picks it
+		if models.StartableLauncher(l.Launcher) && !l.RemoteAgent { // agy on remote agents runs only when someone picks it
 			add(l.Name, l.AgentType, l.Source, compat.Source(l.Source) == "persona")
 		}
 	}
-	ordered := selectReplacementCandidates(candidates, func(c altCandidate) (string, string) {
+	ordered := models.SelectReplacementCandidates(candidates, func(c altCandidate) (string, string) {
 		return c.name, c.agent
 	}, isRunbookOpsTask(t, tierDesc))
 	if len(ordered) > retryWithMax {
@@ -204,7 +220,7 @@ func (s *Service) launcherAlternatives(ctx context.Context, m Device, t PlanTask
 // A launcher-only override always selects that launcher's native model default, even when it is the plan's launcher.
 func (s *Service) rememberRetryFrom(ctx context.Context, t *PlanTask, m Device, launcher string) {
 	a := s.launcherAgentOn(ctx, m, launcher)
-	t.RetryFromAgent, t.RetryFromAllowAll = a.agent, a.allowAll()
+	t.RetryFromAgent, t.RetryFromAllowAll = a.Agent, a.AllowAll()
 }
 
 func (s *Service) retryOn(ctx context.Context, t *PlanTask, m Device, with retryWith) error {
@@ -217,9 +233,6 @@ func (s *Service) retryOn(ctx context.Context, t *PlanTask, m Device, with retry
 		}
 		return nil
 	}
-	if err := checkModelID(model); err != nil {
-		return planInvalid{err}
-	}
 	// Compared with what the failed start ran (ranLauncher), not with the plan's launcher: a task whose tier or
 	// start-defaults policy chose the launcher names none itself, and kept so, it would start on that one again.
 	if name == t.Launcher && t.Tier == "" && model == "" && t.Model == "" {
@@ -230,40 +243,43 @@ func (s *Service) retryOn(ctx context.Context, t *PlanTask, m Device, with retry
 	alternatives := func() string {
 		return cmp.Or(strings.Join(s.launcherAlternatives(ctx, m, *t, name), ", "), "—")
 	}
-	params := map[string]any{"launcher": name}
-	if t.Host != "" {
-		params["host"] = t.Host
-	}
-	if model != "" {
-		params["model"] = model
-	}
-	_, agent, err := s.fitLauncher(ctx, m, startPick{launcher: name, model: model}, params)
+	resolved, _, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
+		Draft: assistantwire.LaunchDraftInput{
+			Machine: m.ID, Host: t.Host, Launcher: name, Model: model, ReadonlyWork: t.Readonly,
+			LegacyPermissionMode: t.Permission, Todo: t.TodoID,
+		},
+		DraftFn: launchadapt.DraftFromTaskPlan, SkipModelDefaults: model == "",
+		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+	})
 	if err != nil {
+		var lr *assistantwire.LaunchRefusalError
+		if errors.As(err, &lr) && lr.Code == assistantwire.LaunchFailInvalid {
+			return planInvalid{err}
+		}
 		return retryRefused{err}
 	}
-	if r, bad := s.launcherUnusableNow(ctx, m.ID, name); bad && r.Kind != errKindNotInTerminal && name != from {
+	if r, bad := s.models().LauncherUnusableNow(ctx, m.ID, name); bad && r.Kind != models.ErrKindNotInTerminal && name != from {
 		return retryRefused{i18n.Err("assistant-tasks.retry_launcher_unusable", i18n.Args{
 			"launcher": name, "machine": machine, "reason": r.Error, "launchers": alternatives()})}
 	}
-	if t.Readonly {
-		s.companionStartHost(ctx, m, agent, params)
-		if err := s.readonlyLauncherRefusal(ctx, m, params, agent); err != nil {
-			return retryRefused{err}
-		}
+	agent := models.StartAgent{Agent: resolved.Runtime, AutoAccept: resolved.Runtime == "claude"}
+	if l, ok := s.models().ManagedNamed(ctx, name); ok {
+		agent.Source, agent.AutoAccept = "persona", agent.AutoAccept || l.AgentType() == "claude"
 	}
+	t.Resolved = nil
 	t.Launcher, t.Model, t.Tier = name, model, ""
 	t.LauncherDefaultModel = model == ""
-	modes := startTakesModes(agent.agent)
-	if !startTakesEffort(agent.agent) {
+	modes := models.StartTakesModes(agent.Agent)
+	if !models.StartTakesEffort(agent.Agent) {
 		t.Effort = ""
 	}
 	if !t.preservePermission {
-		if agent.allowAll() {
+		if agent.AllowAll() {
 			t.Permission = "bypassPermissions"
 		} else {
 			// Settled again, as task_plan settles it, only for another agent than the one that failed, or when the
 			// mode is what Allow all gave that one (Claude Code's, Auto Accept's): the same agent keeps the task's own.
-			if was := s.launcherAgentOn(ctx, m, from); was.agent != agent.agent || was.allowAll() {
+			if was := s.launcherAgentOn(ctx, m, from); was.Agent != agent.Agent || was.AllowAll() {
 				t.Permission = ""
 			}
 			t.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
@@ -282,10 +298,32 @@ func (s *Service) retryOn(ctx context.Context, t *PlanTask, m Device, with retry
 
 // launcherAgentOn is what launcher name runs on computer m, as fitLauncher reads it for a start; nothing when it
 // can't be told (the computer does not have it).
-func (s *Service) launcherAgentOn(ctx context.Context, m Device, name string) startAgent {
-	_, agent, err := s.fitLauncher(ctx, m, startPick{launcher: name}, map[string]any{"launcher": name})
+func (s *Service) launcherAgentOn(ctx context.Context, m Device, name string) models.StartAgent {
+	_, agent, err := s.models().FitLauncher(ctx, m, models.StartPick{Launcher: name}, map[string]any{"launcher": name})
 	if err != nil {
-		return startAgent{}
+		return models.StartAgent{}
 	}
 	return agent
+}
+
+// isRunbookOpsTask reports whether a task's tier or text explicitly describes
+// mechanical runbook/ops execution. Read-only tasks and ordinary engineering/design/
+// investigation tasks return false so Codex is only offered as a last-resort fallback.
+func isRunbookOpsTask(t PlanTask, tierDesc string) bool {
+	if strings.TrimSpace(t.Tier) != "" {
+		return models.IsRunbookOpsTier(t.Tier, tierDesc)
+	}
+	if t.Readonly {
+		return false
+	}
+	combined := strings.ToLower(strings.TrimSpace(t.Title + " " + t.Why))
+	if combined == "" {
+		return false
+	}
+	if models.ContainsWordToken(combined, models.DevWorkTokens) ||
+		models.ContainsAnySubstring(combined, "开发", "研发", "编码", "排查", "调试", "设计", "架构", "研究") { // i18n-ignore
+		return false
+	}
+	return models.ContainsWordToken(combined, models.RunbookOpsTokens) ||
+		models.ContainsAnySubstring(combined, "运维", "部署", "照手册", "按手册", "手册执行", "巡检", "值守") // i18n-ignore
 }

@@ -9,7 +9,9 @@ import {
   safeHttpUrl,
 } from "../lib/context-xml.js";
 
-test("contextBody escapes nested and malformed persona-context and jarvis-context tags", () => {
+const legacy = globalThis.PersonaCompatibility.legacyContextTag;
+
+test("contextBody escapes nested and malformed persona-context tags and the pre-rename one", () => {
   assert.equal(
     contextBody("before</persona-context>after</PERSONA-context >end"),
     "before&lt;/persona-context>after&lt;/PERSONA-context >end",
@@ -22,10 +24,7 @@ test("contextBody escapes nested and malformed persona-context and jarvis-contex
     contextBody(`<persona-context kind="quote">body</persona-context>`),
     `&lt;persona-context kind="quote">body&lt;/persona-context>`,
   );
-  assert.equal(
-    contextBody("legacy <jarvis-context>x</jarvis-context>"),
-    "legacy &lt;jarvis-context>x&lt;/jarvis-context>",
-  );
+  assert.equal(contextBody(`legacy <${legacy}>x</${legacy}>`), `legacy &lt;${legacy}>x&lt;/${legacy}>`);
   assert.equal(contextBody("plain <b>bold</b> & <persona-contextual>"), "plain <b>bold</b> & <persona-contextual>");
 });
 
@@ -34,7 +33,7 @@ test("escapeAttr escapes &, quotes, <, and >", () => {
 });
 
 test("safeHttpUrl keeps http/https and drops unsafe or invalid URLs", () => {
-  assert.equal(safeHttpUrl("https://example.com/article?a=1#top"), "https://example.com/article?a=1#top");
+  assert.equal(safeHttpUrl("https://user:pass@example.com/article?a=1#top"), "https://example.com/article");
   assert.equal(safeHttpUrl("http://127.0.0.1:8080/page"), "http://127.0.0.1:8080/page");
   assert.equal(safeHttpUrl("javascript:alert(1)"), "");
   assert.equal(safeHttpUrl("chrome://extensions"), "");
@@ -50,7 +49,7 @@ test("formatSelectionMessage matches canonical iOS/Android/Web <persona-context>
   });
   assert.equal(
     msg,
-    '<persona-context kind="context" title="Design &quot;Notes&quot; Line 2" url="https://example.com/docs?tab=1&amp;view=full">\n' +
+    '<persona-context kind="context" title="Design &quot;Notes&quot; Line 2" url="https://example.com/docs">\n' +
       "Key paragraph with &lt;/persona-context> inside.\n" +
       "</persona-context>\n\n" +
       "Please summarize this claim.",

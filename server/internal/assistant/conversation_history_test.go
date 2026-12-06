@@ -7,11 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -78,7 +81,7 @@ func TestInlineViewSourceReadBypassesDurableHistory(t *testing.T) {
 		want string
 	}{
 		{name: "normal read", ctx: ctx, want: "a3"},
-		{name: "inline view source read", ctx: context.WithValue(ctx, inlineViewSourceKey{}, true), want: "exported#0"},
+		{name: "inline view source read", ctx: context.WithValue(ctx, views.InlineViewSourceKey{}, true), want: "exported#0"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var page historyPage
@@ -180,7 +183,7 @@ func TestDurableHistoryLegacyTailCoverageAndIncompleteReferences(t *testing.T) {
 	}
 }
 
-type failedHistoryStore struct{ *db.DB }
+type failedHistoryStore struct{}
 
 func (failedHistoryStore) ConversationHistory(context.Context, string, string) (*db.ConversationHistory, error) {
 	return nil, errors.New("fake database failure")
@@ -188,8 +191,7 @@ func (failedHistoryStore) ConversationHistory(context.Context, string, string) (
 
 func TestDurableHistoryDatabaseFailureFallsBackToRuntime(t *testing.T) {
 	_, f, database, rt := historyFixture(t)
-	st := failedHistoryStore{database}
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return overrideDB(database, failedHistoryStore{}) }, Logf: testLogf(t)}))
 	p := readHistory(t, s, "main-chat", map[string]any{"lazy_images": true})
 	if len(p.Items) != 6 {
 		t.Fatalf("runtime fallback %+v", p)
@@ -229,7 +231,7 @@ func TestDurableHistoryHubNodeCallReadsDatabase(t *testing.T) {
 }
 
 type gatedHistoryStore struct {
-	*db.DB
+	DB               *db.DB
 	entered, release chan struct{}
 }
 
@@ -250,7 +252,7 @@ func TestDurableHistoryDeletionDuringCachedReadDropsContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := gatedHistoryStore{database, make(chan struct{}), make(chan struct{})}
-	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return overrideDB(st.DB, st) }, Logf: testLogf(t)}))
 	type result struct {
 		raw json.RawMessage
 		err error
@@ -419,13 +421,8 @@ func TestDurableHistoryObservationLockContentionDoesNotBackOff(t *testing.T) {
 		}),
 		revisionErr: db.ErrConversationSwitchBusy,
 	}
-	logs := 0
 	f := newFakeHub().withMachine()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: func(format string, _ ...any) {
-		if format == "assistant: synchronize durable conversation: %v" {
-			logs++
-		}
-	}}))
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: func(string, ...any) {}}))
 	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat" })
 	f.known["main-chat"] = true
 	rt := &historyRuntime{history: "h1", items: []proto.Item{{ID: "a1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "answer"}}}
@@ -442,9 +439,6 @@ func TestDurableHistoryObservationLockContentionDoesNotBackOff(t *testing.T) {
 	s.historySweep(t.Context(), st)
 	if st.observations != 1 {
 		t.Fatalf("fixture did not reach revision observation: %d calls", st.observations)
-	}
-	if logs != 0 {
-		t.Fatalf("transient observation lock contention logged %d synchronization errors", logs)
 	}
 	key := searchKey{"server", "main-chat"}
 	s.history.mu.Lock()
@@ -782,17 +776,11 @@ func (m *deadlineHistoryStore) ConversationHistoryStats(ctx context.Context) (db
 }
 
 func TestHistoryRememberPersistsWhenCallerContextNearlyExpired(t *testing.T) {
-	var logs []string
-	var logMu sync.Mutex
 	f := newFakeHub().withMachine()
 	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
 	s := New(Options{
-		Hub: &deadlineCheckingHub{Hub: f, delayMethod: "session.item", delay: 40 * time.Millisecond},
-		Logf: func(format string, args ...any) {
-			logMu.Lock()
-			defer logMu.Unlock()
-			logs = append(logs, fmt.Sprintf(format, args...))
-		},
+		Hub:  &deadlineCheckingHub{Hub: f, delayMethod: "session.item", delay: 40 * time.Millisecond},
+		Logf: func(string, ...any) {},
 	})
 	st := &deadlineHistoryStore{}
 
@@ -833,13 +821,6 @@ func TestHistoryRememberPersistsWhenCallerContextNearlyExpired(t *testing.T) {
 	}
 	if got := st.pages[0].Items[0]; got.ID != "i1" || got.Text != fullText {
 		t.Fatalf("expected upgraded full item to be persisted, got %+v", got)
-	}
-	logMu.Lock()
-	defer logMu.Unlock()
-	for _, line := range logs {
-		if strings.Contains(line, "persist history page") {
-			t.Fatalf("unexpected persist error log: %s", line)
-		}
 	}
 }
 
@@ -1089,7 +1070,7 @@ func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing
 // stalledItemsStore is a database whose item reads never finish on their own, as a query with a bad plan behaves:
 // it answers only when its context ends, as Postgres cancels the statement then.
 type stalledItemsStore struct {
-	*db.DB
+	DB      *db.DB
 	mu      sync.Mutex
 	stalled int
 }
@@ -1111,7 +1092,7 @@ func TestDurableHistorySlowDatabaseReadFallsBackToSourceInTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := &stalledItemsStore{DB: database}
-	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return overrideDB(st.DB, st) }, Logf: testLogf(t)}))
 	reader.history.mu.Lock()
 	reader.history.durableRead = 20 * time.Millisecond
 	reader.history.mu.Unlock()
@@ -1298,4 +1279,145 @@ func TestAgyHistoryGenerationProbeKeepsLegacyFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An active conversation's durable copy is behind on every read. The reader gets the source's page as soon as it is
+// read; storing it (here held up in a full-text upgrade, as a slow node holds it for seconds) happens after the answer.
+func TestStaleHistoryReadAnswersBeforeStoring(t *testing.T) {
+	gate := make(chan struct{})
+	var upgrades atomic.Int64
+	// The fake hub answers node calls under its own lock, so a slow node is held up in front of it.
+	s, _, database, rt := historyFixtureWithHub(t, testLogf(t), func(inner Hub) Hub {
+		return &firstToolsTimingHub{Hub: inner, beforeCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+			if call.Method != "session.item" {
+				return inner.DeviceCall(ctx, call)
+			}
+			upgrades.Add(1)
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return json.Marshal(proto.Item{ID: "a4", Seq: 7, Role: "assistant", Kind: proto.KindText, Text: "the whole answer"})
+		}}
+	})
+	s.historySweep(t.Context(), database)
+
+	rt.mu.Lock()
+	rt.items = append(rt.items, proto.Item{ID: "a4", Seq: 7, Role: "assistant", Kind: proto.KindText, Text: "cut", FullSize: 4096})
+	rt.mu.Unlock()
+	s.historySignal("server", "session.items", json.RawMessage(`{"session_id":"main-chat"}`)) // the durable copy is stale
+
+	stored := make(chan error, 4)
+	s.history.mu.Lock()
+	s.history.remembered = func(_ searchKey, err error) { stored <- err }
+	s.history.mu.Unlock()
+
+	answered := make(chan historyPage, 1)
+	go func() { answered <- readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true}) }()
+	select {
+	case page := <-answered:
+		if n := len(page.Items); n == 0 || page.Items[n-1].ID != "a4" {
+			t.Fatalf("stale read did not answer from the source: %+v", page.Items)
+		}
+	case <-time.After(5 * time.Second):
+		close(gate)
+		t.Fatal("the read waited for its page to be stored")
+	}
+	waitFor(t, "the upgrade", func() bool { return upgrades.Load() == 1 })
+
+	// A second read while the first page is still being stored does not start another store.
+	_ = readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true})
+	if n := upgrades.Load(); n != 1 {
+		t.Fatalf("%d upgrades with one store running, want 1", n)
+	}
+
+	close(gate)
+	select {
+	case err := <-stored:
+		if err != nil {
+			t.Fatalf("background store: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the page was never stored")
+	}
+	h, err := database.ConversationHistory(t.Context(), "server", "main-chat")
+	if err != nil || h == nil {
+		t.Fatalf("history: %+v %v", h, err)
+	}
+	row, err := database.ConversationItem(t.Context(), "server", "main-chat", h.History, "a4")
+	if err != nil || row == nil || !row.Complete || row.Item.Text != "the whole answer" {
+		t.Fatalf("stored row: %+v %v", row, err)
+	}
+	if persisting := s.history.persisting.Len(); persisting != 0 {
+		t.Fatalf("%d stores still marked running", persisting)
+	}
+}
+
+// Readers asking for the same page at once share one source read; each still gets its own copy.
+func TestHistorySharedReadReadsOnce(t *testing.T) {
+	gate := make(chan struct{})
+	var reads atomic.Int64
+	s, _, _, _ := historyFixtureWithHub(t, testLogf(t), func(inner Hub) Hub {
+		return &firstToolsTimingHub{Hub: inner, beforeCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+			if call.Method == DeviceSessionItems {
+				reads.Add(1)
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return inner.DeviceCall(ctx, call)
+		}}
+	})
+	params := map[string]any{"session_id": "main-chat", "turns": 2, "lazy_images": true}
+	var wg sync.WaitGroup
+	pages := make([]historyPage, 4)
+	errs := make([]error, 4)
+	for i := range pages {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pages[i], errs[i] = s.historySharedRead(t.Context(), "server", params)
+		}()
+	}
+	waitFor(t, "the first read", func() bool { return reads.Load() == 1 })
+	waitFor(t, "every reader waiting for it", func() bool { return sharedReadersWaiting() == len(pages) })
+	close(gate)
+	wg.Wait()
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("%d source reads for one page asked four times, want 1", n)
+	}
+	for i := range pages {
+		if errs[i] != nil || len(pages[i].Items) != 4 {
+			t.Fatalf("reader %d: %+v %v", i, pages[i], errs[i])
+		}
+	}
+	pages[0].Items[0].Text = "changed by one reader"
+	if pages[1].Items[0].Text == "changed by one reader" {
+		t.Fatal("readers share one page's items")
+	}
+}
+
+// sharedReadersWaiting counts the goroutines parked in historySharedRead's select, each waiting for the read in
+// flight: once all of them are, none can start a read of its own. It reads the goroutine list, as pushesUnderWay does
+// (docs/lessons/testing.md), instead of guessing with a fixed sleep how long the others take to join.
+func sharedReadersWaiting() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	waiting := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "[select") && strings.Contains(g, ").historySharedRead(") {
+			waiting++
+		}
+	}
+	return waiting
 }

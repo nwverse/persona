@@ -9,7 +9,6 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/historyconsent"
@@ -26,12 +25,12 @@ func (c *Component) kbHistoryCheckpoint(ctx context.Context, b assistantwire.KBI
 	if err != nil {
 		return nil, wire.KBImportCheckpointResult{}, false
 	}
-	cp, ok := LookupHistoryCheckpoint(engine, history, b, day, time.Now())
+	cp, ok := lookupHistoryCheckpoint(engine, history, b, day, time.Now())
 	return engine, cp, ok
 }
 
 // historyCheckpoint resolves the binding's exact connector/chat and returns the wire projection.
-func LookupHistoryCheckpoint(e *kb.Engine, cfg *assistantwire.KBHistory, binding assistantwire.KBImportProvider, day string, now time.Time) (wire.KBImportCheckpointResult, bool) {
+func lookupHistoryCheckpoint(e *kb.Engine, cfg *assistantwire.KBHistory, binding assistantwire.KBImportProvider, day string, now time.Time) (wire.KBImportCheckpointResult, bool) {
 	connector := binding.Connector.String()
 	chatID := kb.ChatID(binding.FiledAs, string(binding.SourceID))
 	cp, ok := historyCheckpointForChat(e, cfg, connector, binding.FiledAs, string(binding.SourceID), chatID, day, now)
@@ -83,7 +82,7 @@ func historyCheckpointForChat(e *kb.Engine, cfg *assistantwire.KBHistory, connec
 	if !ok || rec.Source != connector || rec.ApprovedAt == nil {
 		return historyCheckpointView{}, false
 	}
-	sel, ret := ConsentSelection(e)
+	sel, ret := consentSelection(e)
 	if sel.Stopgap() {
 		return historyCheckpointView{}, false
 	}
@@ -91,7 +90,7 @@ func historyCheckpointForChat(e *kb.Engine, cfg *assistantwire.KBHistory, connec
 	if err != nil {
 		return historyCheckpointView{}, false
 	}
-	if w := historyconsentadapt.WideningView(plan, ConsentCurrentReads(rec, sel, ret, connector)); w.Changed {
+	if w := historyconsentadapt.WideningView(plan, consentCurrentReads(rec, sel, ret, connector)); w.Changed {
 		return historyCheckpointView{}, false
 	}
 	var matched *historyCheckpointChat
@@ -180,8 +179,8 @@ type historyCheckpointChat struct {
 	bot, muted, collapsed, done bool
 }
 
-// ConsentSelection is the engine's selection with the defaults when it has none (the kbhistory Selection helper).
-func ConsentSelection(e *kb.Engine) (*kb.Selection, kb.Retention) {
+// consentSelection is the engine's selection with the defaults when it has none (the kbhistory Selection helper).
+func consentSelection(e *kb.Engine) (*kb.Selection, kb.Retention) {
 	if e.Selection != nil {
 		if s := e.Selection(); s != nil {
 			return s, e.Retention()
@@ -191,22 +190,16 @@ func ConsentSelection(e *kb.Engine) (*kb.Selection, kb.Retention) {
 	return &d, e.Retention()
 }
 
-// consentHistoryKind normalizes a kind the source made up to the group kind, as the plan's facts did.
-func consentHistoryKind(kind string) string {
-	for _, k := range connectorwire.HistoryKinds {
-		if k == kind {
-			return kind
-		}
-	}
-	return connectorwire.HistoryKindGroup
-}
-
+// consentChatFacts builds the selection facts for a plan/checkpoint chat. These chats all come from the
+// chat-history protocol, so the facts are chat-domain: an empty or source-made-up kind is normalized to group by
+// kb.ChatFacts.EffectiveKind, the same single rule the daily path uses for chat-domain sources (G2).
 func consentChatFacts(connector, id, kind string, bot, muted, collapsed, done bool, filed string) kb.ChatFacts {
 	source := filed
 	if source == "" {
 		source = connector
 	}
-	return kb.ChatFacts{Source: source, ID: id, Kind: consentHistoryKind(kind), Bot: bot, Muted: muted, Collapsed: collapsed, Done: done}
+	return kb.ChatFacts{Source: source, ID: id, Kind: kind, ChatDomain: true, Bot: bot,
+		Muted: muted, Collapsed: collapsed, Done: done}
 }
 
 // consentNeed is the selection's read plan for a plan chat, with the source's back_days cap.
@@ -221,8 +214,8 @@ func consentNeed(sel *kb.Selection, ret kb.Retention, connector, id, kind string
 	return rp
 }
 
-// ConsentCurrentReads builds the core CurrentReads of every listed chat and the unlisted group for the widening rule.
-func ConsentCurrentReads(rec historyconsentadapt.Record, sel *kb.Selection, ret kb.Retention, connector string) historyconsent.CurrentReads {
+// consentCurrentReads builds the core CurrentReads of every listed chat and the unlisted group for the widening rule.
+func consentCurrentReads(rec historyconsentadapt.Record, sel *kb.Selection, ret kb.Retention, connector string) historyconsent.CurrentReads {
 	items := make([]historyconsent.ChatRead, 0, len(rec.Chats))
 	for i := range rec.Chats {
 		c := &rec.Chats[i]

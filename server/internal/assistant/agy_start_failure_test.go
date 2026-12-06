@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -24,6 +25,9 @@ func TestAgyCodedStartRefusalsSurfaceLocalizedCardsWithoutAutoRetry(t *testing.T
 		{proto.CodeAgyPoolFull, true},
 		{proto.CodeAgyUpgrading, true},
 		{proto.CodeAgyColdStartTimeout, true},
+		// A post-dispatch registration timeout is a launcher/runtime failure (health record and launcher switch),
+		// not a pre-run request refusal; it still fails the card without auto-retry via the coded-error rule.
+		{proto.CodeAgyStartTimeout, false},
 		{proto.CodeAgyIncompatible, false},
 	}
 	for _, tc := range cases {
@@ -36,10 +40,10 @@ func TestAgyCodedStartRefusalsSurfaceLocalizedCardsWithoutAutoRetry(t *testing.T
 			if autoRetryableStart(err) {
 				t.Fatalf("%s must fail fast to the user card rather than silently auto-retrying", tc.code)
 			}
-			if got := startRefused(err); got != tc.countsAsRefusal {
+			if got := models.StartRefused(err); got != tc.countsAsRefusal {
 				t.Fatalf("startRefused(%s) = %v, want %v", tc.code, got, tc.countsAsRefusal)
 			}
-			code, args := codedStartRefusal(err)
+			code, args := models.CodedStartRefusal(err)
 			if code != tc.code {
 				t.Fatalf("codedStartRefusal(%s) = %q, want %q", tc.code, code, tc.code)
 			}

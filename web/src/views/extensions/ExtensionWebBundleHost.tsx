@@ -19,11 +19,15 @@ import {
   defaultWebBundleClient,
   deriveRiskGateState,
   hasValidPassReceipt,
+  isInvalidWebBundleReviewerError,
   isWebBundleUseRejected,
+  reconcileReviewerSelection,
+  serializeReviewerSelection,
   WEB_BUNDLE_GRANT_REVOKED,
   type ExtensionWebBundleClient,
   type WebBundlePageStatus,
   type WebBundlePayload,
+  type WebBundleReviewerSelection,
 } from "../../lib/extension-web-bundle";
 import { runCard } from "../../lib/html-runtime/host";
 import type { ActionPayload, ActionResult, StopReason } from "../../lib/html-runtime/protocol";
@@ -261,7 +265,7 @@ export function ExtensionWebBundleHost({
         className="relative z-10 flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-surface px-3.5 py-2 sm:px-4"
         data-extension-web-chrome=""
       >
-        <span className="flex size-6 shrink-0 items-center justify-center rounded-[7px] bg-field text-ink-2">
+        <span className="flex size-6 shrink-0 items-center justify-center rounded-chip bg-field text-ink-2">
           <NavPageIcon
             icon={navIcon(status.icon)}
             navIconUrl={status.nav_icon_url}
@@ -417,6 +421,13 @@ function withoutGrant(status: WebBundlePageStatus): WebBundlePageStatus {
     grant_id: undefined, authorized_at: undefined };
 }
 
+/** POST mutations omit `review_options` (populated on GET); preserve the last fetched options for the same page. */
+function preserveReviewOptions(prev: WebBundlePageStatus | null, next: WebBundlePageStatus): WebBundlePageStatus {
+  if (next.review_options !== undefined || !prev?.review_options) return next;
+  if (prev.extension_id !== next.extension_id || prev.page_id !== next.page_id) return next;
+  return { ...next, review_options: prev.review_options };
+}
+
 /**
  * Full stateful controller for a custom extension Web page:
  * fetches authoritative status, drives the 3-state Risk & Authorization Card until `enabled`,
@@ -443,9 +454,45 @@ export function ExtensionWebBundleView({
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [revoked, setRevoked] = useState<ReadonlySet<string>>(() => new Set());
+  const [pickedReviewer, setPickedReviewer] = useState<{
+    pageKey: string;
+    selection: WebBundleReviewerSelection;
+  } | null>(null);
   const status = snapshot?.grant_id && revoked.has(snapshot.grant_id) ? withoutGrant(snapshot) : snapshot;
   const current = useRef(status);
   useLayoutEffect(() => { current.current = status; }, [status]);
+  const targetRef = useRef({ active: true, key: `${extensionId}\0${pageId}\0${manager ?? ""}` });
+  useEffect(() => {
+    targetRef.current = { active: true, key: `${extensionId}\0${pageId}\0${manager ?? ""}` };
+    return () => { targetRef.current.active = false; };
+  }, [extensionId, pageId, manager]);
+
+  const pageKey = status ? `${status.extension_id}\0${status.page_id}\0${status.digest}` : "";
+  const selectedReviewer = useMemo(() => {
+    const manual = pickedReviewer && pickedReviewer.pageKey === pageKey ? pickedReviewer.selection : undefined;
+    return reconcileReviewerSelection(status?.review_options, manual);
+  }, [status?.review_options, pickedReviewer, pageKey]);
+
+  // Drop stale manual picks when the page/digest changes or the server removes the chosen provider.
+  useEffect(() => {
+    if (!pickedReviewer) return;
+    const options = status?.review_options;
+    const stillValid =
+      pickedReviewer.pageKey === pageKey &&
+      Boolean(options?.some((opt) => opt.provider === pickedReviewer.selection.provider));
+    if (!stillValid) setPickedReviewer(null);
+  }, [pickedReviewer, pageKey, status?.review_options]);
+
+  const handleSelectReviewer = useCallback((reviewer: WebBundleReviewerSelection) => {
+    if (!pageKey) return;
+    const selection = serializeReviewerSelection(reviewer);
+    if (!selection) return;
+    setPickedReviewer({ pageKey, selection });
+  }, [pageKey]);
+
+  const handleResetReviewer = useCallback(() => {
+    setPickedReviewer(null);
+  }, []);
 
   const rememberRevocation = useCallback((grantId: string) => {
     setRevoked((seen) => seen.has(grantId) ? seen : new Set(seen).add(grantId));
@@ -555,8 +602,10 @@ export function ExtensionWebBundleView({
     return () => controller.abort();
   }, [status, gateState, extensionId, pageId, manager, client, revoking, loading, pause]);
 
-  const handleStartReview = useCallback(async () => {
+  const handleStartReview = useCallback(async (reviewer?: WebBundleReviewerSelection) => {
     if (!status) return;
+    const targetKey = `${extensionId}\0${pageId}\0${manager ?? ""}`;
+    const chosen = serializeReviewerSelection(reviewer ?? selectedReviewer);
     setBusyAction("review");
     setError(null);
     try {
@@ -564,14 +613,28 @@ export function ExtensionWebBundleView({
         digest: status.digest,
         revision: status.revision,
         manager,
+        ...(chosen ? { reviewer: chosen } : {}),
       });
-      setStatus((prev) => prev === snapshot ? next : prev);
+      setStatus((prev) => prev === snapshot ? preserveReviewOptions(prev, next) : prev);
     } catch (e: unknown) {
-      setError(errorText(e));
+      if (isInvalidWebBundleReviewerError(e)) {
+        setPickedReviewer(null);
+        setError(t("extensions-webbundle.invalid_reviewer_error"));
+        try {
+          const refreshed = await client.getStatus(extensionId, pageId, manager);
+          if (targetRef.current.active && targetRef.current.key === targetKey) {
+            setStatus((prev) => prev === snapshot ? refreshed : prev);
+          }
+        } catch {
+          // Keep the localized invalid-reviewer error visible even if the refresh fails.
+        }
+      } else {
+        setError(errorText(e));
+      }
     } finally {
       setBusyAction(null);
     }
-  }, [status, snapshot, client, extensionId, pageId, manager]);
+  }, [status, snapshot, selectedReviewer, client, extensionId, pageId, manager]);
 
   const handleAuthorize = useCallback(async () => {
     if (!status || !canOwnerAuthorize(status)) return;
@@ -583,7 +646,7 @@ export function ExtensionWebBundleView({
         revision: status.revision,
         manager,
       });
-      setStatus((prev) => prev === snapshot ? next : prev);
+      setStatus((prev) => prev === snapshot ? preserveReviewOptions(prev, next) : prev);
     } catch (e: unknown) {
       setError(errorText(e));
     } finally {
@@ -601,7 +664,9 @@ export function ExtensionWebBundleView({
       const next = await client.revoke(extensionId, pageId, { digest: status.digest, revision: status.revision, manager });
       if (status.grant_id) rememberRevocation(status.grant_id);
       setStatus((prev) =>
-        prev?.digest === status.digest && (!prev.grant_id || prev.grant_id === status.grant_id) ? next : prev,
+        prev?.digest === status.digest && (!prev.grant_id || prev.grant_id === status.grant_id)
+          ? preserveReviewOptions(prev, next)
+          : prev,
       );
     } catch (e: unknown) {
       setError(errorText(e));
@@ -671,6 +736,9 @@ export function ExtensionWebBundleView({
         busyAction={revoking ? "authorize" : busyAction}
         error={error}
         manager={manager}
+        selectedReviewer={selectedReviewer}
+        onSelectReviewer={handleSelectReviewer}
+        onResetReviewer={handleResetReviewer}
         onStartReview={handleStartReview}
         onAuthorize={handleAuthorize}
         onSwitchToFallback={switchToFallback}

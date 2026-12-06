@@ -4,12 +4,14 @@
 // a task, quick results, the action bar above the composer and the route chip. The trays' rows, a row's actions, the
 // dock and the tasks' questions are in TaskRows.tsx, which only lazy parts load: the chat reaches this file from the
 // first screen, so nothing here may import it.
-import { lazy, memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, Component, type ErrorInfo, type ReactNode } from "react";
-import { assistantEntries } from "../../lib/assistant-entries";
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, Component, type ErrorInfo, type ReactNode } from "react";
+import { assistantEntries, entryStatus } from "../../lib/assistant-entries";
 import {  type TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
 import { useRestoredTodos } from "../../lib/todo-restore";
+import { parkedTaskRoots } from "../../lib/parked-task-roots";
 import { useClearedFinished } from "../../lib/finished-cleared";
+import { reviewReportLab, subscribeReviewReportLab } from "../../lib/labs";
 import {
   answeredItems,
   cardFiled,
@@ -23,7 +25,6 @@ import {
   relayedAnswerSummary,
   sentByPersona,
   routeTodoId,
-  startFailure,
   setRoute,
   useFeed,
   type FeedItem,
@@ -32,12 +33,15 @@ import {
   type TodayBody,
 } from "../../lib/feed";
 import {} from "../../lib/plan-start-wire";
-import { mostUrgentAgent, taskNow, todoStatus, todoSupervisorLabel, type SessionLookup, type Todo, type TodoStatus, activeSubtaskStatus } from "../../lib/todos";
+import { mostUrgentAgent, taskNow, todoSupervisorLabel, type Todo, type TodoStatus, activeSubtaskStatus } from "../../lib/todos";
 import { hasActiveAgentWork } from "../../lib/todo-triage";
 import { openTask } from "../../lib/handoff";
 import {} from "../../lib/router";
 import { plainMarkdown } from "../../lib/plain-markdown";
+import { sameManager } from "../../lib/manager-choice";
 import { LiveCard } from "../../ui/AssistantCard";
+import { conversationCards, useCards } from "../../lib/assistant-views";
+import { usePinnedCardShown } from "../chat/PinnedCardSlot";
 import type { AssistantView } from "../../lib/extension-wire";
 import { getState, taskSessionLookup, useStore, type State } from "../../lib/store";
 import type { AgentState, Interaction, Item, Machine, Session } from "../../lib/types";
@@ -60,14 +64,14 @@ export const NeedsYouPart = lazy(() => import("./TaskDecision"));
 const ruleLine = (of: RuleCard) => (of.suggestion || underCard.made?.has(of.id!)) && <Suspense fallback={null}><NeedsYouPart rule={of} /></Suspense>;
 underCard.line = ruleLine;
 import { SentLine } from "./Sent";
-import { feedWake, HandoffCard, HandoffCards, InboxForwardFeedLine, isInboxAutoForward, TASK_LINE_SLACK_MS, taskHandoffs } from "./Handoff";
+import { HandoffCard, HandoffFeedRun, InboxForwardFeedLine, isInboxAutoForward } from "./Handoff";
 import {  useShownManager } from "../../lib/manager-choice";
 import { underCard } from "../chat/under-card";
 import type { RuleCard } from "../../lib/rule-suggestion";
 import { stateOf } from "../../lib/format";
 import { formatDate, t } from "../../i18n";
 import {} from "../../lib/compatibility";
-import { reportBoundary } from "../../lib/error-reports";
+import { reportBoundary } from "../../lib/error-hook";
 import { reloadCardChunk } from "../../lib/card-chunk-reload";
 import { isChunkError } from "../PageBoundary";
 import { interactionAsk } from "../../lib/inbox";
@@ -89,7 +93,6 @@ import type { DecisionScroll } from "./decision-scroll";
 import { requestHome, requestHomeMachine } from "../../lib/child-sessions";
 import type { WaitReason } from "../../lib/state-labels";
 import { waitOf } from "../../lib/todo-wait-reason";
-import { EDITABLE } from "../../lib/shortcuts";
 
 /** A card chunk that cannot load gets its own Retry instead of reaching the route's PageBoundary. The stateful card
  *  wrappers stay outside this boundary, so retrying keeps their local choices. */
@@ -148,15 +151,12 @@ export function useTaskNow(todo: Todo | undefined): TaskNow | undefined {
   return useStore((s) => (todo ? taskNowIn(s, todo, plans) : undefined));
 }
 
-export function useTodo(id: string | undefined): Todo | undefined {
-  return useStore((s) => (id ? s.todos.find((t) => t.id === id) : undefined));
+export function useTodo(id: string | undefined, manager?: string): Todo | undefined {
+  return useStore((s) => (id ? s.todos.find((t) => t.id === id && (!manager || sameManager(t.manager, manager))) : undefined));
 }
 
 /** A task's status, failed too when a hub from before #1077 left it open and only its plan says the start failed. */
-export function statusOf(todo: Todo, lookup: SessionLookup, plans: Record<string, TaskPlan>): TodoStatus {
-  const st = todoStatus(todo, lookup);
-  return st === "not_started" && startFailure(todo, plans) ? "failed" : st;
-}
+export const statusOf = entryStatus;
 
 /** The task's state as an agent state, for its dot and tone. `starting`: a not-started task's Agent is being started
  *  (startInFlight); one nobody dispatched is still, as on the To-dos page (#7552). */
@@ -271,7 +271,6 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
   const isLater = useFeed((s) => !!s.later[item.id]);
   const title = useStore((s) => s.todos.find((todo) => todo.id === item.ref)?.title) ?? t("assistant-tasks.task_fallback");
   const known = useStore((s) => s.todos.some((t) => t.id === item.ref));
-  const planned = useFeed((s) => item.kind === "task" && Object.values(s.plans).some((p) => p.conversation === item.conversation && p.tasks.some((task) => task.todo_id === item.ref)));
   // the computer of the Agent a message started for its task (#4754): from the hub's line, else (a hub before it said) the to-do's
   const newAgent = item.kind === "routed" ? field(item, "new_agent") : undefined;
   const newAgentMachine = useStore((s) => (newAgent ? s.todos.find((x) => x.id === item.ref)?.agents?.find((a) => a.session_id === newAgent)?.machine_id : undefined));
@@ -288,7 +287,7 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
       if (!shown) return null;
       return shown.state === "started" ? <Suspense fallback={null}><PlanHandoffs plan={shown} since={item.at} groupKey={item.id} /></Suspense> : <PlanCard plan={shown} />;
     }
-    if (item.kind === "task") return planned ? null : <TaskHandoffs item={item} />;
+    if (item.kind === "task") return <HandoffFeedRun items={[item]} />;
     if (item.kind === "message" && !cardSent(item) && !cardFiled(item)) return null;
   }
   switch (item.kind) {
@@ -340,12 +339,20 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
       ) : null;
     }
     case "view":
-      // a live card: drawn where it was first shown, again at each version (ui/AssistantCard.tsx)
-      return item.ref ? <LiveCard conversation={item.conversation} id={item.ref} first={(item.body as { view?: AssistantView } | undefined)?.view} /> : null;
+      // a live card: drawn where it was first shown, again at each version (ui/AssistantCard.tsx), unless the chat draws
+      // it at its top, pinned (views/chat/PinnedCardSlot.tsx)
+      return item.ref ? <FeedLiveCard conversation={item.conversation} id={item.ref} first={(item.body as { view?: AssistantView } | undefined)?.view} /> : null;
     default:
       return null;
   }
 });
+
+/** A live card in the transcript: none where the conversation draws it at its top, pinned. */
+function FeedLiveCard({ conversation, id, first }: { conversation: string; id: string; first?: AssistantView }) {
+  const pinnedShown = usePinnedCardShown(conversation);
+  const pinned = useCards((s) => conversationCards(conversation, s).views[id]?.pin === "top");
+  return pinnedShown && pinned ? null : <LiveCard conversation={conversation} id={id} first={first} />;
+}
 
 /** Under a message to a task whose Agents had all stopped: the hand-off card of the new Agent it started (#4754, #5096).
  *  Without its computer (an older hub, a to-do not refreshed yet) the card opens the task, which leads to the same Agent. */
@@ -491,15 +498,6 @@ const TRAY_DOT: Record<AssistantTray, string> = { needs: "bg-status-needs", veri
 const EMPTY_FEED: FeedItem[] = [];
 const EMPTY_CARDS: TaskCardMetadata[] = [];
 
-/** A task the conversation dispatched on its own (agent_start), or one made of an Agent already running
- *  (`body.wake` "active": agent_supervise, agent_send with a task): its Agents' hand-off cards. */
-function TaskHandoffs({ item }: { item: FeedItem }) {
-  const plans = useFeed((s) => s.plans);
-  const wake = feedWake(field(item, "wake"));
-  const handoffs = useStoreRows((s) => (item.ref ? taskHandoffs(s.todos.find((x) => x.id === item.ref), { key: item.id, title: "", todoId: item.ref }, wake, plans, s.todosLoaded, item.at, TASK_LINE_SLACK_MS) : []));
-  return <HandoffCards handoffs={handoffs} groupKey={item.id} />;
-}
-
 /** The conversation's upward trays (#3387): Needs you, everything waiting on the user, and In progress, everything
  *  running that does not; each thing in one of them only (lib/assistant-entries). What finished in the last 24 hours is
  *  under Finished (#10922), everything finished on the board (All). */
@@ -509,29 +507,25 @@ const LazyDecisionDock = lazyPage(() => import("./DecisionPager").then((module) 
 const LazyAssistantTray = lazyPage(() => import("./AssistantTrayContents").then((module) => module.AssistantTrayContents));
 
 export const AssistantActionBar = memo(function AssistantActionBar({ conversation, ownAsks = NO_ASKS, turnAsks = NO_ASKS,
-  taskDecisions = NO_DECISIONS, turnItems, focusDecision, inCall = false, openDecisionSource = () => {}, sourceOpen = false, decisionScroll, jump }: {
+  taskDecisions = NO_DECISIONS, turnItems, focusDecision, inCall = false, openDecisionSource = () => {}, sourceOpen = false, decisionScroll, jump, replying }: {
   conversation: string; ownAsks?: Interaction[]; turnAsks?: readonly Interaction[]; taskDecisions?: readonly DecisionCard[]; focusDecision?: string; inCall?: boolean;
   turnItems?: readonly Item[]; openDecisionSource?: (card: DecisionCard, target?: string) => void; sourceOpen?: boolean;
-  decisionScroll?: React.RefObject<DecisionScroll | null>; jump?: ReactNode;
+  decisionScroll?: React.RefObject<DecisionScroll | null>; jump?: ReactNode; replying?: boolean;
 }) {
   const [tray, setTrayNow] = useState<AssistantTray | null>(null);
-  // the open tray filling the chat column (#4656), for going through many cards; closing or switching trays undoes it
-  const [expanded, setExpanded] = useState(false);
   // the Needs you rows opened in place (#5569), by key; every row is folded again when the tray changes
   const [openRows, setOpenRows] = useState<ReadonlySet<string>>(new Set());
   const bar = useRef<HTMLDivElement>(null);
   const lastOwn = useRef<string | null>(null);
   const clearTray = useCallback(() => {
     setTrayNow(null);
-    setExpanded(false);
     setOpenRows(new Set());
   }, []);
   const setTray = (next: AssistantTray | null) => {
     if (!next) { clearTray(); return; }
     setTrayNow(next);
-    setExpanded(false);
     setOpenRows(new Set());
-    entryButtons.current[next]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    bar.current?.querySelector(`[data-tray-entry="${next}"]`)?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   };
   const toggleRow = (key: string) => setOpenRows((rows) => {
     const next = new Set(rows);
@@ -552,7 +546,6 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   const metadata = useFeed((s) => s.taskCards[conversation] ?? EMPTY_CARDS);
   const deferred = useFeed((s) => s.later);
   const todos = useStore((s) => s.todos);
-  const criterionReview = useStore((s) => s.features.includes("todo_criterion_review"));
   const sessionRows = useStoreRows<Session>((s) => s.features.includes("sessions_list") ? s.sessionSummaries : Object.values(s.sessions).flat());
   const interactions = useStore((s) => s.interactions);
   const answered = useStore((s) => s.answered);
@@ -586,8 +579,8 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   // Other trays keep the existing To-dos open-work rule (#3331).
   const badgeOf = (items: { kind: string; countsOpen?: boolean }[]) =>
     items.reduce((n, item) => n + (item.kind === "task" ? (item.countsOpen ? 1 : 0) : 1), 0);
-  // Finished counts its rows (#10922): finished work, never open work, so no To-dos count to agree with
-  const counts: Record<AssistantTray, number> = { needs: direct?.count ?? (countedOwnAsks.length + badgeOf(waiting)), verify: entries.verify.length, running: entries.runningCount, parked: badgeOf(entries.parked), review: badgeOf(entries.review), finished: entries.finished.length };
+  const parkedCount = useMemo(() => new Set(parkedTaskRoots(entries.parked, todos).values()).size, [entries.parked, todos]);
+  const counts: Record<AssistantTray, number> = { needs: direct?.count ?? (countedOwnAsks.length + badgeOf(waiting)), verify: entries.verify.length, running: entries.runningCount, parked: parkedCount, review: badgeOf(entries.review), finished: entries.finished.filter((item) => item.fresh).length };
   const openOwn = (id: string, keepBar = false) => {
     setTray(null);
     if (revealDecision.current?.(id)) return;
@@ -621,34 +614,20 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       window.removeEventListener("persona:task-start", needs);
     };
   }, [conversation]);
-  const labels: Record<AssistantTray, string> = { needs: t("assistant-tasks.tray_needs_you"), verify: t("assistant-tasks.tray_verify"), running: t("assistant-tasks.tray_running"), parked: t("todos.section_parked"), review: t("assistant-tasks.tray_review"), finished: t("assistant-tasks.tray_finished") };
+  const clearerReview = useSyncExternalStore(subscribeReviewReportLab, reviewReportLab, () => false);
+  const labels: Record<AssistantTray, string> = { needs: t("lib-state-labels.needs_you"), verify: t("assistant-tasks.tray_verify"), running: t("assistant-tasks.tray_running"), parked: t("todos.section_parked"), review: t(clearerReview ? "assistant-tasks.tray_review_assistant" : "assistant-tasks.tray_review"), finished: t("assistant-tasks.tray_finished") };
   // Parked is a peer, not folded inside In progress; keep an emptied tray reachable until it closes. To verify
   // (`user_check`) sits beside In progress as a calm non-attention entry while present. Finished comes last, as what
   // just finished comes after the unfinished work on the To-dos page (#10922).
   const entryKeys: AssistantTray[] = ["needs", "running", ...(entries.verify.length > 0 || tray === "verify" ? ["verify" as const] : []), ...(entries.parked.length > 0 || tray === "parked" ? ["parked" as const] : []), ...(entries.review.length > 0 || tray === "review" ? ["review" as const] : []), ...(entries.finished.length > 0 || tray === "finished" ? ["finished" as const] : [])];
-  const entryButtons = useRef<Partial<Record<AssistantTray, HTMLButtonElement | null>>>({});
-  // Esc closes the open tray from its entry, its header and its rows, and hands the focus back to the entry; it stops
-  // there, never on to the window, where the chat's Esc would stop a working turn. Not while a menu or dialog is open
-  // over it (theirs), and not from a field being typed in or a waiting card in the tray: a card's Esc goes back to the
-  // composer (lib/card-keys.ts) and closing the tray under it would throw away an answer being written.
-  const onTrayKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key !== "Escape" || !tray || e.defaultPrevented || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || !e.currentTarget.contains(e.target as Node)) return;
-    if ([...document.querySelectorAll("[role=dialog],[role=menu],[role=alertdialog]")].some((el) => !el.closest("[data-closing],[inert]"))) return;
-    const target = e.target instanceof HTMLElement ? e.target : null;
-    if (target && (target.isContentEditable || target.closest(`${EDITABLE}, [data-card-keys]`))) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const entry = entryButtons.current[tray];
-    setTray(null);
-    entry?.focus();
-  };
   const trayPanel = tray && (
     <Suspense fallback={<Loading />}>
-      <LazyAssistantTray tray={tray} id={trayId} label={tray === "verify" && criterionReview ? labels.needs : labels[tray]} expanded={expanded}
-        toggleExpanded={() => setExpanded((value) => !value)} openBoard={() => setBoard(true)} close={() => setTray(null)}
+      <LazyAssistantTray tray={tray} id={trayId} label={labels[tray]}
+        openBoard={() => setBoard(true)} close={clearTray}
         conversation={conversation} entries={entries} waiting={waiting} directWaiting={directWaiting}
         needsCount={counts.needs} ownAsks={direct?.ownAsks ?? countedOwnAsks} openRows={openRows} toggleRow={toggleRow}
-        openOwn={openOwn} showShelved={showShelved} toggleShelved={() => setShowShelved((value) => !value)} />
+        openOwn={openOwn} showShelved={showShelved} toggleShelved={() => setShowShelved((value) => !value)}
+        clearerReview={clearerReview} replying={replying} />
     </Suspense>
   );
   const capsules = (
@@ -666,7 +645,6 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
         return (
           <button
             key={key}
-            ref={(el) => void (entryButtons.current[key] = el)}
             type="button"
             data-tray-entry={key}
             aria-expanded={open}
@@ -699,7 +677,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     // shrinks with the dock (ChatView's DOCK_MAX): an open tray or decision pager gives up its height and scrolls
     // inside, instead of standing taller than the dock and leaving its bottom (a card's answer row) and the entries
     // under the composer; closed it is the capsules alone, which never give way to the cards over them (#10347, #11794)
-    <div ref={bar} className={cx("flex min-h-0 flex-col gap-2", !tray && !(hasDecisions && pagerShown) ? "shrink-0" : "shrink")} data-assistant-actionbar onKeyDownCapture={onTrayKey}>
+    <div ref={bar} className={cx("flex min-h-0 flex-col gap-2", !tray && !(hasDecisions && pagerShown) ? "shrink-0" : "shrink")} data-assistant-actionbar>
       {hasDecisions && (
         <Suspense fallback={null}>
           <LazyDecisionDock turnAsks={turnAsks} taskDecisions={taskDecisions} focusDecision={focusDecision} clearTray={clearTray} decisionId={decisionId}

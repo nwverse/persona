@@ -18,7 +18,8 @@ import { useFullAgentSessions } from "../../../lib/sessions";
 import { refresh, refreshAssistant, refreshTodos, useStore } from "../../../lib/store";
 import { byTime } from "../../../lib/times";
 import { formatTodoContext } from "../../../lib/todo-details";
-import { fetchTodoDecisions, updateTodo, type Todo, type TodoDecision } from "../../../lib/todos";
+import { updateTodo, type Todo, type TodoDecision } from "../../../lib/todos";
+import { fetchTodoDecisions } from "../detail/todo-history";
 import type { Launcher, Machine, Session } from "../../../lib/types";
 import { useMedia } from "../../../lib/viewport";
 import { Button, cx, Dialog, toast } from "../../../ui/atoms";
@@ -438,7 +439,7 @@ export function HandoverDialog({
             type="button"
             onClick={() => setTab("persona")}
             className={cx(
-              "flex-1 whitespace-nowrap rounded-[6px] py-1 text-meta font-medium transition-colors pointer-coarse:min-h-11",
+              "flex-1 whitespace-nowrap rounded-chip py-1 text-meta font-medium transition-colors pointer-coarse:min-h-11",
               tab === "persona" ? "bg-surface text-ink shadow-hairline" : "text-ink-3 hover:text-ink-2",
             )}
           >
@@ -448,7 +449,7 @@ export function HandoverDialog({
             type="button"
             onClick={() => setTab("new")}
             className={cx(
-              "flex-1 whitespace-nowrap rounded-[6px] py-1 text-meta font-medium transition-colors pointer-coarse:min-h-11",
+              "flex-1 whitespace-nowrap rounded-chip py-1 text-meta font-medium transition-colors pointer-coarse:min-h-11",
               tab === "new" ? "bg-surface text-ink shadow-hairline" : "text-ink-3 hover:text-ink-2",
             )}
           >
@@ -458,7 +459,7 @@ export function HandoverDialog({
             type="button"
             onClick={() => setTab("existing")}
             className={cx(
-              "flex-1 whitespace-nowrap rounded-[6px] py-1 text-meta font-medium transition-colors pointer-coarse:min-h-11",
+              "flex-1 whitespace-nowrap rounded-chip py-1 text-meta font-medium transition-colors pointer-coarse:min-h-11",
               tab === "existing" ? "bg-surface text-ink shadow-hairline" : "text-ink-3 hover:text-ink-2",
             )}
           >

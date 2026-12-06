@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -51,7 +53,7 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 		}
 		done := make(chan result, 1)
 		go func() {
-			out, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Original assistant draft.","idempotency_key":"edit-1"}`))
 			done <- result{out, err}
 		}()
@@ -70,7 +72,7 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 		}
 
 		yes := true
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Owner-edited update."}),
@@ -122,7 +124,7 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 		}
 		done := make(chan result, 1)
 		go func() {
-			out, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Unchanged body.","idempotency_key":"edit-same"}`))
 			done <- result{out, err}
 		}()
@@ -131,7 +133,7 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 			t.Fatal("missing message_send card")
 		}
 		yes := true
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Unchanged body."}),
@@ -164,7 +166,7 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 		h, st, c, _ := outboundTestHub(t)
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Draft.","idempotency_key":"invalid-edit"}`))
 			done <- err
 		}()
@@ -184,7 +186,7 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 			{Allow: &no, EditedText: "edited"},
 			{Allow: &yes, EditedText: rawOversize},
 		} {
-			if _, err := h.Action(context.Background(), Action{
+			if _, err := h.Service.Action(context.Background(), Action{
 				Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, bad),
 			}); !errors.Is(err, errInvalidEditedAnswer) {
 				t.Fatalf("Action(%+v) = %v, want errInvalidEditedAnswer", bad, err)
@@ -194,7 +196,7 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 			t.Fatalf("invalid edit sent or audited: sends=%+v audit=%+v", c.got, st.audit)
 		}
 		// Card is still pending after raw oversize / invalid attempts and can be shortened and approved.
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Shortened draft."}),
 		}); err != nil {
 			t.Fatal(err)
@@ -216,7 +218,7 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 		h, st, c, _ := outboundTestHub(t)
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"<at user_id=\"ou_example_alice\">Alice</at> Short draft.","idempotency_key":"oversize-edit"}`))
 			done <- err
 		}()
@@ -228,7 +230,7 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 		// Raw EditedText is <= 16000 bytes, so it passes envelope pre-validation,
 		// but restoring <at user_id="ou_example_alice">Alice</at> exceeds 16000 bytes.
 		nearLimit := "@Alice " + strings.Repeat("a", maxOutboundMessageBytes-10)
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: nearLimit}),
 		}); err != nil {
 			t.Fatal(err)
@@ -252,7 +254,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 		h, st, c, _ := outboundTestHub(t)
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Draft update.","idempotency_key":"deny-note-1"}`))
 			done <- err
 		}()
@@ -261,7 +263,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 			t.Fatal("missing card")
 		}
 		no := false
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Allow: &no, Message: "  Please send this to the release group instead.  "}),
@@ -301,7 +303,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 		h, _, _, _ := outboundTestHub(t)
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Draft.","idempotency_key":"deny-sanitize"}`))
 			done <- err
 		}()
@@ -310,7 +312,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 			t.Fatal("missing card")
 		}
 		no := false
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Allow: &no, Message: dirty}),
@@ -332,7 +334,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 		h, _, _, _ := outboundTestHub(t)
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Draft.","idempotency_key":"resolve-route"}`))
 			done <- err
 		}()
@@ -340,7 +342,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 		if !ok {
 			t.Fatal("missing card")
 		}
-		handler := h.fleetHandler(http.NotFoundHandler())
+		handler := h.Service.fleetHandler(http.NotFoundHandler())
 		oversizedBody := `{"allow":false,"message":"` + strings.Repeat("a", (1<<18)+64) + `"}`
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/interactions/"+card.ID+"/resolve", strings.NewReader(oversizedBody))
 		rec := httptest.NewRecorder()
@@ -370,7 +372,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 		h, st, c, _ := outboundTestHub(t)
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Draft update.","idempotency_key":"dismiss-1"}`))
 			done <- err
 		}()
@@ -378,7 +380,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 		if !ok {
 			t.Fatal("missing card")
 		}
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Dismiss: true}),
@@ -444,7 +446,7 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 				}
 				done := make(chan result, 1)
 				go func() {
-					out, err := h.toolMessageSend(context.Background(), "", "",
+					out, err := h.Service.toolMessageSend(context.Background(), "", "",
 						json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"One-shot draft","idempotency_key":"oneshot-`+tc.name+`"}`))
 					done <- result{out, err}
 				}()
@@ -454,12 +456,12 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 				}
 				// Verify Action rejects malformed edited answer on one-shot card too.
 				yes := true
-				if _, err := h.Action(context.Background(), Action{
+				if _, err := h.Service.Action(context.Background(), Action{
 					Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, Always: true, EditedText: "bad"}),
 				}); !errors.Is(err, errInvalidEditedAnswer) {
 					t.Fatalf("one-shot invalid edit = %v, want errInvalidEditedAnswer", err)
 				}
-				if _, err := h.Action(context.Background(), Action{
+				if _, err := h.Service.Action(context.Background(), Action{
 					Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, tc.res),
 				}); err != nil {
 					t.Fatal(err)
@@ -501,7 +503,7 @@ func TestMessageSendCardShowsSanitizedChatTitleAndDegradesGracefully(t *testing.
 				ctx := context.Background()
 				done := make(chan error, 1)
 				go func() {
-					_, err := h.toolMessageSend(ctx, "server", "s1",
+					_, err := h.Service.toolMessageSend(ctx, "server", "s1",
 						json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Hello team.","idempotency_key":"title-lang"}`))
 					done <- err
 				}()
@@ -513,7 +515,7 @@ func TestMessageSendCardShowsSanitizedChatTitleAndDegradesGracefully(t *testing.
 					t.Fatalf("summary(%s) = %q, want %q", langCase.lang, card.Summary, langCase.want)
 				}
 				no := false
-				_, _ = h.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+				_, _ = h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
 				<-done
 			})
 		}
@@ -527,7 +529,7 @@ func TestMessageSendCardShowsSanitizedChatTitleAndDegradesGracefully(t *testing.
 		ctx := context.Background()
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.toolMessageSend(ctx, "server", "s1",
+			_, err := h.Service.toolMessageSend(ctx, "server", "s1",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Hello.","idempotency_key":"title-spoof"}`))
 			done <- err
 		}()
@@ -545,7 +547,7 @@ func TestMessageSendCardShowsSanitizedChatTitleAndDegradesGracefully(t *testing.
 			t.Fatalf("sanitized chat line missing: %q", card.Summary)
 		}
 		no := false
-		_, _ = h.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+		_, _ = h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
 		<-done
 	})
 
@@ -557,7 +559,7 @@ func TestMessageSendCardShowsSanitizedChatTitleAndDegradesGracefully(t *testing.
 		ctx := context.Background()
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.toolMessageSend(ctx, "server", "s1",
+			_, err := h.Service.toolMessageSend(ctx, "server", "s1",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Hello.","idempotency_key":"title-same"}`))
 			done <- err
 		}()
@@ -569,7 +571,7 @@ func TestMessageSendCardShowsSanitizedChatTitleAndDegradesGracefully(t *testing.
 			t.Fatalf("duplicated target id: %q", card.Summary)
 		}
 		no := false
-		_, _ = h.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+		_, _ = h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
 		<-done
 	})
 
@@ -586,7 +588,7 @@ func TestMessageSendCardShowsSanitizedChatTitleAndDegradesGracefully(t *testing.
 		ctx := context.Background()
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.toolMessageSend(ctx, "server", "s1",
+			_, err := h.Service.toolMessageSend(ctx, "server", "s1",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Hello.","idempotency_key":"title-timeout"}`))
 			done <- err
 		}()
@@ -598,7 +600,7 @@ func TestMessageSendCardShowsSanitizedChatTitleAndDegradesGracefully(t *testing.
 			t.Fatalf("timeout fallback summary = %q (calls=%d)", card.Summary, tc.titleCalls())
 		}
 		no := false
-		_, _ = h.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+		_, _ = h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
 		<-done
 	})
 
@@ -610,7 +612,7 @@ func TestMessageSendCardShowsSanitizedChatTitleAndDegradesGracefully(t *testing.
 		ctx := context.Background()
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.toolMessageSend(ctx, "server", "s1",
+			_, err := h.Service.toolMessageSend(ctx, "server", "s1",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Hello.","idempotency_key":"title-err"}`))
 			done <- err
 		}()
@@ -619,12 +621,12 @@ func TestMessageSendCardShowsSanitizedChatTitleAndDegradesGracefully(t *testing.
 			t.Fatalf("error fallback summary = %q", card.Summary)
 		}
 		no := false
-		_, _ = h.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
+		_, _ = h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
 		<-done
 
 		before := tc.titleCalls()
 		putMessageGrant(t, st, "assistant_message")
-		if _, err := h.toolMessageSend(ctx, "server", "s1",
+		if _, err := h.Service.toolMessageSend(ctx, "server", "s1",
 			json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Auto.","idempotency_key":"title-grant"}`)); err != nil {
 			t.Fatal(err)
 		}
@@ -647,7 +649,7 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.toolMessageSend(ctx, "server", "s1", standingJSON(t, raw))
+			_, err := h.Service.toolMessageSend(ctx, "server", "s1", standingJSON(t, raw))
 			done <- err
 		}()
 		card, ok := awaitCard(h.Service)
@@ -667,7 +669,7 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 		// Owner keeps @Alice (moved into Chinese prose without spaces), drops @Bob, and adds an unverified @Dave.
 		yes := true
 		edited := "请@Alice今天看一下 PR #42（抄送 @Dave）。"
-		if _, err := h.Action(ctx, Action{
+		if _, err := h.Service.Action(ctx, Action{
 			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited}),
 		}); err != nil {
 			t.Fatal(err)
@@ -802,7 +804,7 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 			"mentions":        []outboundMention{{UserID: "ou_example_alice", Name: "Alice"}},
 			"idempotency_key": "struct-prepend",
 		}
-		if _, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, payload)); err != nil {
+		if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, payload)); err != nil {
 			t.Fatal(err)
 		}
 		want := `<at user_id="ou_example_alice">Alice</at> Please check the build.`
@@ -825,7 +827,7 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 			badPayload := map[string]any{
 				"channel": "larkcli", "target": "oc_example_group", "text": "Hello", "mentions": bad, "idempotency_key": "bad-m",
 			}
-			if _, err := h.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, badPayload)); err == nil {
+			if _, err := h.Service.toolMessageSend(context.Background(), "server", "s1", standingJSON(t, badPayload)); err == nil {
 				t.Fatalf("invalid structured mentions accepted: %+v", bad)
 			}
 		}
@@ -1041,7 +1043,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		}
 		done := make(chan result, 1)
 		go func() {
-			out, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"<at user_id=\"ou_example_alice\">Alice</at> Ready to deploy?","idempotency_key":"clarify-edit"}`))
 			done <- result{out, err}
 		}()
@@ -1051,7 +1053,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		}
 
 		// Owner clicks "Have a question".
-		if err := h.clarify(context.Background(), card.ID, "Did staging checks pass?", "owner-q-send-1", nil); err != nil {
+		if err := h.Service.clarify(context.Background(), card.ID, "Did staging checks pass?", "owner-q-send-1", nil); err != nil {
 			t.Fatalf("clarify failed: %v", err)
 		}
 		select {
@@ -1069,7 +1071,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		// Owner later approves the same pending card with edited text after the clarification answer turn finishes.
 		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
 		yes := true
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "@Alice Staging passed, ready to deploy."}),
@@ -1093,7 +1095,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		h, st, c, _ := outboundTestHub(t)
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Status update.","idempotency_key":"clarify-deny"}`))
 			done <- err
 		}()
@@ -1101,7 +1103,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if !ok || !card.CanClarify {
 			t.Fatalf("missing clarifiable card: %+v", card)
 		}
-		if err := h.clarify(context.Background(), card.ID, "Wait, which release is this?", "owner-q-send-2", nil); err != nil {
+		if err := h.Service.clarify(context.Background(), card.ID, "Wait, which release is this?", "owner-q-send-2", nil); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -1114,7 +1116,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		}
 		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
 		no := false
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Allow: &no, Message: "Hold until QA signs off."}),
@@ -1135,7 +1137,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		h, st, c, _ := outboundTestHub(t)
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Stale check.","idempotency_key":"clarify-stale"}`))
 			done <- err
 		}()
@@ -1143,7 +1145,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if !ok || !card.CanClarify {
 			t.Fatalf("missing clarifiable card: %+v", card)
 		}
-		if err := h.clarify(context.Background(), card.ID, "Sending as bot?", "owner-q-send-3", nil); err != nil {
+		if err := h.Service.clarify(context.Background(), card.ID, "Sending as bot?", "owner-q-send-3", nil); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -1159,7 +1161,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		}
 		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
 		yes := true
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Allow: &yes}),
@@ -1187,7 +1189,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		}
 		done := make(chan result, 1)
 		go func() {
-			out, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Detached draft.","idempotency_key":"detach-wait"}`))
 			done <- result{out, err}
 		}()
@@ -1204,7 +1206,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("message_send did not detach on approvalInitialWait")
 		}
-		if pending := h.pendingInteractions(); len(pending) != 1 || pending[0].ID != card.ID {
+		if pending := h.Service.pendingInteractions(); len(pending) != 1 || pending[0].ID != card.ID {
 			t.Fatalf("detached card not retained as pending: %+v", pending)
 		}
 		if len(c.got) != 0 || len(st.audit) != 0 {
@@ -1214,7 +1216,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		// Owner later approves the retained card with edited text; outcome is delivered via journal.
 		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
 		yes := true
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Detached edited send."}),
@@ -1245,7 +1247,7 @@ func TestMessageSendEditedExecutionErrorPreservesEditedText(t *testing.T) {
 		}
 		done := make(chan result, 1)
 		go func() {
-			out, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Original stale draft.","idempotency_key":"edit-fail-1"}`))
 			done <- result{out, err}
 		}()
@@ -1255,7 +1257,7 @@ func TestMessageSendEditedExecutionErrorPreservesEditedText(t *testing.T) {
 		}
 		yes := true
 		const edited = "Owner-refined text that must not be lost."
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited}),
@@ -1288,7 +1290,7 @@ func TestMessageSendEditedExecutionErrorPreservesEditedText(t *testing.T) {
 		}
 		done := make(chan result, 1)
 		go func() {
-			out, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Unedited draft.","idempotency_key":"unedited-fail-1"}`))
 			done <- result{out, err}
 		}()
@@ -1297,7 +1299,7 @@ func TestMessageSendEditedExecutionErrorPreservesEditedText(t *testing.T) {
 			t.Fatal("missing message_send card")
 		}
 		yes := true
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Allow: &yes}),
@@ -1330,7 +1332,7 @@ func TestMessageSendEditedExecutionErrorPreservesEditedText(t *testing.T) {
 		}
 		done := make(chan result, 1)
 		go func() {
-			out, err := h.runTool(context.Background(), "server", "s1", "message_send",
+			out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
 				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Detached original draft.","idempotency_key":"detach-edit-fail"}`))
 			done <- result{out, err}
 		}()
@@ -1350,7 +1352,7 @@ func TestMessageSendEditedExecutionErrorPreservesEditedText(t *testing.T) {
 		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
 		yes := true
 		const edited = "Detached owner edited body."
-		if _, err := h.Action(context.Background(), Action{
+		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited}),
@@ -1423,7 +1425,7 @@ func TestMessageSendNumericUserIDAndBoundaryParity(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() {
-			_, err := h.toolMessageSend(ctx, "server", "s1", standingJSON(t, raw))
+			_, err := h.Service.toolMessageSend(ctx, "server", "s1", standingJSON(t, raw))
 			done <- err
 		}()
 		card, ok := awaitCard(h.Service)
@@ -1444,7 +1446,7 @@ func TestMessageSendNumericUserIDAndBoundaryParity(t *testing.T) {
 		}
 
 		yes := true
-		if _, err := h.Action(ctx, Action{
+		if _, err := h.Service.Action(ctx, Action{
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer:        standingJSON(t, proto.Resolution{Allow: &yes}),

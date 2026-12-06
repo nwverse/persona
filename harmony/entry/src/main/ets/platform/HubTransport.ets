@@ -1,6 +1,6 @@
 import type { HubAccess } from '../core/HubAccess';
 import { CLIENT_PROTOCOL, MIN_HUB_PROTOCOL } from '../core/HubCompat';
-import { MAX_VIA_CANDIDATES, canonicalUrlKey, normalizeViaHttpsUrl } from '../core/MeshPairing';
+import { MAX_VIA_CANDIDATES, canonicalUrlKey, isAllowedAltAddress, isLanAltUrl, normalizeViaHttpsUrl } from '../core/MeshPairing';
 import { SocketReceiveBuffer } from '../core/SocketReceiveBuffer';
 import { TransportBackpressureQueue } from '../core/TransportBackpressure';
 import type { OutboundFrameReplaceCategory } from '../core/TransportBackpressure';
@@ -12,7 +12,24 @@ import { bundleManager } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { AGENT_MESSAGE_HOLD, CLOSEOUT_MARKDOWN_FEATURE, isAgentMessagePost, heldReceipt202, hubUserMessage, planOverlapRef, publicMutationError, writeResultUnknown } from '../core/TransportPolicy';
+import {
+  AGENT_MESSAGE_HOLD,
+  AssistantProfileEtagCache,
+  assistantProfileCacheKey,
+  CLOSEOUT_MARKDOWN_FEATURE,
+  extractHeaderCaseInsensitive,
+  heldReceipt202,
+  hubUserMessage,
+  isAgentMessagePost,
+  isAssistantMutationRequest,
+  isPlainAssistantProfileGet,
+  normalizeHttpEtag,
+  planOverlapRef,
+  publicMutationError,
+  resolveHttpFeaturesHeader,
+  writeResultUnknown
+} from '../core/TransportPolicy';
+import { extractFlatConflictFields } from '../core/OccupiedTerminalClose';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { cert } from '@kit.DeviceCertificateKit';
 import { connection, socket } from '@kit.NetworkKit';
@@ -79,7 +96,11 @@ export class EndpointConfig {
     this.managerId = managerId;
     this.proxy = proxy; this.access = access;
     if (alternateUrls.length > 8) throw new Error('invalid_endpoint');
-    this.alternateUrls = Array.from(new Set<string>(alternateUrls.map((value: string) => { const normalized = normalizeBaseUrl(value); if (!normalized.startsWith('https://')) throw new Error('invalid_endpoint'); return normalized; }))).filter((value: string) => value !== this.baseUrl);
+    this.alternateUrls = Array.from(new Set<string>(alternateUrls.map((value: string) => {
+      const normalized = normalizeBaseUrl(value);
+      if (!isAllowedAltAddress(normalized)) throw new Error('invalid_endpoint');
+      return normalized;
+    }))).filter((value: string) => value !== this.baseUrl);
     if (viaUrls.length > MAX_VIA_CANDIDATES) throw new Error('invalid_endpoint');
     const seenVia = new Set<string>([canonicalUrlKey(this.baseUrl)]);
     for (const alt of this.alternateUrls) seenVia.add(canonicalUrlKey(alt));
@@ -110,6 +131,13 @@ export class HttpFailure extends Error {
   readonly todoTitle: string;
   readonly todoUrl: string;
   readonly rawBody: string;
+  readonly fields: Record<string, Object>;
+  readonly occupant: string;
+  readonly program: string;
+  readonly title: string;
+  readonly occupant_session_id: string;
+  readonly working: boolean;
+  readonly close_token: string;
   constructor(status: number, code: string, resultUnknown: boolean = false, resultPending: boolean = false, userMessage: string = '', requestId: string = '',
     todoId: string = '', todoTitle: string = '', todoUrl: string = '', rawBody: string = '') {
     super(code || 'request_failed');
@@ -118,12 +146,21 @@ export class HttpFailure extends Error {
     this.code = code || 'request_failed';
     this.resultUnknown = resultUnknown;
     this.resultPending = resultPending;
-    this.userMessage = userMessage;
     this.requestId = requestId;
     this.todoId = todoId;
     this.todoTitle = todoTitle;
     this.todoUrl = todoUrl;
     this.rawBody = rawBody;
+    const parsed: Record<string, Object> = extractFlatConflictFields(rawBody);
+    this.fields = parsed;
+    const parsedMsg = typeof parsed['message'] === 'string' ? (parsed['message'] as string) : '';
+    this.userMessage = userMessage || (status === 409 ? parsedMsg : '');
+    this.occupant = typeof parsed['occupant'] === 'string' ? (parsed['occupant'] as string) : '';
+    this.program = typeof parsed['program'] === 'string' ? (parsed['program'] as string) : '';
+    this.title = typeof parsed['title'] === 'string' ? (parsed['title'] as string) : '';
+    this.occupant_session_id = typeof parsed['occupant_session_id'] === 'string' ? (parsed['occupant_session_id'] as string) : '';
+    this.working = parsed['working'] === true;
+    this.close_token = typeof parsed['close_token'] === 'string' ? (parsed['close_token'] as string) : '';
   }
 }
 
@@ -158,6 +195,14 @@ function numericFamily(address: string): number {
 export interface BytesResponse {
   data: ArrayBuffer;
   contentType: string;
+  status?: number;
+  headers?: Record<string, string>;
+}
+
+export interface HttpTextResponse {
+  status: number;
+  body: string;
+  headers: Record<string, string>;
 }
 
 function normalizePin(pin: string): string {
@@ -363,19 +408,21 @@ export class HubTransport {
 
   private readonly access: HubAccess | undefined;
   private readonly credentialOrigin: string;
+  private readonly assistantEtagCache: AssistantProfileEtagCache = new AssistantProfileEtagCache();
 
   constructor(config: EndpointConfig, streamPath: string = '/api/v1/ws') {
     this.endpoint = endpointParts(config.baseUrl);
     this.access = config.access; this.credentialOrigin = hubCredentialOrigin(config.baseUrl);
     this.hubId = config.hubId;
     this.token = config.token;
-    this.pin = config.pin;
+    // Preserve hub SHA-256 `fp` pins on saved EndpointConfig/HubProfile, stripping only per-connection when dialing LAN HTTP alternates.
+    this.pin = (this.endpoint.scheme !== 'https' && isLanAltUrl(config.baseUrl)) ? '' : config.pin;
     const isVideoStream = /^\/api\/v1\/machines\/[^/]+\/screen\/video\/connect(?:\?|$)/.test(streamPath);
     this.inboundLimit = streamPath === '/api/v1/ws' ? MAX_HUB_EVENT_BYTES : isVideoStream ? 8 * 1024 * 1024 : MAX_FRAME_BYTES;
     this.managerId = config.managerId; this.streamPath = streamPath; routePath(this.endpoint, streamPath);
     this.proxy = config.proxy;
     if (this.proxy && (this.endpoint.scheme !== 'https' || this.proxy.host !== '127.0.0.1' || !this.pin)) throw new Error('ssh_invalid_config');
-    if (this.token && this.endpoint.scheme !== 'https') throw new Error('credentials_require_https');
+    if (this.token && this.endpoint.scheme !== 'https' && !isLanAltUrl(config.baseUrl)) throw new Error('credentials_require_https');
     if (this.pin && this.endpoint.scheme !== 'https') throw new Error('pin_requires_https');
   }
 
@@ -482,25 +529,37 @@ export class HubTransport {
     }
   }
 
-  private async requestData(path: string, method: string, body: rcp.RequestContent | undefined, contentType: string, limit: number, opId: string, acceptTransfer: boolean = false, transferTimeout: number = REQUEST_TIMEOUT_MS, extraHeaders?: Record<string, string>): Promise<BytesResponse> {
+  private async requestData(path: string, method: string, body: rcp.RequestContent | undefined, contentType: string, limit: number, opId: string, acceptTransfer: boolean = false, transferTimeout: number = REQUEST_TIMEOUT_MS, extraHeaders?: Record<string, string>, allowNotModified: boolean = false): Promise<BytesResponse> {
     const generation = this.generation; this.assertLive(generation);
     const verb = method.toUpperCase();
     if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(verb)) throw new Error('invalid_method');
+    if (isAssistantMutationRequest(verb, path)) this.assistantEtagCache.clear();
     const suppressManager = !!extraHeaders &&
       Object.keys(extraHeaders).some((k: string) => k.toLowerCase() === 'x-persona-manager' && extraHeaders[k] === '');
     const target = this.endpoint.origin + routePath(this.endpoint, path),
       headers = this.authHeaders(!defaultHealthIntakeRoute(path, verb) && !suppressManager);
+    let callerFeatures = '';
     if (extraHeaders) {
       for (const headerName of Object.keys(extraHeaders)) {
         const headerVal = extraHeaders[headerName];
         if (!/^[A-Za-z0-9-]+$/.test(headerName) || typeof headerVal !== 'string' || /[\r\n\u0000]/.test(headerVal)) continue;
         if (headerName.toLowerCase() === 'x-persona-manager' && headerVal === '') continue;
+        if (headerName.toLowerCase() === 'x-persona-features') {
+          callerFeatures = callerFeatures ? callerFeatures + ', ' + headerVal : headerVal;
+          continue;
+        }
         headers[headerName] = headerVal;
       }
     }
+    const plainAssistantGet = isPlainAssistantProfileGet(verb, path);
+    const callerIfNoneMatch = extractHeaderCaseInsensitive(extraHeaders, 'if-none-match');
+    const useAssistantCache = plainAssistantGet && !allowNotModified && !callerIfNoneMatch;
+    const assistantCacheKey = plainAssistantGet ? assistantProfileCacheKey(path, extraHeaders, this.managerId, suppressManager) : '';
+    const cachedAssistantEntry = useAssistantCache ? this.assistantEtagCache.get(assistantCacheKey) : undefined;
+    if (cachedAssistantEntry) headers['If-None-Match'] = cachedAssistantEntry.etag;
     const messagePost = isAgentMessagePost(verb, path);
-    if (messagePost) headers['X-Persona-Features'] = AGENT_MESSAGE_HOLD;
-    else if (verb === 'GET' && !headers['X-Persona-Features']) headers['X-Persona-Features'] = CLOSEOUT_MARKDOWN_FEATURE;
+    const resolvedFeatures = resolveHttpFeaturesHeader(verb, path, callerFeatures);
+    if (resolvedFeatures) headers['X-Persona-Features'] = resolvedFeatures;
     if (body !== undefined) headers['Content-Type'] = contentType;
     if (opId) {
       if (!/^[A-Za-z0-9._:-]{1,128}$/.test(opId)) throw new Error('invalid_operation_id');
@@ -546,6 +605,7 @@ export class HubTransport {
         username: this.proxy.username, password: this.proxy.password } } } };
     request.cacheControl = { noCache: true, noStore: true };
     const chunks: Uint8Array[] = []; let received = 0, overLimit = false, dispatched = false;
+    let retryUncachedAssistantGet = false;
     request.destination = (chunk: ArrayBuffer): void => {
       if (received + chunk.byteLength > limit) { overLimit = true; session.cancel(request); return; }
       received += chunk.byteLength; chunks.push(new Uint8Array(chunk).slice());
@@ -562,30 +622,95 @@ export class HubTransport {
       };
       const denied = this.accessDenial(response.statusCode, header, bytes);
       if (denied) throw new HttpFailure(denied.status, denied.code, !['GET','HEAD'].includes(verb) && denied.status >= 200 && denied.status < 300);
-      if (response.statusCode >= 300 && response.statusCode < 400) throw new HttpFailure(response.statusCode, 'redirect_refused');
-      const text = response.statusCode < 200 || response.statusCode >= 300 ? utf8String(bytes, false) : '';
-      if (response.statusCode === 202 && !['GET', 'HEAD'].includes(verb) && !acceptTransfer && !offloadRunRequest) {
-        const state = messagePost ? heldReceipt202(utf8String(bytes, false), opId) : 'pending';
-        if (state !== 'held') throw new HttpFailure(202, state === 'unknown' ? 'result_unknown' : 'pending', true, state === 'pending');
+      const collectedHeaders: Record<string, string> = {};
+      for (const hKey of Object.keys(response.headers)) {
+        const rawVal = response.headers[hKey];
+        const strVal = typeof rawVal === 'string' ? rawVal : Array.isArray(rawVal) ? rawVal.join(', ') : '';
+        if (strVal) collectedHeaders[hKey.toLowerCase()] = strVal;
       }
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        const requestId = header('x-request-id');
-        const userMessage = hubUserMessage(response.statusCode, text, requestId) || publicMutationError(verb, path, response.statusCode, text);
-        const overlap = planOverlapRef(verb, path, response.statusCode, text);
-        throw new HttpFailure(response.statusCode, errorCode(text, path, verb, response.statusCode),
-          !['GET', 'HEAD'].includes(verb) && writeResultUnknown(response.statusCode, text, pullRequest), false, userMessage, requestId,
-          overlap?.todoId || '', overlap?.todoTitle || '', overlap?.todoUrl || '', text);
+      if (response.statusCode === 304 && (verb === 'GET' || verb === 'HEAD')) {
+        if (allowNotModified) {
+          return { data: new ArrayBuffer(0), contentType: '', status: 304, headers: collectedHeaders };
+        }
+        if (useAssistantCache && cachedAssistantEntry) {
+          if (this.assistantEtagCache.get(assistantCacheKey)) {
+            const refreshedTag = extractHeaderCaseInsensitive(collectedHeaders, 'etag');
+            if (refreshedTag) this.assistantEtagCache.touchEtag(assistantCacheKey, refreshedTag);
+            const mergedHeaders: Record<string, string> = {};
+            for (const cKey of Object.keys(cachedAssistantEntry.headers)) mergedHeaders[cKey] = cachedAssistantEntry.headers[cKey];
+            for (const nKey of Object.keys(collectedHeaders)) mergedHeaders[nKey] = collectedHeaders[nKey];
+            return {
+              data: cachedAssistantEntry.bytes.slice().buffer as ArrayBuffer,
+              contentType: cachedAssistantEntry.contentType,
+              status: 200,
+              headers: mergedHeaders
+            };
+          }
+          retryUncachedAssistantGet = true;
+        }
       }
-      const responseType = response.headers['content-type'] || response.headers['Content-Type'];
-      return { data: toArrayBuffer(bytes), contentType: typeof responseType === 'string' ? responseType : '' };
+      if (!retryUncachedAssistantGet) {
+        if (response.statusCode >= 300 && response.statusCode < 400) throw new HttpFailure(response.statusCode, 'redirect_refused');
+        const text = response.statusCode < 200 || response.statusCode >= 300 ? utf8String(bytes, false) : '';
+        if (response.statusCode === 202 && !['GET', 'HEAD'].includes(verb) && !acceptTransfer && !offloadRunRequest) {
+          const state = messagePost ? heldReceipt202(utf8String(bytes, false), opId) : 'pending';
+          if (state !== 'held') throw new HttpFailure(202, state === 'unknown' ? 'result_unknown' : 'pending', true, state === 'pending');
+        }
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          const requestId = header('x-request-id');
+          const userMessage = hubUserMessage(response.statusCode, text, requestId) || publicMutationError(verb, path, response.statusCode, text);
+          const overlap = planOverlapRef(verb, path, response.statusCode, text);
+          throw new HttpFailure(response.statusCode, errorCode(text, path, verb, response.statusCode),
+            !['GET', 'HEAD'].includes(verb) && writeResultUnknown(response.statusCode, text, pullRequest), false, userMessage, requestId,
+            overlap?.todoId || '', overlap?.todoTitle || '', overlap?.todoUrl || '', text);
+        }
+        const responseType = response.headers['content-type'] || response.headers['Content-Type'];
+        const responseContentType = typeof responseType === 'string' ? responseType : '';
+        if (response.statusCode === 200 && plainAssistantGet) {
+          const responseEtag = normalizeHttpEtag(extractHeaderCaseInsensitive(collectedHeaders, 'etag'));
+          if (responseEtag && bytes.byteLength > 0) {
+            this.assistantEtagCache.set(assistantCacheKey, responseEtag, bytes, responseContentType, collectedHeaders);
+          }
+        }
+        return {
+          data: toArrayBuffer(bytes),
+          contentType: responseContentType,
+          status: response.statusCode,
+          headers: collectedHeaders
+        };
+      }
     } catch (error) {
       if (error instanceof HttpFailure) throw new HttpFailure(error.status, error.code, error.resultUnknown || (dispatched && !['GET', 'HEAD'].includes(verb) && (error.status === 0 || error.status >= 300 && error.status < 400)), error.resultPending, error.userMessage, error.requestId, error.todoId, error.todoTitle, error.todoUrl, error.rawBody);
       const fields = error as Object as Record<string, Object>, code = fields ? fields['code'] : undefined;
       const diagnostic = overLimit ? 'response_too_large' : (code === 2300060 || code === 1007900060) && this.pin ? 'tls_' + this.pinValidation : typeof code === 'number' ? 'transport_failed_' + code : 'transport_failed';
       throw new HttpFailure(0, diagnostic, dispatched && !['GET', 'HEAD'].includes(verb));
     } finally { this.requests.delete(session); try { session.close(); } catch (_) {} }
+    return this.requestData(path, method, body, contentType, limit, opId, acceptTransfer, transferTimeout, extraHeaders, allowNotModified);
   }
 
+  async requestWithResponse(
+    path: string,
+    method: string = 'GET',
+    body: string = '',
+    opId: string = '',
+    allowNotModified: boolean = false,
+    transferTimeout: number = REQUEST_TIMEOUT_MS,
+    extraHeaders?: Record<string, string>
+  ): Promise<HttpTextResponse> {
+    const verb = method.toUpperCase();
+    const requestLimit = isAgentMessagePost(verb, path) ? MAX_HTTP_BYTES : MAX_HTTP_BYTES;
+    if (utf8(body).length > requestLimit) throw new HttpFailure(0, 'request_too_large');
+    const responseLimit = verb === 'GET' && path.split('?')[0] === '/api/v1/sessions' ? MAX_HUB_EVENT_BYTES : MAX_HTTP_BYTES;
+    const response = await this.requestData(path, method, body || undefined, 'application/json', responseLimit, opId, false, transferTimeout, extraHeaders, allowNotModified);
+    let text = '';
+    try { text = response.status === 304 ? '' : utf8String(new Uint8Array(response.data), true); }
+    catch (_) { throw new HttpFailure(0, 'response_invalid', !['GET', 'HEAD'].includes(verb)); }
+    return {
+      status: response.status || 200,
+      body: text,
+      headers: response.headers || {}
+    };
+  }
   async request(path: string, method: string = 'GET', body: string = '', opId: string = '', messageRequestBytes: number = MAX_HTTP_BYTES, transferTimeout: number = REQUEST_TIMEOUT_MS, extraHeaders?: Record<string, string>): Promise<string> {
     const verb = method.toUpperCase();
     const requestLimit = isAgentMessagePost(verb, path) ? messageRequestBytes : MAX_HTTP_BYTES;
@@ -1082,6 +1207,7 @@ export class HubTransport {
     }
     this.queuedEntries.clear();
     this.backpressure.reset();
+    this.assistantEtagCache.clear();
     const fields = _error as Object as Record<string, Object>, code = fields ? fields['code'] : undefined;
     const diagnostic = /^[a-z_0-9]{1,64}$/.test(_error.message || '') ? _error.message : typeof code === 'number' ? 'native_' + code : 'socket_failed';
     if (state !== 'closed') hilog.error(0x0000, 'PersonaNet', '%{public}s:%{public}s', this.connectionStage, diagnostic);
@@ -1100,7 +1226,7 @@ export class HubTransport {
 
   close(): void {
     if (this.closed || this.closing) return;
-    this.closing = true; this.children.forEach((child: HubTransport) => child.close()); this.children = [];
+    this.closing = true; this.assistantEtagCache.clear(); this.children.forEach((child: HubTransport) => child.close()); this.children = [];
     for (const task of this.requests) { try { task.cancel(); task.close(); } catch (_) {} }
     this.requests.clear(); this.openReject?.(new Error('connection_closed')); this.detachSocketHandlers();
     const finish = (): void => this.failSocket(new Error('client_closed'), 'closed');

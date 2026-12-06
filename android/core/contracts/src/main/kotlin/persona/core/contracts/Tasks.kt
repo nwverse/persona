@@ -1,5 +1,6 @@
 package persona.core.contracts
 
+import persona.core.contracts.generated.TodoCardLink
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -396,6 +397,7 @@ data class TodoAsk(
     val suggestion: RuleSuggestion? = null,
     val summary: String? = null,
     val link: String? = null,
+    val links: List<TodoCardLink>? = null,
 )
 
 /** Fresh observed facts for one PR of a task (#7935); older hubs omit them. */
@@ -682,6 +684,16 @@ data class AssistantViewActionEvent(val conversation: String = "", val action: J
 @Serializable(with = AssistantViewBlockEventSerializer::class)
 data class AssistantViewBlockEvent(val conversation: String = "", val key: String = "") : ServerEvent
 
+/** Hub-relayed stream protocol 2 (`assistant_surface_stream`) frame for incremental UI v14 cards. */
+@KeepGeneratedSerializer
+@Serializable(with = AssistantSurfaceStreamEventSerializer::class)
+data class AssistantSurfaceStreamEvent(
+    val conversation: String = "",
+    @SerialName("surface_id") val surfaceId: String = "",
+    val readonly: Boolean = true,
+    val frame: persona.core.contracts.generated.ExtensionSurfaceStreamFrame? = null,
+) : ServerEvent
+
 object PlanTaskSerializer : WireSerializer<PlanTask>(PlanTask.generatedSerializer()) {
     override fun serialize(encoder: Encoder, value: PlanTask) = super.serialize(encoder, value.copy(brief = null, queue = null))
 }
@@ -706,3 +718,4 @@ object TaskPlanEventSerializer : WireSerializer<TaskPlanEvent>(TaskPlanEvent.gen
 object AssistantViewEventSerializer : WireSerializer<AssistantViewEvent>(AssistantViewEvent.generatedSerializer())
 object AssistantViewActionEventSerializer : WireSerializer<AssistantViewActionEvent>(AssistantViewActionEvent.generatedSerializer())
 object AssistantViewBlockEventSerializer : WireSerializer<AssistantViewBlockEvent>(AssistantViewBlockEvent.generatedSerializer())
+object AssistantSurfaceStreamEventSerializer : WireSerializer<AssistantSurfaceStreamEvent>(AssistantSurfaceStreamEvent.generatedSerializer())

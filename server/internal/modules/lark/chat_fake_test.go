@@ -53,6 +53,8 @@ type chatData struct {
 	gone           func(ix proto.Interaction) bool
 	todoOf         func(chat, thread string) (assistantwire.ChatTodo, bool)
 	decision       func(todoID, text, messageID string) string
+	closeAsk       func(context.Context, string) error
+	settleAsk      func(todoID string, ok bool)
 	openTodo       func(t assistantwire.ChatOpenTodo) (string, error)
 	acceptReply    func(messageID, text string) bool
 	batchDecide    func(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse
@@ -226,6 +228,14 @@ func (s *Service) AnswerLanguage(locale string) string {
 }
 
 func (s *Service) ReminderTodo(context.Context, string) *prompts.BotTodo { return nil }
+func (s *Service) ReportTodoRecipientInvalid(_ context.Context, todo string, code int) {
+	s.tmu.Lock()
+	s.recipientInvalid = append(s.recipientInvalid, struct {
+		todo string
+		code int
+	}{todo: todo, code: code})
+	s.tmu.Unlock()
+}
 
 // NoReplyCommand is the core's noReplyCommand.
 func (s *Service) NoReplyCommand(text string) bool {
@@ -502,8 +512,17 @@ func (s *Service) TopicWake(context.Context, string, string, string, string) {}
 func (s *Service) AskTodoTopicAnswer(context.Context, string, string) (string, bool) {
 	return "", false
 }
-func (s *Service) SettleAskClaim(context.Context, string, bool) {}
-func (s *Service) CloseAskTodo(context.Context, string)         {}
+func (s *Service) SettleAskClaim(_ context.Context, todoID string, ok bool) {
+	if f := s.ch().settleAsk; f != nil {
+		f(todoID, ok)
+	}
+}
+func (s *Service) CloseAskTodo(ctx context.Context, todoID string) error {
+	if f := s.ch().closeAsk; f != nil {
+		return f(ctx, todoID)
+	}
+	return nil
+}
 
 func (s *Service) TodoTitle(_ context.Context, words string, _ i18n.Lang, _ bool) (string, bool) {
 	return oneLine(words), true

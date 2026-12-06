@@ -9,25 +9,38 @@
 // - Displays an explicit anti-phishing notice, deterministic static scan findings, exact per-file SHA-256 manifest
 //   (highlighting upgrade diffs), and tier/allowed_actions summary;
 // - Always offers a clear link to the declarative `fallback_ui` when declared so normal usage is never blocked.
-import { useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { formatDate, t } from "../../i18n";
 import {
   canOwnerAuthorize,
+  defaultReviewOption,
   deriveRiskGateState,
   formatByteSize,
   highestFindingSeverity,
   matchingReceipt,
+  reconcileReviewerSelection,
+  reviewOptionLauncher,
+  serializeReviewerSelection,
   shortDigest,
   summarizeBundleFiles,
   type RiskGateViewState,
   type StaticScanSeverity,
   type WebBundleFileDiffKind,
   type WebBundlePageStatus,
+  type WebBundleReviewerSelection,
 } from "../../lib/extension-web-bundle";
+import { modelList, readModels, useModelLists } from "../../lib/session-models";
+import { webBundleReviewPill } from "../../lib/web-bundle-review-pill";
 import { Button, Collapse, cx, Pill, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { ModelPill } from "../chat/ModelPill";
+import { lazyOverlay } from "../LazyOverlay";
 import { nameBesideTitle, navIcon } from "./ExtensionSlots";
 import { NavPageIcon } from "./NavPageIcon";
+
+const WebBundleReviewModelPanel = lazyOverlay(() =>
+  import("./WebBundleReviewModelPanel").then((m) => m.WebBundleReviewModelPanel),
+);
 
 export interface ExtensionWebRiskCardProps {
   status: WebBundlePageStatus;
@@ -36,7 +49,11 @@ export interface ExtensionWebRiskCardProps {
   /** Inline action error, when a review or authorize request failed. */
   error?: string | null;
   manager?: string;
-  onStartReview: () => void | Promise<void>;
+  /** Controlled reviewer selection; when omitted, internal state tracks `status.review_options`. */
+  selectedReviewer?: WebBundleReviewerSelection;
+  onSelectReviewer?: (reviewer: WebBundleReviewerSelection) => void;
+  onResetReviewer?: () => void;
+  onStartReview: (reviewer?: WebBundleReviewerSelection) => void | Promise<void>;
   onAuthorize: () => void | Promise<void>;
   onSwitchToFallback?: () => void;
   onOpenReviewSession?: (sessionId: string, machineId?: string) => void;
@@ -91,11 +108,15 @@ export function ExtensionWebRiskCard({
   busyAction = null,
   error = null,
   manager,
+  selectedReviewer,
+  onSelectReviewer,
+  onResetReviewer,
   onStartReview,
   onAuthorize,
   onSwitchToFallback,
   onOpenReviewSession,
 }: ExtensionWebRiskCardProps) {
+  const catalogVersion = useModelLists();
   const gateState = deriveRiskGateState(status);
   const authorizeUnlocked = canOwnerAuthorize(status);
   const receipt = matchingReceipt(status);
@@ -106,8 +127,66 @@ export function ExtensionWebRiskCard({
   // and expand file list automatically on upgrade when files changed; otherwise keep clean and expandable on click.
   const [scanOpen, setScanOpen] = useState(() => maxSeverity === "critical" || maxSeverity === "high");
   const [filesOpen, setFilesOpen] = useState(false);
+  const [pickerAnchor, setPickerAnchor] = useState<HTMLElement | null>(null);
   const scanPanelId = useId();
   const filesPanelId = useId();
+
+  const reviewOptions = status.review_options;
+  const pageKey = `${status.extension_id}\0${status.page_id}\0${status.digest}`;
+  const [localPick, setLocalPick] = useState<{ pageKey: string; selection: WebBundleReviewerSelection } | null>(null);
+  const manualPick = onSelectReviewer
+    ? selectedReviewer
+    : localPick && localPick.pageKey === pageKey
+      ? localPick.selection
+      : undefined;
+  const activeReviewer = useMemo(
+    () => reconcileReviewerSelection(reviewOptions, manualPick),
+    [reviewOptions, manualPick],
+  );
+
+  const handleSelectReviewer = useCallback((next: WebBundleReviewerSelection) => {
+    const selection = serializeReviewerSelection(next);
+    if (!selection) return;
+    if (onSelectReviewer) onSelectReviewer(selection);
+    else setLocalPick({ pageKey, selection });
+  }, [onSelectReviewer, pageKey]);
+
+  const handleResetReviewer = useCallback(() => {
+    if (onResetReviewer) {
+      onResetReviewer();
+      return;
+    }
+    if (onSelectReviewer) {
+      const def = serializeReviewerSelection(defaultReviewOption(reviewOptions));
+      if (def) onSelectReviewer(def);
+    } else {
+      setLocalPick(null);
+    }
+  }, [onResetReviewer, onSelectReviewer, reviewOptions]);
+
+  const listOf = useCallback(
+    (machineId: string, launcher: string) => modelList(machineId, launcher, "assistant"),
+    [],
+  );
+  const reviewPillView = useMemo(
+    () => webBundleReviewPill(reviewOptions, activeReviewer, listOf),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `catalogVersion` tracks live `modelList` updates
+    [reviewOptions, activeReviewer, listOf, catalogVersion],
+  );
+  const preloadPicker = useCallback(() => {
+    void WebBundleReviewModelPanel.preload();
+    if (!reviewOptions?.length) return;
+    for (const opt of reviewOptions) {
+      const launcher = reviewOptionLauncher(opt);
+      if (launcher && opt.machine_id) {
+        void readModels(opt.machine_id, launcher, {
+          purpose: "assistant",
+          first: opt.provider === activeReviewer?.provider,
+        });
+      }
+    }
+  }, [reviewOptions, activeReviewer?.provider]);
+  const closePicker = useCallback(() => setPickerAnchor(null), []);
 
   const subtitle = nameBesideTitle(status.extension_name, status.page_title);
   const pill = statePillProps(gateState);
@@ -119,6 +198,11 @@ export function ExtensionWebRiskCard({
 
   const reviewBusy = busyAction === "review" || gateState === "reviewing";
   const authorizeBusy = busyAction === "authorize";
+  const pickerDisabled = reviewBusy || busyAction !== null;
+
+  useEffect(() => {
+    if (pickerDisabled || !reviewOptions?.length) setPickerAnchor(null);
+  }, [pickerDisabled, reviewOptions?.length]);
   const reviewCtaLabel = reviewBusy
     ? t("extensions-webbundle.review_cta_running")
     : gateState === "incomplete_blocked"
@@ -142,7 +226,7 @@ export function ExtensionWebRiskCard({
     >
       {/* Native identity header */}
       <div className="flex flex-wrap items-center gap-2.5 border-b border-line px-4 py-3.5 sm:px-5">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-[9px] bg-field text-ink-2">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-control bg-field text-ink-2">
           <NavPageIcon
             icon={navIcon(status.icon)}
             navIconUrl={status.nav_icon_url}
@@ -302,7 +386,38 @@ export function ExtensionWebRiskCard({
         )}
 
         {/* Primary CTA & strict Authorize gate */}
-        <div className="flex flex-col gap-2">
+        <div className="flex flex-col gap-2.5">
+          {reviewOptions && reviewOptions.length > 0 && reviewPillView && (
+            <div
+              className="flex flex-wrap items-center gap-2"
+              data-review-model-row=""
+              data-testid="ext-web-review-model-picker"
+            >
+              <span className="shrink-0 text-label font-medium text-ink-2">
+                {t("extensions-webbundle.review_model_label")}
+              </span>
+              <ModelPill
+                current={reviewPillView}
+                loading={reviewPillView.loading}
+                failed={reviewPillView.failed}
+                disabled={pickerDisabled}
+                open={Boolean(pickerAnchor) && !pickerDisabled}
+                onOpen={(el) => setPickerAnchor((prev) => (prev ? null : el))}
+                onPreload={preloadPicker}
+              />
+              {pickerAnchor && !pickerDisabled && (
+                <WebBundleReviewModelPanel
+                  anchor={pickerAnchor}
+                  options={reviewOptions}
+                  selection={activeReviewer}
+                  onSelect={handleSelectReviewer}
+                  onResetToDefault={handleResetReviewer}
+                  onClose={closePicker}
+                />
+              )}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2">
             <Button
               tone={reviewCtaTone}
@@ -310,7 +425,10 @@ export function ExtensionWebRiskCard({
               busy={reviewBusy}
               disabled={busyAction !== null || gateState === "reviewing"}
               testId="ext-web-review-btn"
-              onClick={() => void onStartReview()}
+              onClick={() => {
+                const chosen = serializeReviewerSelection(activeReviewer);
+                void (chosen ? onStartReview(chosen) : onStartReview());
+              }}
             >
               <span className="truncate">{reviewCtaLabel}</span>
             </Button>

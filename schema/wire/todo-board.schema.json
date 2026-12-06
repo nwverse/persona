@@ -150,8 +150,35 @@
         "open_total": {"type": "integer"}
       }
     },
+    "TodoBoardDueKey": {
+      "description": "A due bucket of the open to-dos, in display order: overdue, due today in the owner's time zone, and later (a later day, or no due date).",
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["overdue", "due_today", "later"]
+    },
+    "TodoBoardDueGroup": {
+      "description": "One due bucket, its to-dos in the manager's order. Due groups fold nothing, so visible_count equals total_count.",
+      "type": "object",
+      "required": ["key", "total_count", "visible_count", "todo_ids"],
+      "properties": {
+        "key": {"$ref": "#/$defs/TodoBoardDueKey"},
+        "total_count": {"type": "integer", "minimum": 0},
+        "visible_count": {"type": "integer", "minimum": 0},
+        "todo_ids": {"type": "array", "items": {"type": "string", "x-id": "TodoID"}}
+      }
+    },
+    "TodoBoardDue": {
+      "description": "The open to-dos by when they are due (#19376): every bucket in order, each open to-do in exactly one. next_boundary is the next moment a to-do changes bucket, absent when none will; zone is the owner's time zone the days were read in, absent when unknown.",
+      "type": "object",
+      "required": ["groups"],
+      "properties": {
+        "groups": {"type": "array", "items": {"$ref": "#/$defs/TodoBoardDueGroup"}},
+        "next_boundary": {"type": "string", "format": "date-time"},
+        "zone": {"type": "string"}
+      }
+    },
     "TodoBoardProjection": {
-      "description": "The complete v2 board, even when the list carries only a bounded closed window. Older managers omit project_groups and pending_decisions. An empty array means the manager supplied the field.",
+      "description": "The complete v2 board, even when the list carries only a bounded closed window. Older managers omit project_groups, pending_decisions and due. An empty array means the manager supplied the field.",
       "type": "object",
       "required": ["status_groups", "direction_groups", "sidebar_tree", "counts"],
       "properties": {
@@ -159,6 +186,7 @@
         "direction_groups": {"type": "array", "items": {"$ref": "#/$defs/TodoBoardDirectionGroup"}},
         "project_groups": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/TodoBoardProjectGroup"}},
         "pending_decisions": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/TodoPendingDecision"}},
+        "due": {"$ref": "#/$defs/TodoBoardDue"},
         "sidebar_tree": {"type": "array", "items": {"$ref": "#/$defs/TodoBoardSidebarNode"}},
         "counts": {"$ref": "#/$defs/TodoBoardCounts"}
       }
@@ -263,6 +291,21 @@
         "started_by": {"type": "string"}
       }
     },
+    "TodoDecisionOutsideKind": {
+      "description": "The authenticated kind of the caller that raised a decision outside a supervisor.",
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["script", "extension", "app"]
+    },
+    "TodoDecisionOutside": {
+      "description": "The caller that raised a decision outside a supervisor (an extension, a script on a connected computer, an app), as the hub authenticated it; never text from the caller's request.",
+      "type": "object",
+      "required": ["kind", "name"],
+      "properties": {
+        "kind": {"$ref": "#/$defs/TodoDecisionOutsideKind"},
+        "name": {"type": "string"}
+      }
+    },
     "TodoDecisionTerminal": {
       "type": "object",
       "required": ["machine_id", "session_id"],
@@ -315,15 +358,32 @@
         "summary": {"type": "string"},
         "recommend": {"type": "string"},
         "link": {"type": "string"},
+        "links": {"type": "array", "items": {"$ref": "card-links.schema.json#/$defs/TodoCardLink"}},
         "asked_at": {"type": "string", "format": "date-time"},
         "risk": {"type": "string"},
         "resume_terminal": {"$ref": "#/$defs/TodoDecisionTerminal"},
         "terminal_option": {"type": "string"},
         "question": {"type": "string"},
+        "headline": {
+          "type": "string",
+          "description": "A decision's question in one sentence, the words its card leads with. Absent from an older manager: clients draw question."
+        },
+        "detail": {
+          "type": "string",
+          "description": "The rest of a decision's question (the headline's overflow, the reason, the evidence), without the follow-up preview or the visual evidence; absent when the headline says it all."
+        },
+        "follow_up_preview": {
+          "type": "string",
+          "description": "What choosing an option sends as a one-shot bot message, and where, in the words question appends; absent when no option sends one."
+        },
         "why_owner": {"type": "string"},
         "options": {"type": "array", "items": {"$ref": "#/$defs/TodoDecisionOption"}},
         "cost_of_waiting": {"type": "string"},
         "from": {"$ref": "#/$defs/TodoDecisionOrigin"},
+        "outside": {
+          "$ref": "#/$defs/TodoDecisionOutside",
+          "description": "Who raised a decision outside a supervisor; such a decision has no from, and its stands is the background its caller gave."
+        },
         "stands": {"type": "string"},
         "background": {"type": "string"},
         "deadline": {"type": "string", "format": "date-time"},
@@ -331,7 +391,8 @@
         "responses": {"type": "array", "items": {"type": "string"}},
         "response": {"type": "string"},
         "suggestion": {"$ref": "#/$defs/TodoDecisionRuleSuggestion"},
-        "for_briefing": {"type": "boolean"}
+        "for_briefing": {"type": "boolean"},
+        "card": {"$ref": "card-actions.schema.json#/$defs/PendingCard", "description": "The ask's card class (answer for a decision; none for any other ask) and its secondary actions in the order a client draws them (#24104, spec/fixtures/card-actions); the fixed answers stay in responses. Absent from a hub before #24104."}
       }
     },
     "TodoPendingDecision": {

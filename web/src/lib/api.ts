@@ -4,7 +4,7 @@ import { storedCredentials, storeCredentials, CLIENT_HEADERS, OP_HEADERS, compat
 import { MANAGER_HEADER, defaultManager, managerHeaderFor, shownManager } from "./manager-choice";
 import { BASE } from "./base";
 import { intercepted, reloadForSignIn } from "./edge-auth";
-import { requestCrumb } from "./error-reports";
+import { requestCrumb } from "./error-hook";
 import { currentLanguage, t } from "../i18n";
 import { HubUnreachableError, isNetworkFailure, isProgramError } from "./network-failure";
 import type { Item } from "./types";
@@ -242,7 +242,7 @@ export class HubTimeoutError extends Error {
   }
 }
 
-type ApiOptions = RequestInit & { json?: unknown; query?: Record<string, string>; token?: string; tokenOwner?: string; isAuthContextCurrent?: () => boolean; onResponse?: (headers: Headers, status: number) => void; readBlob?: (response: Response, signal?: AbortSignal | null) => Promise<Blob>; allowHtmlResponse?: boolean; dedupe?: boolean; skipManagerSelection?: boolean };
+type ApiOptions = RequestInit & { json?: unknown; query?: Record<string, string>; token?: string; tokenOwner?: string; isAuthContextCurrent?: () => boolean; onResponse?: (headers: Headers, status: number) => void; readBlob?: (response: Response, signal?: AbortSignal | null) => Promise<Blob>; allowHtmlResponse?: boolean; allowNotModified?: boolean; dedupe?: boolean; skipManagerSelection?: boolean };
 type CallOptions = ApiOptions & { timeout?: number; lane?: "background" };
 
 /** Detach in-flight GET entries so subsequent reads issue a fresh request (writes, store mutations, resets). */
@@ -344,7 +344,7 @@ function dedupeKey(path: string, owner: string | undefined, init: ApiOptions, he
   const entries = [...headers.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   // Only background reads carry a manager scope, so a foreground read can always bypass a queued entry.
   // Requests with different fetch priority hints also need separate entries.
-  return JSON.stringify([path, owner ?? "", init.token ?? "", init.allowHtmlResponse ? 1 : 0, init.credentials ?? "", init.cache ?? "", init.priority ?? "", entries, backgroundManagers]);
+  return JSON.stringify([path, owner ?? "", init.token ?? "", init.allowHtmlResponse ? 1 : 0, init.allowNotModified ? 1 : 0, init.credentials ?? "", init.cache ?? "", init.priority ?? "", entries, backgroundManagers]);
 }
 
 function withQuery(path: string, query?: Record<string, string>): string {
@@ -355,6 +355,7 @@ function withQuery(path: string, query?: Record<string, string>): string {
 /** `tokenOwner`: explicit credentials opt into 401 recovery only while both the token and credential generation are current.
  *  `isAuthContextCurrent`: an optional additional lifetime fence for a request scoped to a view or manager.
  *  `skipManagerSelection`: omit the browser's implicit manager for an explicitly verified legacy request.
+ *  `allowNotModified`: report a 304 through onResponse even on an unconditional GET so the caller can recover.
  *  `timeout`: ms before a read gives up with HubTimeoutError (default READ_TIMEOUT_MS for GET, none otherwise; 0: none).
  *  `lane: "background"`: queue a GET for a background slot before starting its timeout and default its fetch priority to low.
  *  `dedupe`: coalesce identical in-flight GET requests (default true; pass false for reads that must bypass an older in-flight GET). */
@@ -514,7 +515,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 async function runSharedGet(key: string, entry: InFlightGet, path: string, init: ApiOptions, owner: string | undefined, headers: Headers, checkContext?: () => void): Promise<SharedGetResult> {
-  const { onResponse: _onResponse, isAuthContextCurrent: _fence, readBlob: _readBlob, allowHtmlResponse, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
+  const { onResponse: _onResponse, isAuthContextCurrent: _fence, readBlob: _readBlob, allowHtmlResponse, allowNotModified, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
   const method = init.method ?? "GET";
   try {
     for (let tries = 0; ; tries++) {
@@ -528,7 +529,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
           if (!isAbort(e)) requestCrumb(method, path, 0);
           throw unreachable(e);
         }
-        const notModified = res.status === 304 && headers.has("If-None-Match");
+        const notModified = res.status === 304 && (allowNotModified || headers.has("If-None-Match"));
         if (!notModified && !allowHtmlResponse && intercepted(res)) {
           requestCrumb(method, path, res.status);
           if (owner === undefined || (owner === credentialOwner() && (init.token === undefined || init.token === getToken()))) {
@@ -566,7 +567,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
 }
 
 async function request<T>(path: string, init: ApiOptions, binary = false): Promise<T> {
-  const { onResponse, isAuthContextCurrent, readBlob, allowHtmlResponse, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
+  const { onResponse, isAuthContextCurrent, readBlob, allowHtmlResponse, allowNotModified, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
   const owner = init.token === undefined ? credentialOwner() : init.tokenOwner;
   const headers = buildHeaders(path, init);
   let body = init.body;
@@ -585,9 +586,8 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
     if (!isAbort(e)) requestCrumb(method, path, 0);
     throw unreachable(e);
   }
-  // A 304 answers a request that sent a validator (If-None-Match): the caller keeps what it has. It is neither the
-  // sign-in layer's redirect nor an error.
-  const notModified = res.status === 304 && headers.has("If-None-Match");
+  // Hand a 304 to the caller that sent a validator or opted into handling a stray 304.
+  const notModified = res.status === 304 && (allowNotModified || headers.has("If-None-Match"));
   // The session visualization route is the one /api route whose own answer is a text/html fragment (#10321): its
   // callers opt out of the sign-in-page guard, which otherwise assumes the hub only ever answers /api with JSON.
   if (!notModified && !allowHtmlResponse && intercepted(res)) {
@@ -642,8 +642,11 @@ export function attachSession(mid: string, sid: string): Promise<unknown> {
 }
 
 // An <img> can't send a header: the hub also takes the token as a query parameter (it never logs queries).
-export function imageURL(mid: string, sid: string, itemID: string) {
-  return `${BASE}/api/v1${sessionPath(mid, sid)}/items/${enc(itemID)}/image?token=${enc(getToken())}`;
+export function imageURL(mid: string, sid: string, itemID: string, options?: { preview: number; version?: string }) {
+  const original = `${BASE}/api/v1${sessionPath(mid, sid)}/items/${enc(itemID)}/image?token=${enc(getToken())}`;
+  if (!options) return original;
+  const version = options.version ? `&v=${enc(options.version)}` : "";
+  return `${original}&preview=${options.preview}${version}`;
 }
 
 /** An item whole, when the page carries it cut (Item.full_size): `GET …/items/{id}/full`. */

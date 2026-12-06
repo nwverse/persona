@@ -168,7 +168,8 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
   // A finished nested run of only thinking steps gets the static Thinking label
   // instead of the duration title, avoiding a redundant "Worked for Ns" wrapper
   // under a live "Working…" capsule (#20097).
-  const thinkingOnlyHeading = p.nested && isThinkingOnlyGroup(g) ? thinkingOnlyTitle() : "";
+  const thinkingOnly = p.nested && isThinkingOnlyGroup(g);
+  const thinkingOnlyHeading = thinkingOnly ? thinkingOnlyTitle() : "";
   const heading = p.nested && actions?.text ? actions.text : topLiveCapsule && p.liveLabel ? p.liveLabel : thinkingOnlyHeading || groupTitle(g);
   const [loading, setLoading] = useState(false);
   // a fetch that failed (the hub restarting, the network): the group says so, and "Retry" runs it again
@@ -245,7 +246,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
     ? <Icon name={actions.icon} size={14} />
     : g.live
       ? <Spinner size={14} />
-      : null;
+      : thinkingOnly ? <Icon name="light" size={14} /> : null;
   const titleText = p.nested && actions?.text ? actions.text : g.clock ? t(g.clock === "run" ? "chat-workgroup.run_clock" : "chat-workgroup.exchange_clock") : undefined;
   return (
     <div className="flex w-full min-w-0 flex-col" data-work-group={g.live ? "live" : "done"} data-group-id={g.id}>
@@ -275,7 +276,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
           className={cx("flex w-full min-w-0 items-center gap-1.5 py-[2px] text-left select-none [@media(pointer:coarse)]:-my-[7.5px] [@media(pointer:coarse)]:min-h-10", compactHeader && "motion-safe:animate-[fade-in_220ms_var(--ease-out-strong)_both]", opens ? "cursor-pointer transition-opacity hover:opacity-80" : "cursor-default")}
         >
           {!compactHeader && leadingIcon && <span className="inline-flex h-[1lh] shrink-0 items-center text-tool-ink">{leadingIcon}</span>}
-          <span className={cx("translate-y-[1px] text-[length:var(--chat-secondary)]", p.nested ? "shrink-0 font-medium text-work-step-ink" : compactHeader ? "min-w-0 truncate text-tool-ink" : "shrink-0 text-tool-ink")}>{heading}</span>
+          <span className={cx("min-w-0 translate-y-[1px] truncate text-[length:var(--chat-secondary)]", p.nested ? "font-medium text-work-step-ink" : "text-tool-ink")}>{heading}</span>
           {compactHeader && disclosure}
           {loading && <Spinner size={11} />}
           {!compactHeader && disclosure}

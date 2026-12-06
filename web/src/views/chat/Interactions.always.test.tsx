@@ -41,12 +41,15 @@ afterEach(() => {
 });
 
 describe("Always allow on a permission card", () => {
-  it("is not offered where the manager says nothing keeps it, and the tool reads by its name", () => {
+  it("is not offered where the manager says nothing keeps it, and the original tool remains inspectable", () => {
     show({ ...card, always_honored: false, tool_title: "iPhone control" });
     expect(labels()).not.toContain(t("chat-interactions.always_allow"));
     expect(labels()).toContain(t("chat-interactions.allow"));
     expect(host.textContent).not.toContain(t("chat-interactions.always_scope_tool", { tool: "iphone_do" }));
-    expect(host.textContent).toContain(t("chat-interactions.permission_title", { tool: "iPhone control" }));
+    expect(host.textContent).toContain(t("approval-action.action_unknown"));
+    // Details opens beside the chat (a sheet here, #24195)
+    act(() => host.querySelector<HTMLButtonElement>("[data-testid=approval-details-toggle]")!.click());
+    expect(document.querySelector("[data-card-details]")?.textContent).toContain("iphone_do");
   });
 
   it("is offered where the manager keeps it, and as before where it does not say", () => {
@@ -55,6 +58,6 @@ describe("Always allow on a permission card", () => {
     act(() => root.render(null));
     show({ ...card, tool_name: "Bash", tool_input: { command: "git status" } });
     expect(labels()).toContain(t("chat-interactions.always_allow"));
-    expect(host.textContent).toContain(t("chat-interactions.permission_title", { tool: "Bash" }));
+    expect(host.textContent).toContain(t("approval-action.action_git_read"));
   });
 });

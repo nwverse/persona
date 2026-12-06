@@ -22,6 +22,7 @@ import { agentBrand, agentBrandColor } from '../design/AgentBrand';
 import { IconActions } from '../design/IconActions';
 import { util } from '@kit.ArkTS';
 import { ClientModel } from '../models/ClientModel';
+import { PhoneChatForward } from '../models/PhoneChatForward';
 import { AgentDecisionCard, AgentDecisionQueue } from '../models/AgentDecisionQueue';
 import { AgentWorkspace, AgentWorkspaceGroup, agentGroupingLabels, NEEDS_GROUP } from '../models/AgentWorkspace';
 import { ProjectAgent, ProjectCatalog, ProjectWorktree } from '../models/ProjectCatalog';
@@ -88,6 +89,8 @@ import {
   SpaceClosePreview,
   buildCloseSpacePreviewRequest
 } from '../core/CloseSpace';
+import type { OccupiedTerminalOffer } from '../core/OccupiedTerminalClose';
+import { formatOccupiedTerminalConsequence } from '../core/OccupiedTerminalClose';
 
 const QUICK_FILTERS: string[] = ['all', 'needsYou', 'unread', 'working', 'backgroundWaiting', 'feishu', 'terminal'];
 const QUICK_LABELS: Record<string,string> = { 'all':'all', 'needsYou':'needs_you', 'unread':'agent_group_done', 'working':'working', 'backgroundWaiting':'agent_group_background', 'feishu':'agent_source_lark_group', 'terminal':'terminal' };
@@ -256,6 +259,8 @@ export struct AgentListPage {
   @Event onOpenTerminals: () => void = () => {};
   @Event onDropPayloadOnAgent: (row: ResourceRow, payload: CrossPaneDropPayload) => void = () => {};
   @Event onVisible: (row: ResourceRow, ratio: number) => void = () => {};
+  @Param forwardState?: PhoneChatForward = undefined;
+  @Event onForwardNewAgent: () => void = () => {};
   @Param workspace: AgentWorkspace = new AgentWorkspace();
   @Param projectCatalog: ProjectCatalog = new ProjectCatalog();
   @Param taskGrouping: AgentTaskGrouping = new AgentTaskGrouping();
@@ -356,6 +361,7 @@ export struct AgentListPage {
   @Local private wtCleanupBusy: boolean = false;
   @Local private wtCleanupError: string = '';
   @Local private wtCleanupSessionEnded: boolean = false;
+  @Local private wtCleanupOccupiedOffer: OccupiedTerminalOffer | undefined = undefined;
   private personalAgentSerial: number = 0;
   private filterReady: boolean = false;
   private filterNodeId: string = 'agents.filters.' + util.generateRandomUUID();
@@ -410,7 +416,7 @@ export struct AgentListPage {
     return JSON.stringify([machines.map((row: ResourceRow) => [row.group, row.manager, row.id, row.title, row.state]),
       unavailableSessionSources(this.model.directoryOwners())]);
   }
-  @Monitor('model.directorySessions', 'model.directoryReady', 'model.sessionsReady', 'model.sessions', 'machineRosterKey')
+  @Monitor('model.directorySessions', 'model.directoryReady', 'model.sessionsReady', 'model.sessions', 'machineRosterKey', 'model.showBotmux', 'model.showBotmuxSupported')
   catalogChanged(): void {
     if (!this.active) return;
     if (this.listMoving) { this.directoryPending = true; return; }
@@ -556,9 +562,21 @@ export struct AgentListPage {
   }
 
   private syncRowBindings(): void {
-    const visible = this.workspace.visibleRows();
-    this.mixedMachines = new Set(visible.map((row: ResourceRow) => JSON.stringify([row.group, row.manager, row.machine]))).size > 1;
-    this.mixedHubs = new Set(visible.map((row: ResourceRow) => row.group)).size > 1;
+    const groups = this.workspace.groups;
+    const displayedByGroup = groups.map((group: AgentWorkspaceGroup): ResourceRow[] => this.workspace.displayRows(group));
+    let first: ResourceRow | undefined;
+    let mixedMachines = false;
+    let mixedHubs = false;
+    for (const rows of displayedByGroup) {
+      if (mixedHubs) break;
+      for (const row of rows) {
+        if (!first) first = row;
+        if (row.group !== first.group) { mixedHubs = true; mixedMachines = true; break; }
+        if (row.manager !== first.manager || row.machine !== first.machine) mixedMachines = true;
+      }
+    }
+    this.mixedMachines = mixedMachines;
+    this.mixedHubs = mixedHubs;
     const scope = JSON.stringify([this.model.scope(), this.model.profile.id, this.model.profile.manager]);
     const sameOwnerScope = this.rowBindingOwner === this.model && this.rowBindingScope === scope;
     const previous = sameOwnerScope ? this.groupBindings : [];
@@ -569,8 +587,8 @@ export struct AgentListPage {
       available.set(binding.identity, bindings);
     });
     const occurrences = new Map<string, number>(), next: BoundAgentGroup[] = [];
-    this.workspace.groups.forEach((group: AgentWorkspaceGroup) => {
-      const displayed = this.workspace.displayRows(group);
+    groups.forEach((group: AgentWorkspaceGroup, index: number) => {
+      const displayed = displayedByGroup[index];
       const occurrence = occurrences.get(group.id) || 0;
       occurrences.set(group.id, occurrence + 1);
       const identity = JSON.stringify([group.id, occurrence]);
@@ -814,8 +832,47 @@ export struct AgentListPage {
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('close'), action: () => {
         if (!this.active || !admitted() || row.key() !== key) return;
-        this.workspace.close(row).catch(() => undefined);
+        void this.executeQuickClose(row);
       } } });
+  }
+
+  private presentOccupiedCloseOffer(row: ResourceRow, offer: OccupiedTerminalOffer): void {
+    this.wtCleanupRow = row;
+    this.wtCleanupAction = 'close';
+    this.wtCleanupStatus = undefined;
+    this.wtCleanupRemove = false;
+    this.wtCleanupDeleteBranch = false;
+    this.wtCleanupConfirmedLoss = false;
+    this.wtCleanupOccupiedOffer = offer;
+    this.wtCleanupError = '';
+    this.wtCleanupBusy = false;
+    this.wtCleanupSessionEnded = false;
+    this.wtCleanupOpen = true;
+  }
+
+  private async executeQuickClose(row: ResourceRow): Promise<void> {
+    const done = await this.workspace.close(row);
+    if (done) return;
+    const offer = this.workspace.terminalCloseOfferFor(row);
+    if (offer) {
+      this.presentOccupiedCloseOffer(row, offer);
+      return;
+    }
+    const refusalMsg = this.workspace.lastCloseErrorMessage();
+    if (refusalMsg) {
+      toastCenter.error(trError(refusalMsg));
+    } else if (this.workspace.error) {
+      toastCenter.error(trError(this.workspace.error));
+    }
+  }
+
+  private occupiedConsequenceText(offer: OccupiedTerminalOffer): string {
+    return formatOccupiedTerminalConsequence(offer, {
+      agentNote: tr('occupied_close_consequence_agent'),
+      commandWithProgramTemplate: tr('occupied_close_consequence_command'),
+      commandUnnamedNote: tr('occupied_close_consequence_command_unnamed'),
+      shellNote: tr('occupied_close_consequence_shell')
+    });
   }
 
   private confirmDelete(row: ResourceRow): void {
@@ -859,6 +916,7 @@ export struct AgentListPage {
           this.wtCleanupError = '';
           this.wtCleanupBusy = false;
           this.wtCleanupSessionEnded = false;
+          this.wtCleanupOccupiedOffer = undefined;
           this.wtCleanupOpen = true;
           return;
         }
@@ -869,31 +927,42 @@ export struct AgentListPage {
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr(action), action: () => {
         if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
-        if (action === 'close') this.workspace.close(row).catch(() => undefined);
+        if (action === 'close') void this.executeQuickClose(row);
         else this.workspace.delete(row).catch(() => undefined);
       } } });
   }
 
   private async submitWorktreeCleanup(): Promise<void> {
     const row = this.wtCleanupRow, status = this.wtCleanupStatus;
-    if (!row || !status || this.wtCleanupBusy) return;
+    const activeOffer = this.wtCleanupOccupiedOffer;
+    if (!row || this.wtCleanupBusy || (!status && !activeOffer)) return;
     const owner = this.model.directoryOwnerFor(row) || this.model;
     const machine = row.machine || Wire.text(row.data(), 'machine_id');
     const engineKind = agentWorktreeEngineKind(row.data());
+    const token = activeOffer ? activeOffer.closeToken : '';
     this.wtCleanupBusy = true;
     this.wtCleanupError = '';
     try {
       if (!this.wtCleanupSessionEnded) {
         const done = this.wtCleanupAction === 'close'
-          ? await this.workspace.close(row)
+          ? await this.workspace.close(row, token)
           : await this.workspace.delete(row);
         if (!done) {
-          this.wtCleanupError = trError(this.workspace.error || 'failed');
+          const nextOffer = this.wtCleanupAction === 'close' ? this.workspace.terminalCloseOfferFor(row) : undefined;
+          if (nextOffer) {
+            this.wtCleanupOccupiedOffer = nextOffer;
+            this.wtCleanupError = '';
+          } else {
+            this.wtCleanupOccupiedOffer = undefined;
+            const plainMsg = this.workspace.lastCloseErrorMessage();
+            this.wtCleanupError = plainMsg ? trError(plainMsg) : trError(this.workspace.error || 'failed');
+          }
           return;
         }
         this.wtCleanupSessionEnded = true;
       }
-      if (!this.wtCleanupRemove) {
+      if (token || !status || !this.wtCleanupRemove) {
+        this.wtCleanupOccupiedOffer = undefined;
         this.wtCleanupOpen = false;
         return;
       }
@@ -947,105 +1016,142 @@ export struct AgentListPage {
   @Builder worktreeCleanupSheetBuilder() {
     Column({ space: 0 }) {
       PersonaSheetHeader({
-        title: tr('worktree_cleanup_title'),
+        title: this.wtCleanupOccupiedOffer || !this.wtCleanupStatus ? tr(this.wtCleanupAction) : tr('worktree_cleanup_title'),
         subtitle: this.wtCleanupRow ? (this.wtCleanupRow.title || this.wtCleanupRow.id) : '',
         closeIdentity: 'agents.worktree_cleanup.close',
         showDivider: true,
-        onClose: () => { if (!this.wtCleanupBusy) this.wtCleanupOpen = false; }
+        onClose: () => {
+          if (!this.wtCleanupBusy) {
+            this.wtCleanupOccupiedOffer = undefined;
+            this.wtCleanupOpen = false;
+          }
+        }
       })
-      if (this.wtCleanupStatus) {
+      if (this.wtCleanupOccupiedOffer || this.wtCleanupStatus || this.wtCleanupError) {
         Scroll() {
           Column({ space: Tokens.spaceM }) {
-            Text(tr('worktree_cleanup_message')
-              .replace('{branch}', this.wtCleanupStatus.branch || 'worktree')
-              .replace('{path}', this.wtCleanupStatus.path))
-              .fontSize(Tokens.typeSize('secondary', this.isCompact))
-              .minFontScale(Tokens.typeMinScale('secondary'))
-              .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontColor(Colors.ink)
-              .width('100%')
-            Row({ space: Tokens.spaceM }) {
-              Text(tr('worktree_remove'))
-                .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
-                .minFontScale(Tokens.typeMinScale('bodyUi'))
-                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-                .fontColor(Colors.ink)
-                .layoutWeight(1)
-              Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupRemove })
-                .selectedColor(Colors.positive)
-                .onChange((v: boolean) => { this.wtCleanupRemove = v; })
-                .id('agents.worktree_cleanup.remove')
-            }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard)
-
-            if (this.wtCleanupRemove) {
-              Row({ space: Tokens.spaceM }) {
-                Text(tr('worktree_delete_branch').replace('{branch}', this.wtCleanupStatus.branch || 'branch'))
-                  .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
-                  .minFontScale(Tokens.typeMinScale('bodyUi'))
-                  .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-                  .fontColor(Colors.ink)
-                  .layoutWeight(1)
-                Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupDeleteBranch })
-                  .selectedColor(Colors.danger)
-                  .onChange((v: boolean) => { this.wtCleanupDeleteBranch = v; })
-                  .id('agents.worktree_cleanup.delete_branch')
-              }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard)
-
-              if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).dirty > 0) {
-                Text(tr('worktree_dirty_warning').replace('{count}', String(this.wtCleanupStatus.dirty)))
-                  .fontSize(Tokens.typeSize('caption', this.isCompact))
-                  .minFontScale(Tokens.typeMinScale('caption'))
-                  .maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontColor(Colors.danger)
-                  .width('100%')
-              }
-              if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).unmerged > 0) {
-                Text(tr('worktree_unmerged_warning')
-                  .replace('{count}', String(this.wtCleanupStatus.unmerged))
-                  .replace('{main}', this.wtCleanupStatus.main_branch || 'main'))
-                  .fontSize(Tokens.typeSize('caption', this.isCompact))
-                  .minFontScale(Tokens.typeMinScale('caption'))
-                  .maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontColor(Colors.danger)
-                  .width('100%')
-              }
-              if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).dirty > 0 ||
-                worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).unmerged > 0) {
-                Row({ space: Tokens.spaceM }) {
-                  Text(tr('worktree_confirm_loss'))
-                    .fontSize(Tokens.typeSize('secondary', this.isCompact))
-                    .minFontScale(Tokens.typeMinScale('secondary'))
-                    .maxFontScale(Tokens.typeMaxScale('secondary'))
-                    .fontColor(Colors.danger)
-                    .layoutWeight(1)
-                  Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupConfirmedLoss })
-                    .selectedColor(Colors.danger)
-                    .onChange((v: boolean) => { this.wtCleanupConfirmedLoss = v; })
-                    .id('agents.worktree_cleanup.confirm_loss')
-                }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.dangerWash).borderRadius(Tokens.radiusCard)
-              }
-            }
-
-            if (this.wtCleanupError) {
-              Text(this.wtCleanupError)
+            if (this.wtCleanupOccupiedOffer) {
+              Text(this.wtCleanupOccupiedOffer.message || tr('occupied_close_plain_refusal'))
                 .fontSize(Tokens.typeSize('secondary', this.isCompact))
                 .minFontScale(Tokens.typeMinScale('secondary'))
                 .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontWeight(FontWeight.Medium)
                 .fontColor(Colors.danger)
                 .width('100%')
+                .id('agents.close.occupied.error')
+              Text(this.occupiedConsequenceText(this.wtCleanupOccupiedOffer))
+                .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+                .id('agents.close.occupied.note')
+            } else {
+              if (this.wtCleanupStatus) {
+                Text(tr('worktree_cleanup_message')
+                  .replace('{branch}', this.wtCleanupStatus.branch || 'worktree')
+                  .replace('{path}', this.wtCleanupStatus.path))
+                  .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(Colors.ink)
+                  .width('100%')
+                Row({ space: Tokens.spaceM }) {
+                  Text(tr('worktree_remove'))
+                    .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('bodyUi'))
+                    .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                    .fontColor(Colors.ink)
+                    .layoutWeight(1)
+                  Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupRemove })
+                    .selectedColor(Colors.positive)
+                    .onChange((v: boolean) => { this.wtCleanupRemove = v; })
+                    .id('agents.worktree_cleanup.remove')
+                }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard)
+
+                if (this.wtCleanupRemove) {
+                  Row({ space: Tokens.spaceM }) {
+                    Text(tr('worktree_delete_branch').replace('{branch}', this.wtCleanupStatus.branch || 'branch'))
+                      .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('bodyUi'))
+                      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                      .fontColor(Colors.ink)
+                      .layoutWeight(1)
+                    Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupDeleteBranch })
+                      .selectedColor(Colors.danger)
+                      .onChange((v: boolean) => { this.wtCleanupDeleteBranch = v; })
+                      .id('agents.worktree_cleanup.delete_branch')
+                  }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard)
+
+                  if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).dirty > 0) {
+                    Text(tr('worktree_dirty_warning').replace('{count}', String(this.wtCleanupStatus.dirty)))
+                      .fontSize(Tokens.typeSize('caption', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.danger)
+                      .width('100%')
+                  }
+                  if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).unmerged > 0) {
+                    Text(tr('worktree_unmerged_warning')
+                      .replace('{count}', String(this.wtCleanupStatus.unmerged))
+                      .replace('{main}', this.wtCleanupStatus.main_branch || 'main'))
+                      .fontSize(Tokens.typeSize('caption', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.danger)
+                      .width('100%')
+                  }
+                  if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).dirty > 0 ||
+                    worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).unmerged > 0) {
+                    Row({ space: Tokens.spaceM }) {
+                      Text(tr('worktree_confirm_loss'))
+                        .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                        .minFontScale(Tokens.typeMinScale('secondary'))
+                        .maxFontScale(Tokens.typeMaxScale('secondary'))
+                        .fontColor(Colors.danger)
+                        .layoutWeight(1)
+                      Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupConfirmedLoss })
+                        .selectedColor(Colors.danger)
+                        .onChange((v: boolean) => { this.wtCleanupConfirmedLoss = v; })
+                        .id('agents.worktree_cleanup.confirm_loss')
+                    }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.dangerWash).borderRadius(Tokens.radiusCard)
+                  }
+                }
+              }
+
+              if (this.wtCleanupError) {
+                Text(this.wtCleanupError)
+                  .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(Colors.danger)
+                  .width('100%')
+                  .id('agents.close.error')
+              }
             }
 
             Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
               Button(tr('cancel')).attributeModifier(ButtonStyles.secondary)
                 .enabled(!this.wtCleanupBusy)
-                .onClick(() => { this.wtCleanupOpen = false; })
-              Button(tr(this.wtCleanupAction)).attributeModifier(ButtonStyles.primary)
-                .enabled(!this.wtCleanupBusy && isWorktreeCleanupReady(
-                  this.wtCleanupStatus,
-                  { remove: this.wtCleanupRemove, deleteBranch: this.wtCleanupDeleteBranch, confirmed: this.wtCleanupConfirmedLoss }
-                ))
-                .onClick(() => { void this.submitWorktreeCleanup(); })
-                .id('agents.worktree_cleanup.confirm')
+                .onClick(() => {
+                  this.wtCleanupOccupiedOffer = undefined;
+                  this.wtCleanupOpen = false;
+                })
+              if (this.wtCleanupOccupiedOffer) {
+                Button(tr('occupied_close_anyway')).attributeModifier(ButtonStyles.primary)
+                  .backgroundColor(Colors.danger)
+                  .enabled(!this.wtCleanupBusy)
+                  .onClick(() => { void this.submitWorktreeCleanup(); })
+                  .id('agents.worktree_cleanup.confirm')
+              } else if (this.wtCleanupStatus) {
+                Button(tr(this.wtCleanupAction)).attributeModifier(ButtonStyles.primary)
+                  .enabled(!this.wtCleanupBusy && isWorktreeCleanupReady(
+                    this.wtCleanupStatus,
+                    { remove: this.wtCleanupRemove, deleteBranch: this.wtCleanupDeleteBranch, confirmed: this.wtCleanupConfirmedLoss }
+                  ))
+                  .onClick(() => { void this.submitWorktreeCleanup(); })
+                  .id('agents.worktree_cleanup.confirm')
+              }
             }.width('100%')
           }.width('100%').padding(Tokens.spaceL).alignItems(HorizontalAlign.Start)
         }.layoutWeight(1).width('100%')
@@ -1406,15 +1512,36 @@ export struct AgentListPage {
     if (!targets.length || this.batchBusy) return;
     this.batchBusy = true;
     let archived = 0;
+    let firstOfferRow: ResourceRow | undefined = undefined;
+    let firstOffer: OccupiedTerminalOffer | undefined = undefined;
+    let firstError: string = '';
     try {
       for (const row of targets) {
         const ok = await this.workspace.close(row);
-        if (ok) archived++;
+        if (ok) {
+          archived++;
+          continue;
+        }
+        const offer = this.workspace.terminalCloseOfferFor(row);
+        if (offer && !firstOffer) {
+          firstOffer = offer;
+          firstOfferRow = row;
+        }
+        const rawErr = this.workspace.lastCloseErrorMessage() || this.workspace.error;
+        if (!firstError && rawErr) {
+          firstError = trError(rawErr);
+        }
       }
       if (archived > 0) {
         Haptics.success();
         toastCenter.success(tr('batch_toast_agents_archived').replace('{count}', String(archived)));
         this.batchSelection = exitBatchSelection();
+      }
+      if (firstOffer && firstOfferRow) {
+        if (archived === 0) this.batchSelection = exitBatchSelection();
+        this.presentOccupiedCloseOffer(firstOfferRow, firstOffer);
+      } else if (firstError) {
+        toastCenter.error(firstError);
       }
     } finally {
       this.batchBusy = false;
@@ -2513,7 +2640,7 @@ export struct AgentListPage {
         Row({ space: Tokens.spaceM }) {
           Stack({ alignContent: Alignment.Center }) {
             SymbolGlyph(Symbols.agents)
-              .fontSize('18vp')
+              .fontSize(Tokens.interfaceFontVp(18, this.environment.fontScale))
               .fontColor([Colors.ai])
           }
           .width(32)
@@ -2535,7 +2662,7 @@ export struct AgentListPage {
           PersonaStatusPill({ tone: 'neutral', label: String(this.personalAgentCount) })
 
           SymbolGlyph(Symbols.expand)
-            .fontSize('12vp')
+            .fontSize(Tokens.interfaceFontVp(12, this.environment.fontScale))
             .fontColor([Colors.tertiary])
         }
         .width('100%')
@@ -2562,6 +2689,11 @@ export struct AgentListPage {
   @Builder personalAgentsSheetBuilder() {
     PersonalAgentsSheet({
       model: this.model,
+      forwardState: this.forwardState,
+      onForwardNewAgent: () => {
+        this.personalAgentsSheetOpen = false;
+        this.onForwardNewAgent();
+      },
       onClose: () => { this.personalAgentsSheetOpen = false; },
       onChanged: () => { this.refreshPersonalAgents().catch(() => undefined); }
     })
@@ -3378,7 +3510,11 @@ export struct AgentListPage {
           height: SheetSize.MEDIUM,
           showClose: false,
           backgroundColor: Colors.sheetBackground,
-          onWillDismiss: (action: DismissSheetAction) => { if (!this.wtCleanupBusy) action.dismiss(); }
+          onWillDismiss: (action: DismissSheetAction) => { if (!this.wtCleanupBusy) action.dismiss(); },
+          onDisappear: () => {
+            if (this.wtCleanupRow) this.workspace.dropTerminalCloseOffer(this.wtCleanupRow);
+            this.wtCleanupOccupiedOffer = undefined;
+          }
         })
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
       .onAreaChange((_previous:Area,area:Area) => {

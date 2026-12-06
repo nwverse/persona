@@ -130,13 +130,22 @@ func (s *Component) kbSelectionNow() *kb.Selection {
 	return sel
 }
 
-// kbSelectionTidy gives a document the empty lists and maps a client expects instead of null.
+// kbSelectionTidy gives a document the empty lists and maps a client expects instead of null, and drops empty
+// per-source override entries so a draft that removed every rule of a source serializes without an empty sources map.
 func kbSelectionTidy(sel *kb.Selection) {
 	if sel.Items == nil {
 		sel.Items = []kb.SelectionItem{}
 	}
 	if sel.History == nil {
 		sel.History = map[string]kb.HistorySelection{}
+	}
+	for src, rules := range sel.Messages.Sources {
+		if len(rules) == 0 {
+			delete(sel.Messages.Sources, src)
+		}
+	}
+	if len(sel.Messages.Sources) == 0 {
+		sel.Messages.Sources = nil
 	}
 }
 
@@ -407,8 +416,8 @@ type selectionSources struct {
 	Sources []kbSelectionSource `json:"sources"`
 }
 
-// SelectionSourcesReasonHistoryUnavailable is kbSelectionSources.Reason without the importer layer.
-const SelectionSourcesReasonHistoryUnavailable = "history_unavailable"
+// selectionSourcesReasonHistoryUnavailable is kbSelectionSources.Reason without the importer layer.
+const selectionSourcesReasonHistoryUnavailable = "history_unavailable"
 
 // getKBSelectionSources advertises the importable chat sources. The set is the same connectors.archives
 // projection the importer's own chat listing checks (ArchiveSource.History): signed-in connectors that
@@ -427,7 +436,7 @@ func (c *Component) getKBSelectionSources(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	out := selectionSources{Available: false, Reason: SelectionSourcesReasonHistoryUnavailable, Sources: []kbSelectionSource{}}
+	out := selectionSources{Available: false, Reason: selectionSourcesReasonHistoryUnavailable, Sources: []kbSelectionSource{}}
 	if c.host.UI() == nil { // without the knowledge-history module no source offers its history import here
 		apierr.WriteJSON(w, out)
 		return

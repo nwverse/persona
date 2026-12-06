@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -8,49 +10,16 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// usageStore keeps the counted calls in memory, added up by purpose as db.DB does.
-type usageStore struct {
-	*downStore
-	mu    sync.Mutex
-	calls []db.ModelCall
-}
-
-func (u *usageStore) AddModelCall(_ context.Context, _ time.Time, c db.ModelCall) error {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.calls = append(u.calls, c)
-	return nil
-}
-
-func (u *usageStore) ModelUsageByPurpose(context.Context, time.Time, int) (map[string]db.ModelUsage, error) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	out := map[string]db.ModelUsage{}
-	for _, c := range u.calls {
-		v := out[c.Purpose]
-		v.Calls++
-		if c.Failed {
-			v.Failures++
-		}
-		v.InputTokens += c.InputTokens
-		v.OutputTokens += c.OutputTokens
-		v.CacheReadInputTokens += c.CacheReadInputTokens
-		v.CacheCreationInputTokens += c.CacheCreationInputTokens
-		out[c.Purpose] = v
-	}
-	return out, nil
-}
 
 // Each finished purpose call is counted, and the list gives a category its own calls and those of its unlisted uses.
 func TestModelUsageCountedAndListedByPurpose(t *testing.T) {
@@ -67,7 +36,7 @@ func TestModelUsageCountedAndListedByPurpose(t *testing.T) {
 	f.hello.Models.AI = ai.Config{BaseURL: relay.URL, APIKey: "test-key", Model: "relay-model"}
 
 	ctx := context.Background()
-	for _, c := range []*ai.Client{s.purposeModelFor(purposeTriage, "inbox_group"), s.purposeModel("inbox.judge")} {
+	for _, c := range []*ai.Client{s.models().PurposeModelFor(purposeTriage, "inbox_group"), s.models().PurposeModel("inbox.judge")} {
 		if _, err := c.Complete(ctx, "", "x", 16); err != nil {
 			t.Fatal(err)
 		}
@@ -75,7 +44,7 @@ func TestModelUsageCountedAndListedByPurpose(t *testing.T) {
 	// a call its caller stopped is neither answered nor failed
 	stopped, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := s.purposeModel("inbox.judge").Complete(stopped, "", "x", 16); err == nil {
+	if _, err := s.models().PurposeModel("inbox.judge").Complete(stopped, "", "x", 16); err == nil {
 		t.Fatal("a stopped call answered")
 	}
 	s.waitWorkEvents()
@@ -87,7 +56,7 @@ func TestModelUsageCountedAndListedByPurpose(t *testing.T) {
 	}
 
 	r := modelRequest(s, "GET", "", "")
-	var body struct{ Purposes []ModelPurpose }
+	var body struct{ Purposes []models.ModelPurpose }
 	if err := json.Unmarshal(r.Body.Bytes(), &body); err != nil {
 		t.Fatal(r.Body.String())
 	}
@@ -115,12 +84,12 @@ func TestBestEffortShortBudgetTimeoutExemptFromFailuresAndCircuit(t *testing.T) 
 	var logs logBuffer
 	s.logf = logs.logf
 
-	s.purposeHealth.windowSize = 6
-	s.purposeHealth.minSamples = 3
-	s.purposeHealth.cooldown = 15 * time.Minute
+	s.models().PurposeHealthState().WindowSize = 6
+	s.models().PurposeHealthState().MinSamples = 3
+	s.models().PurposeHealthState().Cooldown = 15 * time.Minute
 
 	ctx := context.Background()
-	if err := s.saveModelRecord(ctx, "inbox.triage", 0, ModelBinding{Provider: "launcher.claude", Model: "m-best-effort"}); err != nil {
+	if err := s.models().SaveModelRecord(ctx, "inbox.triage", 0, ModelBinding{Provider: "launcher.claude", Model: "m-best-effort"}); err != nil {
 		t.Fatal(err)
 	}
 	devs := &runDevs{viaDevs: viaDevs{err: &rpc.Error{Code: proto.CodeModelRunTimeout, Message: "timed out"}}}
@@ -129,7 +98,7 @@ func TestBestEffortShortBudgetTimeoutExemptFromFailuresAndCircuit(t *testing.T) 
 	// 5 consecutive short-budget (3s) timeouts must not record failures or trip purpose_circuit.
 	for range 5 {
 		shortCtx, cancel := context.WithTimeout(ctx, infoTagExitTimeout)
-		_, err := s.purposeModel(purposeInfoTag).Complete(shortCtx, "", "x", 16)
+		_, err := s.models().PurposeModel(models.PurposeInfoTag).Complete(shortCtx, "", "x", 16)
 		cancel()
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("short-budget timeout err = %v, want DeadlineExceeded", err)
@@ -140,7 +109,7 @@ func TestBestEffortShortBudgetTimeoutExemptFromFailuresAndCircuit(t *testing.T) 
 	if len(st.calls) != 0 {
 		t.Fatalf("short-budget timeouts wrote model_usage calls: %+v", st.calls)
 	}
-	if snaps := s.purposeHealth.snapshots(purposeInfoTag); len(snaps) != 0 {
+	if snaps := s.models().PurposeHealthState().Snapshots(models.PurposeInfoTag); len(snaps) != 0 {
 		t.Fatalf("short-budget timeouts recorded purpose_circuit entries: %+v", snaps)
 	}
 	if got := logs.String(); strings.Count(got, "result=timeout_fallback") != 5 {
@@ -148,37 +117,37 @@ func TestBestEffortShortBudgetTimeoutExemptFromFailuresAndCircuit(t *testing.T) 
 	}
 
 	// Half-open probe with a short-budget timeout releases the probe without leaking or re-tripping.
-	key := purposeHealthKey{Purpose: purposeInfoTag, Provider: "launcher.claude", Model: "m-best-effort"}
-	s.purposeHealth.mu.Lock()
-	if s.purposeHealth.entries == nil {
-		s.purposeHealth.entries = map[purposeHealthKey]*purposeHealthEntry{}
+	key := models.PurposeHealthKey{Purpose: models.PurposeInfoTag, Provider: "launcher.claude", Model: "m-best-effort"}
+	s.models().PurposeHealthState().Mu.Lock()
+	if s.models().PurposeHealthState().Entries == nil {
+		s.models().PurposeHealthState().Entries = map[models.PurposeHealthKey]*models.PurposeHealthEntry{}
 	}
-	s.purposeHealth.entries[key] = &purposeHealthEntry{
-		state:     assistantwire.PurposeCircuitOpen,
-		openUntil: time.Now().Add(-time.Minute),
-		tripCount: 1,
+	s.models().PurposeHealthState().Entries[key] = &models.PurposeHealthEntry{
+		State:     assistantwire.PurposeCircuitOpen,
+		OpenUntil: time.Now().Add(-time.Minute),
+		TripCount: 1,
 	}
-	s.purposeHealth.mu.Unlock()
+	s.models().PurposeHealthState().Mu.Unlock()
 	shortProbeCtx, cancel := context.WithTimeout(ctx, infoTagExitTimeout)
-	_, err := s.purposeModel(purposeInfoTag).Complete(shortProbeCtx, "", "probe", 16)
+	_, err := s.models().PurposeModel(models.PurposeInfoTag).Complete(shortProbeCtx, "", "probe", 16)
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("short-budget probe err = %v, want DeadlineExceeded", err)
 	}
-	s.purposeHealth.mu.Lock()
-	e := s.purposeHealth.entries[key]
-	probing, tripCount := e.probing, e.tripCount
-	s.purposeHealth.mu.Unlock()
+	s.models().PurposeHealthState().Mu.Lock()
+	e := s.models().PurposeHealthState().Entries[key]
+	probing, tripCount := e.Probing, e.TripCount
+	s.models().PurposeHealthState().Mu.Unlock()
 	if probing || tripCount != 1 {
 		t.Fatalf("short-budget probe state: probing=%v tripCount=%d, want false and 1", probing, tripCount)
 	}
 
 	// Reset circuit and verify a normal-budget (30s) timeout DOES count in model_usage and purpose_circuit.
-	s.purposeHealth.mu.Lock()
-	delete(s.purposeHealth.entries, key)
-	s.purposeHealth.mu.Unlock()
+	s.models().PurposeHealthState().Mu.Lock()
+	delete(s.models().PurposeHealthState().Entries, key)
+	s.models().PurposeHealthState().Mu.Unlock()
 	normalCtx, cancel := context.WithTimeout(ctx, infoTagTurnTimeout)
-	_, err = s.purposeModel(purposeInfoTag).Complete(normalCtx, "", "normal", 16)
+	_, err = s.models().PurposeModel(models.PurposeInfoTag).Complete(normalCtx, "", "normal", 16)
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("normal-budget timeout err = %v, want DeadlineExceeded", err)
@@ -186,7 +155,7 @@ func TestBestEffortShortBudgetTimeoutExemptFromFailuresAndCircuit(t *testing.T) 
 	// Short-budget non-timeout failure also counts as a real failure.
 	devs.err = errors.New("upstream 500")
 	shortErrCtx, cancel := context.WithTimeout(ctx, infoTagExitTimeout)
-	_, err = s.purposeModel(purposeInfoTag).Complete(shortErrCtx, "", "err", 16)
+	_, err = s.models().PurposeModel(models.PurposeInfoTag).Complete(shortErrCtx, "", "err", 16)
 	cancel()
 	if err == nil || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("short-budget non-timeout err = %v, want upstream error", err)
@@ -196,7 +165,7 @@ func TestBestEffortShortBudgetTimeoutExemptFromFailuresAndCircuit(t *testing.T) 
 	if len(st.calls) != 2 || !st.calls[0].Failed || !st.calls[1].Failed {
 		t.Fatalf("expected 2 failed model_usage calls, got: %+v", st.calls)
 	}
-	snap := s.purposeHealth.purposeSnapshot(key.Purpose, key.Provider, key.Model)
+	snap := s.models().PurposeHealthState().PurposeSnapshot(key.Purpose, key.Provider, key.Model)
 	if snap == nil || snap.TotalFailures != 2 {
 		t.Fatalf("purposeHealth after normal timeout + upstream error = %+v, want TotalFailures=2", snap)
 	}

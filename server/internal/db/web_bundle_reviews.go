@@ -11,9 +11,6 @@ import (
 )
 
 func startWebBundleReview(ctx context.Context, tx pgx.Tx, p webBundlePage, machine wireids.MachineID, out *extwire.WebBundleOwnerReply) error {
-	if machine == "" {
-		return ErrWebBundleStale
-	}
 	if err := p.loadContents(ctx, tx); err != nil {
 		return err
 	}
@@ -43,6 +40,9 @@ func (p *webBundlePage) loadContents(ctx context.Context, tx pgx.Tx) error {
 // scope and snapshot facts are copied from the locked page, never the result.
 func (d *DB) FinishWebBundleReview(ctx context.Context, c extwire.WebBundleReviewCompletion) error {
 	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := lockWebBundleSubject(ctx, tx, c.Binding.Identity.Owner); err != nil {
+			return err
+		}
 		p, err := lockWebBundlePage(ctx, tx, c.Binding.Identity.PageSnapshotRef, true)
 		if err != nil {
 			return err
