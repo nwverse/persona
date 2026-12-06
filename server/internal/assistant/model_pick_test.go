@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -13,8 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -44,66 +48,6 @@ func TestBusHelloNamesAssistantStartServiceTier(t *testing.T) {
 	if !slices.Contains(caps, assistantwire.CapabilityAssistantStartServiceTier) {
 		t.Fatalf("manager does not advertise first-message Fast: %v", caps)
 	}
-}
-
-// pickFixture is mainChatFixture with the main conversation "main" and a side conversation "side" (on cx) on "server",
-// Model configuration › Main chat on gw, and two more providers: "far", kept off every computer, and "own", which
-// skips computers with their own Claude Code sign-in (as "server" has).
-func pickFixture(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	s, f := mainChatFixture(t)
-	putLaunchers(t, s,
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1"}},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-gw", Agent: "codex", BaseURL: "https://gw.example/v1", Model: "gpt"}},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "far", BaseURL: "https://far.example", Model: "m2"}, Share: shareNone},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "own", BaseURL: "https://own.example", Model: "m3", OwnService: proto.OwnServiceSkip}})
-	f.ownServices = map[string]proto.OwnServiceState{"server/claude": {Agent: "claude", Known: true, Own: true}}
-	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gw"})
-	setSettings(t, s, func(v *Settings) { v.Main = "main" })
-	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true, Launcher: "gw"},
-		proto.Session{SessionID: "side", Assistant: true, Launcher: "cx", Model: "gpt-5"},
-		proto.Session{SessionID: "agent", Launcher: "claude"})
-	return s, f
-}
-
-// appRequest is an app's request as the hub relays it (http.request), in lang.
-func appRequest(t *testing.T, s *Service, method, path, body, lang string) *httptest.ResponseRecorder {
-	t.Helper()
-	path, query, _ := strings.Cut(path, "?")
-	res, err := serveHTTP(context.Background(), s, assistantwire.HTTPRequest{Method: method, Path: path, Query: query, Body: []byte(body),
-		Header: map[string][]string{"Accept-Language": {lang}}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := httptest.NewRecorder()
-	w.Code = res.Status
-	w.Body.Write(res.Body)
-	return w
-}
-
-// putPick is an app's PUT …/model in English.
-func putPick(t *testing.T, s *Service, sid, body string) *httptest.ResponseRecorder {
-	t.Helper()
-	return appRequest(t, s, "PUT", "/api/v1/assistant/conversations/"+sid+"/model", body, "en")
-}
-
-// errorBody is an error answer's code and words.
-func errorBody(t *testing.T, r *httptest.ResponseRecorder) (code, msg string) {
-	t.Helper()
-	var b struct {
-		Code  string `json:"code"`
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(r.Body.Bytes(), &b); err != nil {
-		t.Fatalf("%d %s: %v", r.Code, r.Body.String(), err)
-	}
-	return b.Code, b.Error
-}
-
-func send(t *testing.T, s *Service, sid string, params map[string]any) (map[string]any, error) {
-	t.Helper()
-	params["text"] = "hi"
-	return s.SendParams(context.Background(), SendParams{MachineID: "server", SessionID: sid, Lang: "en", Params: params})
 }
 
 // A pick is kept with the conversation: the route answers it, the snapshot carries it to every device as model_pick,
@@ -138,7 +82,7 @@ func TestModelPickIsKeptAndCleared(t *testing.T) {
 	}
 	// The book is in the store: a restarted manager has it.
 	again := newServiceOn(t, f, s.store())
-	if p, ok := again.modelPickOf(context.Background(), "server", "main"); !ok || p.Launcher != "cx" {
+	if p, ok := again.models().ModelPickOf(context.Background(), "server", "main"); !ok || p.Launcher != "cx" {
 		t.Fatalf("after a restart: %+v %v", p, ok)
 	}
 	for range 2 {
@@ -153,7 +97,7 @@ func TestModelPickIsKeptAndCleared(t *testing.T) {
 	if r := putPick(t, s, "side", `{"launcher":"claude","model":"opus"}`); r.Code != 200 {
 		t.Fatalf("side pick: %d %s", r.Code, r.Body.String())
 	}
-	if picks, _ := s.modelPicksSet(); len(picks) != 1 || picks["side"].Model != "opus" {
+	if picks, _ := s.models().ModelPicksSet(); len(picks) != 1 || picks["side"].Model != "opus" {
 		t.Fatalf("the side pick: %v", picks)
 	}
 	if r := putPick(t, s, "agent", `{"launcher":"claude"}`); r.Code != 400 {
@@ -291,10 +235,10 @@ func TestModelPickRefusals(t *testing.T) {
 			}
 		})
 	}
-	if _, ok := s.modelPicksSet(); !ok {
+	if _, ok := s.models().ModelPicksSet(); !ok {
 		t.Fatal("book unreadable")
 	}
-	if picks, _ := s.modelPicksSet(); len(picks) != 0 {
+	if picks, _ := s.models().ModelPicksSet(); len(picks) != 0 {
 		t.Fatalf("a refused pick was kept: %v", picks)
 	}
 	// Without the launcher list nothing is refused on a guess, and a typed model the list lacks is kept (#1644).
@@ -304,14 +248,14 @@ func TestModelPickRefusals(t *testing.T) {
 	}
 
 	// A guest conversation is an assistant conversation like the others, and being a guest changes nothing.
-	if err := s.putSetting(context.Background(), guestsKey, map[string]*guestConv{"side": {MachineID: "server", Tools: []string{"x"}, At: time.Now()}}); err != nil {
+	if err := s.models().PutSetting(context.Background(), guestsKey, map[string]*guestConv{"side": {MachineID: "server", Tools: []string{"x"}, At: time.Now()}}); err != nil {
 		t.Fatal(err)
 	}
 	s.guests = guestBook{}
 	if r := putPick(t, s, "side", `{"launcher":"claude"}`); r.Code != 200 {
 		t.Fatalf("guest: %d %s", r.Code, r.Body.String())
 	}
-	if picks, _ := s.modelPicksSet(); len(picks) != 2 { // the typed-model pick on "main" above and the guest's
+	if picks, _ := s.models().ModelPicksSet(); len(picks) != 2 { // the typed-model pick on "main" above and the guest's
 		t.Fatalf("picks: %v", picks)
 	}
 
@@ -341,7 +285,7 @@ func TestSendRefusesAPickThatCantRun(t *testing.T) {
 		t.Run(c.launcher, func(t *testing.T) {
 			s, f := pickFixture(t)
 			// Picked while it could run: kept as it was.
-			if err := s.setModelPick(ctx, "main", &modelPick{MachineID: "server", Launcher: c.launcher, Model: "m", At: time.Now()}); err != nil {
+			if err := s.models().SetModelPick(ctx, "main", &models.ModelPick{MachineID: "server", Launcher: c.launcher, Model: "m", At: time.Now()}); err != nil {
 				t.Fatal(err)
 			}
 			p, err := send(t, s, "main", map[string]any{})
@@ -352,7 +296,7 @@ func TestSendRefusesAPickThatCantRun(t *testing.T) {
 			if len(f.sends) != 0 {
 				t.Fatalf("reached the node: %v", f.sends)
 			}
-			if _, ok := s.modelPickOf(ctx, "server", "main"); !ok {
+			if _, ok := s.models().ModelPickOf(ctx, "server", "main"); !ok {
 				t.Fatal("the refused pick was dropped")
 			}
 		})
@@ -368,7 +312,7 @@ func TestSendRefusesAPickThatCantRun(t *testing.T) {
 // A pick kept for another computer is never applied: the conversation runs on what it started with.
 func TestModelPickIsTheConversationsMachines(t *testing.T) {
 	s, _ := pickFixture(t)
-	if err := s.setModelPick(context.Background(), "side", &modelPick{MachineID: "other", Launcher: "claude", At: time.Now()}); err != nil {
+	if err := s.models().SetModelPick(context.Background(), "side", &models.ModelPick{MachineID: "other", Launcher: "claude", At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	if p, err := send(t, s, "side", map[string]any{}); err != nil || p["launcher"] != "cx" {
@@ -379,13 +323,13 @@ func TestModelPickIsTheConversationsMachines(t *testing.T) {
 // The main chat's picker says what it can't run here and why; hidden launchers stay out, and so does what runs.
 func TestMainChatPickerListsWhatItCantRun(t *testing.T) {
 	s, _ := pickFixture(t)
-	stored := s.storedLaunchers(context.Background())
+	stored := s.models().StoredLaunchers(context.Background())
 	putLaunchers(t, s, append(stored,
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "resp", Kind: "api", API: "responses", BaseURL: "https://r.example", Model: "x"}, DisplayName: "Resp API"},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "chat", Kind: "api", API: "chat", BaseURL: "https://c.example", Model: "x"}},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "msgs", Kind: "api", API: "messages", BaseURL: "https://m.example", Model: "x"}},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "far-resp", Kind: "api", API: "responses", BaseURL: "https://f.example", Model: "x"}, Share: shareNone})...)
-	if err := s.putSetting(context.Background(), launchersHiddenKey, []string{"traex"}); err != nil {
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "resp", Kind: "api", API: "responses", BaseURL: "https://r.example", Model: "x"}, DisplayName: "Resp API"},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "chat", Kind: "api", API: "chat", BaseURL: "https://c.example", Model: "x"}},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "msgs", Kind: "api", API: "messages", BaseURL: "https://m.example", Model: "x"}},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "far-resp", Kind: "api", API: "responses", BaseURL: "https://f.example", Model: "x"}, Share: models.ShareNone})...)
+	if err := s.models().PutSetting(context.Background(), models.LaunchersHiddenKey, []string{"traex"}); err != nil {
 		t.Fatal(err)
 	}
 	r := appRequest(t, s, "GET", "/api/v1/machines/server/launchers?purpose=assistant", "", "en")
@@ -393,8 +337,8 @@ func TestMainChatPickerListsWhatItCantRun(t *testing.T) {
 		t.Fatalf("%d %s", r.Code, r.Body.String())
 	}
 	var out struct {
-		Launchers   []ConfiguredLauncher  `json:"launchers"`
-		Unavailable []unavailableLauncher `json:"unavailable"`
+		Launchers   []ConfiguredLauncher         `json:"launchers"`
+		Unavailable []models.UnavailableLauncher `json:"unavailable"`
 	}
 	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
@@ -434,7 +378,7 @@ func TestMainChatPickerListsWhatItCantRun(t *testing.T) {
 		}
 	}
 	for _, l := range out.Launchers {
-		if slices.ContainsFunc(out.Unavailable, func(u unavailableLauncher) bool { return u.Name == l.Name }) {
+		if slices.ContainsFunc(out.Unavailable, func(u models.UnavailableLauncher) bool { return u.Name == l.Name }) {
 			t.Errorf("%s is both listed and unavailable", l.Name)
 		}
 	}
@@ -467,7 +411,7 @@ func TestFleetConversationCarriesItsPick(t *testing.T) {
 	ft.d.setSessions("mac", []proto.Session{conv, agent})
 	ctx := context.Background()
 	for _, id := range []string{"conv", "agent"} {
-		if err := ft.s.setModelPick(ctx, id, &modelPick{MachineID: "mac", Launcher: "claude", Model: "opus", At: time.Now()}); err != nil {
+		if err := ft.s.models().SetModelPick(ctx, id, &models.ModelPick{MachineID: "mac", Launcher: "claude", Model: "opus", At: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -481,7 +425,7 @@ func TestFleetConversationCarriesItsPick(t *testing.T) {
 	if picks["agent"] != nil {
 		t.Fatalf("an Agent got a pick: %+v", picks["agent"])
 	}
-	if err := ft.s.setModelPick(ctx, "conv2", &modelPick{MachineID: "mac", Launcher: "claude", Model: "sonnet", At: time.Now()}); err != nil {
+	if err := ft.s.models().SetModelPick(ctx, "conv2", &models.ModelPick{MachineID: "mac", Launcher: "claude", Model: "sonnet", At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	ft.d.setSessions("mac", []proto.Session{conv, agent, {SessionID: "conv2", Agent: "claude", Cwd: machine.assistantCwd(), Status: proto.StatusIdle}})
@@ -505,14 +449,14 @@ func TestModelPicksAreBounded(t *testing.T) {
 	s, _ := pickFixture(t)
 	ctx := context.Background()
 	start := time.Now().Add(-time.Hour)
-	for i := range maxModelPicks + 2 {
+	for i := range models.MaxModelPicks + 2 {
 		id := "c" + strconv.Itoa(i)
-		if err := s.setModelPick(ctx, id, &modelPick{MachineID: "server", Launcher: "claude", At: start.Add(time.Duration(i) * time.Second)}); err != nil {
+		if err := s.models().SetModelPick(ctx, id, &models.ModelPick{MachineID: "server", Launcher: "claude", At: start.Add(time.Duration(i) * time.Second)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	picks, _ := s.modelPicksSet()
-	if len(picks) != maxModelPicks {
+	picks, _ := s.models().ModelPicksSet()
+	if len(picks) != models.MaxModelPicks {
 		t.Fatalf("%d picks", len(picks))
 	}
 	for _, p := range picks {
@@ -626,7 +570,7 @@ func TestStartTakesAModelAndKeepsThePick(t *testing.T) {
 		if code != 200 || got["pick"] != (proto.ModelPick{Launcher: "cx"}) {
 			t.Fatalf("%d %v", code, got)
 		}
-		if p, ok := s.modelPickOf(context.Background(), "server", got["sid"].(string)); !ok || p.Launcher != "cx" || !s.isMain(context.Background(), got["sid"].(string)) {
+		if p, ok := s.models().ModelPickOf(context.Background(), "server", got["sid"].(string)); !ok || p.Launcher != "cx" || !s.isMain(context.Background(), got["sid"].(string)) {
 			t.Fatalf("main pick: %+v %v", p, ok)
 		}
 	})
@@ -635,7 +579,7 @@ func TestStartTakesAModelAndKeepsThePick(t *testing.T) {
 		if code, got := start(t, s, `{"prompt":"hi","launcher":"cx"}`); code != 200 || got["pick"] != nil {
 			t.Fatalf("%d %v", code, got)
 		}
-		if picks, _ := s.modelPicksSet(); len(picks) != 0 {
+		if picks, _ := s.models().ModelPicksSet(); len(picks) != 0 {
 			t.Fatalf("kept: %v", picks)
 		}
 	})
@@ -644,7 +588,7 @@ func TestStartTakesAModelAndKeepsThePick(t *testing.T) {
 		if code, got := start(t, s, `{"prompt":"hi"}`); code != 200 || got["pick"] != nil {
 			t.Fatalf("%d %v", code, got)
 		}
-		if picks, _ := s.modelPicksSet(); len(picks) != 0 {
+		if picks, _ := s.models().ModelPicksSet(); len(picks) != 0 {
 			t.Fatalf("kept: %v", picks)
 		}
 	})
@@ -675,7 +619,7 @@ func TestStartTakesAModelAndKeepsThePick(t *testing.T) {
 		if len(f.sends) != 0 {
 			t.Fatalf("started: %v", f.sends)
 		}
-		if picks, _ := s.modelPicksSet(); len(picks) != 0 {
+		if picks, _ := s.models().ModelPicksSet(); len(picks) != 0 {
 			t.Fatalf("kept: %v", picks)
 		}
 	})
@@ -763,7 +707,7 @@ func TestSendRefusesWhenModelPickBookCannotBeRead(t *testing.T) {
 		rawErr := errors.New("postgres connection reset")
 		st := &unreadableLogicalPickStore{Store: s.store(), failAfter: 0, err: rawErr}
 		again := newServiceOn(t, f, st)
-		_, _, err := again.readModelPick(context.Background(), "server", "main")
+		_, _, err := again.models().ReadModelPick(context.Background(), "server", "main")
 		if err == nil {
 			t.Fatal("expected readModelPick error")
 		}
@@ -776,7 +720,7 @@ func TestSendRefusesWhenModelPickBookCannotBeRead(t *testing.T) {
 type unreadablePickStore struct{ Store }
 
 func (u unreadablePickStore) Setting(ctx context.Context, key string, dst any) (bool, error) {
-	if key == modelPicksKey {
+	if key == models.ModelPicksKey {
 		return false, errors.New("db unavailable")
 	}
 	return u.Store.Setting(ctx, key, dst)
@@ -822,7 +766,7 @@ func TestRelayedMessagesAndTheSupervisorRunOnTheirModel(t *testing.T) {
 		v.Leaders = []string{"lead"}
 		v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg", "server"
 	})
-	setModel(t, s, purposeSupervise, ModelBinding{Provider: "launcher.cx"})
+	setModel(t, s, models.PurposeSupervise, ModelBinding{Provider: "launcher.cx"})
 	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true, Launcher: "gw"},
 		proto.Session{SessionID: "lead", Assistant: true, Launcher: "gw"},
 		proto.Session{SessionID: "bg", Assistant: true, Launcher: "gw"})
@@ -888,5 +832,381 @@ func TestTaskStartedConversationFollowsMainChat(t *testing.T) {
 	}
 	if p, err := send(t, s, "old-task", map[string]any{}); err != nil || p["launcher"] != "claude" || p["model"] != "opus" {
 		t.Fatalf("on its pick: %v %v", p, err)
+	}
+}
+
+// A start that names only an effort (iOS sends its last effort with every start) keeps no pick: the conversation, a
+// new main one too, follows Model configuration as before.
+func TestStartWithOnlyAnEffortKeepsNoPick(t *testing.T) {
+	for _, body := range []string{`{"prompt":"hi","effort":"high"}`, `{"prompt":"hi","main":true,"effort":"high"}`} {
+		s, _ := pickFixture(t)
+		code, sess := startConv(t, s, body)
+		if code != 200 || sess.ModelPick != nil {
+			t.Fatalf("%s: %d %+v", body, code, sess.ModelPick)
+		}
+		if picks, _ := s.models().ModelPicksSet(); len(picks) != 0 {
+			t.Fatalf("%s: kept %v", body, picks)
+		}
+	}
+}
+
+// A pick with no model runs what a start with that launcher runs: Model configuration › Main chat's model when the
+// launcher is the one configured there (following later changes), the launcher's own default otherwise.
+func TestAPickWithoutAModelRunsLikeTheStart(t *testing.T) {
+	s, f := pickFixture(t)
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gw", Model: "cfg-1"})
+	code, sess := startConv(t, s, `{"prompt":"hi","main":true,"launcher":"gw"}`)
+	if code != 200 || sess.ModelPick == nil || f.lastSend(t)["model"] != "cfg-1" {
+		t.Fatalf("start: %d %+v %v", code, sess.ModelPick, f.lastSend(t))
+	}
+	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true}, proto.Session{SessionID: sess.SessionID, Assistant: true, Launcher: "gw"})
+	if p, err := send(t, s, sess.SessionID, map[string]any{}); err != nil || p["launcher"] != "gw" || p["model"] != "cfg-1" {
+		t.Fatalf("turn 2: %v %v", p, err)
+	}
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gw", Model: "cfg-2"})
+	if p, err := send(t, s, sess.SessionID, map[string]any{}); err != nil || p["model"] != "cfg-2" {
+		t.Fatalf("after Model configuration changed: %v %v", p, err)
+	}
+	// Another launcher than the configured one: its own default, as its start ran.
+	if r := putPick(t, s, sess.SessionID, `{"launcher":"claude"}`); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	if p, err := send(t, s, sess.SessionID, map[string]any{}); err != nil || p["launcher"] != "claude" || p["model"] != nil {
+		t.Fatalf("another launcher: %v %v", p, err)
+	}
+}
+
+// modesDevices answers the hub's devices.call as the devices would once the node took it.
+type modesDevices struct{ fakeDevices }
+
+func (d *modesDevices) Request(_ context.Context, method string, _ json.RawMessage) (any, bool, error) {
+	if method == devicewire.MethodCall {
+		return json.RawMessage(`{}`), true, nil
+	}
+	return nil, false, nil
+}
+
+// An effort set on a conversation with a pick through POST …/modes (the apps' effort chip) becomes the pick's, so the
+// next message runs on it instead of putting the pick's back. A modes effort on one without a pick makes none.
+func TestModesEffortBecomesThePicks(t *testing.T) {
+	s, _ := pickFixture(t)
+	if r := putPick(t, s, "main", `{"launcher":"claude","model":"opus","effort":"high"}`); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	b := &BusHub{svc: s, helloed: make(chan struct{}), opts: BusOptions{Devices: &modesDevices{}}}
+	b.helloOnce.Do(func() { close(b.helloed) })
+	call := func(sid, method string, params map[string]any) {
+		t.Helper()
+		params["session_id"] = sid
+		raw, _ := json.Marshal(params)
+		req, _ := json.Marshal(devicewire.NodeCall{MachineID: "server", Method: method, Params: raw})
+		if _, err := b.request(context.Background(), devicewire.MethodCall, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call("main", "session.modes", map[string]any{"permission_mode": "plan"}) // no effort: the pick's stays
+	if p, _ := s.models().ModelPickOf(context.Background(), "server", "main"); p.Effort != "high" {
+		t.Fatalf("a mode alone changed the effort: %+v", p)
+	}
+	call("main", "session.modes", map[string]any{"effort": "low"})
+	if p, _ := s.models().ModelPickOf(context.Background(), "server", "main"); p.Effort != "low" || p.Launcher != "claude" || p.Model != "opus" {
+		t.Fatalf("pick: %+v", p)
+	}
+	if p, err := send(t, s, "main", map[string]any{}); err != nil || p["effort"] != "low" {
+		t.Fatalf("next message: %v %v", p, err)
+	}
+	call("side", "session.modes", map[string]any{"effort": "max"}) // no pick there: none is made, nothing changes
+	if _, ok := s.models().ModelPickOf(context.Background(), "server", "side"); ok {
+		t.Fatal("a side conversation got a pick through session.modes")
+	}
+	if p, _ := s.models().ModelPickOf(context.Background(), "server", "main"); p.Effort != "low" {
+		t.Fatalf("the main pick changed: %+v", p)
+	}
+	if r := putPick(t, s, "side", `{"launcher":"claude","model":"opus","effort":"high"}`); r.Code != 200 { // another conversation with a pick
+		t.Fatal(r.Body.String())
+	}
+	call("side", "session.modes", map[string]any{"effort": "max"})
+	if p, _ := s.models().ModelPickOf(context.Background(), "server", "side"); p.Effort != "max" {
+		t.Fatalf("the side pick's effort: %+v", p)
+	}
+}
+
+// Past maxModelPicks the oldest go, but never the main conversation's, however old.
+func TestModelPicksKeepTheMainConversations(t *testing.T) {
+	s, _ := pickFixture(t)
+	ctx := context.Background()
+	start := time.Now().Add(-time.Hour)
+	if err := s.models().SetModelPick(ctx, "main", &models.ModelPick{MachineID: "server", Launcher: "cx", At: start}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range models.MaxModelPicks + 1 {
+		if err := s.models().SetModelPick(ctx, "c"+strconv.Itoa(i), &models.ModelPick{MachineID: "server", Launcher: "claude", At: start.Add(time.Duration(i+1) * time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	picks, _ := s.models().ModelPicksSet()
+	if _, ok := picks["main"]; !ok || len(picks) != models.MaxModelPicks {
+		t.Fatalf("main kept: %v, %d picks", ok, len(picks))
+	}
+	if _, ok := picks["c0"]; ok {
+		t.Fatal("the oldest other pick stayed")
+	}
+}
+
+// /clear starts the main conversation over with the same pick; New main chat starts fresh on the default.
+func TestClearCarriesTheMainPick(t *testing.T) {
+	ctx := context.Background()
+	s, f := pickFixture(t)
+	if r := putPick(t, s, "main", `{"launcher":"cx","model":"gpt-5","effort":"high"}`); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	if _, err := s.clearMain(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	// An effort without a launcher or model does not change the carried pick, even on its first turn.
+	code, sess := startConv(t, s, `{"prompt":"hi","main":true,"effort":"low"}`)
+	if code != 200 || sess.ModelPick == nil || *sess.ModelPick != (proto.ModelPick{Launcher: "cx", Model: "gpt-5", Effort: "high"}) {
+		t.Fatalf("after /clear: %d %+v", code, sess.ModelPick)
+	}
+	if p := f.lastSend(t); p["launcher"] != "cx" || p["model"] != "gpt-5" || p["effort"] != "high" {
+		t.Fatalf("first message after /clear: %v", p)
+	}
+	// Carried once: the next new main conversation does not get it again.
+	if _, _, err := s.newMain(ctx, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	code, sess = startConv(t, s, `{"prompt":"hi","main":true}`)
+	if code != 200 || sess.ModelPick != nil || f.lastSend(t)["launcher"] != "gw" {
+		t.Fatalf("New main chat: %d %+v %v", code, sess.ModelPick, f.lastSend(t))
+	}
+}
+
+// Warming with no launcher gets the main conversation's pick ready where the main conversation runs.
+func TestWarmFindsTheMainPickOnItsMachine(t *testing.T) {
+	s, f := pickFixture(t)
+	f.sessions["other"] = nil
+	setSettings(t, s, func(v *Settings) { v.MainMachineID = "other" })
+	if err := s.models().SetModelPick(context.Background(), "main", &models.ModelPick{MachineID: "other", Launcher: "cx", Model: "gpt-5", At: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	s.warm("")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := len(f.calls) - 1; i >= 0; i-- {
+		if f.calls[i].Method == DeviceAssistantWarm {
+			var p map[string]any
+			_ = json.Unmarshal(f.calls[i].Params, &p)
+			if f.calls[i].Device != "other" || p["launcher"] != "cx" || p["model"] != "gpt-5" {
+				t.Fatalf("warmed %s with %v", f.calls[i].Device, p)
+			}
+			return
+		}
+	}
+	t.Fatal("nothing warmed")
+}
+
+// The refusals that reach people are in their language.
+func TestModelPickErrorsAreTranslated(t *testing.T) {
+	s, _ := pickFixture(t)
+	if r := appRequest(t, s, "PUT", "/api/v1/assistant/conversations/bad%20id/model", `{"launcher":"claude"}`, "zh-Hans"); r.Code != 400 || !strings.Contains(r.Body.String(), "对话") {
+		t.Fatalf("bad id: %d %s", r.Code, r.Body.String())
+	}
+	if r := appRequest(t, s, "DELETE", "/api/v1/assistant/conversations/bad%20id/model", "", "zh-Hans"); r.Code != 400 || !strings.Contains(r.Body.String(), "对话") {
+		t.Fatalf("bad id (DELETE): %d %s", r.Code, r.Body.String())
+	}
+	st := s.store().(*memStore)
+	st.FailKey(models.ModelPicksKey, errors.New("database down"))
+	*s.models().ModelPickState() = models.ModelPickBook{}
+	if r := appRequest(t, s, "PUT", "/api/v1/assistant/conversations/main/model", `{"launcher":"claude"}`, "zh-Hans"); r.Code != http.StatusInternalServerError || !strings.Contains(r.Body.String(), "模型") {
+		t.Fatalf("unreadable book: %d %s", r.Code, r.Body.String())
+	}
+}
+
+// gatedStore holds writes of the picks until open is closed, telling entered when one comes.
+type gatedStore struct {
+	*memStore
+	entered, open chan struct{}
+}
+
+func (g *gatedStore) PutSetting(ctx context.Context, key string, v any) error {
+	if key == models.ModelPicksKey {
+		g.entered <- struct{}{}
+		<-g.open
+	}
+	return g.memStore.PutSetting(ctx, key, v)
+}
+
+// Reading the picks (every snapshot, every message) does not wait on a pick being written to the database.
+func TestPicksReadWhileOneIsWritten(t *testing.T) {
+	f := newFakeHub().withMachine()
+	st := &gatedStore{memStore: &memStore{}, entered: make(chan struct{}, 1), open: make(chan struct{})}
+	s := newServiceOn(t, f, st)
+	if _, ok := s.models().ModelPicksSet(); !ok {
+		t.Fatal("book unreadable")
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- s.models().SetModelPick(context.Background(), "main", &models.ModelPick{MachineID: "server", Launcher: "claude", At: time.Now()})
+	}()
+	<-st.entered
+	read := make(chan struct{})
+	go func() {
+		s.models().ModelPicksSet()
+		s.models().ModelPickOf(context.Background(), "server", "main")
+		close(read)
+	}()
+	select {
+	case <-read:
+	case <-time.After(2 * time.Second):
+		close(st.open)
+		t.Fatal("reading the picks waited on the database write")
+	}
+	close(st.open)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := s.models().ModelPickOf(context.Background(), "server", "main"); !ok || p.Launcher != "claude" {
+		t.Fatalf("after the write: %+v %v", p, ok)
+	}
+}
+
+// A cleared main conversation's pick that can't run any more refuses the next main start once, saying why with the
+// codes a message on it gets, and is dropped then: the start after runs on the default. Never a silent fallback.
+func TestACarriedPickThatCantRunIsRefusedOnce(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		launcher, code, words string
+		status                int
+	}{
+		{"cc-relay", "", "can’t run assistant chats", 400},
+		{"far", proto.CodeLauncherOutOfScope, "far stays with the hub", 409},
+		{"gone", proto.CodeLauncherMissing, "gone", 409},
+	} {
+		t.Run(c.launcher, func(t *testing.T) {
+			s, f := pickFixture(t)
+			if err := s.models().SetModelPick(ctx, "main", &models.ModelPick{MachineID: "server", Launcher: c.launcher, At: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.clearMain(ctx, ""); err != nil {
+				t.Fatal(err)
+			}
+			r := appRequest(t, s, "POST", "/api/v1/assistant/conversations", `{"prompt":"hi","main":true}`, "en")
+			code, words := errorBody(t, r)
+			if r.Code != c.status || c.code != "" && code != c.code || !strings.Contains(words+r.Body.String(), c.words) {
+				t.Fatalf("start after /clear: %d %s", r.Code, r.Body.String())
+			}
+			if len(f.sends) != 0 {
+				t.Fatalf("it ran: %v", f.sends)
+			}
+			code2, sess := startConv(t, s, `{"prompt":"hi","main":true}`)
+			if code2 != 200 || sess.ModelPick != nil || f.lastSend(t)["launcher"] != "gw" {
+				t.Fatalf("the start after: %d %+v %v", code2, sess.ModelPick, f.lastSend(t))
+			}
+		})
+	}
+}
+
+// New main chat with no main conversation (after /clear) drops the carried pick: the next one starts on the default.
+func TestNewMainChatAfterClearDropsTheCarriedPick(t *testing.T) {
+	ctx := context.Background()
+	s, f := pickFixture(t)
+	if r := putPick(t, s, "main", `{"launcher":"cx"}`); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	if _, err := s.clearMain(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.newMain(ctx, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if code, sess := startConv(t, s, `{"prompt":"hi","main":true}`); code != 200 || sess.ModelPick != nil || f.lastSend(t)["launcher"] != "gw" {
+		t.Fatalf("%d %+v %v", code, sess.ModelPick, f.lastSend(t))
+	}
+}
+
+// /clear twice in a row (the second with no main conversation) keeps the pick waiting for the next one.
+func TestClearTwiceKeepsTheCarriedPick(t *testing.T) {
+	ctx := context.Background()
+	s, f := pickFixture(t)
+	if r := putPick(t, s, "main", `{"launcher":"cx","model":"gpt-5"}`); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	for range 2 {
+		if _, err := s.clearMain(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, sess := startConv(t, s, `{"prompt":"hi","main":true}`)
+	if code != 200 || sess.ModelPick == nil || sess.ModelPick.Launcher != "cx" || f.lastSend(t)["model"] != "gpt-5" {
+		t.Fatalf("%d %+v %v", code, sess.ModelPick, f.lastSend(t))
+	}
+}
+
+// Warming after /clear (no main conversation yet) gets the carried pick ready, which the next one starts on.
+func TestWarmAfterClearTakesTheCarriedPick(t *testing.T) {
+	ctx := context.Background()
+	s, f := pickFixture(t)
+	if r := putPick(t, s, "main", `{"launcher":"cx","model":"gpt-5"}`); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	if _, err := s.clearMain(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	s.warm("")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := len(f.calls) - 1; i >= 0; i-- {
+		if f.calls[i].Method == DeviceAssistantWarm {
+			var p map[string]any
+			_ = json.Unmarshal(f.calls[i].Params, &p)
+			if f.calls[i].Device != "server" || p["launcher"] != "cx" || p["model"] != "gpt-5" {
+				t.Fatalf("warmed %s with %v", f.calls[i].Device, p)
+			}
+			return
+		}
+	}
+	t.Fatal("nothing warmed")
+}
+
+// writeWatch is a hub that, as each snapshot is published, records whether a pick change still held the book's write
+// lock (a publish under it holds up every other change, and anything the publish waits on).
+type writeWatch struct {
+	*fakeHub
+	s    *Service
+	held []bool
+}
+
+func (h *writeWatch) Snapshot(ctx context.Context, snap Snapshot) (SnapshotResult, error) {
+	if h.s != nil {
+		free := h.s.models().ModelPickState().Write.TryLock()
+		if free {
+			h.s.models().ModelPickState().Write.Unlock()
+		}
+		h.fakeHub.mu.Lock()
+		h.held = append(h.held, !free)
+		h.fakeHub.mu.Unlock()
+	}
+	return h.fakeHub.Snapshot(ctx, snap)
+}
+
+// A pick change tells the apps after it let go of the book.
+func TestModelPickPublishesOutsideTheWriteLock(t *testing.T) {
+	f := newFakeHub().withMachine()
+	h := &writeWatch{fakeHub: f}
+	st := &memStore{}
+	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
+	h.s = s
+	if err := s.models().SetModelPick(context.Background(), "side", &models.ModelPick{MachineID: "server", Launcher: "claude", At: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(h.held) == 0 {
+		t.Fatal("nothing published")
+	}
+	for _, held := range h.held {
+		if held {
+			t.Fatal("published while still holding the book's write lock")
+		}
 	}
 }

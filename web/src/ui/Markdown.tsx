@@ -1,13 +1,12 @@
-import { cloneElement, createContext, isValidElement, memo, startTransition, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { cloneElement, isValidElement, memo, startTransition, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "./remark-gfm-parse";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import type { PluggableList } from "unified";
 import { clickLink, linkHref, linkRoute, prefetchLink } from "../lib/links";
-import { fileDownloadURL } from "../lib/api";
 import { isMachineRef, isWindowsDrivePath, linkLine, resolveRef } from "../lib/files";
 import { useLinkManager } from "../lib/manager-choice";
-import { openPanel, useReadOnlyFile } from "../lib/panel";
+import { useReadOnlyFile } from "../lib/panel";
 import remarkMath from "remark-math";
 import { copyText, toast } from "./atoms";
 import { tableHtml, tableToTsv, writeTableClipboard } from "./tableCopy";
@@ -18,7 +17,7 @@ import { ExternalImage } from "./ExternalImage";
 import { ReplyPicturesContext } from "./reply-pictures-context";
 import { LocalImageRun, ReplyImagesRun, useReplyImages } from "./reply-images-lazy";
 import { AssistantCard, CARD_LANGUAGES } from "./AssistantCard";
-import { rehypePathLinks, textPaths, writtenText } from "./PathLinks";
+import { MachinePathLink, rehypePathLinks, textPaths, writtenText } from "./PathLinks";
 import { usePathLinks } from "../lib/path-presence";
 import { StreamChunk } from "./stream/Chunk";
 import { splitChunks } from "./stream/chunks";
@@ -31,6 +30,8 @@ import { useThrottledText } from "./stream/throttle";
 import { whenIdle } from "./stream/idle";
 import { createWordFadeState, rememberShown, remainingMs, shownBefore, type WordFadeState } from "./stream/wordFade";
 import { cachedMarkdown, markdownCache, markdownKey } from "./markdown-cache";
+import { MarkdownFileLinks, MarkdownOverride } from "./markdown-context";
+import { MarkdownText } from "./markdown-text";
 import "./stream/stream.css";
 import { ReplyQuote, ReplyStreaming, rehypeLinkedCode } from "./ReplyBlocks";
 
@@ -343,12 +344,10 @@ export function markdownUrl(url: string): string {
   return kind === "session" || kind === "app" ? url : defaultUrlTransform(url);
 }
 
-export const MarkdownFileLinks = createContext<((ref: string) => void) | null>(null);
-
 // A web link opens where it belongs (lib/links.ts): Feishu documents in the side panel (read as the chat's manager),
 // conversations in place, pages in a new tab. ⌘ / Ctrl / middle click is always the browser's new tab.
 // `line`: a path a message names at a line (src/a.ts:12, PathLinks.tsx, or `#L12` in a Markdown link) opens there.
-function Link({ href, children, mid, cwd, line, title: hover, readOnly }: { href?: string; children?: React.ReactNode; mid?: string; cwd?: string; line?: number; title?: string; readOnly?: boolean }) {
+function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly }: { href?: string; children?: React.ReactNode; mid?: string; cwd?: string; line?: number; title?: string; detected?: boolean; readOnly?: boolean }) {
   const openFile = useContext(MarkdownFileLinks);
   const manager = useLinkManager();
   if (!mid && openFile && href && isMachineRef(href)) {
@@ -372,20 +371,16 @@ function Link({ href, children, mid, cwd, line, title: hover, readOnly }: { href
     );
   }
   const title = textOf(children).trim();
-  const path = mid && href && isMachineRef(href) ? resolveRef(cwd ?? "", href) : "";
-  const targetLine = line ?? (path && href ? linkLine(href) : undefined);
+  if (mid && href && resolveRef(cwd ?? "", href)) {
+    return <MachinePathLink mid={mid} cwd={cwd} path={href} line={line ?? linkLine(href)} title={hover} detected={detected} readOnly={readOnly}>{children}</MachinePathLink>;
+  }
   return (
     <a
-      href={path && mid ? fileDownloadURL(mid, path, cwd, { inline: true }) : href ? linkHref(href) : undefined}
+      href={href ? linkHref(href) : undefined}
       title={hover}
       target="_blank"
       rel="noreferrer noopener"
-      onClick={(e) => {
-        if (path && mid && !e.defaultPrevented && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
-          e.preventDefault();
-          openPanel({ kind: "file", mid, path, cwd, line: targetLine, ...(readOnly ? { readOnly: true } : {}) });
-        } else clickLink(e, href, title && title !== href ? title : undefined, manager);
-      }}
+      onClick={(e) => clickLink(e, href, title && title !== href ? title : undefined, manager)}
       onPointerEnter={() => prefetchLink(href, manager)}
     >
       {children}
@@ -686,7 +681,7 @@ function componentsFor(mid: string, cwd: string | undefined, readOnly = false): 
       a: ({ href, children, node }) => {
         const line = Number(node?.properties?.dataLine) || undefined;
         const title = typeof node?.properties?.title === "string" ? node.properties.title : undefined;
-        return <Link href={href} mid={mid} cwd={cwd} line={line} title={title} readOnly={readOnly || undefined}>{children}</Link>;
+        return <Link href={href} mid={mid} cwd={cwd} line={line} title={title} detected={node?.properties?.dataPathLink === true} readOnly={readOnly || undefined}>{children}</Link>;
       },
       img: (props) => {
         const src = typeof props.src === "string" ? props.src : "";
@@ -716,14 +711,7 @@ function componentsFor(mid: string, cwd: string | undefined, readOnly = false): 
 // "Reply animation" off or reduced motion; once streaming ends it is plain Markdown again, without the fade's spans.
 // `lineBreaks`: a reply, read line by line as it was written (#2088, `reply-breaks.ts`): a single line break is one,
 // and steps numbered on from 5 right under a line of text are a list.
-/**
- * Another text for the Markdown inside it that would draw `source` (a reply's Bilingual translation,
- * views/chat/ReplyTranslationView.tsx): drawn the same way, with `rehype` after the usual plugins and `components` over
- * the usual ones; `key` names them for the tree cache. Any other Markdown inside draws its own text.
- */
-export const MarkdownOverride = createContext<{ source: string; text: string; rehype: PluggableList; components: Components; key: string } | null>(null);
-
-type MarkdownProps = { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean; replyItem?: string };
+export type MarkdownProps = { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; skipFade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean; replyItem?: string };
 const MAX_RICH_TEXT_CHARS = 250_000;
 
 export const Markdown = memo(function Markdown(props: MarkdownProps) {
@@ -731,23 +719,23 @@ export const Markdown = memo(function Markdown(props: MarkdownProps) {
   const over = override?.source === props.text ? override : null;
   const text = useThrottledText(over?.text ?? props.text, Boolean(props.streaming));
   if (text.length > MAX_RICH_TEXT_CHARS) {
-    return <div className={`prose-j whitespace-pre-wrap break-words ${props.small ? "prose-sm" : ""} ${props.compact ? "prose-compact" : ""}`}>{text}</div>;
+    return <MarkdownText text={text} small={props.small} compact={props.compact} />;
   }
   return <RichMarkdown {...props} text={text} over={over} />;
 });
 
-function RichMarkdown({ text, small, compact, mid, cwd, streaming, fade, lineBreaks, askImages, readOnly, replyItem, over }: MarkdownProps & { over: React.ContextType<typeof MarkdownOverride> }) {
+function RichMarkdown({ text, small, compact, mid, cwd, streaming, fade, skipFade, lineBreaks, askImages, readOnly, replyItem, over }: MarkdownProps & { over: React.ContextType<typeof MarkdownOverride> }) {
   const inheritedReadOnly = useReadOnlyFile();
   const ro = Boolean(readOnly || inheritedReadOnly);
   const components = useMemo<Components>(() => {
     const base = mid ? componentsFor(mid, cwd, ro) : markdownComponents;
     return over ? { ...base, ...over.components } : base;
   }, [mid, cwd, ro, over]);
-  const motion = useReplyMotion();
+  const motion = useReplyMotion() && !skipFade;
   const wordFade = useWordFade(Boolean(streaming) && motion, Boolean(fade && !streaming) && motion, text);
   const settled = streaming ? writtenText(text) : text;
   const paths = useMemo(() => (mid ? textPaths(settled) : []), [settled, mid]);
-  const { linkable, key } = usePathLinks(mid, cwd, paths);
+  const { linkable, key, stat } = usePathLinks(mid, cwd, paths);
   // Code is highlighted by its blocks (CodeBlock), or with the switch off by rehype-highlight over the whole reply.
   const fenced = useMemo(() => hasLanguageFence(text), [text]);
   const inBlock = codeHighlight.inBlock;
@@ -764,10 +752,11 @@ function RichMarkdown({ text, small, compact, mid, cwd, streaming, fade, lineBre
   const wantsReplyImages = useMemo(() => (mid ? /!\[[^\]\n]*\]\(/.test(text) : /!\[[^\]\n]*\]\(\s*<?https?:/i.test(text)), [text, mid]);
   const images = useReplyImages(wantsReplyImages)?.rehypeReplyImages;
   const picturesContext = useMemo(() => ({ text, ask: Boolean(askImages), mid, cwd, replyItem }), [text, askImages, mid, cwd, replyItem]);
+  // Streaming parses independent chunks. Keep the full labels until the whole message can disambiguate them.
   const rehypePlugins = useMemo<PluggableList>(
-    () => [...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...(key ? [rehypePathLinks(linkable)] : []), rehypeTableBreaks, rehypeLinkedCode, ...(over ? over.rehype : [])],
+    () => [...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...(key ? [rehypePathLinks(linkable, (path) => !streaming && stat(path)?.kind === "file")] : []), rehypeTableBreaks, rehypeLinkedCode, ...(over ? over.rehype : [])],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [key, highlight, katex, images, Boolean(mid), over],
+    [key, highlight, katex, images, Boolean(mid), streaming, over],
   );
   // Keep the first parser (and its paragraph/selection) mounted when a stream settles. Parse the
   // finished text as a whole document so cross-block references and footnotes still resolve.

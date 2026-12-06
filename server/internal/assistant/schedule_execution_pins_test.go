@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -6,6 +8,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -49,7 +52,7 @@ func TestTaskExecutionOverridePinsAcrossRestart(t *testing.T) {
 					method, path := "POST", "/api/v1/assistant/tasks"
 					if tc.old != (ModelBinding{}) {
 						setTasks(s, granted(Task{ID: "job", Title: "Check", Prompt: "Check files", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true}))
-						if err := st.PutSetting(ctx, modelRecordKey("task.job"), modelRecord{Revision: 7, Binding: tc.old}); err != nil {
+						if err := st.PutSetting(ctx, models.ModelRecordKey("task.job"), models.ModelRecord{Revision: 7, Binding: tc.old}); err != nil {
 							t.Fatal(err)
 						}
 						body["model_revision"] = 7
@@ -70,13 +73,9 @@ func TestTaskExecutionOverridePinsAcrossRestart(t *testing.T) {
 						t.Fatal(err)
 					}
 					// Run now saves first. Refuse its separate admission, leaving the same editor open.
-					st.memStore.mu.Lock()
-					st.failPut = errors.New("synthetic admission unavailable")
-					st.memStore.mu.Unlock()
+					st.FailPuts(errors.New("synthetic admission unavailable"))
 					failed := request(s, "POST", "/api/v1/assistant/tasks/"+id+"/run", `{}`)
-					st.memStore.mu.Lock()
-					st.failPut = nil
-					st.memStore.mu.Unlock()
+					st.FailPuts(nil)
 					if failed.Code != 503 || scheduleSendCount(f) != 0 {
 						t.Fatalf("failed admission dispatched work: %d %s", failed.Code, failed.Body.String())
 					}
@@ -91,7 +90,7 @@ func TestTaskExecutionOverridePinsAcrossRestart(t *testing.T) {
 						t.Fatalf("second save: %d %s", r.Code, r.Body.String())
 					}
 					restarted := newServiceOn(t, f, st)
-					main, err := restarted.resolveModel(ctx, "assistant")
+					main, err := restarted.models().ResolveModel(ctx, "assistant")
 					wantMainMachine := "server"
 					if moveComputer {
 						wantMainMachine = "remote"
@@ -99,7 +98,7 @@ func TestTaskExecutionOverridePinsAcrossRestart(t *testing.T) {
 					if err != nil || main.Provider != "launcher.codex" || restarted.settings(ctx).MachineID != wantMainMachine {
 						t.Fatalf("Assistant default did not change: %+v machine=%s err=%v", main, restarted.settings(ctx).MachineID, err)
 					}
-					record, err := restarted.modelRecord(ctx, "task."+id)
+					record, err := restarted.models().ModelRecord(ctx, "task."+id)
 					if err != nil || record.Binding.Provider != "launcher.claude" {
 						t.Fatalf("provider pin missing after restart: %+v %v", record, err)
 					}

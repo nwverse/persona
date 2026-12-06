@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -561,7 +562,7 @@ func TestAutomaticReversibleSettingFailsClosedWithoutHistory(t *testing.T) {
 
 func TestAutomaticReversibleSettingHistoryRecordsSaveFailure(t *testing.T) {
 	s, st := newReversibleSettingService(t, true)
-	st.setFailPut(errors.New("disk full"))
+	st.FailPuts(errors.New("disk full"))
 	r := callReversibleSetting(context.Background(), s, "assistant.recent_task_chats", `true`)
 	if !r.IsError || !strings.Contains(reversibleResultText(r), "disk full") {
 		t.Fatalf("settings failure result = %+v %q", r, reversibleResultText(r))
@@ -719,7 +720,7 @@ func TestSpecialSensitiveSettingsStillRequireApprovalWhenSwitchOn(t *testing.T) 
 		f.hello.Assistant.AutoApproveReversibleSettings = true
 		f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "fast", Model: "m-fast"}}
 		s := newTestService(t, f)
-		putTierProfiles(t, s, "economy", map[string]ModelTier{"standard": {Launcher: "claude"}}, nil)
+		putTierProfiles(t, s, "economy", map[string]models.ModelTier{"standard": {Launcher: "claude"}}, nil)
 		requireReversibleApproval(t, s, "model_profiles.tiers", `{"tier":"review","launcher":"claude"}`, false)
 	})
 	t.Run("assistant.admission", func(t *testing.T) {

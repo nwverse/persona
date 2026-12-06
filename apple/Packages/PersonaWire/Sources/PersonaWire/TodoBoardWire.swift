@@ -481,21 +481,122 @@ public nonisolated struct TodoBoardCounts: Codable, Hashable, Sendable {
     }
 }
 
-/// The complete v2 board, even when the list carries only a bounded closed window. Older managers omit project_groups
-/// and pending_decisions. An empty array means the manager supplied the field.
+/// A due bucket of the open to-dos, in display order: overdue, due today in the owner's time zone, and later (a later
+/// day, or no due date).
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum TodoBoardDueKey: Codable, Hashable, Sendable {
+    case overdue
+    case dueToday
+    case later
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [TodoBoardDueKey] = [.overdue, .dueToday, .later]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "overdue": self = .overdue
+        case "due_today": self = .dueToday
+        case "later": self = .later
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .overdue: "overdue"
+        case .dueToday: "due_today"
+        case .later: "later"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// One due bucket, its to-dos in the manager's order. Due groups fold nothing, so visible_count equals total_count.
+public nonisolated struct TodoBoardDueGroup: Codable, Hashable, Sendable {
+    public var key: TodoBoardDueKey
+    public var totalCount: Int
+    public var visibleCount: Int
+    public var todoIds: [TodoID]
+
+    public init(key: TodoBoardDueKey = .unknown(""), totalCount: Int = 0, visibleCount: Int = 0, todoIds: [TodoID] = []) {
+        self.key = key
+        self.totalCount = totalCount
+        self.visibleCount = visibleCount
+        self.todoIds = todoIds
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key
+        case totalCount = "total_count"
+        case visibleCount = "visible_count"
+        case todoIds = "todo_ids"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.key = (try? c.decodeIfPresent(TodoBoardDueKey.self, forKey: .key)) ?? .unknown("")
+        self.totalCount = (try? c.decodeIfPresent(Int.self, forKey: .totalCount)) ?? 0
+        self.visibleCount = (try? c.decodeIfPresent(Int.self, forKey: .visibleCount)) ?? 0
+        self.todoIds = (try? c.decodeIfPresent([TodoID].self, forKey: .todoIds)) ?? []
+    }
+}
+
+/// The open to-dos by when they are due (#19376): every bucket in order, each open to-do in exactly one.
+/// next_boundary is the next moment a to-do changes bucket, absent when none will; zone is the owner's time zone the
+/// days were read in, absent when unknown.
+public nonisolated struct TodoBoardDue: Codable, Hashable, Sendable {
+    public var groups: [TodoBoardDueGroup]
+    public var nextBoundary: String?
+    public var zone: String?
+
+    public init(groups: [TodoBoardDueGroup] = [], nextBoundary: String? = nil, zone: String? = nil) {
+        self.groups = groups
+        self.nextBoundary = nextBoundary
+        self.zone = zone
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case groups
+        case nextBoundary = "next_boundary"
+        case zone
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.groups = (try? c.decodeIfPresent([TodoBoardDueGroup].self, forKey: .groups)) ?? []
+        self.nextBoundary = try? c.decodeIfPresent(String.self, forKey: .nextBoundary)
+        self.zone = try? c.decodeIfPresent(String.self, forKey: .zone)
+    }
+}
+
+/// The complete v2 board, even when the list carries only a bounded closed window. Older managers omit
+/// project_groups, pending_decisions and due. An empty array means the manager supplied the field.
 public nonisolated struct TodoBoardProjection: Codable, Hashable, Sendable {
     public var statusGroups: [TodoBoardStatusGroup]
     public var directionGroups: [TodoBoardDirectionGroup]
     public var projectGroups: [TodoBoardProjectGroup]?
     public var pendingDecisions: [TodoPendingDecision]?
+    public var due: TodoBoardDue?
     public var sidebarTree: [TodoBoardSidebarNode]
     public var counts: TodoBoardCounts
 
-    public init(statusGroups: [TodoBoardStatusGroup] = [], directionGroups: [TodoBoardDirectionGroup] = [], projectGroups: [TodoBoardProjectGroup]? = nil, pendingDecisions: [TodoPendingDecision]? = nil, sidebarTree: [TodoBoardSidebarNode] = [], counts: TodoBoardCounts = TodoBoardCounts()) {
+    public init(statusGroups: [TodoBoardStatusGroup] = [], directionGroups: [TodoBoardDirectionGroup] = [], projectGroups: [TodoBoardProjectGroup]? = nil, pendingDecisions: [TodoPendingDecision]? = nil, due: TodoBoardDue? = nil, sidebarTree: [TodoBoardSidebarNode] = [], counts: TodoBoardCounts = TodoBoardCounts()) {
         self.statusGroups = statusGroups
         self.directionGroups = directionGroups
         self.projectGroups = projectGroups
         self.pendingDecisions = pendingDecisions
+        self.due = due
         self.sidebarTree = sidebarTree
         self.counts = counts
     }
@@ -505,6 +606,7 @@ public nonisolated struct TodoBoardProjection: Codable, Hashable, Sendable {
         case directionGroups = "direction_groups"
         case projectGroups = "project_groups"
         case pendingDecisions = "pending_decisions"
+        case due
         case sidebarTree = "sidebar_tree"
         case counts
     }
@@ -515,6 +617,7 @@ public nonisolated struct TodoBoardProjection: Codable, Hashable, Sendable {
         self.directionGroups = (try? c.decodeIfPresent([TodoBoardDirectionGroup].self, forKey: .directionGroups)) ?? []
         self.projectGroups = try? c.decodeIfPresent([TodoBoardProjectGroup].self, forKey: .projectGroups)
         self.pendingDecisions = try? c.decodeIfPresent([TodoPendingDecision].self, forKey: .pendingDecisions)
+        self.due = try? c.decodeIfPresent(TodoBoardDue.self, forKey: .due)
         self.sidebarTree = (try? c.decodeIfPresent([TodoBoardSidebarNode].self, forKey: .sidebarTree)) ?? []
         self.counts = (try? c.decodeIfPresent(TodoBoardCounts.self, forKey: .counts)) ?? TodoBoardCounts()
     }
@@ -999,6 +1102,69 @@ public nonisolated struct TodoDecisionOrigin: Codable, Hashable, Sendable {
     }
 }
 
+/// The authenticated kind of the caller that raised a decision outside a supervisor.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum TodoDecisionOutsideKind: Codable, Hashable, Sendable {
+    case script
+    case `extension`
+    case app
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [TodoDecisionOutsideKind] = [.script, .`extension`, .app]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "script": self = .script
+        case "extension": self = .`extension`
+        case "app": self = .app
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .script: "script"
+        case .`extension`: "extension"
+        case .app: "app"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// The caller that raised a decision outside a supervisor (an extension, a script on a connected computer, an app),
+/// as the hub authenticated it; never text from the caller's request.
+public nonisolated struct TodoDecisionOutside: Codable, Hashable, Sendable {
+    public var kind: TodoDecisionOutsideKind
+    public var name: String
+
+    public init(kind: TodoDecisionOutsideKind = .unknown(""), name: String = "") {
+        self.kind = kind
+        self.name = name
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case name
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = (try? c.decodeIfPresent(TodoDecisionOutsideKind.self, forKey: .kind)) ?? .unknown("")
+        self.name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+    }
+}
+
 public nonisolated struct TodoDecisionTerminal: Codable, Hashable, Sendable {
     public var machineId: MachineID
     public var sessionId: SessionID
@@ -1175,10 +1341,22 @@ public nonisolated struct TodoDecisionAsk: Codable, Hashable, Sendable {
     public var resumeTerminal: TodoDecisionTerminal?
     public var terminalOption: String?
     public var question: String?
+    /// A decision's question in one sentence, the words its card leads with. Absent from an older manager: clients
+    /// draw question.
+    public var headline: String?
+    /// The rest of a decision's question (the headline's overflow, the reason, the evidence), without the follow-up
+    /// preview or the visual evidence; absent when the headline says it all.
+    public var detail: String?
+    /// What choosing an option sends as a one-shot bot message, and where, in the words question appends; absent when
+    /// no option sends one.
+    public var followUpPreview: String?
     public var whyOwner: String?
     public var options: [TodoDecisionOption]?
     public var costOfWaiting: String?
     public var from: TodoDecisionOrigin?
+    /// Who raised a decision outside a supervisor; such a decision has no from, and its stands is the background its
+    /// caller gave.
+    public var outside: TodoDecisionOutside?
     public var stands: String?
     public var background: String?
     public var deadline: String?
@@ -1188,7 +1366,7 @@ public nonisolated struct TodoDecisionAsk: Codable, Hashable, Sendable {
     public var suggestion: TodoDecisionRuleSuggestion?
     public var forBriefing: Bool?
 
-    public init(outcome: String? = nil, verdict: String = "", summary: String? = nil, recommend: String? = nil, link: String? = nil, askedAt: String = "", risk: String? = nil, resumeTerminal: TodoDecisionTerminal? = nil, terminalOption: String? = nil, question: String? = nil, whyOwner: String? = nil, options: [TodoDecisionOption]? = nil, costOfWaiting: String? = nil, from: TodoDecisionOrigin? = nil, stands: String? = nil, background: String? = nil, deadline: String? = nil, `default`: String? = nil, responses: [String]? = nil, response: String? = nil, suggestion: TodoDecisionRuleSuggestion? = nil, forBriefing: Bool? = nil) {
+    public init(outcome: String? = nil, verdict: String = "", summary: String? = nil, recommend: String? = nil, link: String? = nil, askedAt: String = "", risk: String? = nil, resumeTerminal: TodoDecisionTerminal? = nil, terminalOption: String? = nil, question: String? = nil, headline: String? = nil, detail: String? = nil, followUpPreview: String? = nil, whyOwner: String? = nil, options: [TodoDecisionOption]? = nil, costOfWaiting: String? = nil, from: TodoDecisionOrigin? = nil, outside: TodoDecisionOutside? = nil, stands: String? = nil, background: String? = nil, deadline: String? = nil, `default`: String? = nil, responses: [String]? = nil, response: String? = nil, suggestion: TodoDecisionRuleSuggestion? = nil, forBriefing: Bool? = nil) {
         self.outcome = outcome
         self.verdict = verdict
         self.summary = summary
@@ -1199,10 +1377,14 @@ public nonisolated struct TodoDecisionAsk: Codable, Hashable, Sendable {
         self.resumeTerminal = resumeTerminal
         self.terminalOption = terminalOption
         self.question = question
+        self.headline = headline
+        self.detail = detail
+        self.followUpPreview = followUpPreview
         self.whyOwner = whyOwner
         self.options = options
         self.costOfWaiting = costOfWaiting
         self.from = from
+        self.outside = outside
         self.stands = stands
         self.background = background
         self.deadline = deadline
@@ -1224,10 +1406,14 @@ public nonisolated struct TodoDecisionAsk: Codable, Hashable, Sendable {
         case resumeTerminal = "resume_terminal"
         case terminalOption = "terminal_option"
         case question
+        case headline
+        case detail
+        case followUpPreview = "follow_up_preview"
         case whyOwner = "why_owner"
         case options
         case costOfWaiting = "cost_of_waiting"
         case from
+        case outside
         case stands
         case background
         case deadline
@@ -1250,10 +1436,14 @@ public nonisolated struct TodoDecisionAsk: Codable, Hashable, Sendable {
         self.resumeTerminal = try? c.decodeIfPresent(TodoDecisionTerminal.self, forKey: .resumeTerminal)
         self.terminalOption = try? c.decodeIfPresent(String.self, forKey: .terminalOption)
         self.question = try? c.decodeIfPresent(String.self, forKey: .question)
+        self.headline = try? c.decodeIfPresent(String.self, forKey: .headline)
+        self.detail = try? c.decodeIfPresent(String.self, forKey: .detail)
+        self.followUpPreview = try? c.decodeIfPresent(String.self, forKey: .followUpPreview)
         self.whyOwner = try? c.decodeIfPresent(String.self, forKey: .whyOwner)
         self.options = try? c.decodeIfPresent([TodoDecisionOption].self, forKey: .options)
         self.costOfWaiting = try? c.decodeIfPresent(String.self, forKey: .costOfWaiting)
         self.from = try? c.decodeIfPresent(TodoDecisionOrigin.self, forKey: .from)
+        self.outside = try? c.decodeIfPresent(TodoDecisionOutside.self, forKey: .outside)
         self.stands = try? c.decodeIfPresent(String.self, forKey: .stands)
         self.background = try? c.decodeIfPresent(String.self, forKey: .background)
         self.deadline = try? c.decodeIfPresent(String.self, forKey: .deadline)

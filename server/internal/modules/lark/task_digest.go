@@ -81,7 +81,9 @@ type digestWindowState[E any] struct {
 	entries      []E
 	seen         map[string]struct{} // dedup ids already counted in this window
 	dirty        bool                // holds arrivals not yet announced by a fresh post
-	flushGen     uint64              // monotonic token invalidating superseded PostLater flush callbacks
+	flushGen     uint64              // monotonic token invalidating superseded PostLater callbacks
+	retryAttempt int                 // autonomous unposted-card retries already scheduled in this window
+	retryPending bool                // one unposted-card retry timer is currently outstanding
 }
 
 func newKeyedCoalescer[E any](window, renotify time.Duration, most int, driver digestDriver[E]) *keyedCoalescer[E] {
@@ -151,28 +153,38 @@ func (c *keyedCoalescer[E]) Add(ctx context.Context, key string, e E) {
 	if w.opened.IsZero() || now.Sub(w.opened) >= c.window {
 		w.opened, w.cardPostedAt, w.total, w.messageID, w.entries, w.dirty = now, time.Time{}, 0, "", nil, false
 		w.seen = map[string]struct{}{}
+		w.retryAttempt, w.retryPending = 0, false
 		w.flushGen++
 	}
 	// Same occurrence replayed within the window (e.g. a retried mirror of one turn): count it once.
+	// The one exception is a first card whose post returned no message id: its entry is still dirty,
+	// so an immediate same-turn replay must retry that full card instead of being swallowed by dedup.
+	replayingFirst := false
 	if c.dedupKey != nil {
 		if dk := c.dedupKey(e); dk != "" {
 			if w.seen == nil {
 				w.seen = map[string]struct{}{}
 			}
 			if _, dup := w.seen[dk]; dup {
-				w.mu.Unlock()
-				return
+				if w.total != 1 || w.messageID != "" || !w.dirty || len(w.entries) != 1 {
+					w.mu.Unlock()
+					return
+				}
+				replayingFirst = true
+			} else {
+				w.seen[dk] = struct{}{}
 			}
-			w.seen[dk] = struct{}{}
 		}
 	}
-	w.total++
-	w.dirty = true
-	if len(w.entries) < c.most {
-		w.entries = append(w.entries, e)
-	} else {
-		copy(w.entries, w.entries[1:])
-		w.entries[len(w.entries)-1] = e
+	if !replayingFirst {
+		w.total++
+		w.dirty = true
+		if len(w.entries) < c.most {
+			w.entries = append(w.entries, e)
+		} else {
+			copy(w.entries, w.entries[1:])
+			w.entries[len(w.entries)-1] = e
+		}
 	}
 	windowOpened := w.opened
 	first, messageID, cardPostedAt := w.total == 1, w.messageID, w.cardPostedAt
@@ -181,24 +193,10 @@ func (c *keyedCoalescer[E]) Add(ctx context.Context, key string, e E) {
 
 	// First in the window: the ordinary single-result card, so one result still reads as before.
 	if first {
-		card, fallback := c.driver.renderFirst(ctx, key, e)
-		mid, err := c.driver.digestPost(ctx, card, fallback)
-		if err != nil {
-			c.driver.digestLog("first card: %v", err)
-			return
-		}
-		w.mu.Lock()
-		updated := w.opened.Equal(windowOpened) && w.messageID == ""
-		if updated {
-			w.messageID = mid
-			w.cardPostedAt = now
-			w.dirty = false
-			w.flushGen++
-		}
-		w.mu.Unlock()
-		c.driver.rememberFirst(ctx, mid, key, e)
-		if updated {
-			c.armFlush(w, windowOpened, mid)
+		if err := c.postFirst(ctx, w, key, e, windowOpened, now); err != nil {
+			// TaskDigestMirror has no error return and its production caller does not redrive it.
+			// Recover autonomously, while retaining same-turn replay as an immediate recovery path.
+			c.armUnpostedRetry(w, key, windowOpened, err)
 		}
 		return
 	}
@@ -238,13 +236,46 @@ func (c *keyedCoalescer[E]) Add(ctx context.Context, key string, e E) {
 	c.armFlush(w, windowOpened, messageID)
 }
 
+// postFirst posts the ordinary full first card and tracks it on the window. An empty-ID error is
+// returned for the bounded retry; an error carrying a message ID is an ambiguous successful post.
+// Caller must hold w.postMu.
+func (c *keyedCoalescer[E]) postFirst(ctx context.Context, w *digestWindowState[E], key string, e E, windowOpened, now time.Time) error {
+	card, fallback := c.driver.renderFirst(ctx, key, e)
+	mid, err := c.driver.digestPost(ctx, card, fallback)
+	if err != nil {
+		c.driver.digestLog("first card: %v", err)
+		if mid == "" {
+			return err
+		}
+		// The card exists despite the ambiguous error. Track it so replay and timers cannot duplicate it.
+	}
+	w.mu.Lock()
+	updated := w.opened.Equal(windowOpened) && w.messageID == ""
+	if updated {
+		w.messageID = mid
+		w.cardPostedAt = now
+		w.dirty = false
+		w.retryAttempt, w.retryPending = 0, false
+		w.flushGen++
+	}
+	w.mu.Unlock()
+	c.driver.rememberFirst(ctx, mid, key, e)
+	if updated {
+		c.armFlush(w, windowOpened, mid)
+	}
+	return nil
+}
+
 // postSummary posts a new summary card and tracks it on the window. When arm is true it also arms
 // the trailing flush for the new card. Caller must hold w.postMu.
-func (c *keyedCoalescer[E]) postSummary(ctx context.Context, w *digestWindowState[E], key string, windowOpened time.Time, replaceID string, now time.Time, card *botcard.Card, fallback string, arm bool) {
+func (c *keyedCoalescer[E]) postSummary(ctx context.Context, w *digestWindowState[E], key string, windowOpened time.Time, replaceID string, now time.Time, card *botcard.Card, fallback string, arm bool) error {
 	mid, err := c.driver.digestPost(ctx, card, fallback)
 	if err != nil {
 		c.driver.digestLog("summary post: %v", err)
-		return
+		if mid == "" {
+			return err
+		}
+		// As for the first card, a returned message ID makes this an ambiguous success, not a retryable miss.
 	}
 	w.mu.Lock()
 	updated := w.opened.Equal(windowOpened) && (w.messageID == replaceID || w.messageID == "")
@@ -252,12 +283,84 @@ func (c *keyedCoalescer[E]) postSummary(ctx context.Context, w *digestWindowStat
 		w.messageID = mid
 		w.cardPostedAt = now
 		w.dirty = false
+		w.retryAttempt, w.retryPending = 0, false
 		w.flushGen++
 	}
 	w.mu.Unlock()
 	c.driver.rememberSummary(ctx, mid, key)
 	if updated && arm {
 		c.armFlush(w, windowOpened, mid)
+	}
+	return nil
+}
+
+// armUnpostedRetry keeps at most one bounded autonomous retry outstanding for an unposted window.
+// The shared flushGen fences stale callbacks; permanent failures and ambiguous/successful posts stop recovery.
+// Caller must hold w.postMu.
+func (c *keyedCoalescer[E]) armUnpostedRetry(w *digestWindowState[E], key string, windowOpened time.Time, err error) {
+	if err == nil {
+		return
+	}
+	w.mu.Lock()
+	if !w.opened.Equal(windowOpened) || w.messageID != "" || !w.dirty || len(w.entries) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	if !botcard.Transient(err) {
+		w.retryAttempt, w.retryPending = 0, false
+		w.flushGen++
+		w.mu.Unlock()
+		return
+	}
+	if w.retryPending || w.retryAttempt >= mirrorRetries {
+		w.mu.Unlock()
+		return
+	}
+	w.retryAttempt++
+	attempt := w.retryAttempt
+	w.retryPending = true
+	w.flushGen++
+	gen := w.flushGen
+	w.mu.Unlock()
+	c.driver.digestLater(mirrorRetry, func() {
+		c.retryUnposted(key, windowOpened, gen, attempt)
+	})
+}
+
+// retryUnposted retries the retained window after its first post failed. A single turn keeps its full
+// first card; if more arrivals joined before the timer fired, the retry carries the complete summary.
+// Caller does not hold locks; postMu serializes this with arrivals and trailing flushes.
+func (c *keyedCoalescer[E]) retryUnposted(key string, windowOpened time.Time, gen uint64, attempt int) {
+	w := c.windowFor(key)
+	ctx, cancel := c.driver.flushContext(key)
+	defer cancel()
+	if ctx.Err() != nil {
+		return
+	}
+	w.postMu.Lock()
+	defer w.postMu.Unlock()
+	w.mu.Lock()
+	if w.flushGen != gen || !w.opened.Equal(windowOpened) || w.messageID != "" || !w.dirty || len(w.entries) == 0 ||
+		!w.retryPending || w.retryAttempt != attempt {
+		w.mu.Unlock()
+		return
+	}
+	w.retryPending = false
+	entries, total := cloneDigestEntries(w.entries), w.total
+	w.mu.Unlock()
+	if !c.driver.flushAllowed(ctx) {
+		return
+	}
+	now := c.driver.digestNow()
+	if total == 1 {
+		if err := c.postFirst(ctx, w, key, entries[0], windowOpened, now); err != nil {
+			c.armUnpostedRetry(w, key, windowOpened, err)
+		}
+		return
+	}
+	card, fallback := c.driver.renderSummary(ctx, key, entries, total)
+	if err := c.postSummary(ctx, w, key, windowOpened, "", now, card, fallback, false); err != nil {
+		c.armUnpostedRetry(w, key, windowOpened, err)
 	}
 }
 
@@ -324,10 +427,11 @@ func taskDigestKey(to assistantwire.SessionRef) string {
 // taskDigestEntry is one routine task result retained in a task window.
 type taskDigestEntry struct {
 	to     assistantwire.SessionRef
-	label  string // the localized task/source label (first-card header and thread title)
-	head   string // one-line row title (the turn's short question, else the label)
-	text   string // the full answer Markdown (the first card renders it whole; summary rows clip it)
-	turnID string // turn.Turn occurrence id, for same-turn replay dedup
+	label  string    // the localized task/source label (first-card header and thread title)
+	head   string    // one-line row title (the turn's short question, else the label)
+	text   string    // the full answer Markdown (the first card renders it whole; summary panels carry it folded)
+	turnID string    // turn.Turn occurrence id, for same-turn replay dedup
+	at     time.Time // arrival time (the table's machine·time cell and the metric age)
 }
 
 // TaskDigestMirror coalesces one routine scheduled-task result turn into the per-conversation digest
@@ -359,6 +463,7 @@ func (l *Layer) TaskDigestMirror(ctx context.Context, to assistantwire.LarkMirro
 		head:   clip(head, 80),
 		text:   turn.Answer,
 		turnID: turn.Turn,
+		at:     s.h.PostNow(),
 	}
 	l.tasks.Add(ctx, taskDigestKey(to.SessionRef), entry)
 }
@@ -456,48 +561,55 @@ func (d taskDigestDriver) flushAllowed(ctx context.Context) bool {
 	return ready && f.Pushes
 }
 
-// taskDigestCard renders a per-conversation task digest and its plain-text fallback: the shared
-// latest-8 rows with total count, one-line title, task label, a clipped summary and a PageBtn deep
-// link per recent row. The richer taskResultCard template (status marks, machine·time, folded full
-// answer and inline decision buttons) is Feishu-PR3/PR4; this card delivers the PR1 coalescing.
+// taskDigestCard renders a per-conversation task digest through the Feishu-PR3a semantic
+// taskResultCard: a priority-color header + tag, the metric header (total/runs/errors/age), a
+// root-level native table of the latest runs (colored status options, lark_md title+deep link,
+// machine·time, page_size≤10), the FULL answer in one folded panel per row (email-masked, with a
+// budget-driven shorten/drop degradation) and a separated action row (a switch-to-conversation
+// primary callback plus the PageBtn deep link). The coalescer uses this from the second arrival
+// on; the window's first arrival keeps renderFirst's full Mirror-style answer card (F1).
 func taskDigestCard(l i18n.Lang, s core, ctx context.Context, entries []taskDigestEntry, total int) (*botcard.Card, string) {
-	title := i18n.T(l, "assistant-feishu_cards.task_digest_title")
-	head := title + " · " + strconv.Itoa(total)
-	subtitle := i18n.T(l, "assistant-feishu_cards.task_digest_note", i18n.Args{"count": total})
-	if len(entries) > 0 && entries[0].label != "" {
-		subtitle = entries[0].label + " · " + subtitle
+	title := i18n.T(l, "assistant-feishu_cards.task_digest_title") + " · " + strconv.Itoa(total)
+	now := s.h.PostNow()
+
+	// Every entry in one window shares the window key (machine+session), so the conversation
+	// deep link and the switch callback are the same for the whole card.
+	var link string
+	var primary, page botcard.Button
+	if len(entries) > 0 {
+		first := entries[0]
+		if u := digestButtonURL(s.openButton(ctx, first.to.MachineID, first.to.SessionID)); u != "" {
+			link = u
+			page = botcard.PageBtn(i18n.T(l, "assistant-feishu_cards.link_conversation"), u)
+		}
+		primary = botcard.Btn(i18n.T(l, "assistant-feishu_cards.task_result_continue"), botcard.Primary, map[string]any{
+			"a": "switch", "k": targetPersona,
+			"m": first.to.MachineID, "s": first.to.SessionID,
+			// The callback value is part of the card JSON audited by Feishu: mask any email in
+			// the task label so an address in the name cannot trigger 230028 EMAIL_ADDRESS.
+			"t": clip(oneLine(maskEmails(first.label)), 30),
+		})
 	}
-	card := botcard.NewCard(head, botcard.Blue, head).Subtitle(subtitle)
-	var fb strings.Builder
-	fb.WriteString(head + "\n")
-	for i, e := range entries {
-		if i > 0 {
-			card.HR()
-		}
-		rowHead := clip(oneLine(e.head), 80)
-		line := "**" + botcard.EscapeMarkdown(rowHead) + "**"
-		if e.label != "" {
-			line += " · " + botcard.EscapeMarkdown(clip(oneLine(e.label), 40))
-		}
-		card.Markdown(line)
-		text := clip(sanitizeAgentDoneBody(oneLine(e.text)), 240)
-		if text != "" {
-			card.Markdown(botcard.CardMarkdown(text))
-		}
-		fb.WriteString("· " + rowHead + "\n")
-		if text != "" {
-			fb.WriteString(text + "\n")
-		}
-		if i < 4 {
-			if u := digestButtonURL(s.openButton(ctx, e.to.MachineID, e.to.SessionID)); u != "" {
-				card.AppendToLinks(botcard.PageBtn(clip(rowHead, 18), u))
-			}
-		}
+
+	rows := make([]taskResultEntry, 0, len(entries))
+	for _, e := range entries {
+		rows = append(rows, taskResultEntry{
+			level:   taskResultLevel(e.text),
+			title:   e.head,
+			link:    link,
+			machine: e.to.MachineID,
+			at:      e.at,
+			answer:  e.text,
+		})
 	}
-	if total > len(entries) {
-		more := i18n.T(l, "assistant-feishu_cards.task_digest_more", i18n.Args{"more": total - len(entries)})
-		card.Note(more)
-		fb.WriteString(more + "\n")
-	}
-	return card, strings.TrimSpace(fb.String())
+	return taskResultCard(taskResultInput{
+		lang:    l,
+		now:     now,
+		title:   title,
+		tag:     i18n.T(l, "assistant-feishu_cards.task_result_tag"),
+		total:   total,
+		entries: rows,
+		primary: primary,
+		page:    page,
+	})
 }

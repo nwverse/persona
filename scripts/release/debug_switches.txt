@@ -24,6 +24,7 @@ newAssistant
 openAbout
 openAdvancedSettings
 openAgent
+openAgentSettings
 openAgentsFresh
 openAlarms
 openAllWork
@@ -56,6 +57,7 @@ openConnectorMessages
 openConnectorPlugin
 openConnectorTelegram
 openConnectors
+openCoreTask
 openDayCatchUp
 openDayRecap
 openDesktopSheet
@@ -89,6 +91,7 @@ openInboxFirst
 openInboxItem
 openInboxRule
 openInboxSources
+openIntegrations
 openIslandDiagnostics
 openIslandSettings
 openKnowledgeSelection
@@ -151,6 +154,7 @@ openPeople
 openPeopleQuery
 openPermissionModes
 openPersona
+openPersonalTodos
 openPlugin
 openPluginMarket
 openPluginMarkets
@@ -164,6 +168,7 @@ openRecapsFresh
 openRecording
 openReportRecord
 openRescheduleTitled
+openResourcesSection
 openSSHTunnel
 openScreenDemo
 openScreenFresh

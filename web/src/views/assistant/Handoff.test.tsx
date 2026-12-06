@@ -12,9 +12,12 @@ vi.hoisted(() => {
 });
 
 import { currentLanguage, initI18n, t } from "../../i18n";
-import { getFeedState, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
+import { when } from "../../lib/format";
+import { getFeedState, loadEarlierFeed, loadFeed, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { handoffFrom } from "../../lib/handoff";
 import { setAgentOpenMode } from "../../lib/agent-open";
+import { BUILTIN_MANAGER, noteConversation, resetManagerChoice } from "../../lib/manager-choice";
+import { resetRoster, setRoster } from "../../lib/managers";
 import { closePanel, getPanel } from "../../lib/panel";
 import { stateCount } from "../../lib/state-labels";
 import { runtimeIdentity, SESSIONS_LOOKUP_FEATURE } from "../../lib/runtime-list";
@@ -82,10 +85,78 @@ async function show(item: FeedItem, todos: Todo[], sessions: Session[]) {
 }
 
 describe("hand-off cards", () => {
+  it("renders reference-only feed plans in the timeline, handoff group and pending tray, with an embedded fallback", async () => {
+    const conversation = "plan-ref-cards";
+    const pendingAt = "2026-11-10T08:01:00Z";
+    const watermark = "2026-11-10T08:03:00Z";
+    const openPlan = (id: string, title: string): TaskPlan => ({
+      id, conversation, state: "open", tasks: [{ title, prompt: "", machine: agent.machine_id, cwd: agent.cwd }],
+    });
+    const line = (plan: TaskPlan, at: string): FeedItem => ({ id: `feed-${plan.id}`, conversation, at, kind: "plan", ref: plan.id });
+    const open = openPlan("open-ref", "Review the draft");
+    const fallback = openPlan("embedded-ref", "Check the archived draft");
+    const started: TaskPlan = {
+      ...openPlan("started-ref", "Run the build"),
+      state: "started",
+      tasks: ["build-a", "build-b", "build-c"].map((id) => ({
+        title: id, prompt: "", machine: agent.machine_id, cwd: agent.cwd, todo_id: id,
+      })),
+    };
+    const recent = line(open, pendingAt);
+    const older = line(started, at);
+    const embedded = { ...line(fallback, "2026-11-10T08:02:00Z"), body: { plan: fallback } };
+    const queries: string[] = [];
+    setRoster({ default: BUILTIN_MANAGER, managers: [{ id: BUILTIN_MANAGER, name: "Assistant", online: true, feed_tail: true }] });
+    noteConversation(conversation, BUILTIN_MANAGER);
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, "http://localhost");
+      if (!url.pathname.endsWith("/feed")) return Response.json({});
+      queries.push(url.search);
+      if (url.searchParams.has("tail")) return Response.json({ items: [recent, embedded], plans: { [open.id]: open },
+        pending_plan_ids: [open.id], watermark, older_cursor: "earlier" });
+      return Response.json({ items: [older], plans: { [started.id]: started }, older_cursor: "" });
+    }));
+
+    try {
+      await loadFeed(conversation);
+      await loadEarlierFeed(conversation, Date.parse(older.at));
+      expect(queries).toEqual(["?tail=200&plans=ref", "?older_cursor=earlier&plans=ref"]);
+      const items = getFeedState().feeds[conversation];
+      await act(async () => root.render(<>
+        <AssistantActionBar conversation={conversation} />
+        <section data-plan-timeline>{items.slice(1).map((item) => <FeedLineView item={item} simplified key={item.id} />)}</section>
+        <HandoffFeedRun items={items.slice(0, 1)} />
+      </>));
+      await settle();
+
+      const timeline = host.querySelector("[data-plan-timeline]");
+      expect(timeline?.textContent).toContain("Review the draft");
+      expect(timeline?.textContent).toContain("Check the archived draft");
+      expect(timeline?.querySelectorAll("[data-plan-actions]")).toHaveLength(2);
+      const group = host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!;
+      expect(group).not.toBeNull();
+      act(() => group.click());
+      expect(cards().map((card) => card.dataset.handoffCard)).toEqual(["started-ref/0", "started-ref/1", "started-ref/2"]);
+
+      const needs = host.querySelector<HTMLButtonElement>('[data-tray-entry="needs"]')!;
+      expect(needs.textContent).toBe(`${t("lib-state-labels.needs_you")}1`);
+      await act(async () => needs.click());
+      await settle();
+      expect(host.querySelector('[data-needs-row="plan:open-ref"]')?.textContent).toContain("Review the draft");
+      expect(host.querySelector('[data-needs-row="plan:embedded-ref"]')).toBeNull();
+    } finally {
+      act(() => {
+        resetManagerChoice();
+        resetRoster();
+      });
+    }
+  });
+
   it.each([
-    ["en", "Carried over 4 tasks from last main chat", "Waiting", "Needs your attention"],
-    ["zh-Hans", "已承接旧主对话的 4 个任务", "等待中", "待处理"],
-    ["ja", "前のメインチャットから4件を引き継ぎました", "待機中", "対応待ち"],
+    // a task waiting on its owner says the needs-you state's one name (lib/state-labels.ts, #23160)
+    ["en", "Carried over 4 tasks from last main chat", "Waiting", "Needs you"],
+    ["zh-Hans", "已承接旧主对话的 4 个任务", "等待中", "需要你"],
+    ["ja", "前のメインチャットから4件を引き継ぎました", "待機中", "要対応"],
   ] as const)("folds carried tasks into one row in %s and shows their actual states", async (lang, summary, parked, pending) => {
     const previous = currentLanguage();
     await initI18n(lang);
@@ -384,6 +455,20 @@ describe("the card's words", () => {
     expect(lastActive({ activity_at: new Date(now - 10_000).toISOString() }, now)).toBe(t("assistant-tasks.handoff_active_now"));
     expect(lastActive({ updated_at: new Date(now - 5 * 60_000).toISOString() }, now)).toMatch(/5/);
     expect(lastActive({}, now)).toBeUndefined();
+  });
+
+  it("writes that time by the one time rule: within today how long ago, before today the date", () => {
+    // 2026-11-10 10:00 local, so the hours below stay inside the same calendar day whatever the test machine's zone
+    const now = new Date(2026, 10, 10, 10, 0, 0).getTime();
+    const hoursAgo = new Date(now - 3 * 3600_000).toISOString();
+    const beforeToday = new Date(2026, 10, 4, 21, 30, 0).toISOString();
+    expect(lastActive({ updated_at: hoursAgo }, now)).toBe(t("assistant-tasks.handoff_last_active", { when: when(hoursAgo, now) }));
+    expect(lastActive({ updated_at: hoursAgo }, now)).toContain(t("lib-format.hours_ago", { count: 3 }));
+    // the date, never "6 days ago" or a weekday
+    expect(lastActive({ updated_at: beforeToday }, now)).toContain(when(beforeToday, now));
+    expect(lastActive({ updated_at: beforeToday }, now)).not.toMatch(/ago|前|日前/);
+    // the phone's narrow card writes the same words, not a short style of its own
+    expect(lastActive({ updated_at: beforeToday }, now, true)).toBe(when(beforeToday, now));
   });
 });
 

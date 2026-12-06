@@ -25,7 +25,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// These tools were introduced after the legacy inventory was frozen.
-	newTools := []string{"decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "watch_source", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read", "schedule_run_quiet", "owner_messages"}
+	newTools := []string{"decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "watch_source", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read", "schedule_run_quiet", "owner_messages", "todo_visual"}
 	newTools = append(newTools, personalTodoTools...)
 	newTools = append(newTools, taskKernelTools...)
 	newTools = append(newTools, workspaceConfigTools...)
@@ -33,6 +33,9 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, workspaceGovernanceTools...)
 	newTools = append(newTools, workspaceProgressTools...)
 	newTools = append(newTools, "expand_event")
+	// ST2 MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
+	// mcp/fold/ and are loaded like every other MCP prompt.
+	newTools = append(newTools, "persona_tools_search", "persona_tool_call")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -154,6 +157,58 @@ func withoutDescriptions(v any) any {
 		}
 	}
 	return v
+}
+
+func TestMCPSettingsV2Golden(t *testing.T) {
+	type schema struct {
+		Type                 string                     `json:"type"`
+		Properties           map[string]json.RawMessage `json:"properties"`
+		AdditionalProperties bool                       `json:"additionalProperties"`
+	}
+	added := make(map[string]map[string]json.RawMessage)
+	for _, lang := range []string{"en", "zh-Hans", "ja"} {
+		legacy, enabled := Tool("persona_settings", lang), SettingsV2Tool(lang)
+		var off, on schema
+		if err := json.Unmarshal(legacy.InputSchema, &off); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(enabled.InputSchema, &on); err != nil {
+			t.Fatal(err)
+		}
+		added[lang] = make(map[string]json.RawMessage)
+		for _, name := range []string{"category", "query", "scope", "target"} {
+			raw := on.Properties[name]
+			if !strings.Contains(string(raw), `"type":"string"`) || (name != "scope" && strings.Contains(string(raw), `"enum"`)) {
+				t.Fatalf("%s %s must be an open string: %s", lang, name, raw)
+			}
+			added[lang][name] = raw
+			delete(on.Properties, name)
+		}
+		added[lang]["action"] = on.Properties["action"]
+		withoutReset := strings.Replace(string(on.Properties["action"]), `,"reset"`, "", 1)
+		if withoutReset == string(on.Properties["action"]) || withoutReset != string(off.Properties["action"]) {
+			t.Fatalf("%s: unexpected change to the Settings v2 actions", lang)
+		}
+		on.Properties["action"] = off.Properties["action"]
+		if enabled.Name != legacy.Name || enabled.Description == legacy.Description || !reflect.DeepEqual(on, off) {
+			t.Fatalf("%s: changes outside the optional Settings v2 properties", lang)
+		}
+	}
+	raw, err := json.MarshalIndent(added, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = append(raw, '\n')
+	path := "testdata/mcp_settings_v2.golden"
+	if os.Getenv("UPDATE_GOLDEN") == "1" {
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil || string(raw) != string(want) {
+		t.Fatalf("%s changed (%v); rerun with UPDATE_GOLDEN=1 and review the diff", path, err)
+	}
 }
 
 func TestMCPLanguagesKeepSchemasAndSourceContracts(t *testing.T) {

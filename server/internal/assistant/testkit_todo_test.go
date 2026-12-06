@@ -27,6 +27,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -155,10 +156,10 @@ func admissionText(s *Service, key string, args ...i18n.Args) string {
 
 // The launcher group the tests configure: the tasks' launcher "work" and a second member "work-2" share one budget of
 // two running tasks; "free" is a launcher outside every group.
-var testPool = LauncherGroup{Name: "pool", Launchers: []string{"work", "work-2"}, Cap: 2}
+var testPool = models.LauncherGroup{Name: "pool", Launchers: []string{"work", "work-2"}, Cap: 2}
 
 // withLauncherGroups pins an admission setting carrying groups (the cache stands in for the stored setting).
-func withLauncherGroups(s *Service, groups ...LauncherGroup) {
+func withLauncherGroups(s *Service, groups ...models.LauncherGroup) {
 	on := true
 	s.admission.mu.Lock()
 	s.admission.cached = &AdmissionSettings{Enabled: &on, LauncherGroups: groups}
@@ -1331,14 +1332,12 @@ type storedPlacementEntry struct {
 
 func storedPlacements(t *testing.T, st *memStore) []storedPlacementEntry {
 	t.Helper()
-	st.mu.Lock()
-	rows := make([]db.PlacementRow, 0, len(st.placements))
-	for _, row := range st.placements {
+	rows := make([]db.PlacementRow, 0, len(st.Placements()))
+	for _, row := range st.Placements() {
 		cp := row
 		cp.Decision = slices.Clone(row.Decision)
 		rows = append(rows, cp)
 	}
-	st.mu.Unlock()
 	slices.SortFunc(rows, func(a, b db.PlacementRow) int {
 		if c := a.At.Compare(b.At); c != 0 {
 			return c
@@ -1475,14 +1474,14 @@ func newPlacementTestEnv(t *testing.T) *placementTestEnv {
 		Logf:  func(string, ...any) {},
 	})
 	env.s = s
-	s.discoveredAllowAll = true
+	s.models().AllowAllDiscovered(true)
 	t.Cleanup(func() {
 		waitFor(t, "task starts settle", func() bool { return s.taskStarting.Load() == 0 })
 	})
 	s.devs = d
-	s.health.loaded = true
-	s.health.recheck = map[string]*healthRecheck{}
-	s.health.recheckAt = map[string]time.Time{}
+	s.models().HealthState().Loaded = true
+	s.models().HealthState().Recheck = map[string]*models.HealthRecheck{}
+	s.models().HealthState().RecheckAt = map[string]time.Time{}
 	on := true
 	s.admission.cached = &AdmissionSettings{Enabled: &on}
 	s.admission.at = time.Now()
@@ -1569,7 +1568,7 @@ func checkPlacementGolden(t *testing.T, p *placement, want string) {
 
 // The test store keeps placement rows under their IDs. A reconciliation must
 // finish the row written at bind, so a second row is also a test failure.
-func onlyStoredPlacement(t *testing.T, store settingsPrefixStore) placement {
+func onlyStoredPlacement(t *testing.T, store models.SettingsPrefixStore) placement {
 	t.Helper()
 	records, err := store.SettingsPrefix(context.Background(), "placement.")
 	if err != nil || len(records) != 1 {
@@ -4038,4 +4037,155 @@ func directoryNode(_ context.Context, method string, raw json.RawMessage) (any, 
 	default:
 		return nil, errors.New("unexpected operation: " + method)
 	}
+}
+
+// custodyWorld is a manager whose main conversation is "main", with a space "trip" whose lead is "lead" and whose
+// member conversations are "research" and "writing", and a conversation "loner" in no space. Agents started before
+// the custody table existed resolve through the older records: the subagent index and a to-do's supervision.
+func custodyWorld(t *testing.T) *Service {
+	t.Helper()
+	f := newFakeHub().withMachine()
+	s := newStorelessService(t, f)
+	setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "main", []string{"writing"} }) // a direction lead is no space's
+	spaceSupervised(s, "trip", "lead")
+	var rows []proto.Session
+	for _, id := range []string{"main", "research", "writing", "lead", "loner"} {
+		rows = append(rows, proto.Session{MachineID: "server", SessionID: id, Assistant: true})
+	}
+	f.setSessions("server", rows...)
+	s.convSpaces.mu.Lock()
+	for _, id := range []string{"research", "writing", "lead"} {
+		s.convSpaces.learnLocked(id, "trip")
+	}
+	s.convSpaces.mu.Unlock()
+	ctx := context.Background()
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.recordSubagentLink("box", "by-main", "server", "main", proto.SubagentOriginA2A)
+	s.recordSubagentLink("box", "by-research", "server", "research", proto.SubagentOriginDispatch)
+	s.recordSubagentLink("box", "helper", "box", "by-research", proto.SubagentOriginSpawned)
+	s.recordSubagentLink("box", "by-lead", "server", "lead", proto.SubagentOriginA2A)
+	s.recordSubagentLink("box", "by-loner", "server", "loner", proto.SubagentOriginDispatch)
+	s.todos.mu.Lock()
+	s.todos.todos["todo_w"] = &Todo{ID: "todo_w", Title: "Draft the itinerary", Origin: "writing",
+		Supervision: &Supervision{Supervisor: "writing"}}
+	s.todos.activeBySession[[2]string{"box", "by-writing"}] = "todo_w"
+	s.todos.mu.Unlock()
+	return s
+}
+
+// spaceSupervised makes lead the conversation space's configuration names as its supervisor (spaceprofile).
+func spaceSupervised(s *Service, space, lead string) {
+	s.trackReg.mu.Lock()
+	defer s.trackReg.mu.Unlock()
+	s.trackReg.list, s.trackReg.at = append(s.builtinTracks(), trackEntry{Slug: space, Config: assistantwire.TrackKindConfig{
+		Supervision: "leaders"}, Override: []byte(`{"supervisor":"` + lead + `"}`)}), time.Now()
+}
+
+// briefingOn gives s one daily routine with facts on (enabled as given), due within the hour: what a held decision
+// counts on.
+func briefingOn(s *Service, enabled bool) {
+	briefingIn(s, time.Hour, enabled)
+}
+
+// briefingIn is briefingOn with the routine's next run in (to the minute, earlier), and every day at that time.
+func briefingIn(s *Service, in time.Duration, enabled bool) {
+	at := time.Now().Add(in).In(s.location(context.Background()))
+	setTasks(s, Task{ID: "morning", Title: "morning", Prompt: "p", Repeat: repeatDaily, Time: at.Format("15:04"), Enabled: enabled, Facts: true})
+}
+
+// waitingDecision is rolloutDecision marked can_wait.
+func waitingDecision() map[string]any {
+	a := rolloutDecision()
+	a["can_wait"] = true
+	return a
+}
+
+// acceptPutFails is a store that cannot write the asks.
+type acceptPutFails struct {
+	*memStore
+	fail bool
+}
+
+func (m *acceptPutFails) PutSetting(ctx context.Context, key string, v any) error {
+	if key == acceptanceKey && m.fail {
+		return errors.New("the store is away")
+	}
+	return m.memStore.PutSetting(ctx, key, v)
+}
+
+func (m *memStore) PlacementAudit(_ context.Context, since time.Time, limit int) ([]db.PlacementRow, error) {
+	vals := m.RawPrefix("")
+	values := make(map[string][]byte, len(vals))
+	for key, raw := range vals {
+		values[key] = slices.Clone(raw)
+	}
+	type rowAt struct {
+		row db.PlacementRow
+		at  time.Time
+	}
+	var selected []rowAt
+	for key, raw := range values {
+		if !strings.HasPrefix(key, "placement.") {
+			continue
+		}
+		var p placement
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if p.SchedulerAction == "" {
+			continue
+		}
+		at := p.SchedulerAt
+		if at.IsZero() {
+			at = p.At
+		}
+		if !since.IsZero() && at.Before(since) {
+			continue
+		}
+		selected = append(selected, rowAt{row: db.PlacementRow{
+			ID: strings.TrimPrefix(key, "placement."), TaskID: p.TaskID, Machine: firstNonEmpty(p.Choice, p.Target), SessionID: p.SessionID,
+			At: p.At, Decision: json.RawMessage(raw),
+		}, at: at})
+	}
+	slices.SortFunc(selected, func(a, b rowAt) int {
+		switch {
+		case a.at.After(b.at):
+			return -1
+		case a.at.Before(b.at):
+			return 1
+		default:
+			return strings.Compare(a.row.ID, b.row.ID)
+		}
+	})
+	if len(selected) > limit {
+		selected = selected[:limit]
+	}
+	out := make([]db.PlacementRow, 0, len(selected))
+	for _, item := range selected {
+		out = append(out, item.row)
+	}
+	return out, nil
+}
+
+// planStartInfoStore combines durable plans with the known-track and information-category fakes needed by exitUse.
+type planStartInfoStore struct {
+	*profileTaskStore
+	tracks []db.Track
+	info   *infoCategoryMemStore
+}
+
+func (st *planStartInfoStore) Tracks(context.Context) ([]db.Track, error) { return st.tracks, nil }
+
+func (st *planStartInfoStore) AddInfoCategories(ctx context.Context, kind, ref string, cats []string, by, model string) error {
+	return st.info.AddInfoCategories(ctx, kind, ref, cats, by, model)
+}
+
+func (st *planStartInfoStore) RemoveInfoCategories(ctx context.Context, kind, ref string, cats []string) error {
+	return st.info.RemoveInfoCategories(ctx, kind, ref, cats)
+}
+
+func (st *planStartInfoStore) InfoCategories(ctx context.Context, kind string, refs []string) (map[string][]db.InfoCategory, error) {
+	return st.info.InfoCategories(ctx, kind, refs)
 }

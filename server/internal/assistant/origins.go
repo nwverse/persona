@@ -46,9 +46,6 @@ const (
 	OriginAside = "aside"
 )
 
-// purposeLarkAgent is the model purpose the Feishu plugin's /agent conversations run under.
-const purposeLarkAgent = "lark.agent"
-
 // Who noted an origin: the start itself, or the backfill (which a redo may judge again).
 const (
 	originByStart    = "start"
@@ -109,8 +106,8 @@ func (s *Service) saveOriginsLocked(ctx context.Context) error {
 	return st.PutSetting(ctx, originsKey, s.origins.m)
 }
 
-// originSet notes where a conversation the hub just started comes from, and the extension that opened it (ext, "" for
-// none): it replaces whatever the backfill may have guessed from the list in between.
+// originSet records a new conversation's origin and opener (ext, "" for none), replacing any backfill guess.
+// It schedules the snapshot so the start can answer without waiting for the hub.
 func (s *Service) originSet(ctx context.Context, machine, id, origin, ref, ext string) {
 	if id == "" {
 		return
@@ -134,7 +131,7 @@ func (s *Service) originSet(ctx context.Context, machine, id, origin, ref, ext s
 	if err != nil {
 		s.logf("save conversation origins: %v", err)
 	}
-	s.publish(ctx)
+	s.publishSoon()
 }
 
 // originMadeMain drops the extension that opened conversation id, which becomes the main one: it is the user's from

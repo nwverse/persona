@@ -23,6 +23,7 @@ func (n *Node) doctorOptions() DoctorOptions {
 	if n.doctorAt != nil {
 		return n.doctorAt()
 	}
+	contracts := n.hubSupportsPersonaContracts()
 	opts := DoctorOptions{
 		Dir: n.dir, Bin: n.bin,
 		NodeSock: nodeclient.SocketPath(), RuntimeSock: RuntimeSocketPath(), HerdrSock: herdr.SocketPath(),
@@ -31,6 +32,9 @@ func (n *Node) doctorOptions() DoctorOptions {
 		SessionRoutes: n.sessionRoutesCheckIn,
 		CodexHooks:    n.codexHooksCheckIn,
 		ClaudePlugin:  doctorClaudePluginReadOnly,
+		// The in-node doctor shares the live hub-capability snapshot with Agent starts, so its mcp.json check and
+		// --fix narrow or retain the same namespace set the starts use.
+		MCPContracts: &contracts,
 	}
 	if n.agyInstalled() {
 		opts.AgyHooksFile = n.agyHooksFile()

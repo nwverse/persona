@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -250,7 +252,7 @@ func TestOutboundPrivacyUsesTurnTimeoutBudget(t *testing.T) {
 	s := newServiceOn(t, f, st)
 	s.noInfoTag = false
 	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
-	if err := s.saveModelRecord(ctx, "inbox.triage", 0, ModelBinding{Provider: "launcher.claude", Model: "m-cli"}); err != nil {
+	if err := s.models().SaveModelRecord(ctx, "inbox.triage", 0, ModelBinding{Provider: "launcher.claude", Model: "m-cli"}); err != nil {
 		t.Fatal(err)
 	}
 	devs := &runDevs{text: `{"categories":[]}`}

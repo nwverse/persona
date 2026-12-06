@@ -22,7 +22,7 @@ func TestTaskWorkspaceRunsTheProgressConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	info := (Module{}).Info()
-	if !slices.Contains(info.Settings, progressAwayKey) || len(h.settings) != 1 || h.settings[0].Key != progressAwayKey {
+	if !slices.Contains(info.Settings, progressAwayKey) || !slices.ContainsFunc(h.settings, func(s modapi.Setting) bool { return s.Key == progressAwayKey }) {
 		t.Fatalf("settings: manifest %v, added %d", info.Settings, len(h.settings))
 	}
 	if !slices.Contains(info.BackgroundJobs, ownerWordsProgressJob) || !slices.Contains(info.HubRoutes, "POST "+modapi.TaskWorkspacePath+"/progress") {
@@ -101,7 +101,7 @@ func TestTaskWorkspaceRunsTheProgressConversation(t *testing.T) {
 
 // The away setting takes 0 (off) or half an hour to a day, and null for its default.
 func TestProgressAwaySetting(t *testing.T) {
-	s := progressAwaySetting()
+	s := progressAwaySetting(testPrompts{})
 	for proposed, want := range map[string]string{"1.5": "1.5", "0": "0", "24": "24", "null": ""} {
 		got, err := s.Check(json.RawMessage(proposed))
 		if err != nil || string(got) != want {
@@ -116,7 +116,33 @@ func TestProgressAwaySetting(t *testing.T) {
 	if got := string(s.Value(nil)); got != "2" {
 		t.Errorf("value in force with nothing stored = %s", got)
 	}
-	if got := s.Describe(json.RawMessage("0")); !strings.Contains(got, "off") {
+	// The approval card's line is the catalog's, in the card's language (the words: assistant/settings).
+	if got := s.Describe(json.RawMessage("0"), "zh-Hans"); got != "zh-Hans:assistant-settings_tool.progress_away_off" {
 		t.Errorf("describe 0 = %q", got)
+	}
+	if got := s.Describe(json.RawMessage("1.5"), "ja"); got != "ja:assistant-settings_tool.progress_away_on{hours=1.5}" {
+		t.Errorf("describe 1.5 = %q", got)
+	}
+}
+
+// refuseTarget is a workspace's manager check that refuses every request, as one for another manager is.
+type refuseTarget struct{ workspaceHTTPPort }
+
+func (refuseTarget) CheckTarget(w http.ResponseWriter, _ *http.Request) bool {
+	http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+	return false
+}
+
+// The Progress route checks the manager a request names before anything else, as the workspace's other routes do: a
+// refused request starts no run, and is refused even while the progress is unavailable, where it would otherwise be
+// answered 503 (the assistant's TestTaskWorkspaceRouteScopes).
+func TestProgressRouteChecksTheTargetFirst(t *testing.T) {
+	words := &testWords{}
+	for _, port := range []modapi.OwnerWordsProgressPort{words.OwnerWordsProgress(), nil} {
+		w := httptest.NewRecorder()
+		progressRoute(port, refuseTarget{}, t.Logf)(w, httptest.NewRequest(http.MethodPost, modapi.TaskWorkspacePath+"/progress", nil))
+		if w.Code != http.StatusForbidden || words.progress.starts != 0 {
+			t.Errorf("progress available %v: %d, %d runs started; want 403 and none", port != nil, w.Code, words.progress.starts)
+		}
 	}
 }
