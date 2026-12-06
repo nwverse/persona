@@ -17,6 +17,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -86,14 +87,7 @@ class AssistantIdleRewindShotsTest {
         fun openMenu(assistantScene: Boolean) {
             rule.runOnIdle { showAssistant = assistantScene }
             val chat = if (assistantScene) assistant else agent
-            rule.waitUntil(10_000) {
-                val messagesReady = rule.onAllNodesWithTag("chat-message-list", useUnmergedTree = true)
-                    .fetchSemanticsNodes().any { (it.config.getOrNull(SemanticsProperties.CollectionInfo)?.rowCount ?: 0) > 0 }
-                messagesReady && rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty()
-            }
-            // The earlier message can be outside the reverse-layout list's viewport at the largest reading size.
-            rule.onNodeWithTag("chat-message-list", useUnmergedTree = true).performScrollToNode(hasText(chat.message))
-            rule.onNodeWithText(chat.message, useUnmergedTree = true).assertIsDisplayed().performTouchInput { longClick() }
+            chat.longPressMessage(rule)
         }
 
         val output = File(System.getenv("PERSONA_REWIND_SHOTS") ?: System.getProperty("persona.shots") ?: "build/rewind-shots")
@@ -160,6 +154,17 @@ internal class IdleRewindTestChat(assistant: Boolean) {
         override suspend fun execute(session: Session, action: ChatAction) = ChatActionResult.Done
         override suspend fun verify(session: Session, action: ChatAction) = ChatActionResult.Done
     })
+
+    fun longPressMessage(rule: ComposeContentTestRule) {
+        rule.waitUntil(10_000) {
+            val messagesReady = rule.onAllNodesWithTag("chat-message-list", useUnmergedTree = true)
+                .fetchSemanticsNodes().any { (it.config.getOrNull(SemanticsProperties.CollectionInfo)?.rowCount ?: 0) > 0 }
+            messagesReady && rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty()
+        }
+        // The earlier message can be outside the reverse-layout list's viewport at the largest reading size.
+        rule.onNodeWithTag("chat-message-list", useUnmergedTree = true).performScrollToNode(hasText(message))
+        rule.onNodeWithText(message, useUnmergedTree = true).assertIsDisplayed().performTouchInput { longClick() }
+    }
 
     fun queueMessage() {
         sender.outbox.value = listOf(OutboxMessage("local", key, "Check the examples too.", DeliveryState.Queued))
