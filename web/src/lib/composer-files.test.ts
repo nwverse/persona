@@ -19,7 +19,7 @@ vi.mock("../ui/atoms", () => ({ toast: vi.fn() }));
 
 const {
   addFiles, fileDestination, fileXML, filesBusy, getComposerFiles, MAX_FILES, readyFiles, removeFile, restoreFiles, retryFile,
-  splitFileTags, takeReadyFiles, TOGETHER, withFiles,
+  splitFileTags, takeReadyFiles, TOGETHER, trimFailedFileJobs, withFiles,
 } = await import("./composer-files");
 
 const file = (name: string, size = 7) => new File([new Uint8Array(size)], name);
@@ -119,6 +119,28 @@ describe("composer files", () => {
     const left = restoreFiles(key, [{ kind: "file", path: "/u/x", name: "x" }, { kind: "file", path: "/u/y", name: "y" }]);
     expect(left.map((f) => f.name)).toEqual(["y"]);
     expect(getComposerFiles(key)).toHaveLength(MAX_FILES);
+  });
+
+  it("releases failed upload blobs from the oldest unmounted draft when over the job bound", async () => {
+    const firstKey = key;
+    addFiles(firstKey, "m", [file("old.pdf")]);
+    await settle();
+    uploads[0].reject(new ApiError(500, "failed", {}));
+    await settle();
+    const oldId = getComposerFiles(firstKey)[0].id;
+
+    key = "m/failed-other";
+    addFiles(key, "m", [file("new.pdf")]);
+    await settle();
+    uploads[1].reject(new ApiError(500, "failed", {}));
+    await settle();
+
+    expect(getComposerFiles(firstKey)[0].state).toBe("failed");
+    expect(getComposerFiles(key)[0].state).toBe("failed");
+    expect(trimFailedFileJobs(1, Number.POSITIVE_INFINITY)).toEqual([oldId]);
+    expect(getComposerFiles(firstKey)).toEqual([]);
+    expect(getComposerFiles(key)).toHaveLength(1);
+    expect(getComposerFiles(key)[0].state).toBe("failed");
   });
 });
 

@@ -3,7 +3,7 @@
 // it as a `<persona-file kind="file">` tag after what was typed. Nothing goes into the text. Kept per draft key outside
 // the composer, so an upload goes on when the box shows another conversation or closes, and a failed one stays to try
 // again or remove.
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { ApiError, credentialOwner, errorText, onCredentialChange } from "./api";
 import { conversationDeletionScope, conversationKeyDeleted, onConversationDeleted } from "./conversation-deleted";
 import { FILE_RE } from "./compatibility";
@@ -18,6 +18,9 @@ export const MAX_FILES = 10;
 export const TOGETHER = 3;
 /** What the hub takes in one chat upload (proto.MaxUploadBytes). */
 export const MAX_FILE_BYTES = 200 * 1024 * 1024;
+/** Failed uploads stay retryable in their draft, but unmounted ones must not retain arbitrary File objects forever. */
+const MAX_FAILED_JOBS = 40;
+const MAX_FAILED_JOB_BYTES = 256 * 1024 * 1024;
 
 export interface ComposerFile {
   id: string;
@@ -49,6 +52,7 @@ const currentOwner = () => {
   return JSON.stringify([owner, conversationDeletionScope()]);
 };
 const listeners = new Set<() => void>();
+const mounted = new Set<string>();
 const EMPTY: ComposerFile[] = [];
 let seq = 0;
 
@@ -74,6 +78,10 @@ export function getComposerFiles(key: string): ComposerFile[] {
 }
 
 export function useComposerFiles(key: string): ComposerFile[] {
+  useEffect(() => {
+    mounted.add(key);
+    return () => { mounted.delete(key); };
+  }, [key]);
   return useSyncExternalStore(
     (l) => {
       listeners.add(l);
@@ -125,6 +133,24 @@ export function removeFile(key: string, id: string) {
   jobs.delete(id);
   set(key, getComposerFiles(key).filter((f) => f.id !== id));
   pump(key);
+}
+
+/** Releases the oldest failed upload blobs from unmounted drafts. Their tiles are removed too, so retry never points at
+ *  a missing File; the user can choose the file again. Tests can pass small bounds directly. */
+export function trimFailedFileJobs(maxJobs = MAX_FAILED_JOBS, maxBytes = MAX_FAILED_JOB_BYTES): string[] {
+  const evicted: string[] = [];
+  for (;;) {
+    const failed = [...jobs.entries()]
+      .filter(([id, job]) => lists.get(job.key)?.some((file) => file.id === id && file.state === "failed"))
+      .map(([id, job]) => ({ id, job }));
+    const bytes = failed.reduce((sum, { job }) => sum + job.blob.size, 0);
+    if (failed.length <= maxJobs && bytes <= maxBytes) break;
+    const victim = failed.find(({ job }) => !mounted.has(job.key));
+    if (!victim) break;
+    evicted.push(victim.id);
+    removeFile(victim.job.key, victim.id);
+  }
+  return evicted;
 }
 
 /** A failed one goes again. */
@@ -238,6 +264,7 @@ async function run(id: string) {
   } finally {
     job.ctl = undefined;
     pump(job.key);
+    trimFailedFileJobs();
   }
 }
 
