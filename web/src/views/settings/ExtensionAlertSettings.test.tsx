@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Settings › Notifications › Extension alerts (#13402): hidden without the hub feature or an empty list, one switch
-// per category with the extension name as hint (plus a plain-words reason when the switch is dimmed: required
-// can_disable=false, read-only session, or Saving while pending), optimistic toggles that persist through the
+// per category with the extension name as hint (plus a plain-words reason when the switch is dimmed: config-file
+// read-only can_disable=false, read-only session, or Saving while pending), optimistic toggles that persist through the
 // contribution PUT, and a revert plus a failure toast when the hub refuses.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -93,24 +93,24 @@ describe("Extension alerts settings", () => {
       expect(sw).toBeTruthy();
       expect(sw?.getAttribute("aria-checked")).toBe(String(c.enabled));
       const hint = sw?.closest("[data-row]")?.querySelector("[data-row-hint]")?.textContent ?? "";
-      // The extension name leads the secondary line; only the server-required (can_disable:false) row appends a
+      // The extension name leads the secondary line; only the config-file read-only (can_disable:false) row appends a
       // reason in the owner session, and it uses the shared cross-client wording.
       expect(hint.startsWith(c.extension_name)).toBe(true);
       if (!c.can_disable) {
-        expect(hint).toBe(`${c.extension_name} · 这类提醒为必需项，无法关闭`);
+        expect(hint).toBe(`${c.extension_name} · 在这个助手的配置文件中设置，请到那里修改`);
       } else {
         expect(hint).toBe(c.extension_name);
       }
     }
-    // The fixture's P0 category is marked cannot-disable (a read-only extension): its switch is disabled and the
-    // secondary line says why instead of showing only the extension name (#23142 controller point 2).
+    // The fixture's P0 category is marked cannot-disable (a read-only config-file extension): its switch is disabled
+    // and the secondary line says why instead of showing only the extension name (#23142 controller point 2).
     expect(switchNamed("Medication reminders")?.disabled).toBe(true);
     expect(
       switchNamed("Medication reminders")
         ?.closest("[data-row]")
         ?.querySelector("[data-row-hint]")
         ?.textContent,
-    ).toBe("Health reminders · 这类提醒为必需项，无法关闭");
+    ).toBe("Health reminders · 在这个助手的配置文件中设置，请到那里修改");
     expect(switchNamed("Water reminders")?.disabled).toBe(false);
     expect(switchNamed("Movement reminders")?.getAttribute("aria-checked")).toBe("false");
   });
@@ -126,8 +126,8 @@ describe("Extension alerts settings", () => {
       expect(sw.disabled, c.title).toBe(true);
       const hint = sw.closest("[data-row]")?.querySelector("[data-row-hint]")?.textContent ?? "";
       if (!c.can_disable) {
-        // The stable server-required reason takes precedence over the session reason.
-        expect(hint).toBe(`${c.extension_name} · 这类提醒为必需项，无法关闭`);
+        // The stable config-file read-only reason takes precedence over the session reason.
+        expect(hint).toBe(`${c.extension_name} · 在这个助手的配置文件中设置，请到那里修改`);
       } else {
         // Every otherwise-editable row in a read-only/view session names the owner-only reason.
         expect(hint).toBe(`${c.extension_name} · 只有所有者可以更改这类提醒`);
@@ -139,7 +139,7 @@ describe("Extension alerts settings", () => {
         ?.closest("[data-row]")
         ?.querySelector("[data-row-hint]")
         ?.textContent,
-    ).toContain("这类提醒为必需项，无法关闭");
+    ).toContain("在这个助手的配置文件中设置，请到那里修改");
     expect(
       switchNamed("Water reminders")
         ?.closest("[data-row]")

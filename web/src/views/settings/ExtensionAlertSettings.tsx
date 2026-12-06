@@ -6,9 +6,9 @@
 // shows at once and goes back with a message if the hub refuses. A category the server marks `can_disable: false`
 // (for example a read-only hub.json extension) and a read-only view session cannot flip a switch, the same editability
 // rule the extension page's contribution switches use. A dimmed switch is never unexplained: the row's secondary line
-// appends a plain-words reason after the extension name — required and can't be turned off (`can_disable: false`),
-// only the owner can change it (read-only/view session), or Saving… while that row's write is in flight — with the
-// same English / zh-Hans / ja wording Android #23289 and iOS #23141 use.
+// appends a plain-words reason after the extension name — set in this assistant's configuration file (`can_disable: false`,
+// for example a read-only hub.json/manager.json extension), only the owner can change it (read-only/view session), or
+// Saving… while that row's write is in flight — with the same English / zh-Hans / ja wording Android #23289 and iOS #23141 use.
 //
 // Credential isolation: the list and every toggle belong to the credential generation that loaded them (the login
 // token / pairing epoch, including another tab replacing the token). The loaded snapshot carries the owner generation
@@ -168,18 +168,19 @@ export function ExtensionAlertSettings() {
         const rowPending = pending.has(key);
         // A switch is dimmed for one of three settled/transient reasons, and the row's secondary line says which in
         // plain words (controller review #23142 point 2; the same wording ships in Android #23289 and iOS #23141):
-        // a server-required category (`can_disable: false`, e.g. a read-only extension) cannot be turned off here;
-        // a read-only/view session (a temporary view token or `read_only` hello) lets only the owner change it; and
-        // while this row's own PUT is in flight the shared Saving word explains the transient dim. The reason is
-        // appended after the extension name as "<extension name> · <reason>", the same composition the sibling
-        // clients use. Priority mirrors ExtensionAlertsState.disabledReason: the in-flight word wins for the row
-        // being saved, then the stable server-required reason, then the session editability reason.
-        const requiredLocked = !category.can_disable;
-        const disabled = requiredLocked || !deviceCanEdit || rowPending;
+        // a config-file read-only extension (`can_disable: false`, e.g. set in hub.json/manager.json or with an
+        // identity problem) must be changed in that configuration file; a read-only/view session (a temporary view
+        // token or `read_only` hello) lets only the owner change it; and while this row's own PUT is in flight the
+        // shared Saving word explains the transient dim. The reason is appended after the extension name as
+        // "<extension name> · <reason>", the same composition the sibling clients use. Priority mirrors
+        // ExtensionAlertsState.disabledReason: the in-flight word wins for the row being saved, then the stable
+        // config-file read-only reason, then the session editability reason.
+        const configReadOnly = !category.can_disable;
+        const disabled = configReadOnly || !deviceCanEdit || rowPending;
         const reason = rowPending
           ? t("settings-notifications.extension_alerts_saving")
-          : requiredLocked
-            ? t("settings-notifications.extension_alerts_reason_required")
+          : configReadOnly
+            ? t("settings-notifications.extension_alerts_reason_config_readonly")
             : !deviceCanEdit
               ? t("settings-notifications.extension_alerts_reason_readonly")
               : null;

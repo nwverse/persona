@@ -77,7 +77,7 @@
   "extension_alerts_title": "Extension alerts",
   "extension_alerts_footer": "Turning an alert off stops it on all your devices.",
   "extension_alerts_failed": "Couldn't change this alert: {error}",
-  "extension_alerts_reason_required": "This alert is required and can't be turned off",
+  "extension_alerts_reason_config_readonly": "Set in this assistant's configuration file; change it there",
   "extension_alerts_reason_readonly": "Only the owner can change this alert",
   "extension_alerts_saving": "Saving…"
 }
