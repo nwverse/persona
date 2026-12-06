@@ -1158,7 +1158,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
                 </Row>
               )}
               {supportsDigest && (
-                <Row label={t("settings-assistantsettings.supervision_digest")} hint={t("settings-assistantsettings.supervision_digest_hint")} wrapHint anchor="supervision-digest">
+                <Row label={t("settings-assistantsettings.supervision_digest")} hint={t("settings-assistantsettings.supervision_digest_hint")} wrapHint wrapLabel stackOnNarrow anchor="supervision-digest">
                   <Switch on={info.supervision_digest_enabled === true} onChange={(on) => void saveDigest({ supervision_digest_enabled: on })}
                     disabled={info.manager !== manager || digestBusy} label={t("settings-assistantsettings.supervision_digest")} />
                 </Row>
@@ -1172,7 +1172,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
                   ] as const).map(([field, labelKey]) => {
                     const label = t(`settings-assistantsettings.${labelKey}`);
                     return (
-                      <Row key={field} label={label} hint={t(`settings-assistantsettings.${labelKey}_hint`)} wrapHint anchor={field.replaceAll("_", "-")}>
+                      <Row key={field} label={label} hint={t(`settings-assistantsettings.${labelKey}_hint`)} wrapHint wrapLabel stackOnNarrow anchor={field.replaceAll("_", "-")}>
                         <IntegerSettingField value={info[field] ?? 0} min={0} max={1440} disabled={info.manager !== manager || digestBusy}
                           label={label} largeTarget onCommit={(minutes) => void saveDigest({ [field]: minutes })} />
                         <span className="whitespace-nowrap">{t("settings-assistantsettings.supervision_digest_minutes")}</span>
