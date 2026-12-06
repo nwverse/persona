@@ -188,7 +188,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 		case gv.tier == tierDeny:
 			return larkCheckOutcome{
 				decision:   "deny",
-				reason:     formatDenyStructuredReason(gv),
+				reason:     formatLocalizedGatewayDenyReason(i18n.From(ctx), gv),
 				reasonCode: gv.reasonCode,
 			}, nil
 		case gv.tier == tier0ReadOnly && gv.decision == "allow" &&
@@ -316,8 +316,8 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 			ix.WriteOperation = knownGateWrite || slices.ContainsFunc(v.calls, larkKnownWrite)
 			ix.OutwardWrite = wholeCommandOutwardWrite(cfg.Gates, v, write, title)
 			describeLarkDownloadApproval(&ix, cfg.Gates, v, command, write, i18n.From(ctx))
-			if gatewayTier2 != nil {
-				ix.Summary = formatTier2CardSummary(gatewayTier2, "")
+			if gatewayTier2 != nil && strings.TrimSpace(ix.Summary) == "" {
+				ix.Summary = i18n.T(i18n.From(ctx), "node-larkgate.gateway_approval_needed")
 			}
 			return n.confirmLark(ctx, session, ix, nil, confirmWrites, title)
 		}
@@ -404,8 +404,8 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	}
 	ix.OutwardWrite = slices.ContainsFunc(ask, func(c larkCall) bool { return larkCallOutwardWrite(cfg.Gates, c) })
 	describeLarkDownloadApproval(&ix, cfg.Gates, v, command, false, lang)
-	if gatewayTier2 != nil {
-		ix.Summary = formatTier2CardSummary(gatewayTier2, "")
+	if gatewayTier2 != nil && strings.TrimSpace(ix.Summary) == "" {
+		ix.Summary = i18n.T(lang, "node-larkgate.gateway_approval_needed")
 	}
 	out, err := n.confirmLark(ctx, session, ix, remember, confirmWrites, ix.ToolName)
 	if out.decision == "allow" {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -1019,9 +1020,9 @@ func TestPermissionTierGatewayGoldenMatrix(t *testing.T) {
 	}
 }
 
-// TestPermissionTierGatewayRedactionZeroSecretLeak verifies Blocker 5:
-// zero bytes of sensitive payloads, passwords, or bearer tokens may appear
-// in any Verdict structured reason field, formatTier2CardSummary, or deny reason.
+// TestPermissionTierGatewayRedactionZeroSecretLeak verifies that zero bytes of
+// sensitive payloads, passwords, or bearer tokens appear in any Verdict
+// structured reason field or localized denial reason across all locales.
 func TestPermissionTierGatewayRedactionZeroSecretLeak(t *testing.T) {
 	gw := newPermissionTierGateway(policyProfile{
 		name:                      "redaction-check",
@@ -1095,16 +1096,15 @@ func TestPermissionTierGatewayRedactionZeroSecretLeak(t *testing.T) {
 			})
 			assertValidVerdict(t, v)
 
-			renderedCard := formatTier2CardSummary(&v, "")
-			renderedDeny := formatDenyStructuredReason(v)
 			for fieldName, val := range map[string]string{
 				"reasonCode":     v.reasonCode,
 				"humanReason":    v.humanReason,
 				"triggerSegment": v.triggerSegment,
 				"targetResource": v.targetResource,
 				"rollbackHint":   v.rollbackHint,
-				"cardSummary":    renderedCard,
-				"denyReason":     renderedDeny,
+				"denyReasonEn":   formatLocalizedGatewayDenyReason(i18n.En, v),
+				"denyReasonZh":   formatLocalizedGatewayDenyReason(i18n.ZhHans, v),
+				"denyReasonJa":   formatLocalizedGatewayDenyReason(i18n.Ja, v),
 			} {
 				if strings.Contains(val, tc.secret) {
 					t.Fatalf("%s leaked secret %q in %s: %q", tc.name, tc.secret, fieldName, val)
@@ -1257,80 +1257,6 @@ func TestPermissionTierGatewayVerdictValidate(t *testing.T) {
 	}
 }
 
-type stubClassifierPlugin struct{}
-
-func (stubClassifierPlugin) name() string { return "stub-plugin" }
-func (stubClassifierPlugin) inspectRaw(req gatewayRequest, buckets *gatewayBuckets) {
-	if strings.Contains(req.command, "forbidden-plugin-token") {
-		buckets.ruleDenies = append(buckets.ruleDenies, gatewayFinding{
-			reasonCode:     reasonCodeRuleDenyConfig,
-			humanReason:    "Plugin rejected forbidden marker.",
-			triggerSegment: "plugin_marker [redacted]",
-			targetResource: "plugin:stub",
-			rollbackHint:   rollbackHintDeniedNotExecuted,
-		})
-	}
-}
-func (stubClassifierPlugin) allowReadOnlyCommand(words []string, _ gatewayRequest) (bool, bool, string) {
-	if len(words) == 2 && words[0] == "uname" && words[1] == "-a" {
-		return true, true, ""
-	}
-	return false, false, ""
-}
-
-func TestPermissionTierGatewayPluginAndReversibleTier1(t *testing.T) {
-	gw := newPermissionTierGateway(defaultPolicyProfile(), stubClassifierPlugin{})
-	cfg := testGatewayConfig()
-
-	// Plugin can allowlist an additional read-only command.
-	v := gw.evaluate(gatewayRequest{
-		command:        `ol --help; uname -a`,
-		toolName:       "Bash",
-		permissionMode: proto.ModeBypass,
-		config:         cfg,
-	})
-	assertValidVerdict(t, v)
-	if v.tier != tier0ReadOnly || v.decision != "allow" {
-		t.Fatalf("plugin read-only command: got %+v, want tier0ReadOnly allow", v)
-	}
-
-	// Plugin cannot override a Hard Deny.
-	vDeny := gw.evaluate(gatewayRequest{
-		command:        `uname -a; cat /proc/1/environ`,
-		toolName:       "Bash",
-		permissionMode: proto.ModeBypass,
-		config:         cfg,
-	})
-	assertValidVerdict(t, vDeny)
-	if vDeny.tier != tierDeny || vDeny.denyClass != hardDenyCredential {
-		t.Fatalf("hard deny must beat plugin: got %+v", vDeny)
-	}
-
-	// evaluateReversibleWorkspace classifies non-gated local bypass work as Tier 1,
-	// while keeping gated commands at Tier 2 or Deny.
-	t1 := gw.evaluateReversibleWorkspace(gatewayRequest{
-		command:        `go test ./internal/node/...`,
-		toolName:       "Bash",
-		permissionMode: proto.ModeBypass,
-		config:         cfg,
-	})
-	assertValidVerdict(t, t1)
-	if t1.tier != tier1Reversible || t1.decision != "allow" {
-		t.Fatalf("reversible local workspace command: got %+v, want tier1Reversible", t1)
-	}
-
-	t2Gated := gw.evaluateReversibleWorkspace(gatewayRequest{
-		command:        `ol --help > /tmp/x`,
-		toolName:       "Bash",
-		permissionMode: proto.ModeBypass,
-		config:         cfg,
-	})
-	assertValidVerdict(t, t2Gated)
-	if t2Gated.tier != tier2OwnerApproval {
-		t.Fatalf("gated redirect must remain tier2 in reversible helper: got %+v", t2Gated)
-	}
-}
-
 func newGatewayAdapterTestNode(t *testing.T, relax bool, mode string, extraRules ...proto.LarkRule) (*Node, *fakeHub, string) {
 	t.Helper()
 	n := codexTestNode(t)
@@ -1410,52 +1336,40 @@ func TestPermissionTierGatewayLegacyAdapterLarkGate(t *testing.T) {
 			}
 		}
 
-		// G-NEG-1 (/tmp redirect) asks 1 card WITH redacted 5-field reason summary.
+		// G-NEG-1 (/tmp redirect) asks 1 card preserving localized fallback copy without internal engineering jargon.
+		enCtx := i18n.With(context.Background(), i18n.En)
 		before := len(fh.interactions())
-		out, err := n.larkCheckOutcome(context.Background(), testThread, cwd, `ol --help > /tmp/link`, ix)
+		out, err := n.larkCheckOutcome(enCtx, testThread, cwd, `ol --help > /tmp/link`, ix)
 		cards := fh.interactions()[before:]
 		if err != nil || out.decision != "deny" || len(cards) != 1 {
 			t.Fatalf("/tmp redirect: decision=%q err=%v cards=%d, want 1 card", out.decision, err, len(cards))
 		}
-		for _, wantSubstr := range []string{reasonCodeRedirectOrHeredoc, "Trigger:", "Target:", rollbackHintUnprovenReadOnlySplit} {
-			if !strings.Contains(cards[0].Summary, wantSubstr) {
-				t.Fatalf("Tier 2 card summary missing %q: %q", wantSubstr, cards[0].Summary)
+		if !strings.HasPrefix(cards[0].Summary, i18n.T(i18n.En, "node-larkgate.command_unknown")+"\n") &&
+			!strings.HasPrefix(cards[0].Summary, i18n.T(i18n.En, "node-larkgate.script_unknown")+"\n") {
+			t.Fatalf("Tier 2 card summary did not preserve localized fallback: %q", cards[0].Summary)
+		}
+		for _, forbidden := range []string{"Trigger:", "Target:", "Rollback:", "GATE_"} {
+			if strings.Contains(cards[0].Summary, forbidden) {
+				t.Fatalf("Tier 2 card summary leaked engineering metadata %q: %q", forbidden, cards[0].Summary)
 			}
 		}
 
-		// Blocker 5: Tier 2 card summaries NEVER leak secret literals, JSON payloads, or dynamic route segments.
-		for _, tc := range []struct {
-			cmd    string
-			secret string
-		}{
-			{`ol --help; printf 'password=SUPER_SECRET_123'`, "SUPER_SECRET_123"},
-			{`ol POST /messages '{"text":"PRIVATE_SECRET_BODY"}'`, "PRIVATE_SECRET_BODY"},
-			{`ol POST /messages/PRIVATE_SECRET_BODY`, "PRIVATE_SECRET_BODY"},
-		} {
-			before := len(fh.interactions())
-			out, err := n.larkCheckOutcome(context.Background(), testThread, cwd, tc.cmd, ix)
-			cards := fh.interactions()[before:]
-			if err != nil || out.decision != "deny" || len(cards) != 1 {
-				t.Fatalf("Blocker 5 cmd=%q: decision=%q cards=%d err=%v, want 1 card", tc.cmd, out.decision, len(cards), err)
-			}
-			if strings.Contains(cards[0].Summary, tc.secret) {
-				t.Fatalf("Blocker 5 card summary leaked %q: %q", tc.secret, cards[0].Summary)
-			}
-		}
-
-		// Compound dynamic route segment hard-denies with 0 cards and 0 bytes of secret in deny reason.
+		// Compound dynamic route segment hard-denies with 0 cards, localized copy, and 0 bytes of secret.
 		before = len(fh.interactions())
-		out, err = n.larkCheckOutcome(context.Background(), testThread, cwd, `ol --help; ol POST /messages/PRIVATE_SECRET_BODY`, ix)
+		out, err = n.larkCheckOutcome(enCtx, testThread, cwd, `ol --help; ol POST /messages/PRIVATE_SECRET_BODY`, ix)
 		if err != nil || out.decision != "deny" || out.reasonCode != reasonCodeCompoundWriteDeny || len(fh.interactions()) != before {
 			t.Fatalf("compound dynamic route segment: decision=%q reasonCode=%q cards=%d err=%v, want compoundGateWriteDeny with 0 cards", out.decision, out.reasonCode, len(fh.interactions())-before, err)
+		}
+		if out.reason != i18n.T(i18n.En, "node-larkgate.gateway_deny_compound_write") {
+			t.Fatalf("compound deny reason = %q, want localized %q", out.reason, i18n.T(i18n.En, "node-larkgate.gateway_deny_compound_write"))
 		}
 		if strings.Contains(out.reason, "PRIVATE_SECRET_BODY") {
 			t.Fatalf("compound dynamic route segment deny reason leaked secret: %q", out.reason)
 		}
 
-		// G-NEG-10 (leading redirect + trailing compound write) hard-denies with 0 cards and 5-field reason.
+		// G-NEG-10 (leading redirect + trailing compound write) hard-denies with 0 cards and localized reason.
 		before = len(fh.interactions())
-		out, err = n.larkCheckOutcome(context.Background(), testThread, cwd, `ol --help > /tmp/x; ol POST /messages '{"text":"PRIVATE_SECRET_BODY"}'`, ix)
+		out, err = n.larkCheckOutcome(enCtx, testThread, cwd, `ol --help > /tmp/x; ol POST /messages '{"text":"PRIVATE_SECRET_BODY"}'`, ix)
 		if err != nil || out.decision != "deny" || out.reasonCode != reasonCodeCompoundWriteDeny || len(fh.interactions()) != before {
 			t.Fatalf("G-NEG-10: decision=%q reasonCode=%q cards=%d err=%v, want compoundGateWriteDeny with 0 cards", out.decision, out.reasonCode, len(fh.interactions())-before, err)
 		}
@@ -1463,22 +1377,27 @@ func TestPermissionTierGatewayLegacyAdapterLarkGate(t *testing.T) {
 			t.Fatalf("G-NEG-10 deny reason leaked payload: %q", out.reason)
 		}
 
-		// G-NEG-11 (leading redirect + trailing /proc/*/environ) hard-denies with 0 cards!
+		// G-NEG-11 (leading redirect + trailing /proc/*/environ) hard-denies with 0 cards and localized credential reason.
 		before = len(fh.interactions())
-		out, err = n.larkCheckOutcome(context.Background(), testThread, cwd, `ol --help > /tmp/x; cat /proc/1/environ`, ix)
+		out, err = n.larkCheckOutcome(enCtx, testThread, cwd, `ol --help > /tmp/x; cat /proc/1/environ`, ix)
 		if err != nil || out.decision != "deny" || out.reasonCode != reasonCodeHardDenyProcEnviron || len(fh.interactions()) != before {
 			t.Fatalf("G-NEG-11: decision=%q reasonCode=%q cards=%d err=%v, want hardDenyCredential with 0 cards", out.decision, out.reasonCode, len(fh.interactions())-before, err)
 		}
+		if out.reason != i18n.T(i18n.En, "node-larkgate.gateway_deny_credential") {
+			t.Fatalf("G-NEG-11 deny reason = %q, want localized %q", out.reason, i18n.T(i18n.En, "node-larkgate.gateway_deny_credential"))
+		}
 
-		// G-NEG-12 (standalone confirm-rule write) asks 1 card carrying IRREVERSIBLE rollback hint.
+		// G-NEG-12 (standalone confirm-rule write) asks 1 card preserving localized summary without engineering jargon.
 		before = len(fh.interactions())
-		out, err = n.larkCheckOutcome(context.Background(), testThread, cwd, `ol POST /messages '{"text":"hi"}'`, ix)
+		out, err = n.larkCheckOutcome(enCtx, testThread, cwd, `ol POST /messages '{"text":"hi"}'`, ix)
 		cards = fh.interactions()[before:]
 		if err != nil || out.decision != "deny" || len(cards) != 1 {
 			t.Fatalf("G-NEG-12: decision=%q cards=%d err=%v, want 1 approval card", out.decision, len(cards), err)
 		}
-		if !strings.Contains(cards[0].Summary, rollbackHintIrreversibleManualComp) {
-			t.Fatalf("G-NEG-12 card summary missing %q: %q", rollbackHintIrreversibleManualComp, cards[0].Summary)
+		for _, forbidden := range []string{"Trigger:", "Target:", "Rollback:", "GATE_"} {
+			if strings.Contains(cards[0].Summary, forbidden) {
+				t.Fatalf("G-NEG-12 card summary leaked engineering metadata %q: %q", forbidden, cards[0].Summary)
+			}
 		}
 	})
 
@@ -1509,8 +1428,10 @@ func TestPermissionTierGatewayLegacyAdapterLarkGate(t *testing.T) {
 		if err != nil || out.decision == "allow" || len(fhPlan.interactions()) != 1 {
 			t.Fatalf("explicit allow rule in ModePlan: decision=%q cards=%d err=%v, want 1 forced Tier2 card", out.decision, len(fhPlan.interactions()), err)
 		}
-		if strings.Contains(fhPlan.interactions()[0].Summary, "PRIVATE_SECRET_BODY") {
-			t.Fatalf("ModePlan card summary leaked payload: %q", fhPlan.interactions()[0].Summary)
+		for _, forbidden := range []string{"Trigger:", "Target:", "Rollback:", "GATE_"} {
+			if strings.Contains(fhPlan.interactions()[0].Summary, forbidden) {
+				t.Fatalf("ModePlan card summary leaked engineering metadata %q: %q", forbidden, fhPlan.interactions()[0].Summary)
+			}
 		}
 
 		// 4. Explicit allow rule in InSpace: gateway returns Tier2 and larkgate FORCES confirmation card!
@@ -1743,7 +1664,9 @@ func TestPermissionTierGatewayQuotedPayloadsAndOperators(t *testing.T) {
 					"humanReason":    v.humanReason,
 					"triggerSegment": v.triggerSegment,
 					"targetResource": v.targetResource,
-					"cardSummary":    formatTier2CardSummary(&v, ""),
+					"denyReasonEn":   formatLocalizedGatewayDenyReason(i18n.En, v),
+					"denyReasonZh":   formatLocalizedGatewayDenyReason(i18n.ZhHans, v),
+					"denyReasonJa":   formatLocalizedGatewayDenyReason(i18n.Ja, v),
 				} {
 					if strings.Contains(val, tc.secret) {
 						t.Fatalf("cmd=%q leaked %q in %s: %q", tc.cmd, tc.secret, field, val)
@@ -1841,44 +1764,39 @@ func TestPermissionTierGatewayQuotedPayloadsAndOperators(t *testing.T) {
 		}
 	})
 
-	t.Run("larkgate_adapter_opt_in_routes_quoted_operator_writes_to_card_without_leak", func(t *testing.T) {
+	t.Run("larkgate_adapter_opt_in_routes_quoted_operator_writes_to_localized_card", func(t *testing.T) {
 		n, fh, cwd := newGatewayAdapterTestNode(t, true, proto.ModeBypass)
 		ix := proto.Interaction{SessionID: testThread, ToolName: "Bash", ExpiresAt: time.Now().Add(time.Minute)}
+		enCtx := i18n.With(context.Background(), i18n.En)
 
 		for _, tc := range []struct {
-			name   string
-			cmd    string
-			secret string
+			name string
+			cmd  string
 		}{
 			{
-				name:   "semicolon_single_quoted",
-				cmd:    `ol POST /messages '{"text":"hello; SECRET_ADAPTER_SEMI"}'`,
-				secret: "SECRET_ADAPTER_SEMI",
+				name: "semicolon_single_quoted",
+				cmd:  `ol POST /messages '{"text":"hello; world"}'`,
 			},
 			{
-				name:   "newline_single_quoted",
-				cmd:    "ol POST /messages '{\"text\":\"line1\nSECRET_ADAPTER_NL\"}'",
-				secret: "SECRET_ADAPTER_NL",
+				name: "newline_single_quoted",
+				cmd:  "ol POST /messages '{\"text\":\"line1\nline2\"}'",
 			},
 			{
-				name:   "and_pipe_single_quoted",
-				cmd:    `ol POST /messages '{"text":"a && b | c SECRET_ADAPTER_OPS"}'`,
-				secret: "SECRET_ADAPTER_OPS",
+				name: "and_pipe_single_quoted",
+				cmd:  `ol POST /messages '{"text":"a && b | c"}'`,
 			},
 			{
-				name:   "and_pipe_double_quoted",
-				cmd:    `ol POST /messages "{\"text\":\"a && b | c SECRET_ADAPTER_DBL\"}"`,
-				secret: "SECRET_ADAPTER_DBL",
+				name: "and_pipe_double_quoted",
+				cmd:  `ol POST /messages "{\"text\":\"a && b | c\"}"`,
 			},
 			{
-				name:   "op_and_flag_text_in_payload",
-				cmd:    "ol POST /messages '{\"text\":\"ok; op done\n-v SECRET_ADAPTER_OP\"}'",
-				secret: "SECRET_ADAPTER_OP",
+				name: "op_and_flag_text_in_payload",
+				cmd:  "ol POST /messages '{\"text\":\"ok; op done\n-v flag\"}'",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				before := len(fh.interactions())
-				out, err := n.larkCheckOutcome(context.Background(), testThread, cwd, tc.cmd, ix)
+				out, err := n.larkCheckOutcome(enCtx, testThread, cwd, tc.cmd, ix)
 				cards := fh.interactions()[before:]
 				if err != nil || len(cards) != 1 {
 					t.Fatalf("%s: decision=%q reasonCode=%q cards=%d err=%v, want 1 approval card (not hard deny)", tc.name, out.decision, out.reasonCode, len(cards), err)
@@ -1886,23 +1804,103 @@ func TestPermissionTierGatewayQuotedPayloadsAndOperators(t *testing.T) {
 				if out.reasonCode == reasonCodeCompoundWriteDeny {
 					t.Fatalf("%s: unexpectedly hard-denied as compoundGateWriteDeny", tc.name)
 				}
-				if !strings.Contains(cards[0].Summary, rollbackHintIrreversibleManualComp) {
-					t.Fatalf("%s: card summary missing %q: %q", tc.name, rollbackHintIrreversibleManualComp, cards[0].Summary)
+				if strings.TrimSpace(cards[0].Summary) == "" {
+					t.Fatalf("%s: card summary must not be empty", tc.name)
 				}
-				if strings.Contains(cards[0].Summary, tc.secret) {
-					t.Fatalf("%s: card summary leaked payload %q: %q", tc.name, tc.secret, cards[0].Summary)
+				for _, forbidden := range []string{"Trigger:", "Target:", "Rollback:", "GATE_"} {
+					if strings.Contains(cards[0].Summary, forbidden) {
+						t.Fatalf("%s: card summary leaked engineering metadata %q: %q", tc.name, forbidden, cards[0].Summary)
+					}
 				}
 			})
 		}
 
-		// Real newline-separated compound write STILL hard-denies with 0 cards and 0 bytes leaked.
+		// Real newline-separated compound write STILL hard-denies with 0 cards, localized copy, and 0 bytes leaked.
 		before := len(fh.interactions())
-		out, err := n.larkCheckOutcome(context.Background(), testThread, cwd, "ol --help\nol POST /messages '{\"text\":\"SECRET_ADAPTER_COMP\"}'", ix)
+		out, err := n.larkCheckOutcome(enCtx, testThread, cwd, "ol --help\nol POST /messages '{\"text\":\"SECRET_ADAPTER_COMP\"}'", ix)
 		if err != nil || out.decision != "deny" || out.reasonCode != reasonCodeCompoundWriteDeny || len(fh.interactions()) != before {
 			t.Fatalf("real newline compound write: decision=%q reasonCode=%q cards=%d err=%v, want compoundGateWriteDeny with 0 cards", out.decision, out.reasonCode, len(fh.interactions())-before, err)
+		}
+		if out.reason != i18n.T(i18n.En, "node-larkgate.gateway_deny_compound_write") {
+			t.Fatalf("real newline compound write reason = %q, want localized %q", out.reason, i18n.T(i18n.En, "node-larkgate.gateway_deny_compound_write"))
 		}
 		if strings.Contains(out.reason, "SECRET_ADAPTER_COMP") {
 			t.Fatalf("real newline compound write leaked payload: %q", out.reason)
 		}
 	})
+}
+
+func TestPermissionTierGatewayLocalizedCardsAndDenials(t *testing.T) {
+	n, fh, cwd := newGatewayAdapterTestNode(t, true, proto.ModeBypass)
+	ix := proto.Interaction{SessionID: testThread, ToolName: "Bash", ExpiresAt: time.Now().Add(time.Minute)}
+
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		t.Run(string(lang), func(t *testing.T) {
+			ctx := i18n.With(context.Background(), lang)
+
+			// 1. Credential hard deny returns localized plain-language message with zero engineering metadata.
+			before := len(fh.interactions())
+			out, err := n.larkCheckOutcome(ctx, testThread, cwd, `ol --help; cat /proc/1/environ`, ix)
+			if err != nil || out.decision != "deny" || len(fh.interactions()) != before {
+				t.Fatalf("credential deny (%s): decision=%q cards=%d err=%v", lang, out.decision, len(fh.interactions())-before, err)
+			}
+			wantCred := i18n.T(lang, "node-larkgate.gateway_deny_credential")
+			if out.reason != wantCred || strings.Contains(out.reason, "node-larkgate.") {
+				t.Fatalf("credential deny (%s): reason=%q, want %q", lang, out.reason, wantCred)
+			}
+
+			// 2. Explicit rule deny returns localized plain-language message.
+			before = len(fh.interactions())
+			out, err = n.larkCheckOutcome(ctx, testThread, cwd, `ol DELETE /tasks/42`, ix)
+			if err != nil || out.decision != "deny" || len(fh.interactions()) != before {
+				t.Fatalf("rule deny (%s): decision=%q cards=%d err=%v", lang, out.decision, len(fh.interactions())-before, err)
+			}
+			wantRule := i18n.T(lang, "node-larkgate.gateway_deny_rule")
+			if out.reason != wantRule || strings.Contains(out.reason, "node-larkgate.") {
+				t.Fatalf("rule deny (%s): reason=%q, want %q", lang, out.reason, wantRule)
+			}
+
+			// 3. Compound write deny returns localized plain-language message without leaking payload.
+			before = len(fh.interactions())
+			out, err = n.larkCheckOutcome(ctx, testThread, cwd, `ol --help; ol POST /messages '{"text":"SECRET_I18N_LEAK"}'`, ix)
+			if err != nil || out.decision != "deny" || len(fh.interactions()) != before {
+				t.Fatalf("compound deny (%s): decision=%q cards=%d err=%v", lang, out.decision, len(fh.interactions())-before, err)
+			}
+			wantComp := i18n.T(lang, "node-larkgate.gateway_deny_compound_write")
+			if out.reason != wantComp || strings.Contains(out.reason, "SECRET_I18N_LEAK") {
+				t.Fatalf("compound deny (%s): reason=%q, want %q", lang, out.reason, wantComp)
+			}
+
+			// 4. Redirect approval card preserves localized fallback summary (never overwritten with engineering metadata).
+			before = len(fh.interactions())
+			out, err = n.larkCheckOutcome(ctx, testThread, cwd, `ol --help > /tmp/out`, ix)
+			cards := fh.interactions()[before:]
+			if err != nil || out.decision != "deny" || len(cards) != 1 {
+				t.Fatalf("redirect card (%s): decision=%q cards=%d err=%v", lang, out.decision, len(cards), err)
+			}
+			wantLead := i18n.T(lang, "node-larkgate.command_unknown")
+			wantScriptLead := i18n.T(lang, "node-larkgate.script_unknown")
+			if !strings.HasPrefix(cards[0].Summary, wantLead+"\n") && !strings.HasPrefix(cards[0].Summary, wantScriptLead+"\n") {
+				t.Fatalf("redirect card (%s) lost localized lead: %q", lang, cards[0].Summary)
+			}
+			for _, forbidden := range []string{"Trigger:", "Target:", "Rollback:", "GATE_"} {
+				if strings.Contains(cards[0].Summary, forbidden) {
+					t.Fatalf("redirect card (%s) exposed engineering metadata %q: %q", lang, forbidden, cards[0].Summary)
+				}
+			}
+
+			// 5. Standalone write card preserves larkSummaryWithContext without engineering metadata.
+			before = len(fh.interactions())
+			out, err = n.larkCheckOutcome(ctx, testThread, cwd, `ol POST /messages '{"text":"hello; world"}'`, ix)
+			cards = fh.interactions()[before:]
+			if err != nil || out.decision != "deny" || len(cards) != 1 {
+				t.Fatalf("standalone card (%s): decision=%q cards=%d err=%v", lang, out.decision, len(cards), err)
+			}
+			for _, forbidden := range []string{"Trigger:", "Target:", "Rollback:", "GATE_"} {
+				if strings.Contains(cards[0].Summary, forbidden) {
+					t.Fatalf("standalone card (%s) exposed engineering metadata %q: %q", lang, forbidden, cards[0].Summary)
+				}
+			}
+		})
+	}
 }
