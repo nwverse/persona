@@ -208,6 +208,8 @@ class TasksStore(
     private val feedLock = Any()
     private val feedVersions = LinkedHashMap<String, Long>()
     private val feedChars = mutableMapOf<String, Long>()
+    private val activeConversations = mutableMapOf<String, Int>()
+    private val fullFeedReads = mutableSetOf<String>()
     val feeds: StateFlow<Map<String, List<FeedItem>>> = _feeds.asStateFlow()
     private val _taskCards = MutableStateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>>(emptyMap())
     val taskCards: StateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>> = _taskCards.asStateFlow()
@@ -254,9 +256,9 @@ class TasksStore(
                 next[id] = plan
             }
             while (next.size > maxPlans) {
-                val iterator = next.entries.iterator()
-                if (!iterator.hasNext()) break
-                iterator.next().also { iterator.remove() }
+                // Open plans can still be waiting for the user to start them; unknown states are protected as well.
+                val victim = next.entries.firstOrNull { it.value.state == "started" || it.value.state == "dismissed" } ?: break
+                next.remove(victim.key)
             }
             next
         }
@@ -759,6 +761,22 @@ class TasksStore(
         }
     }
 
+    /** Chat composition ownership: an active conversation keeps its complete loaded feed and card snapshots. */
+    fun retainConversation(conversation: String) {
+        if (conversation.isBlank()) return
+        synchronized(feedLock) { activeConversations[conversation] = (activeConversations[conversation] ?: 0) + 1 }
+        cards.retainConversation(conversation)
+    }
+
+    fun releaseConversation(conversation: String) {
+        if (conversation.isBlank()) return
+        synchronized(feedLock) {
+            val count = activeConversations[conversation] ?: 0
+            if (count <= 1) activeConversations.remove(conversation) else activeConversations[conversation] = count - 1
+        }
+        cards.releaseConversation(conversation)
+    }
+
     /**
      * Pulls [conversation]'s feed: the items after the last one held (all of them with [whole] or before its first read; from the
      * oldest unsent message card on while it holds one, whose `filed_at` the hub works out on each read and sends no event for,
@@ -768,8 +786,9 @@ class TasksStore(
         scope.launch {
             val held = _feeds.value[conversation].orEmpty()
             val unsent = held.indexOfFirst { it.kind == "message" && it.sent == null && it.dismissedAt == null }
+            val needsFullRead = synchronized(feedLock) { conversation in fullFeedReads } || cards.needsFullSnapshot(conversation)
             val since = when {
-                whole || conversation !in loaded.value -> null
+                whole || conversation !in loaded.value || needsFullRead -> null
                 unsent >= 0 -> held.take(unsent).lastOrNull { it.at != held[unsent].at }?.at // reads are after `since`: skip ties
                 else -> held.lastOrNull()?.at
             }
@@ -790,6 +809,8 @@ class TasksStore(
                     }
                 }
                 cards.snapshot(conversation, res.views, res.viewActions, res.viewBlocks)
+                synchronized(feedLock) { fullFeedReads.remove(conversation) }
+                cards.clearFullSnapshotNeeded(conversation)
                 received(res.items, conversation, versions)
                 loaded.update { it + conversation }
             }.onFailure { error ->
@@ -923,10 +944,15 @@ class TasksStore(
                 chars += feedTextChars(item)
             }
             var start = 0
-            // Never remove the newest item just because one unusually large card exceeds the whole budget.
-            while (start < merged.size - 1 && (merged.size - start > maxFeedItemsPerConversation || chars > maxFeedTextChars)) {
-                chars -= feedTextChars(merged[start])
-                start++
+            val active = (activeConversations[c] ?: 0) > 0
+            // An open chat may scroll back through every loaded card. Only inactive conversations are capped; a later
+            // reopen sees fullFeedReads and performs a full read instead of an incremental one at the retained tail.
+            if (!active) {
+                while (start < merged.size - 1 && (merged.size - start > maxFeedItemsPerConversation || chars > maxFeedTextChars)) {
+                    chars -= feedTextChars(merged[start])
+                    start++
+                }
+                if (start > 0) fullFeedReads.add(c)
             }
             val kept = if (start == 0) merged else merged.drop(start)
             feedChars[c] = chars.coerceAtLeast(0L)

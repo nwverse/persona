@@ -180,7 +180,33 @@ class FeedEventTest {
             Api(emptyList()), connection, CoroutineScope(Dispatchers.Unconfined),
             maxPlans = 2,
         )
-        for (n in 1..3) connection.events.emit(TaskPlanEvent(TaskPlan("p$n")))
-        assertEquals(setOf("p2", "p3"), store.plans.value.keys)
+        for (n in 1..3) connection.events.emit(TaskPlanEvent(TaskPlan("p$n", state = if (n == 1) "open" else "dismissed")))
+        assertEquals(setOf("p1", "p3"), store.plans.value.keys)
+    }
+
+    @Test fun openPlansAreNeverEvictedByThePlanLimit() = runBlocking {
+        val connection = Connection()
+        val store = TasksStore(Api(emptyList()), connection, CoroutineScope(Dispatchers.Unconfined), maxPlans = 1)
+        connection.events.emit(TaskPlanEvent(TaskPlan("open-1", state = "open")))
+        connection.events.emit(TaskPlanEvent(TaskPlan("open-2", state = "open")))
+        assertEquals(setOf("open-1", "open-2"), store.plans.value.keys)
+    }
+
+    @Test fun activeFeedIsNotTrimmedAndInactiveTrimmingForcesAFullReadOnReopen() = runBlocking {
+        val api = Api(emptyList())
+        val connection = Connection()
+        val store = TasksStore(api, connection, CoroutineScope(Dispatchers.Unconfined), maxFeedItemsPerConversation = 2)
+        store.load("c1")
+        assertEquals(listOf<String?>(null), api.asked)
+
+        store.retainConversation("c1")
+        for (n in 1..3) connection.events.emit(AssistantFeedEvent("c1", item("a$n", "2026-11-04T10:0$n:00Z")))
+        assertEquals(listOf("a1", "a2", "a3"), store.feeds.value["c1"]?.map { it.id })
+        store.releaseConversation("c1")
+
+        connection.events.emit(AssistantFeedEvent("c1", item("a4", "2026-11-04T10:04:00Z")))
+        assertEquals(listOf("a3", "a4"), store.feeds.value["c1"]?.map { it.id })
+        store.load("c1")
+        assertEquals(listOf<String?>(null, null), api.asked)
     }
 }
