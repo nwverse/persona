@@ -64,9 +64,9 @@
         ]
       },
       "decided": {
-        "rule": "later and dismiss are drawn only in the Needs you tray, not on the To-dos board, the decision queue or the card slot above an Agent conversation's composer (iPhone); later is always usable (web); dismiss is disabled where the hub refuses it (as declared); ask_in_main on both clients, in the ⋯ with the other ways to answer; Complete directly is not offered on a decision with options (web); write_other: not decided (web writes inline, iPhone's Other… opens the task)",
+        "rule": "later and dismiss are drawn only in the Needs you tray, not on the To-dos board, the decision queue or the card slot above an Agent conversation's composer (iPhone); later is always usable (web); dismiss is disabled where the hub refuses it (as declared); ask_in_main on both clients, in the ⋯ with the other ways to answer; Complete directly is not offered on a decision with options (web); write_other is written inline in the card (web, D3)",
         "web": "draw later and dismiss only in the Needs you tray",
-        "ios": "add Ask in main chat to the ⋯; drop Complete directly from the ⋯; Later usable even with no review"
+        "ios": "add Ask in main chat to the ⋯; drop Complete directly from the ⋯; Later usable even with no review; Other… collapses by default and opens an input in the card instead of opening the task"
       }
     },
     {
@@ -129,9 +129,9 @@
         ]
       },
       "decided": {
-        "rule": "later and dismiss are drawn only in the Needs you tray, not on the To-dos board, the decision queue or the card slot above an Agent conversation's composer (iPhone); later is always usable (web); dismiss is disabled where the hub refuses it (as declared); Complete directly is not offered on a decision with options (web); write_other: not decided (web writes inline, iPhone's Other… opens the task)",
+        "rule": "later and dismiss are drawn only in the Needs you tray, not on the To-dos board, the decision queue or the card slot above an Agent conversation's composer (iPhone); later is always usable (web); dismiss is disabled where the hub refuses it (as declared); Complete directly is not offered on a decision with options (web); write_other is written inline in the card (web, D3)",
         "web": "draw later and dismiss only in the Needs you tray",
-        "ios": "drop Complete directly from the ⋯; Later usable even with no review"
+        "ios": "drop Complete directly from the ⋯; Later usable even with no review; Other… collapses by default and opens an input in the card instead of opening the task"
       }
     },
     {
@@ -198,9 +198,9 @@
         ]
       },
       "decided": {
-        "rule": "later and dismiss are drawn only in the Needs you tray, not on the To-dos board, the decision queue or the card slot above an Agent conversation's composer (iPhone); later is always usable (web); dismiss is disabled where the hub refuses it (as declared); ask_in_main on both clients, in the ⋯ with the other ways to answer; Complete directly is not offered on a decision with options (web); write_other: not decided (web writes inline, iPhone's Other… opens the task)",
+        "rule": "later and dismiss are drawn only in the Needs you tray, not on the To-dos board, the decision queue or the card slot above an Agent conversation's composer (iPhone); later is always usable (web); dismiss is disabled where the hub refuses it (as declared); ask_in_main on both clients, in the ⋯ with the other ways to answer; Complete directly is not offered on a decision with options (web); write_other is written inline in the card (web, D3)",
         "web": "draw later and dismiss only in the Needs you tray",
-        "ios": "add Ask in main chat to the ⋯; drop Complete directly from the ⋯; Later usable even with no review"
+        "ios": "add Ask in main chat to the ⋯; drop Complete directly from the ⋯; Later usable even with no review; Other… collapses by default and opens an input in the card instead of opening the task"
       }
     },
     {
@@ -260,9 +260,9 @@
         ]
       },
       "decided": {
-        "rule": "later and dismiss are drawn only in the Needs you tray, not on the To-dos board, the decision queue or the card slot above an Agent conversation's composer (iPhone); later is always usable (web); dismiss is disabled where the hub refuses it (as declared); Complete directly is not offered on a decision with options (web); write_other: not decided (web writes inline, iPhone's Other… opens the task)",
+        "rule": "later and dismiss are drawn only in the Needs you tray, not on the To-dos board, the decision queue or the card slot above an Agent conversation's composer (iPhone); later is always usable (web); dismiss is disabled where the hub refuses it (as declared); Complete directly is not offered on a decision with options (web); write_other is written inline in the card (web, D3)",
         "web": "draw later and dismiss only in the Needs you tray",
-        "ios": "drop Complete directly from the ⋯; Later usable even with no review"
+        "ios": "drop Complete directly from the ⋯; Later usable even with no review; Other… collapses by default and opens an input in the card instead of opening the task"
       }
     },
     {
@@ -323,9 +323,9 @@
         ]
       },
       "decided": {
-        "rule": "later and dismiss are drawn only in the Needs you tray, not on the To-dos board, the decision queue or the card slot above an Agent conversation's composer (iPhone); later is always usable (web); dismiss is disabled where the hub refuses it (as declared); Complete directly is not offered on a decision with options (web); write_other: not decided (web writes inline, iPhone's Other… opens the task)",
+        "rule": "later and dismiss are drawn only in the Needs you tray, not on the To-dos board, the decision queue or the card slot above an Agent conversation's composer (iPhone); later is always usable (web); dismiss is disabled where the hub refuses it (as declared); Complete directly is not offered on a decision with options (web); write_other is written inline in the card (web, D3)",
         "web": "draw later and dismiss only in the Needs you tray",
-        "ios": "drop Complete directly from the ⋯; Later usable even with no review"
+        "ios": "drop Complete directly from the ⋯; Later usable even with no review; Other… collapses by default and opens an input in the card instead of opening the task"
       }
     },
     {
@@ -803,14 +803,16 @@
       },
       "today": {
         "web": "its own options only (ToolLoopCard)",
-        "ios": "Skip; no hand back",
+        "ios": "Skip; Other answer row; no hand back",
         "differs": [
-          "skip"
+          "skip",
+          "write_other"
         ]
       },
       "decided": {
-        "rule": "Skip when it can be taken back (iPhone)",
-        "web": "add Skip to the tool loop card"
+        "rule": "Skip when it can be taken back (iPhone); no write_other: the hub takes only the two options",
+        "web": "add Skip to the tool loop card",
+        "ios": "drop the Other answer row"
       }
     },
     {

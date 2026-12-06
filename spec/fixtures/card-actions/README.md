@@ -55,7 +55,10 @@ What the clients do with what the hub declares:
   decision queue or in the card slot above an Agent conversation's composer. `later` is always usable; it puts the card
   aside on that device.
 - A decision with options offers no Complete directly; a decision without options keeps Finish now.
-- `write_other` on a triage card (`persona_triage`) that this device cannot answer is not drawn.
+- `write_other` on a task decision is written inline in the card; on the iPhone client Other… collapses by default and
+  opens an input in the card instead of opening the task.
+- `write_other` on a triage card (`persona_triage`) that this device cannot answer is not drawn, nor on a tool loop's
+  check (the hub takes only its two options).
 - Where each action goes:
 
 | Card | Actions |
@@ -65,6 +68,3 @@ What the clients do with what the hub declares:
 | An Agent's other cards (plan, permission, terminal, form, command input, tool loop check) | `hand_back` under the body; `skip`, where there is one, in the ⋯ |
 | Reply draft | `later` and `dismiss` in the ⋯, no groups |
 | Write-back | `later` in the ⋯ |
-
-Not decided yet: `write_other` on a task decision (the web client writes it inline; the iPhone client's Other… opens
-the task).
