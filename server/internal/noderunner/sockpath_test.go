@@ -13,16 +13,17 @@ import (
 // A normal short data directory keeps the conventional <dataDir>/run/runners layout.
 func TestRunnerRootKeepsConventionalLayout(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), ".persona")
+	wantRoot := filepath.Join(dir, "run", "runners")
 	root := runnerRoot(dir, "conv-1234")
-	if want := filepath.Join(dir, "run", "runners"); root != want {
-		t.Fatalf("runnerRoot = %q, want conventional %q", root, want)
+	if root != wantRoot {
+		t.Fatalf("runnerRoot = %q, want conventional %q", root, wantRoot)
 	}
 	socket, meta, err := paths(dir, "conv-1234")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if socket != filepath.Join(want, "conv-1234.sock") || meta != filepath.Join(want, "conv-1234.json") {
-		t.Fatalf("paths = %q, %q under %q", socket, meta, want)
+	if socket != filepath.Join(wantRoot, "conv-1234.sock") || meta != filepath.Join(wantRoot, "conv-1234.json") {
+		t.Fatalf("paths = %q, %q under %q", socket, meta, wantRoot)
 	}
 }
 

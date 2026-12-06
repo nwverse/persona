@@ -76,7 +76,17 @@ func withHub(t *testing.T, n *Node) *hubEnd {
 func testNode(t testing.TB) (*Node, string) {
 	t.Helper()
 	home := t.TempDir()
-	n := &Node{home: home, paths: map[string]string{}, files: map[string]*transcript.File{}, procs: map[string]*assistantProc{},
+	// A real Node always has an absolute private data directory. The unconditional runner/session-host path
+	// launches the runner subprocess with --data-dir, and noderunner.Command rejects an empty data dir (the runner
+	// would exit before the bootstrap handshake, surfacing as "runner bootstrap: ... sock.boot: use of closed
+	// network connection"). Use a short absolute temp root so AF_UNIX socket paths stay within the platform limit
+	// even for long conversation ids; tests that need a specific directory override n.dir afterwards.
+	dir, err := os.MkdirTemp("/tmp", "persona-node-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	n := &Node{home: home, dir: dir, paths: map[string]string{}, files: map[string]*transcript.File{}, procs: map[string]*assistantProc{},
 		agents: map[string]host.Agent{}, watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).

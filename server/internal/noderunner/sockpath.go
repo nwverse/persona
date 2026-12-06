@@ -17,12 +17,20 @@ func conventionalRoot(dataDir string) string {
 	return filepath.Join(dataDir, "run", "runners")
 }
 
-// mirrorRoot maps a too-long conventional runners root to a short, deterministic private directory under the temp
-// root. The hash is of the conventional root, so the node, the runner process, adoption, reconnect and cleanup all
-// resolve the same mirror for a data directory without any coordination; the directory is created 0700.
+// mirrorRoot maps a too-long conventional runners root to a short, deterministic private directory under the user
+// cache root — never a fixed name directly under the shared os.TempDir, which the archguard temp-name rule forbids.
+// The hash is of the conventional root, so the node, the runner process, adoption, reconnect and cleanup all resolve
+// the same mirror for a data directory without any coordination; the directory is created 0700. Without a user cache
+// root the conventional path is returned and the bind failure surfaces as before.
 func mirrorRoot(conventional string) string {
+	base, err := os.UserCacheDir()
+	if err != nil || base == "" {
+		return conventional
+	}
 	sum := sha256.Sum256([]byte(conventional))
-	return filepath.Join(os.TempDir(), "pr-"+hex.EncodeToString(sum[:6]))
+	dir := filepath.Join(base, "pr-"+hex.EncodeToString(sum[:6]))
+	_ = os.MkdirAll(dir, 0o700)
+	return dir
 }
 
 // runnerRoot returns the directory all of conv's runner names (control socket, metadata, spill directory, exit
