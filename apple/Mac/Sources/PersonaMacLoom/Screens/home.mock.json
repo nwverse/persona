@@ -1,0 +1,18 @@
+{
+  "width": 760,
+  "height": 600,
+  "libraries": {
+    "hub.clientID": "c-1",
+    "hub.get": {"value": {"interactions": [
+      {"id": "p1", "kind": "permission", "machine_id": "laptop", "session_id": "s-1", "session_title": "Fix the build", "tool_name": "Bash", "summary": "npm test"},
+      {"id": "q1", "kind": "question", "machine_id": "laptop", "session_id": "s-2", "session_title": "Pick a library", "rev": "r1",
+       "questions": [{"question": "Which library?", "options": [{"label": "pgx"}, {"label": "sqlc"}]}]}
+    ]}, "delayMs": 5},
+    "hub.post": {"value": {"ok": true}, "delayMs": 5}
+  },
+  "scenarios": {
+    "loaded": {"actions": [{"handle": "appear"}, {"advance": 20}]},
+    "dark": {"theme": "dark", "actions": [{"handle": "appear"}, {"advance": 20}]},
+    "empty": {"libraries": {"hub.get": {"value": {"interactions": []}}}, "actions": [{"handle": "appear"}, {"advance": 20}]}
+  }
+}

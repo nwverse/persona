@@ -1,0 +1,16 @@
+{
+  "width": 760,
+  "height": 600,
+  "libraries": {
+    "hub.get": {"value": {"items": [
+      {"id": "m1", "source": "mail", "kind": "mail", "account": "a1", "account_name": "Work", "title": "Quarterly report", "sender": "Alex"},
+      {"id": "m2", "source": "github", "kind": "mention", "account": "a2", "account_name": "GitHub", "title": "Review requested", "where": "example/repo"}
+    ]}, "delayMs": 2},
+    "hub.post": {"value": {"ok": true}, "delayMs": 2},
+    "app.openWeb": null
+  },
+  "scenarios": {
+    "loaded": {"actions": [{"handle": "appear"}, {"advance": 20}]},
+    "dark": {"theme": "dark", "actions": [{"handle": "appear"}, {"advance": 20}]}
+  }
+}

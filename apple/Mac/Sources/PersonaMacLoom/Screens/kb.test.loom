@@ -1,0 +1,5 @@
+test "lists the entries of the first kind" {
+    handle("appear")
+    advance(20)
+    expect(element("entry-0").exists)
+}

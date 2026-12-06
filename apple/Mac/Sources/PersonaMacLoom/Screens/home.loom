@@ -1,0 +1,95 @@
+title "Needs you"
+meta width = 760
+meta height = 600
+import hub
+import app
+
+state cards = []
+state error = ""
+state busy = ""
+
+func kindTitle(kind) = kind == "permission" ? l10n("Card.Permission") : kind == "plan" ? l10n("Card.Plan") : kind == "question" ? l10n("Card.Question") : l10n("Card.Other")
+func firstQuestion(card) = first(card.questions ?? [])
+
+on appear() {
+    try {
+        let r = await hub.get("/api/v1/interactions")
+        cards = filter(r.interactions ?? [], c => c.mirror_of == nil)
+        error = ""
+    } catch err {
+        error = str(err)
+    }
+}
+
+on hubEvent(type, event) {
+    if type == "interaction" || type == "interaction_resolved" || type == "interactions" { emit("appear") }
+}
+
+exclusive on resolve(id, allow) {
+    busy = id
+    try {
+        let r = await hub.post("/api/v1/interactions/\(id)/resolve", ["allow": allow])
+        cards = filter(cards, c => c.id != id)
+    } catch err {
+        error = str(err)
+    }
+    busy = ""
+}
+
+exclusive on choose(id, option, rev) {
+    busy = id
+    try {
+        let r = await hub.post("/api/v1/interactions/\(id)/choose", ["option": option, "rev": rev, "client_id": hub.clientID()])
+        cards = filter(cards, c => c.id != id)
+    } catch err {
+        error = str(err)
+    }
+    busy = ""
+}
+
+Page(title: l10n("Nav.NeedsYou"), subtitle: count(cards) > 0 ? l10n("Home.Waiting", count(cards)) : "") {
+    slot actions { Button(l10n("Action.Refresh")) { emit("appear") }.id("refresh") }
+    if error != "" { ErrorBanner(text: l10n("Error.\(error)")).id("error") }
+    if count(cards) == 0 && error == "" {
+        EmptyState(text: l10n("Home.Empty")).id("empty")
+    } else {
+        ScrollView {
+            List(spacing: 8) {
+                for c in cards key c.id {
+                    Card {
+                        VStack(spacing: 8, alignment: .leading) {
+                            HStack(spacing: 8) {
+                                Pill(text: kindTitle(c.kind), tone: c.kind == "permission" ? "orange" : "accent")
+                                Text(c.session_title ?? c.task_title ?? "").font(.headline).lineLimit(1).grow()
+                                Button(l10n("Common.Open")) { app.open("/s/\(c.machine_id)/\(c.session_id)") }.id("open-\(c.id)")
+                            }
+                            if c.kind == "permission" {
+                                Text(c.tool_name ?? "").font(.callout).color(.secondary)
+                                Text(c.summary ?? c.command ?? c.description ?? "").selectable().lineLimit(6)
+                                HStack(spacing: 8) {
+                                    Button(l10n("Card.Allow")) { emit("resolve", c.id, true) }.disabled(busy == c.id).id("allow-\(c.id)")
+                                    Button(l10n("Card.Deny")) { emit("resolve", c.id, false) }.disabled(busy == c.id).id("deny-\(c.id)")
+                                    Spacer()
+                                }
+                            } else if c.kind == "question" && firstQuestion(c) != nil {
+                                Text(firstQuestion(c).question ?? "").selectable()
+                                VStack(spacing: 6, alignment: .leading) {
+                                    for o, i in firstQuestion(c).options ?? [] key i {
+                                        Button(o.label ?? str(o)) { emit("choose", c.id, i, c.rev ?? "") }.disabled(busy == c.id).id("option-\(c.id)-\(i)")
+                                    }
+                                }
+                            } else {
+                                Text(c.plan ?? c.message ?? "").selectable().lineLimit(10)
+                                HStack(spacing: 8) {
+                                    Button(l10n("Card.Approve")) { emit("resolve", c.id, true) }.disabled(busy == c.id).id("approve-\(c.id)")
+                                    Button(l10n("Card.Reject")) { emit("resolve", c.id, false) }.disabled(busy == c.id).id("reject-\(c.id)")
+                                    Spacer()
+                                }
+                            }
+                        }.padding(14)
+                    }.id("card-\(c.id)")
+                }
+            }.padding(v: 8)
+        }.grow().id("cards")
+    }
+}

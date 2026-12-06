@@ -1,0 +1,8 @@
+test "marking an entry done removes it" {
+    handle("appear")
+    advance(20)
+    expect(element("item-m1").exists)
+    tap("done-m1")
+    advance(20)
+    expect(!element("item-m1").exists)
+}

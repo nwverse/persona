@@ -1,0 +1,12 @@
+{
+  "name": "hub",
+  "summary": "The paired hub's REST API (docs/protocol/protocol.md). Paths start with /api/v1/; the host adds the credential and checks the path. Answers are the hub's JSON as records and lists.",
+  "functions": [
+    {"name": "hub.get", "parameters": ["path"], "optional": 0, "kind": "async", "access": "app", "summary": "GET a hub path; replies with the decoded JSON."},
+    {"name": "hub.post", "parameters": ["path", "body"], "optional": 1, "kind": "async", "access": "app", "summary": "POST a record as JSON; replies with the decoded JSON."},
+    {"name": "hub.put", "parameters": ["path", "body"], "optional": 1, "kind": "async", "access": "app", "summary": "PUT a record as JSON; replies with the decoded JSON."},
+    {"name": "hub.patch", "parameters": ["path", "body"], "optional": 1, "kind": "async", "access": "app", "summary": "PATCH a record as JSON; replies with the decoded JSON."},
+    {"name": "hub.delete", "parameters": ["path"], "optional": 0, "kind": "async", "access": "app", "summary": "DELETE a hub path; replies with the decoded JSON."},
+    {"name": "hub.clientID", "parameters": [], "optional": 0, "kind": "pure", "access": "app", "summary": "A new id for client_msg_id and client_id fields, so a retried send is not delivered twice."}
+  ]
+}

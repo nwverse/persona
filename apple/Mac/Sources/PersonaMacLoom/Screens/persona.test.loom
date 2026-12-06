@@ -1,0 +1,23 @@
+test "opens the first Persona chat and its feed" {
+    handle("appear")
+    advance(50)
+    expect(state("selected").session_id == "main-1")
+    expect(count(state("items")) == 2)
+    expect(element("item-f1").exists)
+}
+
+test "send posts to the chat and clears the draft" {
+    handle("appear")
+    advance(50)
+    type("composer", "Plan my trip")
+    tap("send")
+    advance(50)
+    expectCall("hub.post", count: 1)
+    expect(state("draft") == "")
+}
+
+test "send is off with an empty draft" {
+    handle("appear")
+    advance(50)
+    expect(element("send").disabled)
+}

@@ -1,0 +1,17 @@
+test "shows the transcript and the session's card" {
+    set(params: ["mid": "laptop", "sid": "s-1"])
+    handle("appear")
+    advance(20)
+    expect(count(state("items")) == 2)
+    expect(element("card-p1").exists)
+}
+
+test "send posts the draft" {
+    set(params: ["mid": "laptop", "sid": "s-1"])
+    handle("appear")
+    advance(20)
+    type("composer", "go on")
+    tap("send")
+    advance(20)
+    expect(state("draft") == "")
+}

@@ -1,0 +1,17 @@
+test "open to-dos are listed and done ones hidden" {
+    handle("appear")
+    advance(20)
+    expect(element("todo-t1").exists && !element("todo-t2").exists)
+    tap("show-done")
+    expect(element("todo-t2").exists)
+}
+
+test "adding a to-do posts its title" {
+    handle("appear")
+    advance(20)
+    type("new", "Book flights")
+    tap("add")
+    advance(20)
+    expectCall("hub.post", count: 1)
+    expect(state("draft") == "")
+}

@@ -1,0 +1,53 @@
+title "Inbox"
+meta width = 760
+meta height = 600
+import hub
+import app
+
+state items = []
+state error = ""
+
+func pending() = filter(items, i => i.done_at == nil && i.done != true)
+
+on appear() {
+    try {
+        let r = await hub.get("/api/v1/inbox")
+        items = r.items ?? []
+        error = ""
+    } catch err {
+        error = str(err)
+    }
+}
+
+on hubEvent(type, event) {
+    if type == "inbox" || type == "inbox_changed" { emit("appear") }
+}
+
+exclusive on done(id) {
+    try {
+        let r = await hub.post("/api/v1/inbox/\(id)/done", ["done": true])
+        items = filter(items, i => i.id != id)
+    } catch err {
+        error = str(err)
+    }
+}
+
+Page(title: l10n("Nav.Inbox"), subtitle: l10n("Inbox.Pending", count(pending()))) {
+    slot actions { Button(l10n("Inbox.History")) { app.openWeb("/inbox?view=history") }.id("history") }
+    if error != "" { ErrorBanner(text: l10n("Error.\(error)")).id("error") }
+    if count(pending()) == 0 && error == "" {
+        EmptyState(text: l10n("Inbox.Empty")).id("empty")
+    } else {
+        ScrollView {
+            List(spacing: 0) {
+                for i in pending() key "\(i.manager ?? "")/\(i.id)" {
+                    HStack(spacing: 8) {
+                        Row(title: i.title ?? "", subtitle: "\(i.sender ?? i.account_name ?? "") · \(i.where ?? i.source ?? "")").grow()
+                            .onTap { app.openWeb("/inbox/\(i.id)") }
+                        Button(l10n("Inbox.Done")) { emit("done", i.id) }.id("done-\(i.id)")
+                    }.padding(trailing: 12).id("item-\(i.id)")
+                }
+            }
+        }.grow().id("list")
+    }
+}

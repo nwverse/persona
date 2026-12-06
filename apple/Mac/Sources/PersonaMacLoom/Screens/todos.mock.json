@@ -1,0 +1,18 @@
+{
+  "width": 760,
+  "height": 600,
+  "libraries": {
+    "hub.get": {"value": {"todos": [
+      {"id": "t1", "title": "Renew the passport", "status": "open", "due_date": "2027-01-10", "notes_preview": "Photos first"},
+      {"id": "t2", "title": "Pay rent", "status": "done"}
+    ]}, "delayMs": 2},
+    "hub.post": {"value": {"ok": true}, "delayMs": 2},
+    "hub.patch": {"value": {"ok": true}, "delayMs": 2},
+    "app.open": null,
+    "app.openWeb": null
+  },
+  "scenarios": {
+    "loaded": {"actions": [{"handle": "appear"}, {"advance": 20}]},
+    "dark": {"theme": "dark", "actions": [{"handle": "appear"}, {"advance": 20}]}
+  }
+}

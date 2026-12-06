@@ -1,0 +1,12 @@
+{
+  "width": 760,
+  "height": 600,
+  "libraries": {
+    "hub.get": {"value": {"items": [{"id": "p1", "title": "Website relaunch", "summary": "Two open questions"}]}, "delayMs": 2},
+    "app.openWeb": null
+  },
+  "scenarios": {
+    "loaded": {"actions": [{"handle": "appear"}, {"advance": 20}]},
+    "dark": {"theme": "dark", "actions": [{"handle": "appear"}, {"advance": 20}]}
+  }
+}

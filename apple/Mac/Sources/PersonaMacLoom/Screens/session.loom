@@ -1,0 +1,94 @@
+title "Session"
+meta width = 900
+meta height = 640
+import hub
+import app
+import scroll
+
+state params = ["mid": "", "sid": ""]
+state info = ["title": ""]
+state items = []
+state cards = []
+state draft = ""
+state error = ""
+state sending = false
+
+func base() = "/api/v1/sessions/\(params.mid)/\(params.sid)"
+func itemText(it) = it.text ?? it.summary ?? it.content ?? ""
+func mine(it) = it.role == "user" || it.type == "user"
+
+on appear() {
+    try {
+        let r = await all(hub.get(base() + "/info"), hub.get(base() + "/items?strict=1&limit=80"), hub.get("/api/v1/interactions"))
+        info = r[0]
+        items = r[1].items ?? []
+        cards = filter(r[2].interactions ?? [], c => c.session_id == params.sid && c.machine_id == params.mid)
+        error = ""
+        scroll.to("items", "bottom")
+    } catch err {
+        error = str(err)
+    }
+}
+
+on hubEvent(type, event) {
+    if (type == "session_items" || type == "session" || type == "interaction" || type == "interaction_resolved") { emit("appear") }
+}
+
+exclusive on resolve(id, allow) {
+    try {
+        let r = await hub.post("/api/v1/interactions/\(id)/resolve", ["allow": allow])
+        cards = filter(cards, c => c.id != id)
+    } catch err {
+        error = str(err)
+    }
+}
+
+exclusive on send() {
+    let text = trim(draft)
+    if text != "" {
+        sending = true
+        try {
+            let r = await hub.post(base() + "/messages", ["text": text, "client_msg_id": hub.clientID()])
+            draft = ""
+            emit("appear")
+        } catch err {
+            error = str(err)
+        }
+        sending = false
+    }
+}
+
+Page(title: info.title ?? params.sid, subtitle: "\(params.mid) · \(info.cwd ?? "")") {
+    slot actions {
+        HStack(spacing: 8) {
+            Button(l10n("Session.Terminal")) { app.open("/terminal/\(params.mid)/\(params.sid)") }.id("terminal")
+            Button(l10n("Action.OpenInBrowser")) { app.openWeb("/s/\(params.mid)/\(params.sid)") }.id("web")
+        }
+    }
+    if error != "" { ErrorBanner(text: l10n("Error.\(error)")).id("error") }
+    for c in cards key c.id {
+        HStack(spacing: 8) {
+            Pill(text: l10n("Card.Permission"), tone: "orange")
+            Text(c.summary ?? c.tool_name ?? "").lineLimit(2).grow()
+            Button(l10n("Card.Allow")) { emit("resolve", c.id, true) }.id("allow-\(c.id)")
+            Button(l10n("Card.Deny")) { emit("resolve", c.id, false) }.id("deny-\(c.id)")
+        }.padding(h: 16, v: 8).background(.orange, opacity: 0.08).id("card-\(c.id)")
+    }
+    ScrollView(anchor: .bottom) {
+        List(spacing: 6) {
+            for it, i in items key it.id ?? i {
+                HStack {
+                    if mine(it) { Spacer() }
+                    Text(itemText(it)).selectable().color(mine(it) ? .accentText : .text).padding(h: 12, v: 8)
+                        .frame(maxWidth: 620).background(mine(it) ? .accent : .card).cornerRadius(12)
+                    if !mine(it) { Spacer() }
+                }.padding(h: 16).fillWidth().id("item-\(i)")
+            }
+        }.padding(v: 10)
+    }.grow().id("items")
+    HStack(spacing: 8, alignment: .bottom) {
+        TextField(l10n("Session.Composer"), text: $draft).onTap { emit("send") }.lineLimit(6)
+            .padding(h: 4).background(.surface).cornerRadius(10).grow().id("composer")
+        Button(l10n("Action.Send")) { emit("send") }.disabled(trim(draft) == "" || sending).id("send")
+    }.padding(12).background(.card)
+}

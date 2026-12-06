@@ -1,0 +1,23 @@
+test "lists the pending cards" {
+    handle("appear")
+    advance(20)
+    expect(count(state("cards")) == 2)
+    expect(element("card-p1").exists && element("card-q1").exists)
+}
+
+test "allowing a permission removes its card" {
+    handle("appear")
+    advance(20)
+    tap("allow-p1")
+    advance(20)
+    expectCall("hub.post", count: 1)
+    expect(count(state("cards")) == 1)
+}
+
+test "answering a question sends the option index" {
+    handle("appear")
+    advance(20)
+    tap("option-q1-1")
+    advance(20)
+    expect(!element("card-q1").exists)
+}

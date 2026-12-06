@@ -1,0 +1,105 @@
+title "Persona"
+meta width = 900
+meta height = 640
+import hub
+import app
+import scroll
+
+state params = ["sid": ""]
+state chats = []
+state selected = ["machine_id": "", "session_id": "", "title": ""]
+state items = []
+state draft = ""
+state error = ""
+state sending = false
+
+func itemText(item) = item.text ?? item.body ?? item.summary ?? ""
+func mine(item) = item.from == "user" || item.role == "user" || item.kind == "user"
+
+func feedPath() = "/api/v1/assistant/conversations/\(selected.session_id)/feed?paginate=1"
+
+on appear() {
+    try {
+        let r = await hub.get("/api/v1/sessions")
+        chats = filter(r.sessions ?? [], s => s.assistant == true && s.deleted != true)
+        let wanted = params.sid ?? ""
+        let pick = wanted != "" ? first(filter(chats, s => s.session_id == wanted)) : first(chats)
+        if pick != nil { selected = pick }
+        error = ""
+        emit("loadFeed")
+    } catch err {
+        error = str(err)
+    }
+}
+
+on loadFeed() {
+    if selected.session_id != "" {
+        try {
+            let r = await hub.get(feedPath())
+            items = r.items ?? []
+            scroll.to("feed", "bottom")
+        } catch err {
+            error = str(err)
+        }
+    }
+}
+
+on hubEvent(type, event) {
+    if type == "feed" || type == "assistant_feed" || type == "sessions" { emit("loadFeed") }
+}
+
+exclusive on send() {
+    let text = trim(draft)
+    if text != "" && selected.session_id != "" {
+        sending = true
+        try {
+            let sent = await hub.post("/api/v1/sessions/\(selected.machine_id)/\(selected.session_id)/messages", ["text": text, "client_msg_id": hub.clientID()])
+            draft = ""
+            error = ""
+            emit("loadFeed")
+        } catch err {
+            error = str(err)
+        }
+        sending = false
+    }
+}
+
+HStack(spacing: 0) {
+    VStack(spacing: 0, alignment: .leading) {
+        HStack {
+            Text(l10n("Nav.Persona")).font(.headline)
+            Spacer()
+            Button(l10n("Action.NewChat")) { app.open("/persona/new") }.id("new-chat")
+        }.padding(h: 12, v: 10)
+        ScrollView {
+            List(spacing: 0) {
+                for c in chats key c.session_id {
+                    Row(title: c.title ?? l10n("Persona.Untitled"), subtitle: c.state ?? "")
+                        .background(c.session_id == selected.session_id ? .accent : .clear, opacity: 0.12)
+                        .onTap { selected = c; emit("loadFeed") }.id("chat-\(c.session_id)")
+                }
+            }
+        }.grow().id("chats")
+    }.frame(width: 240).background(.surface)
+    VStack(spacing: 0) {
+        if error != "" { ErrorBanner(text: l10n("Error.\(error)")).id("error") }
+        ScrollView(anchor: .bottom) {
+            List(spacing: 6) {
+                for it in items key it.id {
+                    HStack {
+                        if mine(it) { Spacer() }
+                        Text(itemText(it)).selectable().color(mine(it) ? .accentText : .text)
+                            .padding(h: 12, v: 8).frame(maxWidth: 560).background(mine(it) ? .accent : .card).cornerRadius(14)
+                        if !mine(it) { Spacer() }
+                    }.padding(h: 16).fillWidth().id("item-\(it.id)")
+                }
+            }.padding(v: 10)
+        }.grow().id("feed")
+        if count(items) == 0 && error == "" { EmptyState(text: l10n("Persona.Empty")).id("empty") }
+        HStack(spacing: 8, alignment: .bottom) {
+            TextField(l10n("Persona.Composer"), text: $draft).onTap { emit("send") }.lineLimit(6)
+                .padding(h: 4).background(.surface).cornerRadius(10).grow().accessibilityLabel(l10n("Persona.Composer")).id("composer")
+            Button(l10n("Action.Send")) { emit("send") }.disabled(trim(draft) == "" || sending || selected.session_id == "").id("send")
+        }.padding(12).background(.card)
+    }.grow().background(.groupedBackground)
+}.fillWidth().fillHeight()

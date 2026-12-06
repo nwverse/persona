@@ -1,0 +1,61 @@
+title "Knowledge"
+meta width = 760
+meta height = 600
+import hub
+import app
+
+state params = ["kind": ""]
+state kinds = ["projects", "topics", "people", "docs", "meetings", "events"]
+state selected = 0
+state items = []
+state stats = ["entries": ["total": 0]]
+state query = ""
+state results = []
+state error = ""
+
+func kindTitle(k) = l10n("KB.\(k)")
+
+on appear() {
+    if params.kind != nil && params.kind != "" && indexOf(kinds, params.kind) >= 0 { selected = indexOf(kinds, params.kind) }
+    emit("load")
+}
+
+on load() {
+    try {
+        let r = await hub.get("/api/v1/kb/\(kinds[selected])")
+        items = r.items ?? []
+        error = ""
+    } catch err {
+        error = str(err)
+    }
+}
+
+exclusive on search() {
+    if trim(query) != "" {
+        try {
+            let r = await hub.get("/api/v1/kb-search?q=\(trim(query))&messages=0")
+            results = r.results ?? r.items ?? []
+        } catch err {
+            error = str(err)
+        }
+    } else {
+        results = []
+    }
+}
+
+Page(title: l10n("Nav.Knowledge")) {
+    HStack(spacing: 10) {
+        Segments(titles: map(kinds, k => kindTitle(k)), binding: $selected).onChange { emit("load") }.id("kinds")
+        Spacer()
+        SearchField(l10n("KB.Search"), text: $query).onTap { emit("search") }.frame(width: 220).id("search")
+    }.padding(h: 16, v: 10)
+    if error != "" { ErrorBanner(text: l10n("Error.\(error)")).id("error") }
+    ScrollView {
+        List(spacing: 0) {
+            for e, i in (count(results) > 0 ? results : items) key e.id ?? i {
+                Row(title: e.title ?? e.name ?? e.id ?? "", subtitle: e.summary ?? e.snippet ?? "")
+                    .onTap { app.openWeb("/kb/\(e.kind ?? kinds[selected])/\(e.id)") }.id("entry-\(i)")
+            }
+        }
+    }.grow().id("list")
+}

@@ -1,0 +1,21 @@
+{
+  "width": 900,
+  "height": 640,
+  "state": {"params": {"mid": "laptop", "sid": "s-1"}},
+  "libraries": {
+    "hub.clientID": "c-1",
+    "hub.get": {"sequence": [
+      {"value": {"title": "Fix the build", "cwd": "~/src/app"}, "delayMs": 2},
+      {"value": {"items": [{"id": "i1", "role": "user", "text": "Fix the failing test"}, {"id": "i2", "role": "assistant", "text": "Running the tests now."}]}, "delayMs": 2},
+      {"value": {"interactions": [{"id": "p1", "kind": "permission", "machine_id": "laptop", "session_id": "s-1", "summary": "npm test"}]}, "delayMs": 2},
+      {"value": {"title": "Fix the build", "cwd": "~/src/app"}, "delayMs": 2},
+      {"value": {"items": []}, "delayMs": 2},
+      {"value": {"interactions": []}, "delayMs": 2}
+    ]},
+    "hub.post": {"value": {"ok": true}, "delayMs": 2}
+  },
+  "scenarios": {
+    "loaded": {"actions": [{"handle": "appear"}, {"advance": 20}]},
+    "dark": {"theme": "dark", "actions": [{"handle": "appear"}, {"advance": 20}]}
+  }
+}

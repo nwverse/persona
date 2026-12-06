@@ -1,0 +1,86 @@
+import XCTest
+@testable import PersonaMacKit
+
+final class MockTransport: HubTransporting {
+    var requests: [URLRequest] = []
+    var answers: [(Int, String)]
+
+    init(_ answers: [(Int, String)]) { self.answers = answers }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        guard !answers.isEmpty else { throw HubError.unreachable("no answer") }
+        let (status, body) = answers.removeFirst()
+        if status == 0 { throw HubError.unreachable("down") }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        return (Data(body.utf8), response)
+    }
+}
+
+final class HubClientTests: XCTestCase {
+    func testOnlyAPIPathsAreAllowed() {
+        XCTAssertTrue(HubClient.isAllowed("/api/v1/sessions"))
+        XCTAssertTrue(HubClient.isAllowed("/api/v1/sessions/m/s/screen?lines=60"))
+        for bad in ["/api/v2/x", "api/v1/x", "/api/v1/../admin", "/api/v1/%2e%2e/x", "/api/v1/x#y", "/api/v1/http://evil", "/api/v1/a\\b", "/login"] {
+            XCTAssertFalse(HubClient.isAllowed(bad), bad)
+        }
+    }
+
+    func testRequestsCarryTheTokenAndJSONBody() async throws {
+        let transport = MockTransport([(200, "{\"ok\":true}")])
+        let client = HubClient(base: URL(string: "https://hub.example.com/")!, token: "jd_1", transport: transport, language: "ja")
+        _ = try await client.post("/api/v1/todos", json: ["title": "x"])
+        let request = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(request.url?.absoluteString, "https://hub.example.com/api/v1/todos")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer jd_1")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept-Language"), "ja")
+    }
+
+    func testErrorsMapToCodes() async {
+        let transport = MockTransport([(401, ""), (409, "{\"code\":\"conflict\",\"error\":\"busy\"}")])
+        let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
+        do { _ = try await client.get("/api/v1/sessions"); XCTFail() } catch { XCTAssertEqual((error as? HubError)?.code, "unauthorized") }
+        do { _ = try await client.get("/api/v1/sessions"); XCTFail() } catch { XCTAssertEqual((error as? HubError)?.code, "conflict") }
+        do { _ = try await client.get("/etc/passwd"); XCTFail() } catch { XCTAssertEqual((error as? HubError)?.code, "bad_path") }
+    }
+
+    func testSocketURL() {
+        let client = HubClient(base: URL(string: "https://hub.example.com:18663")!, token: "jd_1", transport: MockTransport([]))
+        XCTAssertEqual(client.socketURL(features: ["counts_view", "managers"])?.absoluteString,
+                       "wss://hub.example.com:18663/api/v1/ws?token=jd_1&features=counts_view,managers")
+    }
+
+    func testWebURLKeepsTheQuery() {
+        let account = HubAccount(url: URL(string: "https://hub.example.com:18663")!, token: "t", deviceName: "Mac")
+        XCTAssertEqual(account.webURL(route: "/todos?view=calendar")?.absoluteString, "https://hub.example.com:18663/todos?view=calendar")
+    }
+}
+
+final class PairingTests: XCTestCase {
+    func testPairingTradesTheTokenAndFallsBackPastADeadAddress() async throws {
+        let fp = "q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq80"
+        let link = try PairLink.parse("persona://pair?url=http%3A%2F%2F192.0.2.10%3A18662&token=jp_a&hub=h1&fp=\(fp)&tls=18663&alt=https%3A%2F%2Fhub.example.com").get()
+        let transport = MockTransport([(0, ""), (200, "{\"id\":\"c1\",\"token\":\"jd_full\",\"role\":\"full\",\"name\":\"Mac\"}")])
+        let store = MemoryHubAccountStore()
+        let account = try await Pairing(store: store, deviceName: "Mac") { _ in transport }.pair(link)
+        XCTAssertEqual(account.token, "jd_full")
+        XCTAssertEqual(account.credentialID, "c1")
+        XCTAssertEqual(account.url.absoluteString, "https://192.0.2.10:18663")
+        XCTAssertEqual(store.load(), account)
+        XCTAssertEqual(transport.requests.count, 2)
+        let body = try XCTUnwrap(transport.requests.last?.httpBody)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(json["kind"] as? String, "web")
+        XCTAssertEqual(transport.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer jp_a")
+    }
+
+    func testSignOutRevokesAndForgets() async {
+        let transport = MockTransport([(204, "")])
+        let store = MemoryHubAccountStore(HubAccount(url: URL(string: "https://hub.example.com")!, token: "jd", credentialID: "c1", deviceName: "Mac"))
+        await Pairing(store: store, deviceName: "Mac") { _ in transport }.signOut()
+        XCTAssertNil(store.load())
+        XCTAssertEqual(transport.requests.first?.httpMethod, "DELETE")
+        XCTAssertEqual(transport.requests.first?.url?.path, "/api/v1/auth/tokens/c1")
+    }
+}
