@@ -65,8 +65,17 @@ jobs:
         run: rustup target add --toolchain 1.98.0 aarch64-linux-android x86_64-linux-android
       - uses: gradle/actions/setup-gradle@v4
         with:
-          # Only a manual main run may populate caches; PRs and other refs only restore.
-          cache-read-only: ${{ github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' }}
+          # The built-in post action can save Gradle User Home after a failed lane.
+          cache-disabled: true
+      - name: Restore shared Gradle downloads
+        id: gradle-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/wrapper/dists
+          key: ${{ runner.os }}-${{ runner.arch }}-android-gradle-deps-v1-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
       - name: Restore public Robolectric runtime dependencies
         id: robolectric
         uses: actions/cache/restore@v4
@@ -131,6 +140,19 @@ jobs:
           path: ${{ runner.temp }}/android-source-evidence/receipt-${{ matrix.lane }}.json
           if-no-files-found: error
           retention-days: 2
+      - name: Save shared Gradle downloads
+        # The lint/build lane resolves the widest set of dependencies. Seed only from the dispatched main source.
+        if: >-
+          success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          steps.source.outputs.commit == github.sha && matrix.lane == 'lint-build-test-0' &&
+          steps.gradle-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/wrapper/dists
+          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}
   # Outside the lane matrix, so a lost lane runner cannot also take the result publisher with it.
   result:
     name: Android exact-source result
