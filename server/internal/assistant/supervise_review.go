@@ -485,6 +485,15 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return "", err
 			}
 		}
+		if park.Evidence != nil && park.Evidence.WakeOn != nil {
+			var sentAt time.Time
+			if park.Evidence.Contact != nil {
+				sentAt = park.Evidence.Contact.SentAt
+			}
+			if err := s.schedule().PrepareParkWakeOn(ctx, park.Evidence.WakeOn, sentAt, time.Now()); err != nil {
+				return "", err
+			}
+		}
 		if err := s.verifyParkInteraction(t, park.Evidence); err != nil {
 			return "", err
 		}
@@ -723,6 +732,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				r.WaitReading = waitReading
 				r.Evidence = park.Evidence.clone()
 				r.Evidence.RecordedBy = self
+				if r.Evidence.WakeOn != nil {
+					r.Evidence.WakeOn.After(v.lastParkWakeOn())
+				}
 			}
 			if wasNeedsUser {
 				supersededReason = reviewSupersededReason(verdict, a.Reason, note, decision.Reason, checks)
@@ -1081,6 +1093,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if p := v.parking(); p != nil && p.Evidence != nil && p.Evidence.Kind == "watch" {
 			s.logf("task %s: watch parked at %s until %s", t.ID, p.At.Format(time.RFC3339Nano), p.Until.Format(time.RFC3339Nano))
 			s.startParkWatchSweep(context.WithoutCancel(ctx), time.Now().UTC())
+		} else if p != nil && p.Evidence != nil && p.Evidence.WakeOn != nil {
+			s.schedule().WatchWakeOn(p.Evidence.WakeOn)
 		}
 		ans := parkedAnswerForPolicy(t.ID, park, s.location(ctx), modelLed)
 		if waitReading == nil && modelLed && park.Count > maxReparks {
@@ -1236,18 +1250,7 @@ func (s *Service) updateSupervisionWithCloseGuarded(ctx context.Context, id stri
 	if closing == nil {
 		return s.updateSupervisionGuarded(ctx, id, guard, change)
 	}
-	s.loadSeen(ctx)
-	_ = s.loadTaskActivity(ctx)
-	// Match guarded supervision writes: the to-do writer must be acquired before the ledger writer.
-	s.todos.writing.Lock()
-	s.supervise.writeMu.Lock()
-	v, changed, err := s.updateSupervisionGuardedLockedAt(ctx, id, time.Now().UTC(), guard, change, closing)
-	s.supervise.writeMu.Unlock()
-	s.todos.writing.Unlock()
-	if closing.after != nil {
-		closing.after()
-	}
-	return v, changed, err
+	return s.updateSupervisionWithCloseBody(ctx, id, guard, change, closing)
 }
 
 // reviewDoneTodo closes todo id after its review (done_by review or cancelled, with reason); false when it was done already. An

@@ -38,7 +38,7 @@ func (s *Service) viewsComp() *views.Component {
 	if c := s.viewsComponent.Load(); c != nil {
 		return c
 	}
-	s.viewsComponent.CompareAndSwap(nil, views.New(viewsHost{s, s}))
+	s.viewsComponent.CompareAndSwap(nil, views.New(viewsHost{s, s, s, s}))
 	return s.viewsComponent.Load()
 }
 
@@ -46,6 +46,8 @@ func (s *Service) viewsComp() *views.Component {
 // writes the adapter no wrapper for each of the Service's methods.
 type viewsHost struct {
 	platform.Base
+	platform.Routes
+	platform.SessionLookup
 	s *Service
 }
 
@@ -89,10 +91,6 @@ func (h viewsHost) ConversationSpace(ctx context.Context, id string) (string, bo
 
 func (h viewsHost) DashboardsSetting(ctx context.Context) bool { return h.s.dashboardsSetting(ctx) }
 
-func (h viewsHost) DecoratedSession(machine string, sid string) (proto.Session, bool) {
-	return h.s.decoratedSession(machine, sid)
-}
-
 func (h viewsHost) DenyMainRead(ctx context.Context, space string) bool {
 	return h.s.denyMainRead(ctx, space)
 }
@@ -108,8 +106,6 @@ func (h viewsHost) ExitRedacts(ctx context.Context, text string, sid string, spa
 func (h viewsHost) GuestOf(ctx context.Context, machine string, session string) ([]string, bool, error) {
 	return h.s.guestOf(ctx, machine, session)
 }
-
-func (h viewsHost) Handle(pattern string, fn http.HandlerFunc) { h.s.handle(pattern, fn) }
 
 func (h viewsHost) HealthCardAction(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation string, key string, in wire.ViewActionInput) {
 	h.s.healthCardAction(w, r, st, conversation, key, in)
@@ -236,8 +232,6 @@ func (h viewsHost) WaitTurnEndTracked(ctx context.Context, machine string, sid s
 func (h viewsHost) ZoneName(ctx context.Context) string { return h.s.zoneName(ctx) }
 
 // The root's rules the views apply as the rest of the assistant does (views/host.go).
-
-func (h viewsHost) FullRole(r *http.Request) bool { return fullRole(r) }
 
 func (h viewsHost) InfoTagFailure(err error) string { return infoTagFailure(err) }
 
