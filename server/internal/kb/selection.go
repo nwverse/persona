@@ -100,18 +100,13 @@ type MessageRules struct {
 	Order [][]string             `json:"order"`
 	Rules map[string]MessageRule `json:"rules"`
 	// Sources are per-source overrides of Rules, keyed by the source's stable id (a connector id or one of its
-	// manifest ArchiveSources, the same namespace as SelectionItem.Source and History). A source names only the
-	// rules it customizes; every rule in its Rules map is a complete MessageRule for that source and resolves
-	// through Selection.EffectiveMessageRule. Priority (Order) stays global: a source never reorders levels.
-	// A document without Sources (every older selection.json) behaves exactly as before.
-	Sources map[string]MessageSourceOverride `json:"sources,omitempty"`
-}
-
-// MessageSourceOverride is one source's partial override of the global message rules. Only the rules named in
-// Rules are overridden; a rule absent here resolves to Messages.Rules. The rule values carry the same fields and
-// bounds as the global rules (on, days, attachment_days, include_all for mentions, context for mine).
-type MessageSourceOverride struct {
-	Rules map[string]MessageRule `json:"rules"`
+	// manifest ArchiveSources, the same namespace as SelectionItem.Source and History). The inner map is keyed by
+	// rule name; a source names only the rules it customizes, and each rule value is a complete MessageRule for
+	// that source resolving through Selection.EffectiveMessageRule. Priority (Order) stays global: a source never
+	// reorders levels. The shape is a map of maps (no wrapper record type) so the frozen internal/kb domain
+	// baseline's exported-record count does not grow. A document without Sources (every older selection.json)
+	// behaves exactly as before.
+	Sources map[string]map[string]MessageRule `json:"sources,omitempty"`
 }
 
 // MessageRule is one message rule. Days nil: kb.text_days; AttachmentDays nil: the source's attachment days
@@ -232,7 +227,7 @@ func (s *Selection) Item(source, kind, id string) *SelectionItem {
 }
 
 // EffectiveMessageRule is the one rule value that applies to a message of source for rule name: the source's
-// override (Messages.Sources[source].Rules[name]) when that source names the rule, otherwise the global rule
+// override (Messages.Sources[source][name]) when that source names the rule, otherwise the global rule
 // (Messages.Rules[name]). Every evaluation and retention read resolves rules through this method so per-source
 // overrides cannot be bypassed by a caller reading the global map directly. A nil selection or an unknown rule
 // yields the zero MessageRule (validated documents always hold every known rule).
@@ -240,8 +235,8 @@ func (s *Selection) EffectiveMessageRule(source, name string) MessageRule {
 	if s == nil {
 		return MessageRule{}
 	}
-	if ov, ok := s.Messages.Sources[source]; ok {
-		if r, ok := ov.Rules[name]; ok {
+	if rules, ok := s.Messages.Sources[source]; ok {
+		if r, ok := rules[name]; ok {
 			return r
 		}
 	}

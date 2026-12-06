@@ -107,13 +107,13 @@ describe("per-source message rule overrides (G1)", () => {
   it("accepts a legacy document without a sources field and a complete valid override", () => {
     expect(validSelection(selectionFixture())).toBe(true);
     const doc = withSources({
-      imsource: { rules: { group: { on: false, days: null, attachment_days: null }, mentions: { on: true, days: 30, attachment_days: 7, include_all: false } } },
+      imsource: { group: { on: false, days: null, attachment_days: null }, mentions: { on: true, days: 30, attachment_days: 7, include_all: false } },
     });
     expect(validSelection(doc)).toBe(true);
   });
 
   it("resolves the override first and falls back to the global rule per rule", () => {
-    const doc = withSources({ imsource: { rules: { group: { on: false, days: 90, attachment_days: 10 } } } });
+    const doc = withSources({ imsource: { group: { on: false, days: 90, attachment_days: 10 } } });
     const messages = doc.messages;
     expect(effectiveMessageRule(messages, "imsource", "group")).toEqual({ on: false, days: 90, attachment_days: 10 });
     // A rule the source does not override keeps the global value.
@@ -125,21 +125,21 @@ describe("per-source message rule overrides (G1)", () => {
   });
 
   it.each([
-    ["an illegal source key", { "Bad-Source": { rules: { group: { on: true, days: null, attachment_days: null } } } }],
-    ["an empty source key", { "": { rules: { group: { on: true, days: null, attachment_days: null } } } }],
-    ["an unknown rule name", { imsource: { rules: { everything: { on: true, days: null, attachment_days: null } } } }],
-    ["an empty rules map", { imsource: { rules: {} } }],
-    ["out-of-range override days", { imsource: { rules: { group: { on: true, days: 36501, attachment_days: null } } } }],
-    ["zero override attachment days", { imsource: { rules: { group: { on: true, days: null, attachment_days: 0 } } } }],
-    ["include_all on a non-mentions rule", { imsource: { rules: { dm: { on: true, days: null, attachment_days: null, include_all: true } } } }],
-    ["context out of bounds on mine", { imsource: { rules: { mine: { on: true, days: null, attachment_days: null, context: 201 } } } }],
+    ["an illegal source key", { "Bad-Source": { group: { on: true, days: null, attachment_days: null } } }],
+    ["an empty source key", { "": { group: { on: true, days: null, attachment_days: null } } }],
+    ["an unknown rule name", { imsource: { everything: { on: true, days: null, attachment_days: null } } }],
+    ["an empty rules map", { imsource: {} }],
+    ["out-of-range override days", { imsource: { group: { on: true, days: 36501, attachment_days: null } } }],
+    ["zero override attachment days", { imsource: { group: { on: true, days: null, attachment_days: 0 } } }],
+    ["include_all on a non-mentions rule", { imsource: { dm: { on: true, days: null, attachment_days: null, include_all: true } } }],
+    ["context out of bounds on mine", { imsource: { mine: { on: true, days: null, attachment_days: null, context: 201 } } }],
     ["a non-object sources map", [] as unknown as KBSelection["messages"]["sources"]],
   ])("rejects %s", (_label, sources) => {
     expect(validSelection(withSources(sources))).toBe(false);
   });
 
   it("keeps the global order as the only priority structure for overrides", () => {
-    const doc = withSources({ imsource: { rules: { group: { on: false, days: null, attachment_days: null } } } });
+    const doc = withSources({ imsource: { group: { on: false, days: null, attachment_days: null } } });
     // The validator still requires the global order to hold every rule exactly once; sources never carry an order.
     expect(validSelection(doc)).toBe(true);
     expect(doc.messages.order.flat().sort()).toEqual([...MESSAGE_RULES].sort());

@@ -14,14 +14,14 @@ func TestKBSelectionSourcesOverrideRoundTrip(t *testing.T) {
 	f, st := newFakeHub(), newKBStore()
 	s := kbServiceOn(t, f, st, t.TempDir(), nil)
 	want := kb.Defaults()
-	want.Messages.Sources = map[string]kb.MessageSourceOverride{
-		"imchat": {Rules: map[string]kb.MessageRule{
+	want.Messages.Sources = map[string]map[string]kb.MessageRule{
+		"imchat": {
 			kb.RuleGroup:    {On: false, Days: intPtr(7)},
 			kb.RuleMentions: {On: true, IncludeAll: boolPtr(false)},
-		}},
+		},
 	}
 	put := selectionOf(t, selectionCall(s, "PUT", "/api/v1/kb/selection", selectionJSON(t, want), "full"))
-	if put.Messages.Sources["imchat"].Rules[kb.RuleGroup].Days == nil || *put.Messages.Sources["imchat"].Rules[kb.RuleGroup].Days != 7 {
+	if put.Messages.Sources["imchat"][kb.RuleGroup].Days == nil || *put.Messages.Sources["imchat"][kb.RuleGroup].Days != 7 {
 		t.Fatalf("override did not round-trip: %+v", put.Messages.Sources)
 	}
 	got := selectionOf(t, selectionCall(s, "GET", "/api/v1/kb/selection", "", "full"))
@@ -45,22 +45,22 @@ func TestKBSelectionSourcesValidationHTTP(t *testing.T) {
 	cases := map[string]kb.Selection{
 		"bad source key": func() kb.Selection {
 			d := kb.Defaults()
-			d.Messages.Sources = map[string]kb.MessageSourceOverride{"Bad-Key": {Rules: map[string]kb.MessageRule{kb.RuleGroup: {On: false}}}}
+			d.Messages.Sources = map[string]map[string]kb.MessageRule{"Bad-Key": {kb.RuleGroup: {On: false}}}
 			return d
 		}(),
 		"unknown rule": func() kb.Selection {
 			d := kb.Defaults()
-			d.Messages.Sources = map[string]kb.MessageSourceOverride{"imchat": {Rules: map[string]kb.MessageRule{"nope": {On: true}}}}
+			d.Messages.Sources = map[string]map[string]kb.MessageRule{"imchat": {"nope": {On: true}}}
 			return d
 		}(),
 		"empty rules": func() kb.Selection {
 			d := kb.Defaults()
-			d.Messages.Sources = map[string]kb.MessageSourceOverride{"imchat": {Rules: map[string]kb.MessageRule{}}}
+			d.Messages.Sources = map[string]map[string]kb.MessageRule{"imchat": {}}
 			return d
 		}(),
 		"bad days": func() kb.Selection {
 			d := kb.Defaults()
-			d.Messages.Sources = map[string]kb.MessageSourceOverride{"imchat": {Rules: map[string]kb.MessageRule{kb.RuleGroup: {On: true, Days: intPtr(99999)}}}}
+			d.Messages.Sources = map[string]map[string]kb.MessageRule{"imchat": {kb.RuleGroup: {On: true, Days: intPtr(99999)}}}
 			return d
 		}(),
 	}
@@ -77,16 +77,16 @@ func TestKBSelectionSourcesValidationHTTP(t *testing.T) {
 // kbSelectionTidy removes empty per-source maps so a draft that cleared every override serializes canonically.
 func TestKBSelectionTidyPrunesEmptySources(t *testing.T) {
 	empty := kb.Defaults()
-	empty.Messages.Sources = map[string]kb.MessageSourceOverride{
-		"imchat": {Rules: map[string]kb.MessageRule{}},
+	empty.Messages.Sources = map[string]map[string]kb.MessageRule{
+		"imchat": {},
 	}
 	kbSelectionTidy(&empty)
 	if empty.Messages.Sources != nil {
 		t.Fatalf("empty sources map survived tidy: %#v", empty.Messages.Sources)
 	}
 	kept := kb.Defaults()
-	kept.Messages.Sources = map[string]kb.MessageSourceOverride{
-		"imchat": {Rules: map[string]kb.MessageRule{kb.RuleGroup: {On: false}}},
+	kept.Messages.Sources = map[string]map[string]kb.MessageRule{
+		"imchat": {kb.RuleGroup: {On: false}},
 	}
 	kbSelectionTidy(&kept)
 	if len(kept.Messages.Sources) != 1 {

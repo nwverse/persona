@@ -10,15 +10,13 @@ export interface SelectionRule {
   include_all?: boolean | null;
   context?: number | null;
 }
-/** One source's partial override of the chat rules; each named rule is a complete rule value for that source. */
-export interface MessageSourceOverride {
-  rules: Record<string, SelectionRule>;
-}
+/** One source's per-rule overrides: rule name -> complete rule value for that source. */
+export type MessageSourceRules = Record<string, SelectionRule>;
 export interface SelectionRules {
   order: string[][];
   rules: Record<string, SelectionRule>;
-  /** Per-source chat-rule overrides (messages only); absent in documents written before G1. */
-  sources?: Record<string, MessageSourceOverride> | null;
+  /** Per-source chat-rule overrides keyed by source id then rule name (messages only); absent before G1. */
+  sources?: Record<string, MessageSourceRules> | null;
 }
 export interface SelectionItem {
   source: string;
@@ -110,19 +108,17 @@ function validMessageRule(name: string, r: unknown): r is SelectionRule {
  * This is the Web mirror of kb.Selection.EffectiveMessageRule; the server is the authoritative resolver.
  */
 export function effectiveMessageRule(messages: SelectionRules, source: string, name: string): SelectionRule {
-  return messages.sources?.[source]?.rules?.[name] ?? messages.rules[name];
+  return messages.sources?.[source]?.[name] ?? messages.rules[name];
 }
 
 /** Validate the optional messages.sources map with the same boundaries as the Go validator. */
 function validSourceOverrides(sources: unknown): boolean {
   if (sources === undefined || sources === null) return true;
   if (typeof sources !== "object" || Array.isArray(sources)) return false;
-  for (const [source, override] of Object.entries(sources as Record<string, unknown>)) {
+  for (const [source, rules] of Object.entries(sources as Record<string, unknown>)) {
     if (!SOURCE_KEY_PATTERN.test(source)) return false;
-    if (!override || typeof override !== "object" || Array.isArray(override)) return false;
-    const rules = (override as MessageSourceOverride).rules;
     if (!rules || typeof rules !== "object" || Array.isArray(rules) || Object.keys(rules).length === 0) return false;
-    for (const [name, rule] of Object.entries(rules)) {
+    for (const [name, rule] of Object.entries(rules as Record<string, unknown>)) {
       if (!MESSAGE_RULES.includes(name as (typeof MESSAGE_RULES)[number]) || !validMessageRule(name, rule)) return false;
     }
   }

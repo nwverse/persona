@@ -60,18 +60,18 @@ func (s Selection) Validate() error {
 			return err
 		}
 	}
-	for src, ov := range s.Messages.Sources {
+	for src, rules := range s.Messages.Sources {
 		if !messageSourceKey.MatchString(src) {
 			return selErr("messages.sources: source key %q must match %s", src, messageSourceKeyPattern)
 		}
-		if len(ov.Rules) == 0 {
-			return selErr("messages.sources.%s.rules: at least one rule is required (remove the source override instead)", src)
+		if len(rules) == 0 {
+			return selErr("messages.sources.%s: at least one rule is required (remove the source override instead)", src)
 		}
-		for name, r := range ov.Rules {
+		for name, r := range rules {
 			if !slices.Contains(MessageRuleNames, name) {
-				return selErr("messages.sources.%s.rules: unknown rule %q", src, name)
+				return selErr("messages.sources.%s: unknown rule %q", src, name)
 			}
-			if err := checkMessageRule("messages.sources."+src+".rules."+name, name, r); err != nil {
+			if err := checkMessageRule("messages.sources."+src+"."+name, name, r); err != nil {
 				return err
 			}
 		}

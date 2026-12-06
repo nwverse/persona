@@ -139,8 +139,8 @@ func kbSelectionTidy(sel *kb.Selection) {
 	if sel.History == nil {
 		sel.History = map[string]kb.HistorySelection{}
 	}
-	for src, ov := range sel.Messages.Sources {
-		if len(ov.Rules) == 0 {
+	for src, rules := range sel.Messages.Sources {
+		if len(rules) == 0 {
 			delete(sel.Messages.Sources, src)
 		}
 	}

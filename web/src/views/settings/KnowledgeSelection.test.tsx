@@ -319,7 +319,7 @@ it("configures a per-source rule override with the shared controls and saves a s
   await click("save");
   expect(saved).toHaveLength(1);
   expect(saved[0].messages.sources).toEqual({
-    imchat: { rules: { group: { on: true, days: 45, attachment_days: null } } },
+    imchat: { group: { on: true, days: 45, attachment_days: null } },
   });
   expect(validSelection(saved[0])).toBe(true);
   // The saved echo carries the override and the per-rule reset control is now available.
@@ -329,7 +329,7 @@ it("configures a per-source rule override with the shared controls and saves a s
 it("shows a stored override's effective state and resets one rule back to the global value", async () => {
   stubOverrideSource();
   const sourced = fixture();
-  sourced.messages.sources = { imchat: { rules: { group: { on: false, days: null, attachment_days: null } } } };
+  sourced.messages.sources = { imchat: { group: { on: false, days: null, attachment_days: null } } };
   selectionAnswer = sourced;
   await render();
   await chooseOverrideSource("imchat");
@@ -338,7 +338,7 @@ it("shows a stored override's effective state and resets one rule back to the gl
   // The override turns group off even though the global group rule is on in the fixture.
   expect(sw.getAttribute("aria-checked")).toBe("false");
   expect(row.textContent).toContain(label("reset_rule"));
-  await click(label("reset_rule"), row);
+  await click("reset_rule", row);
   await click("save");
   expect(saved).toHaveLength(1);
   expect(saved[0].messages.sources ?? null).toBeNull();

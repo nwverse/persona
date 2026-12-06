@@ -227,7 +227,7 @@ function SourceRuleOverrides({ selection, edit, request, current, manager }: {
   const configuredIds = Object.keys(selection.messages.sources ?? {});
   const options = [...new Set([...listedIds, ...configuredIds])].sort();
   const connectorName = (id: string) => sources.find((s) => s.id === id)?.name ?? id;
-  const overrideRules = source ? selection.messages.sources?.[source]?.rules : undefined;
+  const overrideRules = source ? selection.messages.sources?.[source] : undefined;
   const hasOverride = (name: string) => Boolean(overrideRules?.[name]);
   // Writing a field seeds the override rule from the effective value (global or existing override), so the stored
   // override stays a complete MessageRule and the controls stay WYSIWYG.
@@ -235,20 +235,21 @@ function SourceRuleOverrides({ selection, edit, request, current, manager }: {
     if (!source) return;
     edit((s) => {
       s.messages.sources ??= {};
-      const rules = s.messages.sources[source]?.rules ?? {};
-      const rule: SelectionRule = { ...effectiveMessageRule(s.messages, source, name), ...(rules[name] ?? {}) };
-      (rule as Record<string, unknown>)[field] = next;
-      s.messages.sources[source] = { rules: { ...rules, [name]: rule } };
+      const rules: Record<string, SelectionRule> = s.messages.sources[source] ?? {};
+      const rule: SelectionRule = { ...effectiveMessageRule(s.messages, source, name), ...rules[name] };
+      (rule as unknown as Record<string, unknown>)[field] = next;
+      rules[name] = rule;
+      s.messages.sources[source] = rules;
     });
     setError("");
   };
   const resetRule = (name: string) => {
     if (!source) return;
     edit((s) => {
-      const ov = s.messages.sources?.[source];
-      if (!ov?.rules || !(name in ov.rules)) return;
-      delete ov.rules[name];
-      if (Object.keys(ov.rules).length === 0) delete s.messages.sources![source];
+      const rules = s.messages.sources?.[source];
+      if (!rules || !(name in rules)) return;
+      delete rules[name];
+      if (Object.keys(rules).length === 0) delete s.messages.sources![source];
       if (s.messages.sources && Object.keys(s.messages.sources).length === 0) s.messages.sources = null;
     });
   };

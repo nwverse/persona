@@ -78,10 +78,10 @@ func TestNeedUnknownKindMatchesGroup(t *testing.T) {
 func TestNeedHonoursSourceOverride(t *testing.T) {
 	ret := kb.Retention{TextDays: 365, AttachmentDays: 30}
 	sel := kb.Defaults()
-	sel.Messages.Sources = map[string]kb.MessageSourceOverride{
-		"imchat": {Rules: map[string]kb.MessageRule{
+	sel.Messages.Sources = map[string]map[string]kb.MessageRule{
+		"imchat": {
 			kb.RuleGroup: {On: true},
-		}},
+		},
 	}
 	if err := sel.Validate(); err != nil {
 		t.Fatal(err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -28,14 +29,12 @@ func (chatDomainSource) ChatDomain() bool                               { return
 
 func sourceOverride(sel *Selection, source, name string, r MessageRule) {
 	if sel.Messages.Sources == nil {
-		sel.Messages.Sources = map[string]MessageSourceOverride{}
+		sel.Messages.Sources = map[string]map[string]MessageRule{}
 	}
-	ov := sel.Messages.Sources[source]
-	if ov.Rules == nil {
-		ov.Rules = map[string]MessageRule{}
+	if sel.Messages.Sources[source] == nil {
+		sel.Messages.Sources[source] = map[string]MessageRule{}
 	}
-	ov.Rules[name] = r
-	sel.Messages.Sources[source] = ov
+	sel.Messages.Sources[source][name] = r
 }
 
 func TestEffectiveMessageRuleSourcePrecedence(t *testing.T) {
@@ -168,7 +167,7 @@ func TestSelectionSourcesValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the marshaled sources document must parse strictly: %v", err)
 	}
-	if parsed.Messages.Sources["imchat"].Rules[RuleGroup].On {
+	if parsed.Messages.Sources["imchat"][RuleGroup].On {
 		t.Fatal("override did not survive the JSON round trip")
 	}
 
@@ -177,10 +176,10 @@ func TestSelectionSourcesValidation(t *testing.T) {
 		"illegal source key dash":      func(s *Selection) { sourceOverride(s, "bad-key", RuleGroup, MessageRule{On: false}) },
 		"empty source key":             func(s *Selection) { sourceOverride(s, "", RuleGroup, MessageRule{On: false}) },
 		"unknown rule name": func(s *Selection) {
-			s.Messages.Sources = map[string]MessageSourceOverride{"imchat": {Rules: map[string]MessageRule{"everything": {On: true}}}}
+			s.Messages.Sources = map[string]map[string]MessageRule{"imchat": {"everything": {On: true}}}
 		},
 		"empty rules map": func(s *Selection) {
-			s.Messages.Sources = map[string]MessageSourceOverride{"imchat": {Rules: map[string]MessageRule{}}}
+			s.Messages.Sources = map[string]map[string]MessageRule{"imchat": {}}
 		},
 		"days too large": func(s *Selection) { sourceOverride(s, "imchat", RuleGroup, MessageRule{On: true, Days: intp(36501)}) },
 		"days zero":      func(s *Selection) { sourceOverride(s, "imchat", RuleGroup, MessageRule{On: true, Days: intp(0)}) },
@@ -223,10 +222,11 @@ func TestSelectionWithoutSourcesIsUnchanged(t *testing.T) {
 	if string(a) != string(b) {
 		t.Fatalf("legacy JSON and Defaults differ:\n%s\n%s", a, b)
 	}
-	// The resolver falls back to every global rule.
+	// The resolver falls back to every global rule. DeepEqual compares the pointed-at days/include-all values,
+	// not the pointer addresses from the two documents.
 	for _, name := range MessageRuleNames {
-		if got := parsed.EffectiveMessageRule("any-source", name); got != d.Messages.Rules[name] {
-			t.Fatalf("rule %s did not fall back to global", name)
+		if got := parsed.EffectiveMessageRule("any-source", name); !reflect.DeepEqual(got, d.Messages.Rules[name]) {
+			t.Fatalf("rule %s did not fall back to global: got %+v want %+v", name, got, d.Messages.Rules[name])
 		}
 	}
 }
