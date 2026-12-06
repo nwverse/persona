@@ -14,6 +14,8 @@
   "script_unknown": "This script references a tool that needs approval. Persona can’t tell whether the script makes changes.",
   "command_unknown": "Persona can’t tell whether this command makes changes.",
   "refresh_unavailable": "The latest extension permissions could not be loaded, so this action was blocked. Try again shortly.",
-  "runtime_denied": "This operation is not allowed by the configured rule.",
-  "shell_env_unavailable": "Persona could not prepare the command environment. Restart this conversation before running tools."
+  "gateway_deny_credential": "Blocked to protect your account credentials and secrets.",
+  "gateway_deny_rule": "This action is not allowed by your current permission rules.",
+  "gateway_deny_compound_write": "This write action was combined with other commands and blocked. Run it on its own so you can review and approve it.",
+  "gateway_approval_needed": "This action needs your approval before running."
 }

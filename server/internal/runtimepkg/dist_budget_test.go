@@ -222,7 +222,16 @@ func TestDistBudget(t *testing.T) {
 	// bounding steeredPromises drain, and hardening ACP prompt/cancel ordering (#23668) add 1,019 B (412,189 B -> 413,208 B).
 	// Including media items during Antigravity target_item_id rewind lookup, aligning rewind step/history with modeNotices,
 	// pruning stale auto-refusal notices on rewind, and clearing stale read flights (#23709) add 248 B (413,208 B -> 413,456 B).
-	const budget = 413_456
+	// Guarding optional array defaults against null across Antigravity Desktop, ACP, DSH, OpenCode, Paseo, Pi, and runtime-sdk (#23821) adds 193 B (413,456 B -> 413,649 B).
+	// Forwarding trailing opts (signal, cancelled, expectedProc, onSent) through Antigravity prompt-order.js (#23877) adds 8 B (413,649 B -> 413,657 B).
+	// Emitting post-apply session.mode_set from runtime-sdk/antigravity and syncing runner.activeMode after plan approval (#23878) adds 130 B (413,657 B -> 413,787 B).
+	// Excluding guest workers from refreshUsageWindows in Antigravity runtime.js (#23919) adds 5 B (413,787 B -> 413,792 B).
+	// Merged worker-pool admission control (#23614) adds 926 B (413,792 B -> 414,718 B), and guarding prompt-order.js
+	// against Inbox and Guest workers (#23944) adds 15 B (414,718 B -> 414,733 B).
+	// Merged MCP tool folding in antigravity mcp-proxy.mjs (#23885) adds 1,311 B (414,733 B -> 416,044 B).
+	// Mapping Antigravity fork rewind cuts to dense native steps, reconciling odd/stale cuts before fork, and rejecting
+	// interrupt/close/modes while rewinding or forking (#23966) add 1,706 B (416,044 B -> 417,750 B).
+	const budget = 417_750
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
