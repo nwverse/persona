@@ -29,6 +29,7 @@
     { "name": "archive_preview_entry_binary_detail", "value": "此文件（{size}）无法以文本形式直接预览，您可以单独下载或使用系统预览。" },
     { "name": "archive_preview_entry_too_large_text", "value": "该文件体积较大，无法直接按文本显示，请下载后在本地查看。" },
     { "name": "archive_preview_entry_truncated", "value": "已截断" },
+    { "name": "archive_preview_size_unknown", "value": "大小未知" },
     { "name": "archive_preview_unsupported_node_title", "value": "当前环境暂不支持在线查看压缩包" },
     { "name": "archive_preview_unsupported_node_detail", "value": "当前连接的服务或设备版本暂不支持在线浏览压缩包目录，您仍可直接下载整个压缩包。" },
     { "name": "archive_preview_error_unsupported_title", "value": "不支持的压缩格式" },

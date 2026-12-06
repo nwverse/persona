@@ -106,8 +106,21 @@ export struct ArchivePreviewView {
   @Local private actionError: string = '';
 
   private visible: boolean = false;
+  private filterFocused: boolean = false;
+  private loadedSourceKey: string = '';
   private listTicket: number = 0;
   private entryTicket: number = 0;
+
+  private currentSourceKey(): string {
+    return this.machineId + '\n' + this.cwd + '\n' + this.filePath;
+  }
+
+  private setFilterFocus(focused: boolean): void {
+    if (this.filterFocused === focused) return;
+    this.filterFocused = focused;
+    if (focused) this.env.enterTextInput();
+    else this.env.leaveTextInput();
+  }
 
   aboutToAppear(): void {
     this.visible = true;
@@ -116,14 +129,29 @@ export struct ArchivePreviewView {
 
   aboutToDisappear(): void {
     this.visible = false;
+    this.setFilterFocus(false);
     this.listTicket++;
     this.entryTicket++;
   }
 
-  @Monitor('filePath', 'machineId', 'cwd', 'active', 'model.connected')
+  @Monitor('filePath', 'machineId', 'cwd', 'active')
   sourceChanged(): void {
     if (!this.visible || !this.active) return;
-    void this.loadArchive();
+    if (this.currentSourceKey() !== this.loadedSourceKey || (!this.listing && !this.listError && !this.loading)) {
+      void this.loadArchive();
+    }
+  }
+
+  @Monitor('model.connected')
+  connectionChanged(): void {
+    if (!this.visible || !this.active || !this.model.connected) return;
+    if (!this.listing && !this.loading && (!this.listError || this.listError.retryable)) {
+      void this.loadArchive();
+      return;
+    }
+    if (this.selectedEntry && this.entryError && this.entryError.retryable && !this.entryLoading) {
+      void this.openEntryPreview(this.selectedEntry);
+    }
   }
 
   private displayFileName(): string {
@@ -173,6 +201,7 @@ export struct ArchivePreviewView {
     const targetMachine = this.machineId;
     if (!targetPath) return;
 
+    this.loadedSourceKey = this.currentSourceKey();
     const ticket = ++this.listTicket;
     const generation = this.model.connectionGeneration();
     const scope = this.model.scope();
@@ -248,12 +277,13 @@ export struct ArchivePreviewView {
     const generation = this.model.connectionGeneration();
     const scope = this.model.scope();
 
+    this.setFilterFocus(false);
     this.selectedEntry = entry;
     this.entryLoading = true;
     this.entryText = '';
     this.entryIsText = false;
     this.entryBytes = undefined;
-    this.entryMime = inferArchiveEntryMime(entry.name || entry.path);
+    this.entryMime = inferArchiveEntryMime(entry.name || entry.path, entry.mime);
     this.entryTooLargeForText = false;
     this.entryError = undefined;
     this.actionError = '';
@@ -428,11 +458,29 @@ export struct ArchivePreviewView {
     ]);
   }
 
+  private entrySizeText(entry: ArchiveEntry): string {
+    return entry.sizeKnown ? formatArchiveBytes(entry.size) : tr('archive_preview_size_unknown');
+  }
+
   private fileAccessibilityLabel(entry: ArchiveEntry): string {
-    return formatArchiveString('archive_preview_a11y_file_item', [
+    let label = formatArchiveString('archive_preview_a11y_file_item', [
       { key: 'name', value: entry.name },
-      { key: 'size', value: formatArchiveBytes(entry.size) }
+      { key: 'size', value: this.entrySizeText(entry) }
     ]);
+    if (entry.encrypted) {
+      label += ', ' + tr('archive_preview_encrypted_badge') + ', ' + tr('archive_preview_hint_encrypted');
+    } else if (entry.symlink) {
+      label += ', ' + tr('archive_preview_symlink_badge');
+      if (entry.linkTarget) {
+        label += ', ' + formatArchiveString('archive_preview_symlink_target', [{ key: 'target', value: entry.linkTarget }]);
+      }
+      label += ', ' + tr('archive_preview_hint_symlink');
+    } else if (archiveEntryBlockReason(entry, this.maxEntryLimitBytes()) === 'too_large') {
+      label += ', ' + tr('archive_preview_too_large_badge') + ', ' + formatArchiveString('archive_preview_hint_too_large', [
+        { key: 'limit', value: formatArchiveBytes(effectiveArchiveEntryLimit(this.maxEntryLimitBytes())) }
+      ]);
+    }
+    return label;
   }
 
   private summarySubtitle(): string {
@@ -634,7 +682,7 @@ export struct ArchivePreviewView {
           .fontColor(Colors.ink)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(entry.path + ' · ' + formatArchiveBytes(entry.size) +
+        Text(entry.path + ' · ' + this.entrySizeText(entry) +
           (formatArchiveMtime(entry.mtime) ? ' · ' + formatArchiveMtime(entry.mtime) : ''))
           .fontSize(Tokens.typeSize('caption', this.isCompact))
           .minFontScale(Tokens.typeMinScale('caption'))
@@ -726,7 +774,7 @@ export struct ArchivePreviewView {
             .fontColor(Colors.ink)
 
           Text(formatArchiveString('archive_preview_entry_binary_detail', [
-            { key: 'size', value: formatArchiveBytes(entry.size) }
+            { key: 'size', value: this.entrySizeText(entry) }
           ]))
             .fontSize(Tokens.typeSize('secondary', this.isCompact))
             .minFontScale(Tokens.typeMinScale('secondary'))
@@ -863,7 +911,7 @@ export struct ArchivePreviewView {
 
               Text(
                 (row.isFiltering && row.node.path !== row.node.name ? row.node.path + ' · ' : '') +
-                formatArchiveBytes(row.node.entry.size) +
+                this.entrySizeText(row.node.entry) +
                 (formatArchiveMtime(row.node.entry.mtime) ? ' · ' + formatArchiveMtime(row.node.entry.mtime) : '')
               )
                 .fontSize(Tokens.typeSize('caption', this.isCompact))
@@ -1056,6 +1104,9 @@ export struct ArchivePreviewView {
           .maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .backgroundColor(Colors.control)
           .borderRadius(Tokens.radiusCapsule)
+          .accessibilityText(tr('archive_preview_filter_placeholder'))
+          .onFocus(() => { this.setFilterFocus(true); })
+          .onBlur(() => { this.setFilterFocus(false); })
           .onChange((value: string) => { this.applyFilter(value); })
           .id('archive.preview.filter')
       }
@@ -1125,10 +1176,19 @@ export struct ArchivePreviewView {
                 this.treeRow(row)
               }
               .id('archive.preview.row.' + row.node.path)
-            }, (row: ArchiveFlatRow) => row.node.path + ':' + (row.node.dir ? (row.expanded ? 'do' : 'dc') : 'f'))
+            }, (row: ArchiveFlatRow) =>
+              row.node.path +
+              ':' + (row.node.dir ? (row.expanded ? 'do' : 'dc') : 'f') +
+              ':' + (row.isFiltering ? 'q' : 't') +
+              ':' + String(row.node.childCount) +
+              ':' + (row.node.entry.encrypted ? 'e' : '') +
+              (row.node.entry.symlink ? 's' : '') +
+              (row.node.entry.sizeKnown ? 'k' : 'u') +
+              ':' + String(row.node.entry.size))
           }
           .width('100%')
           .layoutWeight(1)
+          .cachedCount(16)
           .scrollBar(BarState.Auto)
           .id('archive.preview.tree')
         }

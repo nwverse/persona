@@ -185,11 +185,13 @@ test('FileArchive tree builder synthesizes parent dirs, sorts dirs-first case-in
     unsafe_entries: 2,
     max_entry_bytes: 50 * 1024 * 1024,
     entries: [
-      { path: '/repo-root/src/item10.ts', name: 'item10.ts', dir: false, size: 120, mtime: '2026-12-06T01:00:00Z' },
-      { path: 'repo-root/src/item2.ts', name: 'item2.ts', dir: false, size: 80, encrypted: true },
-      { path: 'repo-root/README.md', name: 'README.md', dir: false, size: 42 },
-      { path: 'repo-root/docs/guide.md', name: 'guide.md', dir: false, size: 200 },
-      { path: 'repo-root/bin/current', name: 'current', dir: false, size: 12, symlink: true, link_target: '../src/item2.ts' }
+      { path: '/repo-root/empty-dir', name: 'empty-dir', is_dir: true, size: 0, size_known: true },
+      { path: '/repo-root/src/item10.ts', name: 'item10.ts', is_dir: false, size: 120, size_known: true, mtime: '2026-12-06T01:00:00Z' },
+      { path: 'repo-root/src/item2.ts', name: 'item2.ts', is_dir: false, size: 80, size_known: true, encrypted: true },
+      { path: 'repo-root/src', name: 'src', is_dir: true, size: 0, size_known: true, mtime: '2026-12-06T01:05:00Z' },
+      { path: 'repo-root/README.md', name: 'README.md', is_dir: false, size: 42, size_known: true },
+      { path: 'repo-root/docs/guide.md', name: 'guide.md', is_dir: false, size: 0, size_known: false, mime: 'text/markdown' },
+      { path: 'repo-root/bin/current', name: 'current', is_dir: false, size: 12, size_known: true, symlink: true, link_target: '../src/item2.ts' }
     ]
   });
 
@@ -201,19 +203,30 @@ test('FileArchive tree builder synthesizes parent dirs, sorts dirs-first case-in
   assert.equal(roots.length, 1);
   assert.equal(roots[0].name, 'repo-root');
   assert.equal(roots[0].dir, true);
-  assert.equal(roots[0].childCount, 4, '3 folders (bin, docs, src) + README.md');
+  assert.equal(roots[0].childCount, 5, '4 folders (bin, docs, empty-dir, src) + README.md');
 
-  // Verify folders before files and alphabetical order (bin, docs, src, then README.md)
+  // Verify folders before files and alphabetical order (bin, docs, empty-dir, src, then README.md)
   assert.deepEqual(
     roots[0].children.map((c) => `${c.dir ? 'D' : 'F'}:${c.name}`),
-    ['D:bin', 'D:docs', 'D:src', 'F:README.md']
+    ['D:bin', 'D:docs', 'D:empty-dir', 'D:src', 'F:README.md']
   );
+  const emptyDirNode = roots[0].children.find((c) => c.name === 'empty-dir');
+  assert.equal(emptyDirNode.dir, true);
+  assert.equal(emptyDirNode.childCount, 0);
 
-  // Verify natural numeric sort in src/ (item2.ts before item10.ts)
+  // Verify natural numeric sort in src/ (item2.ts before item10.ts) and explicit is_dir metadata preserved when parent already synthesized
   const srcNode = roots[0].children.find((c) => c.name === 'src');
   assert.ok(srcNode);
+  assert.equal(srcNode.dir, true);
+  assert.equal(srcNode.entry.mtime, '2026-12-06T01:05:00Z');
   assert.deepEqual(srcNode.children.map((c) => c.name), ['item2.ts', 'item10.ts']);
   assert.equal(srcNode.children[0].entry.encrypted, true);
+
+  // Verify size_known: false preserved cleanly for unknown uncompressed sizes (e.g. .gz/.rar)
+  const docsNode = roots[0].children.find((c) => c.name === 'docs');
+  assert.equal(docsNode.children[0].entry.sizeKnown, false);
+  assert.equal(docsNode.children[0].entry.mime, 'text/markdown');
+  assert.equal(archiveMod.isArchiveEntryPreviewable(docsNode.children[0].entry, listing.maxEntryBytes), true);
 
   // Verify symlink linkTarget preserved
   const binNode = roots[0].children.find((c) => c.name === 'bin');
@@ -226,14 +239,17 @@ test('FileArchive tree builder synthesizes parent dirs, sorts dirs-first case-in
   const defaultRows = archiveMod.flattenArchiveTree(roots, defaultExp, '');
   assert.deepEqual(
     defaultRows.map((r) => `${r.depth}:${r.node.name}`),
-    ['0:repo-root', '1:bin', '1:docs', '1:src', '1:README.md']
+    ['0:repo-root', '1:bin', '1:docs', '1:empty-dir', '1:src', '1:README.md']
   );
 
-  // Expand all reveals nested leaves
+  // Expand all reveals nested leaves including empty-dir
   const allFolders = archiveMod.allFolderPaths(roots);
-  assert.deepEqual(Array.from(allFolders).sort(), ['repo-root', 'repo-root/bin', 'repo-root/docs', 'repo-root/src']);
+  assert.deepEqual(
+    Array.from(allFolders).sort(),
+    ['repo-root', 'repo-root/bin', 'repo-root/docs', 'repo-root/empty-dir', 'repo-root/src']
+  );
   const expandedRows = archiveMod.flattenArchiveTree(roots, allFolders, '');
-  assert.equal(expandedRows.length, 9);
+  assert.equal(expandedRows.length, 10);
 
   // Search filter auto-expands matching branches and prunes non-matching branches
   const filteredRows = archiveMod.flattenArchiveTree(roots, new Set(), 'item10');
@@ -250,7 +266,7 @@ test('FileArchive tree builder synthesizes parent dirs, sorts dirs-first case-in
   assert.equal(archiveMod.shouldShowArchiveFilter(smallListing, roots, 'q'), true);
 
   const counts = archiveMod.archiveTreeCounts(roots);
-  assert.deepEqual(counts, { files: 5, folders: 4, encrypted: 1, symlinks: 1, totalNodes: 9 });
+  assert.deepEqual(counts, { files: 5, folders: 5, encrypted: 1, symlinks: 1, totalNodes: 10 });
 });
 
 test('FileArchive entry readability, UTF-8 text decode, MIME classification, and formatting', () => {
@@ -272,6 +288,8 @@ test('FileArchive entry readability, UTF-8 text decode, MIME classification, and
   assert.equal(archiveMod.decodeArchivePreviewText(tooBigText).tooLarge, true);
 
   assert.equal(archiveMod.classifyArchiveEntryRenderKind('chart.png', 'application/octet-stream'), 'image');
+  assert.equal(archiveMod.classifyArchiveEntryRenderKind('logo.svg'), 'text_or_binary');
+  assert.equal(archiveMod.classifyArchiveEntryRenderKind('assets/icon.svg', 'image/svg+xml'), 'text_or_binary');
   assert.equal(archiveMod.classifyArchiveEntryRenderKind('spec.pdf'), 'pdf');
   assert.equal(archiveMod.classifyArchiveEntryRenderKind('metrics.csv'), 'table');
   assert.equal(archiveMod.classifyArchiveEntryRenderKind('analysis.ipynb'), 'notebook');
@@ -294,6 +312,8 @@ test('FileArchive plain-language error mapping never leaks raw RPC names or mach
     [422, 'archive_encrypted', 'entry', false, 'archive_preview_error_entry_encrypted_title'],
     [422, 'archive_corrupt', 'list', false, 'archive_preview_error_corrupt_title'],
     [413, 'archive_too_large', 'entry', false, 'archive_preview_error_too_large_title'],
+    [0, 'response_too_large', 'entry', false, 'archive_preview_error_too_large_title'],
+    [0, 'transfer_limit', 'entry', false, 'archive_preview_error_too_large_title'],
     [422, 'archive_symlink', 'entry', false, 'archive_preview_error_symlink_title'],
     [400, 'archive_invalid_entry', 'entry', false, 'archive_preview_error_invalid_entry_title'],
     [404, 'not_found', 'list', false, 'archive_preview_error_missing_title'],
@@ -334,6 +354,13 @@ test('FileArchive plain-language error mapping never leaks raw RPC names or mach
       assert.equal(detail.includes(token), false, `detail ${mapped.detailKey} leaked ${token}`);
     }
   }
+
+  for (const errObj of [new Error('response_too_large'), new Error('transfer_limit'), { status: 0, code: 'response_too_large' }]) {
+    const details = archiveMod.extractArchiveErrorDetails(errObj);
+    const mapped = archiveMod.mapArchiveError(details.status, details.code, 'entry');
+    assert.equal(mapped.kind, 'too_large');
+    assert.equal(mapped.titleKey, 'archive_preview_error_too_large_title');
+  }
 });
 
 test('FileArchive demo fixtures provide complete showcase data cleanly', () => {
@@ -354,6 +381,10 @@ test('FileArchive demo fixtures provide complete showcase data cleanly', () => {
   assert.equal(png.contentType, 'image/png');
   const sig = new Uint8Array(png.data).slice(0, 4);
   assert.deepEqual(Array.from(sig), [137, 80, 78, 71]);
+
+  const svg = archiveMod.demoArchiveEntryData('release-bundle/assets/logo.svg');
+  assert.equal(svg.contentType, 'image/svg+xml; charset=utf-8');
+  assert.match(new TextDecoder().decode(svg.data), /<svg/);
 });
 
 test('SessionWorkspace integrates archive capability, openFile bypass, and archive list/entry calls', async (t) => {
@@ -392,7 +423,7 @@ test('SessionWorkspace integrates archive capability, openFile bypass, and archi
           format: 'zip',
           size: 512,
           revision: 'r1',
-          entries: [{ path: 'README.md', name: 'README.md', dir: false, size: 12 }],
+          entries: [{ path: 'README.md', name: 'README.md', is_dir: false, size: 12, size_known: true }],
           total_entries: 1,
           unsafe_entries: 0,
           max_entry_bytes: 52428800
@@ -480,6 +511,11 @@ test('Archive preview 4-locale resources and UI sources comply with design syste
   assert.equal(/#[0-9A-Fa-f]{3,8}\b/.test(archiveViewSrc), false, 'ArchivePreviewView must not hardcode hex colors');
   assert.equal(/JSON\.stringify/.test(archiveViewSrc), false, 'ArchivePreviewView must not use JSON.stringify in ForEach keys');
   assert.equal(/import\s+[^;]*@kit\./.test(fileArchiveSrc), false, 'FileArchive.ts must remain free of @kit.* imports');
+  assert.match(archiveViewSrc, /@Monitor\('model\.connected'\)/, 'disconnect must not trigger sourceChanged wipe');
+  assert.match(archiveViewSrc, /enterTextInput\(\)/, 'filter Search must notify env on focus');
+  assert.match(archiveViewSrc, /leaveTextInput\(\)/, 'filter Search must notify env on blur/disappear');
+  assert.match(archiveViewSrc, /archive_preview_size_unknown/, 'unknown uncompressed sizes must use localized fallback');
+  assert.match(archiveViewSrc, /row\.isFiltering\s*\?\s*'q'\s*:\s*'t'/, 'ForEach key must include filtering state and childCount');
   assert.match(sessionToolsSrc, /ArchivePreviewView\(/);
   assert.match(remoteDocPageSrc, /ArchivePreviewView\(/);
 });

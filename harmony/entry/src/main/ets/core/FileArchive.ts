@@ -15,11 +15,13 @@ export interface ArchiveEntry {
   name: string;
   dir: boolean;
   size: number;
+  sizeKnown: boolean;
   mtime: string;
   mode: string;
   symlink: boolean;
   linkTarget: string;
   encrypted: boolean;
+  mime: string;
 }
 
 export interface ArchiveListing {
@@ -203,7 +205,8 @@ export function extractArchiveErrorDetails(error: Object | undefined | null): Ar
     const rawMsg = record['message'];
     if (typeof rawMsg === 'string') {
       const candidate = rawMsg.trim();
-      if (candidate.startsWith('archive_') || candidate === 'node_outdated' || candidate === 'not_found' || candidate === 'file_changed') {
+      if (candidate.startsWith('archive_') || candidate === 'node_outdated' || candidate === 'not_found' ||
+        candidate === 'file_changed' || candidate === 'response_too_large' || candidate === 'transfer_limit') {
         code = candidate;
       }
     }
@@ -262,7 +265,7 @@ export function mapArchiveError(
       retryable: false
     };
   }
-  if (normalized === 'archive_too_large') {
+  if (normalized === 'archive_too_large' || normalized === 'response_too_large' || normalized === 'transfer_limit') {
     return {
       fallbackToDownload: false,
       kind: 'too_large',
@@ -384,16 +387,20 @@ export function parseArchiveEntry(raw: Object | undefined | null): ArchiveEntry 
   const nameFromPath = archiveBaseName(path) || path;
   const name = readStringField(record, 'name', nameFromPath) || nameFromPath;
   const linkTarget = readStringField(record, 'link_target') || readStringField(record, 'linkTarget');
+  const isDir = readBoolField(record, 'is_dir', readBoolField(record, 'dir'));
+  const sizeKnown = readBoolField(record, 'size_known', readBoolField(record, 'sizeKnown', true));
   return {
     path,
     name,
-    dir: readBoolField(record, 'dir'),
+    dir: isDir,
     size: Math.max(0, readNumberField(record, 'size', 0)),
+    sizeKnown,
     mtime: readStringField(record, 'mtime'),
     mode: readStringField(record, 'mode'),
     symlink: readBoolField(record, 'symlink'),
     linkTarget,
-    encrypted: readBoolField(record, 'encrypted')
+    encrypted: readBoolField(record, 'encrypted'),
+    mime: readStringField(record, 'mime')
   };
 }
 
@@ -523,11 +530,13 @@ export function buildArchiveTree(entries: ArchiveEntry[]): ArchiveTreeNode[] {
         name: folderName,
         dir: true,
         size: 0,
+        sizeKnown: true,
         mtime: '',
         mode: '',
         symlink: false,
         linkTarget: '',
-        encrypted: false
+        encrypted: false,
+        mime: ''
       },
       children: [],
       childCount: 0
@@ -541,29 +550,35 @@ export function buildArchiveTree(entries: ArchiveEntry[]): ArchiveTreeNode[] {
     const entry = entries[i];
     const normalizedPath = normalizeArchiveEntryPath(entry.path);
     if (!normalizedPath) continue;
-    const existing = byPath.get(normalizedPath);
-    if (existing) {
-      if (entry.dir) existing.entry = entry;
-      continue;
-    }
     const slashIdx = normalizedPath.lastIndexOf('/');
     const parentPath = slashIdx >= 0 ? normalizedPath.slice(0, slashIdx) : '';
     const leafName = slashIdx >= 0 ? normalizedPath.slice(slashIdx + 1) : normalizedPath;
-    const node: ArchiveTreeNode = {
+    const resolvedEntry: ArchiveEntry = {
       path: normalizedPath,
       name: entry.name || leafName,
       dir: entry.dir,
-      entry: {
-        path: normalizedPath,
-        name: entry.name || leafName,
-        dir: entry.dir,
-        size: entry.size,
-        mtime: entry.mtime,
-        mode: entry.mode,
-        symlink: entry.symlink,
-        linkTarget: entry.linkTarget,
-        encrypted: entry.encrypted
-      },
+      size: entry.size,
+      sizeKnown: entry.sizeKnown,
+      mtime: entry.mtime,
+      mode: entry.mode,
+      symlink: entry.symlink,
+      linkTarget: entry.linkTarget,
+      encrypted: entry.encrypted,
+      mime: entry.mime
+    };
+    const existing = byPath.get(normalizedPath);
+    if (existing) {
+      if (entry.dir) {
+        existing.name = resolvedEntry.name;
+        existing.entry = resolvedEntry;
+      }
+      continue;
+    }
+    const node: ArchiveTreeNode = {
+      path: normalizedPath,
+      name: resolvedEntry.name,
+      dir: entry.dir,
+      entry: resolvedEntry,
       children: [],
       childCount: 0
     };
@@ -841,6 +856,8 @@ export function inferArchiveEntryMime(nameOrPath: string, serverMime: string = '
 export function classifyArchiveEntryRenderKind(nameOrPath: string, mime: string = ''): ArchiveEntryRenderKind {
   const effective = inferArchiveEntryMime(nameOrPath, mime);
   const lower = archiveBaseName(nameOrPath).toLowerCase();
+  // RichFileTypes.isImageFile treats SVG as source text rather than bitmap image.
+  if (effective === 'image/svg+xml' || lower.endsWith('.svg')) return 'text_or_binary';
   if (effective.startsWith('image/')) return 'image';
   if (effective.startsWith('audio/')) return 'audio';
   if (effective === 'application/pdf' || lower.endsWith('.pdf')) return 'pdf';
@@ -893,23 +910,24 @@ const DEMO_PNG_1X1: number[] = [
 ];
 
 const DEMO_ARCHIVE_ENTRIES: ArchiveEntry[] = [
-  { path: 'release-bundle', name: 'release-bundle', dir: true, size: 0, mtime: '2026-12-06T06:00:00Z', mode: 'drwxr-xr-x', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/docs', name: 'docs', dir: true, size: 0, mtime: '2026-12-06T06:00:00Z', mode: 'drwxr-xr-x', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/src', name: 'src', dir: true, size: 0, mtime: '2026-12-06T06:00:00Z', mode: 'drwxr-xr-x', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/assets', name: 'assets', dir: true, size: 0, mtime: '2026-12-06T06:00:00Z', mode: 'drwxr-xr-x', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/scripts', name: 'scripts', dir: true, size: 0, mtime: '2026-12-06T06:00:00Z', mode: 'drwxr-xr-x', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/README.md', name: 'README.md', dir: false, size: 512, mtime: '2026-12-06T05:55:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/manifest.json', name: 'manifest.json', dir: false, size: 320, mtime: '2026-12-06T05:54:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/metrics.csv', name: 'metrics.csv', dir: false, size: 248, mtime: '2026-12-06T05:52:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/docs/changelog.md', name: 'changelog.md', dir: false, size: 410, mtime: '2026-12-06T05:50:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/docs/architecture.md', name: 'architecture.md', dir: false, size: 390, mtime: '2026-12-06T05:49:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/src/index.ts', name: 'index.ts', dir: false, size: 360, mtime: '2026-12-06T05:45:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/src/config.ts', name: 'config.ts', dir: false, size: 280, mtime: '2026-12-06T05:44:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/src/verify.ts', name: 'verify.ts', dir: false, size: 295, mtime: '2026-12-06T05:43:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/scripts/deploy.sh', name: 'deploy.sh', dir: false, size: 210, mtime: '2026-12-06T05:40:00Z', mode: '-rwxr-xr-x', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/assets/preview.png', name: 'preview.png', dir: false, size: DEMO_PNG_1X1.length, mtime: '2026-12-06T05:38:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false },
-  { path: 'release-bundle/assets/secret.env', name: 'secret.env', dir: false, size: 128, mtime: '2026-12-06T05:35:00Z', mode: '-rw-------', symlink: false, linkTarget: '', encrypted: true },
-  { path: 'release-bundle/scripts/current', name: 'current', dir: false, size: 14, mtime: '2026-12-06T05:30:00Z', mode: 'lrwxr-xr-x', symlink: true, linkTarget: '../src/index.ts', encrypted: false }
+  { path: 'release-bundle', name: 'release-bundle', dir: true, size: 0, sizeKnown: true, mtime: '2026-12-06T06:00:00Z', mode: 'drwxr-xr-x', symlink: false, linkTarget: '', encrypted: false, mime: '' },
+  { path: 'release-bundle/docs', name: 'docs', dir: true, size: 0, sizeKnown: true, mtime: '2026-12-06T06:00:00Z', mode: 'drwxr-xr-x', symlink: false, linkTarget: '', encrypted: false, mime: '' },
+  { path: 'release-bundle/src', name: 'src', dir: true, size: 0, sizeKnown: true, mtime: '2026-12-06T06:00:00Z', mode: 'drwxr-xr-x', symlink: false, linkTarget: '', encrypted: false, mime: '' },
+  { path: 'release-bundle/assets', name: 'assets', dir: true, size: 0, sizeKnown: true, mtime: '2026-12-06T06:00:00Z', mode: 'drwxr-xr-x', symlink: false, linkTarget: '', encrypted: false, mime: '' },
+  { path: 'release-bundle/scripts', name: 'scripts', dir: true, size: 0, sizeKnown: true, mtime: '2026-12-06T06:00:00Z', mode: 'drwxr-xr-x', symlink: false, linkTarget: '', encrypted: false, mime: '' },
+  { path: 'release-bundle/README.md', name: 'README.md', dir: false, size: 512, sizeKnown: true, mtime: '2026-12-06T05:55:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false, mime: 'text/markdown' },
+  { path: 'release-bundle/manifest.json', name: 'manifest.json', dir: false, size: 320, sizeKnown: true, mtime: '2026-12-06T05:54:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false, mime: 'application/json' },
+  { path: 'release-bundle/metrics.csv', name: 'metrics.csv', dir: false, size: 248, sizeKnown: true, mtime: '2026-12-06T05:52:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false, mime: 'text/csv' },
+  { path: 'release-bundle/docs/changelog.md', name: 'changelog.md', dir: false, size: 410, sizeKnown: true, mtime: '2026-12-06T05:50:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false, mime: 'text/markdown' },
+  { path: 'release-bundle/docs/architecture.md', name: 'architecture.md', dir: false, size: 390, sizeKnown: true, mtime: '2026-12-06T05:49:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false, mime: 'text/markdown' },
+  { path: 'release-bundle/src/index.ts', name: 'index.ts', dir: false, size: 360, sizeKnown: true, mtime: '2026-12-06T05:45:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false, mime: 'text/plain' },
+  { path: 'release-bundle/src/config.ts', name: 'config.ts', dir: false, size: 280, sizeKnown: true, mtime: '2026-12-06T05:44:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false, mime: 'text/plain' },
+  { path: 'release-bundle/src/verify.ts', name: 'verify.ts', dir: false, size: 295, sizeKnown: true, mtime: '2026-12-06T05:43:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false, mime: 'text/plain' },
+  { path: 'release-bundle/scripts/deploy.sh', name: 'deploy.sh', dir: false, size: 210, sizeKnown: true, mtime: '2026-12-06T05:40:00Z', mode: '-rwxr-xr-x', symlink: false, linkTarget: '', encrypted: false, mime: 'text/plain' },
+  { path: 'release-bundle/assets/preview.png', name: 'preview.png', dir: false, size: DEMO_PNG_1X1.length, sizeKnown: true, mtime: '2026-12-06T05:38:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false, mime: 'image/png' },
+  { path: 'release-bundle/assets/logo.svg', name: 'logo.svg', dir: false, size: 118, sizeKnown: true, mtime: '2026-12-06T05:37:00Z', mode: '-rw-r--r--', symlink: false, linkTarget: '', encrypted: false, mime: 'image/svg+xml' },
+  { path: 'release-bundle/assets/secret.env', name: 'secret.env', dir: false, size: 128, sizeKnown: true, mtime: '2026-12-06T05:35:00Z', mode: '-rw-------', symlink: false, linkTarget: '', encrypted: true, mime: 'text/plain' },
+  { path: 'release-bundle/scripts/current', name: 'current', dir: false, size: 14, sizeKnown: true, mtime: '2026-12-06T05:30:00Z', mode: 'lrwxr-xr-x', symlink: true, linkTarget: '../src/index.ts', encrypted: false, mime: '' }
 ];
 
 export function demoArchiveListing(path: string, fileName: string = ''): ArchiveListing {
@@ -923,11 +941,13 @@ export function demoArchiveListing(path: string, fileName: string = ''): Archive
       name: item.name,
       dir: item.dir,
       size: item.size,
+      sizeKnown: item.sizeKnown,
       mtime: item.mtime,
       mode: item.mode,
       symlink: item.symlink,
       linkTarget: item.linkTarget,
-      encrypted: item.encrypted
+      encrypted: item.encrypted,
+      mime: item.mime
     });
   }
   return {
@@ -965,6 +985,9 @@ export function demoArchiveEntryData(entryPath: string): DemoArchiveEntryPayload
   } else if (normalized.endsWith('.csv')) {
     text = 'step,status,duration_ms\nlist,ok,18\nentry,ok,12\nverify,ok,24\n';
     contentType = 'text/csv; charset=utf-8';
+  } else if (normalized.endsWith('.svg')) {
+    text = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg>\n';
+    contentType = 'image/svg+xml; charset=utf-8';
   } else if (normalized.endsWith('.ts') || normalized.endsWith('.sh')) {
     text = '// ' + normalized + '\nexport const READY = true;\n';
     contentType = 'text/plain; charset=utf-8';

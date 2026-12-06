@@ -29,6 +29,7 @@
     { "name": "archive_preview_entry_binary_detail", "value": "このファイル（{size}）はテキストとしてプレビューできません。単体でダウンロードするかシステムビューアーで開いてください。" },
     { "name": "archive_preview_entry_too_large_text", "value": "このファイルはサイズが大きいためテキスト表示できません。ダウンロードしてローカルで確認してください。" },
     { "name": "archive_preview_entry_truncated", "value": "省略表示" },
+    { "name": "archive_preview_size_unknown", "value": "サイズ不明" },
     { "name": "archive_preview_unsupported_node_title", "value": "アーカイブの展開プレビューを利用できません" },
     { "name": "archive_preview_unsupported_node_detail", "value": "接続中のサービスまたはデバイスがアーカイブ内の閲覧に対応していません。アーカイブ全体をダウンロードして確認できます。" },
     { "name": "archive_preview_error_unsupported_title", "value": "未対応のアーカイブ形式です" },

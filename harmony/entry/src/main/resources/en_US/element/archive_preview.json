@@ -29,6 +29,7 @@
     { "name": "archive_preview_entry_binary_detail", "value": "Inline text preview is unavailable for this file ({size}). You can download this entry or open it in the system viewer." },
     { "name": "archive_preview_entry_too_large_text", "value": "This file is too large to render as inline text. Download the file to view it locally." },
     { "name": "archive_preview_entry_truncated", "value": "Truncated" },
+    { "name": "archive_preview_size_unknown", "value": "Size unknown" },
     { "name": "archive_preview_unsupported_node_title", "value": "Archive inspection unavailable" },
     { "name": "archive_preview_unsupported_node_detail", "value": "The connected service or device version does not support browsing inside archives yet. You can still download the whole archive." },
     { "name": "archive_preview_error_unsupported_title", "value": "Unsupported archive format" },
