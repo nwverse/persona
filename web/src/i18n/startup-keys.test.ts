@@ -4,10 +4,18 @@ import startup from "./startup-namespaces.json";
 import modelIdMessages from "./locales/en/lib-model-id.json";
 import emptyResponseMessages from "./locales/en/chat-empty-response.json";
 import hubSettingsMessages from "./locales/en/settings-hubsettings.json";
+import overviewMorningEn from "./locales/en/overview-morning.json";
+import overviewMorningJa from "./locales/ja/overview-morning.json";
+import overviewMorningZh from "./locales/zh-Hans/overview-morning.json";
 import notifyMessages from "./locales/en/notify.json";
 import assistantViewMessages from "./locales/en/lib-assistant-view.json";
 import assistantCardMessages from "./locales/en/ui-assistantcard.json";
 import extensionThemePickerMessages from "./locales/en/ui-extensionthemepicker.json";
+import extensionThemePickerJa from "./locales/ja/ui-extensionthemepicker.json";
+import extensionThemePickerZh from "./locales/zh-Hans/ui-extensionthemepicker.json";
+import chatSearchEn from "./locales/en/chat-chatsearch.json";
+import chatSearchJa from "./locales/ja/chat-chatsearch.json";
+import chatSearchZh from "./locales/zh-Hans/chat-chatsearch.json";
 import engineMessages from "./locales/en/lib-engines.json";
 import workflowMessages from "./locales/en/lib-workflows.json";
 import attachedPhotoMessages from "./locales/en/chat-attachedphotos.json";
@@ -42,9 +50,9 @@ import inboxLineZh from "./locales/zh-Hans/inbox-inboxline.json";
 import inboxTaskLinkEn from "./locales/en/inbox-task-link.json";
 import inboxTaskLinkJa from "./locales/ja/inbox-task-link.json";
 import inboxTaskLinkZh from "./locales/zh-Hans/inbox-task-link.json";
-import overviewMorningEn from "./locales/en/overview-morning.json";
-import overviewMorningJa from "./locales/ja/overview-morning.json";
-import overviewMorningZh from "./locales/zh-Hans/overview-morning.json";
+import secondOpinionEn from "./locales/en/assistant-second-opinion.json";
+import secondOpinionJa from "./locales/ja/assistant-second-opinion.json";
+import secondOpinionZh from "./locales/zh-Hans/assistant-second-opinion.json";
 
 describe("startupMatcher", () => {
   const inStartup = startupMatcher(["common", "settings.avatar", "todos.stage_"]);
@@ -317,6 +325,16 @@ describe("startupMatcher", () => {
     for (const key of Object.keys(extensionThemePickerMessages)) {
       expect(configured(`ui-extensionthemepicker.${key}`), key).toBe(false);
     }
+    expect(configured("chat-chatsearch.category_text")).toBe(false);
+    expect(configured("ui-look.accent")).toBe(false);
+    for (const copy of [
+      [extensionThemePickerMessages, chatSearchEn, toneLabelsEn],
+      [extensionThemePickerJa, chatSearchJa, toneLabelsJa],
+      [extensionThemePickerZh, chatSearchZh, toneLabelsZh],
+    ] as const) {
+      const [picker, search, look] = copy;
+      for (const label of [picker.label, picker.default, search.category_text, look.accent]) expect(label).toMatch(/\S/);
+    }
 
     for (const key of ["actions", "archive", "archived", "unarchived", "undo"]) {
       expect(configured(`conversation-menu.${key}`), key).toBe(true);
@@ -338,6 +356,17 @@ describe("startupMatcher", () => {
     expect(startup.filter((entry) => entry === "settings-labs" || entry.startsWith("settings-labs."))).toEqual([]);
     for (const key of Object.keys(settingsLabsMessages)) {
       expect(configured(`settings-labs.${key}`), key).toBe(false);
+    }
+  });
+
+  it("keeps assistant-second-opinion copy off the first screen in all three languages", () => {
+    const configured = startupMatcher(startup);
+    expect(startup.filter((entry) => entry === "assistant-second-opinion" || entry.startsWith("assistant-second-opinion."))).toEqual([]);
+    for (const key of Object.keys(secondOpinionEn)) {
+      expect(configured(`assistant-second-opinion.${key}`), key).toBe(false);
+      for (const catalog of [secondOpinionEn, secondOpinionJa, secondOpinionZh]) {
+        expect(catalog[key as keyof typeof secondOpinionEn], key).toMatch(/\S/);
+      }
     }
   });
 });

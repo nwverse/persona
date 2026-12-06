@@ -1325,6 +1325,11 @@ that starts an Agent readies its start with the same steps as the others (`agent
 `server/internal/assistant/start_host.go`), refuses what it can before anything is recorded, and keeps a definite
 refusal's reason; only an outcome that is really unknown says it is unknown.
 
+Companion placement needs the node's launcher advertisement for the selected name (#24373). A shell wrapper can
+advertise Assistant support through a separate channel and still start its Agent session in a terminal. Check the
+node's list before layering managed launchers or machine overrides onto it, since a shell wrapper can shadow a
+managed name. For a managed Antigravity launcher, the node needs the companion's base launcher.
+
 ## A CLI that ends normally may have answered with its own error (#18444)
 
 Reply translation on an Antigravity launcher failed with a generic 502 while the connection test said the launcher
@@ -1431,3 +1436,14 @@ the owner's turn working otherwise waits for an explicit stop or its safety dead
 the companion's non-steering send once that turn was seen working and its status becomes unknown. The companion
 starts an idle session or queues the input behind its active turn. New owner input and ordinary relays still use
 the owner-turn gate. Once a turn is known idle, failed-start recovery can proceed during the owner's presence window.
+
+## A pending state is not a changed state
+
+A turn's end marked the conversation's information categories as not known until the settle timer tagged the turn a
+minute later, and every send in that minute carried `categories_unknown`. The node takes unknown as stricter than
+what its live process runs with, so a process with only a background Agent running refused the owner's follow-up as a
+category change, and the hub kept it on the generic busy backoff while the conversation showed no turn at work; an
+idle process was stopped and started cold instead. Settle a pending answer when someone needs it (a bounded, shared
+run, `server/internal/assistant/infotagwait`) rather than broadcasting "unknown" for the whole wait, and keep unknown
+for the cases that really are (a failed or late tagging). When a refusal stops a traced send, log why on the side
+that refused: the trace alone only showed the last phase it reached.
