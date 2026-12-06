@@ -58,7 +58,21 @@ func (m *Machine) autoWaitGoesOn(target string) error {
 // waitIdleBeforeTransfer holds an automatic update in waiting_idle until the node is idle (nil), a Redeploy took it
 // over (nil), or it is deferred (errUpdateDeferred). A look that fails while the machine is still there is repeated.
 func (m *Machine) waitIdleBeforeTransfer(ctx context.Context, target string) error {
-	return m.waitIdleWhile(ctx, func() error { return m.autoWaitGoesOn(target) })
+	return m.waitIdleWhile(ctx, m.heldWhenAskedAgain(func() error { return m.autoWaitGoesOn(target) }))
+}
+
+// heldWhenAskedAgain wraps goesOn, which a wait asks before every look: asked again, the last look found the node busy
+// (or failed), so the machine is marked held and the fleet update goes on to the others (Devices.updateNodes).
+func (m *Machine) heldWhenAskedAgain(goesOn func() error) func() error {
+	looks := 0
+	return func() error {
+		if looks++; looks > 1 {
+			m.mu.Lock()
+			m.deployIdleHeld = m.deploying
+			m.mu.Unlock()
+		}
+		return goesOn()
+	}
 }
 
 // waitIdleBeforeRestart is the second look of an automatic update, after the install and before the reconnect that
@@ -67,7 +81,7 @@ func (m *Machine) waitIdleBeforeTransfer(ctx context.Context, target string) err
 // that does not answer or a Redeploy all end the wait and the update finishes.
 func (m *Machine) waitIdleBeforeRestart(ctx context.Context) {
 	m.setDeployPhaseIf(func() bool { return m.deployAutoWait }, "waiting_idle")
-	_ = m.waitIdleWhile(ctx, func() error {
+	_ = m.waitIdleWhile(ctx, m.heldWhenAskedAgain(func() error {
 		m.mu.Lock()
 		goOn := m.deployAutoWait && m.online
 		m.mu.Unlock()
@@ -75,8 +89,8 @@ func (m *Machine) waitIdleBeforeRestart(ctx context.Context) {
 			return errIdleWaitOver
 		}
 		return nil
-	})
-	m.setDeployPhaseIf(func() bool { return true }, "restarting")
+	}))
+	m.setDeployPhaseIf(func() bool { m.deployIdleHeld = false; return true }, "restarting")
 }
 
 // setDeployPhaseIf shows phase on the machine's card while a deploy runs and when (asked under m.mu) holds.

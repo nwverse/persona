@@ -228,7 +228,7 @@ func (m *Machine) beginDeployLocked(phase string) *deployRun {
 }
 
 func (m *Machine) endDeployLocked(err error) {
-	m.deploying, m.deployPhase, m.deployAutoWait = false, "", false
+	m.deploying, m.deployPhase, m.deployAutoWait, m.deployIdleHeld = false, "", false, false
 	if m.deployRun != nil {
 		m.deployRun.err = err
 		close(m.deployRun.done)
@@ -339,6 +339,7 @@ func (m *Machine) startDeployOf(auto bool) (*deployRun, error) {
 			if m.deployPhase == "waiting_idle" {
 				m.deployPhase = "transferring"
 			}
+			m.deployIdleHeld = false
 			m.mu.Unlock()
 			m.d.changed()
 		}
@@ -716,8 +717,8 @@ func (d *Devices) updateNodes(ctx context.Context) {
 		}
 		for i := 0; i < 500; i++ { // cap fleet serialization per machine so one slow update does not block the rest
 			m.mu.Lock()
-			// A machine waiting for idle (deploy_ssh_auto.go) can wait long: the others go meanwhile.
-			busy := m.deploying && !(m.deployAutoWait && m.deployPhase == "waiting_idle")
+			// A machine whose node said it is busy (deploy_ssh_auto.go) can wait long: the others go meanwhile.
+			busy := m.deploying && !m.deployIdleHeld
 			m.mu.Unlock()
 			if !busy {
 				break

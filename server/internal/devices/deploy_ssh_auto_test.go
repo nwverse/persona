@@ -37,6 +37,7 @@ type stdioNode struct {
 	// busyOnceInstalled: busy while remote_bin is the hub's build (work started during the transfer).
 	busyOnceInstalled atomic.Bool
 	looks             atomic.Int64 // sessions.list calls: the hub asking whether it is busy
+	failedDials       atomic.Int64 // connections tried while down
 	mu                sync.Mutex
 	dial              int
 }
@@ -64,6 +65,7 @@ func (n *stdioNode) version() string {
 
 func (n *stdioNode) dialNode(context.Context) (net.Conn, error) {
 	if n.down.Load() {
+		n.failedDials.Add(1)
 		return nil, errors.New("the node did not start")
 	}
 	n.mu.Lock()
@@ -351,4 +353,24 @@ func TestFleetUpdateGoesOnPastAComputerWaitingForIdle(t *testing.T) {
 	if v := r.n.version(); v != "old-build" {
 		t.Fatalf("busy box installed: %q", v)
 	}
+}
+
+// Idle computers still go one by one: the second is not sent its build while the first, installed, has not come back.
+func TestFleetUpdateStillGoesOneByOne(t *testing.T) {
+	r := newSSHRig(t, false, false, "box2")
+	r.n.down.Store(true) // box's next connection fails until let through
+	r.d.mu.Lock()
+	r.d.cfg.AutoUpdateNodes = true
+	r.d.mu.Unlock()
+	go r.d.updateNodes(t.Context())
+	eventually(t, 10*time.Second, "box installed and not back", func() bool { return r.n.failedDials.Load() > 0 })
+	if v := r.nodes["box2"].version(); v != "old-build" {
+		t.Fatalf("box2 sent its build while box was still restarting: %q", v)
+	}
+	r.n.down.Store(false)
+	eventually(t, 30*time.Second, "both updated in turn", func() bool {
+		a, okA := r.recordOf(t, r.m)
+		b, okB := r.recordOf(t, r.ms["box2"])
+		return okA && okB && a.State == "succeeded" && b.State == "succeeded"
+	})
 }
