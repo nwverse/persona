@@ -27,8 +27,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
@@ -155,10 +157,10 @@ func admissionText(s *Service, key string, args ...i18n.Args) string {
 
 // The launcher group the tests configure: the tasks' launcher "work" and a second member "work-2" share one budget of
 // two running tasks; "free" is a launcher outside every group.
-var testPool = LauncherGroup{Name: "pool", Launchers: []string{"work", "work-2"}, Cap: 2}
+var testPool = models.LauncherGroup{Name: "pool", Launchers: []string{"work", "work-2"}, Cap: 2}
 
 // withLauncherGroups pins an admission setting carrying groups (the cache stands in for the stored setting).
-func withLauncherGroups(s *Service, groups ...LauncherGroup) {
+func withLauncherGroups(s *Service, groups ...models.LauncherGroup) {
 	on := true
 	s.admission.mu.Lock()
 	s.admission.cached = &AdmissionSettings{Enabled: &on, LauncherGroups: groups}
@@ -1286,7 +1288,7 @@ type delayedWaitTestStore struct {
 func (st *delayedWaitTestStore) CompareSetting(ctx context.Context, key string, revision int64, value any) (bool, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	var current delayedWaitDoc
+	var current schedule.DelayedWaitDoc
 	if _, err := st.Store.Setting(ctx, key, &current); err != nil {
 		return false, err
 	}
@@ -1473,14 +1475,14 @@ func newPlacementTestEnv(t *testing.T) *placementTestEnv {
 		Logf:  func(string, ...any) {},
 	})
 	env.s = s
-	s.discoveredAllowAll = true
+	s.models().AllowAllDiscovered(true)
 	t.Cleanup(func() {
 		waitFor(t, "task starts settle", func() bool { return s.taskStarting.Load() == 0 })
 	})
 	s.devs = d
-	s.health.loaded = true
-	s.health.recheck = map[string]*healthRecheck{}
-	s.health.recheckAt = map[string]time.Time{}
+	s.models().HealthState().Loaded = true
+	s.models().HealthState().Recheck = map[string]*models.HealthRecheck{}
+	s.models().HealthState().RecheckAt = map[string]time.Time{}
 	on := true
 	s.admission.cached = &AdmissionSettings{Enabled: &on}
 	s.admission.at = time.Now()
@@ -1567,7 +1569,7 @@ func checkPlacementGolden(t *testing.T, p *placement, want string) {
 
 // The test store keeps placement rows under their IDs. A reconciliation must
 // finish the row written at bind, so a second row is also a test failure.
-func onlyStoredPlacement(t *testing.T, store settingsPrefixStore) placement {
+func onlyStoredPlacement(t *testing.T, store models.SettingsPrefixStore) placement {
 	t.Helper()
 	records, err := store.SettingsPrefix(context.Background(), "placement.")
 	if err != nil || len(records) != 1 {
@@ -4091,7 +4093,7 @@ func briefingOn(s *Service, enabled bool) {
 // briefingIn is briefingOn with the routine's next run in (to the minute, earlier), and every day at that time.
 func briefingIn(s *Service, in time.Duration, enabled bool) {
 	at := time.Now().Add(in).In(s.location(context.Background()))
-	setTasks(s, Task{ID: "morning", Title: "morning", Prompt: "p", Repeat: repeatDaily, Time: at.Format("15:04"), Enabled: enabled, Facts: true})
+	setTasks(s, schedule.Task{ID: "morning", Title: "morning", Prompt: "p", Repeat: schedule.RepeatDaily, Time: at.Format("15:04"), Enabled: enabled, Facts: true})
 }
 
 // waitingDecision is rolloutDecision marked can_wait.
@@ -4187,4 +4189,57 @@ func (st *planStartInfoStore) RemoveInfoCategories(ctx context.Context, kind, re
 
 func (st *planStartInfoStore) InfoCategories(ctx context.Context, kind string, refs []string) (map[string][]db.InfoCategory, error) {
 	return st.info.InfoCategories(ctx, kind, refs)
+}
+
+// directionFilingEnv has two current directions, a main chat, a background supervisor, ordinary chats in this
+// manager's own and health spaces, and a chat belonging to another manager. All ids and titles are placeholders.
+func directionFilingEnv(t *testing.T, st Store, modulesOff ...string) *todoEventEnv {
+	t.Helper()
+	if st == nil {
+		st = &memStore{}
+	}
+	e := newTodoEventEnv(t, st, modulesOff...)
+	if err := e.s.ensureTodosLoaded(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	setSettings(t, e.s, func(v *Settings) {
+		v.MachineID, v.Main = "server", treeMain
+		v.Leaders = []string{"conv_lead_a", "conv_lead_b"}
+		v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "conv_background", "server"
+	})
+	e.title("conv_lead_a", "1110 | 功能 | Android parity")
+	e.title("conv_lead_b", "1110 | 功能 | Push relay")
+	e.syncLeaders()
+	directionFilingSetSessions(e)
+	return e
+}
+
+func directionFilingSetSessions(e *todoEventEnv, extra ...proto.Session) {
+	list := []proto.Session{
+		{MachineID: "server", SessionID: treeMain, Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Main"},
+		{MachineID: "server", SessionID: "conv_lead_a", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Android parity"},
+		{MachineID: "server", SessionID: "conv_lead_b", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Push relay"},
+		{MachineID: "server", SessionID: "conv_background", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Background"},
+		{MachineID: "server", SessionID: "chat-a", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, Title: "Original chat title"},
+		{MachineID: "server", SessionID: "chat-b", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, Title: "Second chat"},
+		{MachineID: "server", SessionID: "chat-opened", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, Title: "Opened by a leader"},
+		{MachineID: "server", SessionID: "chat-health", Cwd: "/home/u/.persona/health", Assistant: true, Space: SpaceHealth, Status: proto.StatusIdle, Title: "Health chat"},
+		{MachineID: "server", SessionID: "chat-other-manager", Cwd: "/home/u/.persona/assistant-m-0d0d0d", Assistant: true, Status: proto.StatusIdle, Title: "Another manager's chat"},
+	}
+	list = append(list, extra...)
+	e.f.setSessions("server", list...)
+}
+
+func releaseDecision() map[string]any {
+	return map[string]any{
+		"verdict":   "needs_user",
+		"why_owner": "priority",
+		"reason":    "When should we ship?",
+		"recommend": "Ship Friday",
+		"options": []map[string]string{
+			{"label": "Ship Friday", "leads_to": "Goes out before the weekend"},
+			{"label": "Wait for Monday", "leads_to": "Safer monitoring window"},
+		},
+		"cost_of_waiting": "Release train slips by three days",
+	}
 }

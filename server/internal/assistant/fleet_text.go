@@ -1,11 +1,14 @@
 package assistant
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
 
-	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -255,19 +258,26 @@ func localizeReadOnlyReason(l i18n.Lang, s string) string {
 	return s
 }
 
-// startErrorText is a failed start's start_error in l: for a start the node refused with a code the hub words itself
-// (a launcher or claude the new tab's shell does not have, node/shellmiss.go, #1642) that sentence, naming machine,
-// for every app in the user's language; else the node's text as it is. The code and its details stay on the session.
-func startErrorText(l i18n.Lang, machine string, s proto.Session) string {
-	if s.StartErrorCode == "" {
-		return s.StartError
+// startFailureText is why an agent did not start on machine with launcher, for the task it was for: the hub's
+// sentence in the user's language for a coded refusal (a launcher the new terminal tab cannot run, #1642) or for words
+// that name one (a missing directory, Claude Code's sign-in screen: startfailure.WordsText, #24265), else err's text.
+func (s *Service) startFailureText(ctx context.Context, machine, launcher string, err error) string {
+	code, args := models.CodedStartRefusal(err)
+	if code == proto.CodeStartOutcomeUnknown || code == proto.CodeStartIdempotencyExpired {
+		return i18n.T(s.lang(ctx), "assistant-tasks.start_outcome_unknown")
 	}
-	data := map[string]any{"machine_name": machine}
-	for k, v := range s.StartErrorArgs {
-		data[k] = v
+	var checkout taskCheckoutRefusal
+	if code == proto.CodeCheckoutDirty && errors.As(err, &checkout) {
+		return checkout.Text(s.lang(ctx))
 	}
-	if text := apierr.Sentence(l, s.StartErrorCode, data); text != "" {
-		return text
+	if code == "" {
+		if text := s.linkFailureText(ctx, machine, err); text != "" { // machine busy or link down (#7511)
+			return text
+		}
+		if text := startfailure.WordsText(s.lang(ctx), s.machineName(machine), launcher, err.Error()); text != "" {
+			return text
+		}
+		return err.Error()
 	}
-	return s.StartError
+	return startfailure.Text(s.lang(ctx), s.machineName(machine), proto.Session{StartError: err.Error(), StartErrorCode: code, StartErrorArgs: args})
 }

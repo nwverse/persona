@@ -9,7 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -161,17 +164,10 @@ func (a *InboxAgent) keepToldSince(told int) {
 	a.Pending = a.Pending[len(a.Pending)-min(max(a.told-told, 0), len(a.Pending)):]
 }
 
-// keepToldOthers removes exactly the queue positions one selective delivery carried. Deferred notes before a ready
-// informational note therefore stay queued without disturbing the existing append-and-trim told accounting.
-func (a *InboxAgent) keepToldOthers(delivered map[int]bool) {
-	base := a.told - len(a.Pending)
-	kept := a.Pending[:0]
-	for i, n := range a.Pending {
-		if !delivered[base+i+1] {
-			kept = append(kept, n)
-		}
-	}
-	a.Pending = kept
+// keepToldOthers removes delivered non-deferred notes in order while preserving all deferred notes,
+// concurrent duplicate arrivals, and queues whose length changed (e.g. deferred drops or head trims).
+func (a *InboxAgent) keepToldOthers(delivered []inboxNote) {
+	a.Pending = taskapp.KeepUndeliveredNotes(a.Pending, delivered, func(n inboxNote) bool { return n.Deferred })
 }
 
 // lost: conversation sid was found gone.
@@ -342,6 +338,11 @@ func (b *inboxBook) releaseInboxAgent(it *InboxItem, state, reason string, now t
 		}
 	}
 	if a := it.Agent; a != nil {
+		for _, n := range a.Pending {
+			if n.Name == prompts.NoteTaskEvent && n.TaskID != "" {
+				clearTaskEventKey(it, n.TaskID)
+			}
+		}
 		a.InterruptedByDisable = byDisable && active
 		a.Pending, a.Wake, a.Back, a.RetryAfter = nil, false, "", nil
 		a.DeferredAt, a.WakeSlot = nil, false
@@ -435,7 +436,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		todoID      string
 		chat        string
 		styleTarget ownerStyleTarget
-		prompt      func(*prompts.KBContext, bool, []prompts.InboxHandoffTarget, ownerStyleGuidance) string
+		prompt      func(*prompts.KBContext, bool, []prompts.InboxHandoffTarget, ownerStyleGuidance, []prompts.InboxSuggestedTask) string
 		carried     int // the agent's told count when the first message was made: it carries the notes queued up to it
 		// Reservation fields let a per-start policy veto return this item to queued without consuming an outward start.
 		turn, previousTurn, previousState string
@@ -473,7 +474,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		a.KnowledgeDir = s.knowledge.Dir() // the heading of what the knowledge base knows names where it is
 		turn := rand.Text()
 		it.Agent.ProcessingTurn = turn
-		jobs = append(jobs, job{it: it, todoID: todoID, chat: b.kbChatOf(it), styleTarget: b.ownerStyleTargetLocked(it), prompt: func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, style ownerStyleGuidance) string {
+		jobs = append(jobs, job{it: it, todoID: todoID, chat: b.kbChatOf(it), styleTarget: b.ownerStyleTargetLocked(it), prompt: func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, style ownerStyleGuidance, suggested []prompts.InboxSuggestedTask) string {
 			if allowKBContext {
 				a.KnowledgeDir = s.knowledge.Dir() // the heading of what the knowledge base knows names where it is
 				if len(style.Samples) > 0 {
@@ -487,6 +488,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			}
 			a.KB = kbc
 			a.HandoffTargets = targets
+			a.SuggestedTasks = suggested
 			return inboxProcessingPrompt(turn, prompts.RenderInboxAgent(a))
 		}, carried: it.Agent.told, turn: turn, previousTurn: previousTurn, previousState: previousState,
 			previousStarted: previousStarted, previousRetry: previousRetry, previousAttempts: previousAttempts})
@@ -558,7 +560,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 				j.styleTarget = b.ownerStyleTargetLocked(j.it)
 				j.carried = a.told
 				j.contentVersion = replyPolicyContentVersion(j.it)
-				j.prompt = func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, style ownerStyleGuidance) string {
+				j.prompt = func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, style ownerStyleGuidance, suggested []prompts.InboxSuggestedTask) string {
 					if allowKBContext {
 						promptAgent.KnowledgeDir = s.knowledge.Dir()
 						if len(style.Samples) > 0 {
@@ -572,6 +574,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 					}
 					promptAgent.KB = kbc
 					promptAgent.HandoffTargets = targets
+					promptAgent.SuggestedTasks = suggested
 					return inboxProcessingPrompt(turn, prompts.RenderInboxAgent(promptAgent))
 				}
 				ready = true
@@ -601,10 +604,11 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			}
 		}
 		targets := s.inboxPromptHandoffTargets(ctx, j.todoID)
+		suggested := s.inboxSuggestedTasks(ctx, j.it.ID, j.todoID, linked)
 		cctx, cancel := context.WithTimeout(ctx, inboxAgentStartWait)
 		promptCfg := cfg
 		promptCfg.ReadProfile = jobCfg.Agent.ReadProfile // the profile that actually governed this rebuilt prompt
-		machineID, sessionID, err := s.startInboxAgentAuthorized(cctx, promptCfg, j.it, j.prompt(kbc, allowKBContext, targets, style), j.contentVersion, j.turn)
+		machineID, sessionID, err := s.startInboxAgentAuthorized(cctx, promptCfg, j.it, j.prompt(kbc, allowKBContext, targets, style, suggested), j.contentVersion, j.turn)
 		cancel()
 		if errors.Is(err, errInboxStartAuthorization) {
 			// No outward session was created. Return the reservation to queued without consuming its attempt budget.
@@ -718,7 +722,7 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 		// In particular, never reuse a prompt built under an older read profile after KB/device preparation.
 		return "", "", errInboxStartAuthorization
 	}
-	sess, err := s.Start(ctx, StartParams{Text: prompt, Purpose: purposeAgent, MachineID: machine, Untitled: true, Origin: OriginInbox,
+	sess, err := s.Start(ctx, StartParams{Text: prompt, Purpose: models.PurposeAgent, MachineID: machine, Untitled: true, Origin: OriginInbox,
 		OriginRef: it.ID})
 	if err != nil {
 		return "", "", err
@@ -733,7 +737,7 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 // launcher missing, an incompatible launcher for origin:inbox, or a node that must be updated first. Anything else
 // (a timeout, a dropped RPC, an offline or waking machine, an unknown error) leaves the result unknown and is retried.
 func definiteStartError(err error) bool {
-	if errors.Is(err, errNoInboxMachine) || errors.Is(err, ErrNoDevice) || errors.Is(err, errInboxLauncherIncompatible) {
+	if errors.Is(err, errNoInboxMachine) || errors.Is(err, ErrNoDevice) || errors.Is(err, models.ErrInboxLauncherIncompatible) {
 		return true
 	}
 	var re *rpc.Error
@@ -748,7 +752,7 @@ func definiteStartError(err error) bool {
 }
 
 func isLauncherIncompatibleError(err error) bool {
-	if errors.Is(err, errInboxLauncherIncompatible) {
+	if errors.Is(err, models.ErrInboxLauncherIncompatible) {
 		return true
 	}
 	var re *rpc.Error
@@ -978,7 +982,7 @@ func messageCardOf(it *InboxItem) *MessageCard {
 		return nil
 	}
 	return &MessageCard{TodoID: it.Agent.TodoID, Source: it.Source, Account: it.AccountName, Chat: it.Title, Sender: it.Sender,
-		Text: clip(strings.TrimSpace(it.Preview), 400), Draft: it.Agent.Draft, MessageVersion: it.Last}
+		Text: clip(strings.TrimSpace(it.Preview), 400), Draft: it.Agent.Draft, MessageVersion: it.Last, Card: proto.ReplyDraftCard()}
 }
 
 // inboxSentAt finds completed replies Persona recorded as sent. The filing reason alone also covers replies made in the source.
@@ -1040,3 +1044,27 @@ func (s *Service) inboxCardDoneAt(ctx context.Context, ids []string, sentOnly bo
 
 // ActiveTasks are the tasks going on, as the inbox's judge and AI twin link messages to them.
 func (s *Service) ActiveTasks(ctx context.Context) []prompts.InboxTask { return s.activeTasks(ctx) }
+
+func (s *Service) inboxSuggestedTasks(ctx context.Context, itemID, confirmedTodoID string, linked map[string]*prompts.InboxTask) []prompts.InboxSuggestedTask {
+	reader := s.inboxTodoLinkReader()
+	if reader == nil || itemID == "" {
+		return nil
+	}
+	rows, err := reader(ctx, []string{itemID})
+	if err != nil {
+		return nil
+	}
+	return taskapp.BuildSuggestedInboxTasks(rows, itemID, confirmedTodoID, func(taskID string) (prompts.InboxTask, bool) {
+		if t := linked[taskID]; t != nil {
+			return *t, true
+		}
+		if t, ok := s.todoNow(taskID); ok && !t.Cancelled() && !isAskTodo(t.ID) && !t.isConcern() && t.ItemType != db.ItemTypePersonal {
+			state := "open"
+			if t.DoneAt != nil {
+				state = "done"
+			}
+			return prompts.InboxTask{ID: t.ID, Title: t.Title, State: state}, true
+		}
+		return prompts.InboxTask{}, false
+	})
+}

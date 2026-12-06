@@ -238,7 +238,7 @@ enum AgentSort: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .state: String(localized: "By Status [Chats View 8464f8]")
+        case .state: String(localized: "Priority [Agents Sort]")
         case .updated: String(localized: "Recently Updated")
         case .structural: String(localized: "Fixed Order")
         }
@@ -251,7 +251,7 @@ enum AgentSort: String, CaseIterable, Identifiable {
         }
     }
 
-    /// The hub's word for it (`sort` of `/api/v1/agents/display-settings`): By Status is the hub's `priority`.
+    /// The hub's word for it (`sort` of `/api/v1/agents/display-settings`): Priority is the hub's `priority`.
     var hubWord: String {
         switch self {
         case .state: "priority"
@@ -799,7 +799,7 @@ struct ChatsView: View {
         }
         // `-openMonitor all|<machine id>` (with `-tab dev`): Machines, or one machine's page.
         if path.isEmpty, let m = UserDefaults.standard.string(forKey: "openMonitor") {
-            if m == "all" { openFromList(MachineListRoute()) } else { openFromList(MachineDetailRoute(id: m)) }
+            if m == "all" { openFromList(MachineListRoute(section: .computers)) } else { openFromList(MachineDetailRoute(id: m)) }
         }
         #endif
         if !machineFilter.isEmpty, !model.machines.isEmpty, model.machine(MachineRef(path: machineFilter)) == nil { machineFilter = "" }
@@ -1403,7 +1403,7 @@ private struct AgentsList: View {
                                            setFolded(Set(Self.foldedByDefault.union(Self.foldedByChoice).map { "!" + $0 }))
                                        }
                                    },
-                                   onMachines: { openFromList(MachineListRoute()) },
+                                   onMachines: { openFromList(MachineListRoute(section: .computers)) },
                                    onTerminals: { openFromList(TerminalsRoute()) },
                                    onArchived: { openFromList(ArchivedAgentsRoute()) },
                                    showingHidden: showHiddenDirectories,
@@ -4832,14 +4832,14 @@ private struct FoldSpoken: ViewModifier {
     }
 }
 
+/// A fold header's chevron in the agents list: the shared one (`DisclosureChevron`, 3.10.1: right while folded, down
+/// open) in the list's heavy label weight and tertiary color.
 struct FoldChevron: View {
     var folded: Bool
     var body: some View {
-        ThemedIcon(Theme.Icon.expand)
+        DisclosureChevron(open: !folded)
             .font(Theme.Font.labelHeavy)
             .foregroundStyle(.tertiary)
-            .rotationEffect(.degrees(folded ? -90 : 0))
-            .animation(Theme.Motion.standard, value: folded)
     }
 }
 

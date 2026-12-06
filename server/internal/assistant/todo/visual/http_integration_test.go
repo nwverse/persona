@@ -19,16 +19,23 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
 
-type visualHub struct{ assistant.Hub }
+type visualHub struct {
+	assistant.Hub
+	sessions map[string][]proto.Session
+}
 
 func (visualHub) Hello(context.Context) (assistant.Hello, error) {
 	return assistant.Hello{Assistant: assistant.Placement{MachineID: "visual-machine", Machines: []string{"visual-machine"}}}, nil
 }
-func (visualHub) DeviceCall(context.Context, assistant.DeviceCall) (json.RawMessage, error) {
+func (h visualHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
+	if call.Method == assistantwire.DeviceSessionsList {
+		return json.Marshal(map[string]any{"sessions": h.sessions[call.Device]})
+	}
 	return json.RawMessage(`{}`), nil
 }
 func (visualHub) AppCall(context.Context, assistant.AppCall) (json.RawMessage, error) {
@@ -116,6 +123,12 @@ func TestVisualHTTPAndJourneyRoundTrip(t *testing.T) {
 	if err != nil || !todo.UpdatedAt.Equal(created) {
 		t.Fatalf("visual write changed todo revision: %+v, %v", todo, err)
 	}
+	_, changed, err := database.RecordTodoFreshnessSignal(ctx, db.TodoFreshnessSignal{TodoID: "visual-target",
+		SourceKind: db.TodoFreshnessSourcePRStatus, SourceRef: "https://example.test/pr/visual", Fingerprint: "visual-pr",
+		Summary: "Visual PR advanced", ObservedAt: created, Payload: json.RawMessage(`{"state":"open"}`)})
+	if err != nil || !changed {
+		t.Fatalf("record journey freshness = %v, %v", changed, err)
+	}
 	res := request(http.MethodGet, "/api/v1/todos/visual-target/journey", "", "")
 	if res.Code != http.StatusOK {
 		t.Fatalf("journey = %d: %s", res.Code, res.Body)
@@ -125,7 +138,7 @@ func TestVisualHTTPAndJourneyRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.AdaptiveVisual == nil || got.AdaptiveVisual.Stale || got.AdaptiveVisual.Summary != "Verified the implementation" ||
-		got.AdaptiveVisual.Sensitivity != wire.ViewSensitivitySensitive || !wire.HasV14Features(&got.AdaptiveVisual.View) {
+		got.AdaptiveVisual.Sensitivity != wire.ViewSensitivitySensitive || !wire.HasV14Features(&got.AdaptiveVisual.View) || len(got.FreshnessSignals) != 1 {
 		t.Fatalf("adaptive journey = %+v", got.AdaptiveVisual)
 	}
 	stored, found, err := database.GetTodoVisual(ctx, "visual-target")
@@ -161,7 +174,9 @@ func TestVisualHTTPAndJourneyRoundTrip(t *testing.T) {
 	}
 	extension := request(http.MethodGet, "/api/v1/todos/visual-target/journey", "extension", "")
 	var extensionJourney assistantwire.TodoJourney
-	if err := json.Unmarshal(extension.Body.Bytes(), &extensionJourney); err != nil || extensionJourney.AdaptiveVisual != nil || strings.Contains(extension.Body.String(), "adaptive_visual") {
+	if err := json.Unmarshal(extension.Body.Bytes(), &extensionJourney); err != nil || extensionJourney.AdaptiveVisual != nil ||
+		len(extensionJourney.FreshnessSignals) != 0 || strings.Contains(extension.Body.String(), "adaptive_visual") ||
+		strings.Contains(extension.Body.String(), "freshness_signals") {
 		t.Fatalf("extension visual leaked = %d: %s", extension.Code, extension.Body)
 	}
 	if res := request(http.MethodPatch, "/api/v1/todos/visual-target", "", `{"title":"Ship visual, now updated"}`); res.Code != http.StatusOK {

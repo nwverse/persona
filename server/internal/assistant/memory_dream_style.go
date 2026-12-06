@@ -323,7 +323,7 @@ func (s *Service) memoryDreamStyle(ctx context.Context) {
 			NoChange           bool   `json:"no_change"`
 			CommunicationStyle string `json:"communication_style"`
 		}
-		if err := s.purposeModel("kb").JSONMax(ctx, sysPrompt, userPrompt, memoryDreamStyleModelMaxTokens, &result); err != nil {
+		if err := s.models().PurposeModel("kb").JSONMax(ctx, sysPrompt, userPrompt, memoryDreamStyleModelMaxTokens, &result); err != nil {
 			if ctx.Err() == nil && !ai.IsPaused(err) {
 				s.logf("memory dreaming (style): model request failed for %s", verified.Key)
 			}
@@ -961,7 +961,7 @@ func (s *Service) checkDreamStyleOriginBlocked(
 	if originKind == OriginInbox && originRef != "" && s.ownerStyleInboxItemIDExcluded(ctx, originRef, visCfg) {
 		return true
 	}
-	if s.infoTagWaiting.has(session) {
+	if s.infoTagWaiting.Has(session) {
 		return true
 	}
 
@@ -1128,7 +1128,7 @@ func (s *Service) memoryDreamStyleKBWriteAllowed(ctx context.Context, text, sess
 		}
 	}
 	if session != "" {
-		if s.infoTagWaiting.has(session) {
+		if s.infoTagWaiting.Has(session) {
 			return false
 		}
 		if space, _ := s.selfSpace(ctx, session); space != "" {

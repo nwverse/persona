@@ -234,6 +234,8 @@ struct ChatView: View {
     /// ⋯ › Preview's list of the session's dev servers, and the one picked there, opened once the list is gone (#150).
     @State private var previewing = false
     @State private var previewPicked: PreviewOption?
+    /// ⋯ › Share: native Agent conversation sharing sheet (#24394).
+    @State private var sharingAgentSession = false
     /// Where a Model Not Connected card's Fix It goes (`ReadinessSheets`).
     @State private var readinessRoute: ReadinessRoute?
     /// A Persona conversation's own model picker, shared by its composer (Main chat) and model-route remedy (#10365).
@@ -841,6 +843,12 @@ struct ChatView: View {
             if let cwd = session?.cwd { PreviewChooser(key: key, cwd: cwd) { o in previewPicked = o; previewing = false } }
         }
         #endif
+        .sheet(isPresented: $sharingAgentSession) {
+            if let s = session, !s.assistant {
+                AgentSharingSheet(session: s)
+                    .presentationDetents([.large])
+            }
+        }
         .stackSegment()
     }
 
@@ -1028,15 +1036,32 @@ struct ChatView: View {
         // Frozen: the items up to the snapshot (they are in transcript order); what comes after waits.
         let cut = branchView != nil ? items.count : (frozen.map { f in Self.prefixCount(items) { ($0.seq, $0.part) <= (f.seq, f.part) } } ?? items.count)
         let visibleItems = items.prefix(cut)
-        let feedWindow = ChatLines.feedWindow(
-            assistant: style == .assistant,
-            viewingBranchHistory: branchView?.viewingHistory == true,
-            loadedOnce: store.loadedOnce,
-            hasMore: store.hasMore,
-            reloadingHistory: store.isReloadingHistory,
-            items: visibleItems,
-            anchored: store.anchored
-        )
+        let usesPublishedBlocks = branchView == nil && !(frozen != nil && (cut < items.count || store.isRebuilding))
+        let feedWindow: ChatLines.FeedWindow
+        if usesPublishedBlocks {
+            let window = store.blocksWindow
+            feedWindow = ChatLines.feedWindow(
+                assistant: style == .assistant,
+                viewingBranchHistory: false,
+                loadedOnce: window.loadedOnce || window.anchored,
+                hasMore: window.hasMore,
+                reloadingHistory: store.isReloadingHistory,
+                earliestTimestamp: window.earliestTimestamp,
+                anchored: window.anchored,
+                settledUnanchored: store.unanchoredFeedSettled
+            )
+        } else {
+            feedWindow = ChatLines.feedWindow(
+                assistant: style == .assistant,
+                viewingBranchHistory: branchView?.viewingHistory == true,
+                loadedOnce: store.loadedOnce || store.anchored,
+                hasMore: store.hasMore,
+                reloadingHistory: store.isReloadingHistory,
+                items: visibleItems,
+                anchored: store.anchored,
+                settledUnanchored: store.unanchoredFeedSettled
+            )
+        }
         let allFeed: [FeedItem]
         if feedWindow.holdUnanchored {
             allFeed = []
@@ -3824,7 +3849,7 @@ struct ChatView: View {
             switch ChatLines.placeholder(lines: lines, hasTranscript: !backgroundActivity && (!rows.isEmpty || !store.tailBranches.isEmpty || editBranches.viewingHistory),
                                          hasPending: !kept.isEmpty || !pending.isEmpty || !store.pending.isEmpty || !store.arriving.isEmpty,
                                          hasLiveText: drawsLive && !(frozen?.text ?? store.liveText).isEmpty,
-                                         loadedOnce: store.loadedOnce, historyNotFound: store.historyNotFound) {
+                                         loadedOnce: store.blocksWindow.loadedOnce || store.blocksWindow.anchored, historyNotFound: store.historyNotFound) {
             case .loading:
                 ChatSkeleton().flippedBack().accessibilityIdentifier("chat-loading-placeholder")
             case .empty:
@@ -4646,6 +4671,10 @@ struct ChatView: View {
                     Button { previewing = true } label: { Label("Preview", systemImage: Theme.Icon.servedPage).lineLimit(1) }
                         .accessibilityIdentifier("chat-preview")
                 }
+                if !model.isDemo, let s = session, !s.assistant {
+                    Button { sharingAgentSession = true } label: { Label("Share", systemImage: Theme.Icon.share).lineLimit(1) }
+                        .accessibilityIdentifier("agent-share")
+                }
                 // The header's status line shows only running subagents: finished, folded and cross-machine ones live in
                 // Session Overview's Subagents section (a hosted sheet still keeps its own strip).
                 let subagentTotal = session.map { ChildSessions.totalSubagentCount($0, heldChildren: model.childRows(key)) } ?? 0
@@ -4725,6 +4754,8 @@ struct ChatView: View {
                 sideUI.showList = true
             case .space:
                 if let space = session?.spaceKey { openSpace?(space) }
+            case .share:
+                if session?.assistant != true { sharingAgentSession = true }
             }
         }
         handlers.rename = { renaming = $0 }
@@ -5735,6 +5766,13 @@ struct ChatView: View {
             }
             if UserDefaults.standard.bool(forKey: "openPreviewServers") { // `-openPreviewServers YES`: ⋯ › Preview's list (#150, screenshots)
                 Task { try? await Task.sleep(for: .seconds(2)); if canPreview { previewing = true } }
+            }
+            if UserDefaults.standard.bool(forKey: "openAgentSharing"), style == .dev { // `-openAgentSharing YES`: ⋯ › Share (#24394, screenshots)
+                Task {
+                    for _ in 0..<40 where session == nil { try? await Task.sleep(for: .milliseconds(250)) }
+                    try? await Task.sleep(for: .seconds(1))
+                    if session?.assistant != true { sharingAgentSession = true }
+                }
             }
             if let u = UserDefaults.standard.string(forKey: "openLinkURL").flatMap(URL.init(string:)) { // `-openLinkURL <url>`
                 Task { try? await Task.sleep(for: .seconds(3)); actions.openLink(u) } // as a tap would: localhost is the machine's

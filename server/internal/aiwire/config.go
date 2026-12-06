@@ -26,14 +26,17 @@ type Config struct {
 	ModelEfforts []string `json:"-"`
 	// ModelNoEffort reports that the provider catalog explicitly declared this model takes no thinking level.
 	ModelNoEffort bool `json:"-"`
+	// ModelMaxOutputTokens holds the model's declared maximum output token limit from the provider catalog;
+	// 0 means unknown so callers fall back to their own safe default.
+	ModelMaxOutputTokens int `json:"-"`
 	// Bearer sends the key to the Messages API as Authorization: Bearer instead of x-api-key, for gateways that take
 	// only that (what Claude Code does with ANTHROPIC_AUTH_TOKEN). Responses and Chat Completions always use Bearer.
 	Bearer bool `json:"bearer,omitempty"`
 	// ViaMachine is the computer whose node sends the requests (an API connection's "Send through"); empty: the
-	// manager sends them itself. The manager's client is built for it (assistant/models_via.go).
+	// manager sends them itself. The manager's client is built for it (assistant/models/models_via.go).
 	ViaMachine string `json:"-"`
 	// RunLauncher is a launcher on ViaMachine whose CLI answers each request headless there instead of an HTTP API: no
-	// address or key here (assistant/models_run.go, docs/assistant/model-config.md "Running API purposes on a launcher").
+	// address or key here (assistant/models/models_run.go, docs/assistant/model-config.md "Running API purposes on a launcher").
 	RunLauncher          string `json:"-"`
 	OrchestratorPlanner  string `json:"-"`
 	OrchestratorExecutor string `json:"-"`

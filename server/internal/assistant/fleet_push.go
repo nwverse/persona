@@ -290,7 +290,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	s.fleet.mu.Lock()
 	pushed := time.Since(s.fleet.notified[id]) < 3*time.Minute // the assistant already pushed what matters (notify_user)
 	s.fleet.mu.Unlock()
-	seen := agentState(sess, s.seenAt(machine, id)) == proto.StateIdle
+	seen := sess.Archived || agentState(sess, s.seenAt(machine, id)) == proto.StateIdle
 	start := s.turnsBook().startOf(machine + "/" + id)
 	verdict, took := s.turnsBook().settle(machine+"/"+id, gen, sess, seen, s.muted(machine, id), pushed, time.Now(), t.backgroundHold())
 	if verdict == finishHold {
@@ -341,11 +341,11 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	// The own conversation of a scheduled task that pushes only what its runs send, finished normally (#2396): its
 	// news, if any, went out with notify_user. Decided after settle, not as a push: a turn held for its background
 	// work stays followed, and the wake that ends it is judged on its own (an error there is pushed).
-	if s.quietTaskFinish(sess) || s.quietTaskOwnFinish(context.Background(), sess) || s.quietScheduledInput(context.Background(), machine, sess) {
+	if s.quietTaskFinish(sess) || s.schedule().QuietTaskOwnFinish(context.Background(), sess) || s.schedule().QuietScheduledInput(context.Background(), machine, sess) {
 		return
 	}
 	// A scheduled run that ended as nothing to report (schedule_run_quiet, #20495), whatever its task's push.
-	if _, quiet := s.quietRunTurn(context.Background(), machine, sess); quiet {
+	if _, quiet := s.schedule().QuietRunTurn(context.Background(), machine, sess); quiet {
 		return
 	}
 	// A session a Lark chat bridge hosts, finished normally (#8592): the bridge posted its answer in the topic it was

@@ -4,7 +4,7 @@
 // (#23235, the design the owner approved on 2026-12-06). Requests still waiting are Needs you's and not drawn here;
 // nothing is counted, and History has no handled / unhandled state of its own. The kind chips filter it; `focus` lands
 // on one record.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { t } from "../../i18n";
 import { api, ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { useScopedAgentSessions, useScopedInteractions, useScopedMachines, useScopedTodos } from "../../lib/current-assistant";
@@ -25,7 +25,13 @@ import { isResumed } from "../../lib/reconnect";
 import type { Run } from "../../lib/routines";
 import { onHubEvent, useStore } from "../../lib/store";
 import { userCards } from "../../lib/supervisor-held";
-import { Button, cx, Loading } from "../../ui/atoms";
+import { Button, cx, Loading, Menu } from "../../ui/atoms";
+import { Icon } from "../../ui/icons";
+import type { MenuAt } from "../../ui/menu-model";
+import { useEscapeClose } from "../../ui/overlay";
+import { scrollBehavior } from "../../ui/stream/motion";
+import { HistoryDetails } from "./HistoryDetails";
+import { nextRow, ROW_BUTTON } from "./history-keys";
 import { HistoryRow, HistoryRunRow } from "./HistoryRow";
 
 let notificationsScope = 0;
@@ -95,6 +101,9 @@ function HistoryPanel({ scope, focus, reload }: { scope: number; focus?: string;
   const [error, setError] = useState("");
   const [fallbackMode, setFallbackMode] = useState(false);
   const [typeFilter, setTypeFilter] = useState<UnifiedNotificationTypeFilter>("all");
+  const [filterMenu, setFilterMenu] = useState<MenuAt | null>(null);
+  const filterButton = useRef<HTMLButtonElement>(null);
+  const [openId, setOpenId] = useState<string | undefined>(undefined);
   const seq = useRef(0);
 
   const load = useCallback(async () => {
@@ -220,8 +229,33 @@ function HistoryPanel({ scope, focus, reload }: { scope: number; focus?: string;
     days.flatMap((d) => d.entries),
     target?.id,
   );
+  // the record whose details are on show; a reload or a filter that drops it closes the panel
+  const shown = openId ? visibleItems.find((i) => i.id === openId) : undefined;
 
-  // No counts on this filter (#22964): a count of what needs you comes from the hub, not from this list.
+  // The keyboard walks the list (#23907): the details go back to the row they came from, so ↑ / ↓ carry on from
+  // where the reader was, and Esc closes them through the shared escape stack (an open menu closes first).
+  const closeDetails = useCallback(() => {
+    const rows = list.current ? [...list.current.querySelectorAll<HTMLElement>("[data-notification-row]")] : [];
+    const row = rows.find((el) => el.dataset.notificationRow === openId)?.querySelector<HTMLElement>(ROW_BUTTON);
+    setOpenId(undefined);
+    row?.focus();
+  }, [openId]);
+  useEscapeClose(Boolean(openId), closeDetails);
+  const walk = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.nativeEvent.isComposing) return;
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const box = list.current;
+    const rows = box ? [...box.querySelectorAll<HTMLElement>(ROW_BUTTON)] : [];
+    const from = e.target instanceof HTMLElement ? e.target.closest<HTMLElement>(ROW_BUTTON) : null;
+    const to = nextRow(rows, from, e.key);
+    if (!to) return;
+    e.preventDefault();
+    to.focus();
+    to.scrollIntoView?.({ behavior: scrollBehavior(), block: "nearest" });
+  };
+
+  // One menu rather than a row of chips (#23839): the trigger says the kind on show, and no choice carries a count
+  // (#22964) - a count of what needs you is the hub's to give, not this list's.
   const typeTabs: { id: UnifiedNotificationTypeFilter; label: string }[] = [
     { id: "all", label: t("notifications.type_all") },
     { id: "notify_user", label: t("notifications.type_notify_user") },
@@ -229,26 +263,41 @@ function HistoryPanel({ scope, focus, reload }: { scope: number; focus?: string;
     { id: "interaction", label: t("notifications.type_interaction") },
     { id: "routine_push", label: t("notifications.type_routine_push") },
   ];
+  const chosenTab = typeTabs.find((tab) => tab.id === typeFilter) ?? typeTabs[0];
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto" data-inbox-history>
+    <div className="relative flex min-h-0 flex-1" onKeyDown={walk}>
+      <div className="min-h-0 flex-1 overflow-y-auto" data-inbox-history>
       <div className="mx-auto flex max-w-4xl flex-col px-4 py-4 sm:px-8">
-        <div role="group" aria-label={t("notifications.filters")} className="flex flex-wrap items-center gap-1.5">
-          {typeTabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              data-filter-type={tab.id}
-              aria-pressed={typeFilter === tab.id}
-              onClick={() => setTypeFilter(tab.id)}
-              className={cx(
-                "inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-submeta font-medium transition-colors",
-                typeFilter === tab.id ? "border-accent/40 bg-field text-ink" : "border-line text-ink-3 hover:border-line-strong hover:text-ink-2",
-              )}
-            >
-              <span>{tab.label}</span>
-            </button>
-          ))}
+        <div className="flex items-center justify-end">
+          <button
+            type="button"
+            ref={filterButton}
+            data-history-filter={typeFilter}
+            aria-label={t("notifications.filters")}
+            aria-haspopup="menu"
+            aria-expanded={Boolean(filterMenu)}
+            onClick={(e) => setFilterMenu({ anchor: e.currentTarget })}
+            className="inline-flex h-7 items-center gap-1 rounded-control bg-field pr-2 pl-2.5 text-label text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+          >
+            <span>{chosenTab.label}</span>
+            <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-150", filterMenu && "rotate-180")} />
+          </button>
+          {filterMenu && (
+            <Menu
+              anchor={filterMenu.anchor ?? null}
+              onClose={() => setFilterMenu(null)}
+              align="right"
+              width={176}
+              items={typeTabs.map((tab) => ({
+                key: tab.id,
+                label: tab.label,
+                radio: true,
+                checked: tab.id === typeFilter,
+                onSelect: () => setTypeFilter(tab.id),
+              }))}
+            />
+          )}
         </div>
 
         {fallbackMode && (
@@ -260,20 +309,32 @@ function HistoryPanel({ scope, focus, reload }: { scope: number; focus?: string;
         {error && (
           <div role="alert" className="mt-3 flex items-center justify-between gap-3 rounded-control bg-danger-wash px-3.5 py-2.5 text-label text-red">
             <span className="min-w-0 break-words">{t("notifications.load_failed", { error })}</span>
-            <Button size="sm" tone="secondary" onClick={() => void load()}>
-              {t("notifications.refresh")}
+            <Button size="sm" tone="secondary" busy={loading} onClick={() => void load()} className="touch-hit">
+              {t("inbox-inboxlist.retry")}
             </Button>
           </div>
         )}
 
-        {loading && items.length === 0 ? (
+        {loading && items.length === 0 && !error ? (
           <div className="flex justify-center py-12">
             <Loading label={t("notifications.loading")} />
           </div>
         ) : visibleItems.length === 0 ? (
-          <div data-notifications-empty className="mt-3 rounded-card bg-surface px-6 py-10 text-center shadow-card">
-            <p className="text-meta font-medium text-ink">{t("notifications.empty_all_title")}</p>
-            <p className="mt-1 text-label text-ink-3">{t("notifications.empty_all_body")}</p>
+          (!error || items.length > 0) && <div data-notifications-empty role="status" className="mt-3 rounded-card bg-surface px-6 py-10 text-center shadow-card">
+            {items.length > 0 ? (
+              <>
+                <p className="text-meta font-medium text-ink">{t("notifications.empty_filtered")}</p>
+                <Button tone="secondary" className="mt-2 touch-hit" onClick={() => {
+                  setTypeFilter("all");
+                  filterButton.current?.focus();
+                }}>{t("inbox-inboxlist.clear_filters")}</Button>
+              </>
+            ) : (
+              <>
+                <p className="text-meta font-medium text-ink">{t("notifications.empty_all_title")}</p>
+                <p className="mt-1 text-label text-ink-3">{t("notifications.empty_all_body")}</p>
+              </>
+            )}
           </div>
         ) : (
           <div ref={list} data-notifications-list>
@@ -283,9 +344,9 @@ function HistoryPanel({ scope, focus, reload }: { scope: number; focus?: string;
                 <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
                   {day.entries.map((entry) =>
                     entry.kind === "row" ? (
-                      <HistoryRow key={entry.item.id} item={entry.item} focused={entry.item.id === target?.id} showTime={day.today} />
+                      <HistoryRow key={entry.item.id} item={entry.item} focused={entry.item.id === target?.id} selected={entry.item.id === openId} showTime={day.today} onOpen={(i) => setOpenId(i.id)} />
                     ) : (
-                      <HistoryRunRow key={entry.id} id={entry.id} items={entry.items} focus={target?.id} showTime={day.today} defaultOpen={openRun === entry.id} />
+                      <HistoryRunRow key={entry.id} id={entry.id} items={entry.items} focus={target?.id} selected={openId} showTime={day.today} defaultOpen={openRun === entry.id} onOpen={(i) => setOpenId(i.id)} />
                     ),
                   )}
                 </div>
@@ -293,7 +354,9 @@ function HistoryPanel({ scope, focus, reload }: { scope: number; focus?: string;
             ))}
           </div>
         )}
+        </div>
       </div>
+      {shown && <HistoryDetails item={shown} onClose={closeDetails} />}
     </div>
   );
 }
