@@ -30,7 +30,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 		return FeedItem{}, false, agentUnavailable("assistant-tasks.route_offline")
 	}
 	if current, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok && current.ID != t.ID {
-		return FeedItem{}, false, fmt.Errorf("%s is already active on another open task %s", agentLabel(c), current.ID)
+		return FeedItem{}, false, answerResumePreflightError{fmt.Errorf("%s is already active on another open task %s", agentLabel(c), current.ID)}
 	}
 	if current, ok := s.todoNow(t.ID); ok {
 		for _, a := range current.Agents {
@@ -55,7 +55,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 		if relinked {
 			s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
 		}
-		return FeedItem{}, false, err
+		return FeedItem{}, false, answerResumePreflightError{error: err}
 	}
 	if guard != nil {
 		cur, ok := s.todoNow(t.ID)
@@ -192,10 +192,18 @@ func (s *Service) noteAnswerTakeover(ctx context.Context, conversation, todoID s
 	})
 }
 
+// answerResumePreflightError marks a failure before session.start was attempted. Its timeout therefore cannot be an
+// uncertain start and may use the original supervisor/successor fallback.
+type answerResumePreflightError struct{ error }
+
+func (e answerResumePreflightError) Unwrap() error { return e.error }
+
 // answerResumeCanTakeOver excludes state/store failures and uncertain writes from the supervisor fallback. A coded
 // node refusal is a definite "nothing started" for session.start and is exactly when a replacement may be considered.
 func answerResumeCanTakeOver(err error) bool {
-	if err == nil || sendUnknown(err) || startResultUnknown(err) {
+	var preflight answerResumePreflightError
+	isPreflight := errors.As(err, &preflight)
+	if err == nil || !isPreflight && (sendUnknown(err) || startResultUnknown(err)) {
 		return false
 	}
 	var notKept errSendNotKept

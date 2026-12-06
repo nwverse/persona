@@ -240,6 +240,25 @@ func TestDeadlineDefaultDoesNotResumeStoppedAgent(t *testing.T) {
 	}
 }
 
+func TestOwnerAnswerPreflightTimeoutCanFallBack(t *testing.T) {
+	s, f := newQuietService(t)
+	c := stoppedBoxAgent("stop0001")
+	c.Archived = true
+	f.setSessions("box", c)
+	todo := onBoxTask(t, s, c.SessionID, "conv1", false)
+	f.answerNode("session.info", func(string, json.RawMessage) (any, error) {
+		return nil, context.DeadlineExceeded
+	})
+	_, err := s.relayToTask(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
+		"Apply the answer", "Apply", nil)
+	if !noAgentCanTake(err) {
+		t.Fatalf("expected the original supervisor fallback after preflight timeout, got %v", err)
+	}
+	if len(startCalls(f)) != 0 {
+		t.Fatalf("session.start was attempted after preflight failure: %v", startCalls(f))
+	}
+}
+
 func TestUncertainOwnerAnswerResumeDoesNotFallBack(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("stop0001")
