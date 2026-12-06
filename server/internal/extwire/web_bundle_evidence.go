@@ -37,9 +37,8 @@ func WebBundleReviewData(s PageSnapshot) ([]byte, WebBundleReviewFailure) {
 			contents[p] = content{Encoding: "base64", Data: base64.StdEncoding.EncodeToString(b)}
 		}
 	}
-	// The review lineage signals prior state through before digests and action changes.
-	isInitialInstall := len(s.UpgradeActions.Added) == 0 && len(s.UpgradeActions.Removed) == 0 &&
-		!slices.ContainsFunc(s.UpgradeDiff, func(change PageFileChange) bool { return change.Before != "" })
+	// Older snapshots may record a prior page only through a file change's Before digest.
+	isInitialInstall := s.PriorDigest == "" && !slices.ContainsFunc(s.UpgradeDiff, func(change PageFileChange) bool { return change.Before != "" })
 	type hostContext struct {
 		Identity              PageSnapshotIdentity `json:"identity"`
 		Digest                PageDigest           `json:"digest"`

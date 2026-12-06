@@ -42,7 +42,7 @@ func TestWebBundleEvidenceSeparatesHostContextAndBundleFiles(t *testing.T) {
 		Identity: PageSnapshotIdentity{PageSnapshotRef: PageSnapshotRef{
 			Owner: "fixture-owner", Manager: "assistant", ExtensionID: "example", PageID: "page",
 		}, InstallID: "fixture-install"},
-		Digest: "bundle-digest", SourceRevision: "revision", Tier: WebBundlePrivileged, Entry: "index.html",
+		Digest: "bundle-digest", PriorDigest: "previous-bundle-digest", SourceRevision: "revision", Tier: WebBundlePrivileged, Entry: "index.html",
 		BackendArtifactDigest: "backend-digest",
 		ActionContract:        NewPageActionContract([]string{"preview"}),
 		UpgradeDiff:           []PageFileChange{{Path: "index.html", Before: "previous-digest"}},
@@ -88,22 +88,21 @@ func TestWebBundleEvidenceInitialInstall(t *testing.T) {
 	digest := PageDigest(fmt.Sprintf("%x", sha256.Sum256(source)))
 	for _, tc := range []struct {
 		name    string
+		prior   PageDigest
 		diff    []PageFileChange
-		actions PageActionDiff
 		initial bool
 	}{
 		{name: "no change records", initial: true},
 		{name: "initial files", diff: []PageFileChange{{Path: "index.html", After: digest}}, initial: true},
-		{name: "modified file", diff: []PageFileChange{{Path: "index.html", Before: "previous-digest", After: digest}}},
-		{name: "removed file", diff: []PageFileChange{{Path: "old.html", Before: "previous-digest"}}},
-		{name: "added action", actions: PageActionDiff{Added: []string{"preview"}}},
-		{name: "removed action", actions: PageActionDiff{Removed: []string{"preview"}}},
+		{name: "recorded prior snapshot", prior: "previous-bundle-digest"},
+		{name: "legacy modified file", diff: []PageFileChange{{Path: "index.html", Before: "previous-file-digest", After: digest}}},
+		{name: "legacy removed file", diff: []PageFileChange{{Path: "old.html", Before: "previous-file-digest"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := PageSnapshot{
 				Tier: WebBundleStatic, Entry: "index.html", ActionContract: NewPageActionContract(nil),
 				Files:    []PageSnapshotFile{{Path: "index.html", SHA256: digest, Bytes: len(source)}},
-				Contents: map[string][]byte{"index.html": source}, UpgradeDiff: tc.diff, UpgradeActions: tc.actions,
+				Contents: map[string][]byte{"index.html": source}, PriorDigest: tc.prior, UpgradeDiff: tc.diff,
 			}
 			raw, failure := WebBundleReviewData(s)
 			var envelope struct {
