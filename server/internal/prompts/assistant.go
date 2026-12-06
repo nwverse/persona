@@ -1377,19 +1377,6 @@ type SegmentHandoff struct {
 
 func RenderSegmentHandoff(h SegmentHandoff) string { return render("assistant/segment_handoff", h) }
 
-// RenderSegmentOpenTodosHeader heads the open to-do pointers a segment handoff carries (segmentrotate), in language.
-func RenderSegmentOpenTodosHeader(language string) string {
-	return render("assistant/segment_open_todos_header", struct{ Language string }{language})
-}
-
-// RenderSegmentOpenTodosOmitted says how many more open to-dos the handoff's pointers left out, in language.
-func RenderSegmentOpenTodosOmitted(language string, count int) string {
-	return render("assistant/segment_open_todos_omitted", struct {
-		Language string
-		Count    int
-	}{language, count})
-}
-
 // RenderSegmentSummary accepts the established language display names as well as BCP 47 codes.
 // Empty and Chinese retain the original default bytes; Japanese and English are the other supported branches.
 func RenderSegmentSummary(language string) string {
