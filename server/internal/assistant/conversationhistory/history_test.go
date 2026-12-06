@@ -1,0 +1,287 @@
+package conversationhistory_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionhistory"
+)
+
+func TestNeedsScan(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	recent := now.Add(-2 * 24 * time.Hour)
+	old := now.Add(-30 * 24 * time.Hour)
+	if conversationhistory.NeedsScan(recent, false, now) {
+		t.Fatal("a recent non-archived request must stay on the live list path")
+	}
+	if !conversationhistory.NeedsScan(old, false, now) {
+		t.Fatal("a since older than the 7-day live window must scan history")
+	}
+	if !conversationhistory.NeedsScan(recent, true, now) {
+		t.Fatal("include_archived must scan history even for a recent window (Codex archived_sessions)")
+	}
+}
+
+func pageOptions(since, until time.Time, limit, offset int) conversationhistory.Options {
+	return conversationhistory.Options{Since: since, Until: until, Limit: limit, Offset: offset}
+}
+
+func TestPageMapsFiltersSortsAndPages(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-40 * 24 * time.Hour)
+	list := []proto.Session{
+		{SessionID: "new", Title: "New chat", Cwd: "/w/app", UpdatedAt: now.Add(-1 * time.Hour), Origin: "task"},
+		{SessionID: "old", Title: "Old chat", Cwd: "/w/assistant", UpdatedAt: now.Add(-30 * 24 * time.Hour)},
+		{SessionID: "before-since", Title: "Before", UpdatedAt: now.Add(-60 * 24 * time.Hour)},
+		{SessionID: "no-title", Cwd: "/w/assistant", UpdatedAt: now.Add(-2 * time.Hour)},
+	}
+	opts := pageOptions(now.Add(-45*24*time.Hour), now, 2, 0)
+	opts.Main = "new"
+	opts.Origins = func(id string) (string, bool) {
+		if id == "old" {
+			return "spawned", true
+		}
+		return "", false
+	}
+	opts.StartedAt = func(id string) (time.Time, bool) {
+		if id == "old" {
+			return started, true
+		}
+		return time.Time{}, false
+	}
+
+	first := conversationhistory.Page(opts, list)
+	if first.Total != 3 { // new, no-title, old; before-since filtered
+		t.Fatalf("total = %d, want 3", first.Total)
+	}
+	if len(first.Items) != 2 {
+		t.Fatalf("page size = %d, want 2", len(first.Items))
+	}
+	if first.Items[0].ID != "new" || first.Items[1].ID != "no-title" {
+		t.Fatalf("newest-first order = %+v", first.Items)
+	}
+	if !first.Items[0].Main {
+		t.Error("the main conversation is flagged")
+	}
+	if first.NextOffset == nil || *first.NextOffset != 2 {
+		t.Fatalf("first page next offset = %v, want 2", first.NextOffset)
+	}
+
+	full := conversationhistory.Page(func() conversationhistory.Options {
+		o := opts
+		o.Limit, o.Offset = 50, 0
+		return o
+	}(), list)
+	var oldWire *struct {
+		Origin  string
+		Started *time.Time
+		Title   string
+	}
+	for _, it := range full.Items {
+		if it.ID == "old" {
+			if it.Origin != "spawned" {
+				t.Errorf("origin overlay = %q, want spawned", it.Origin)
+			}
+			if it.Started == nil || !it.Started.Equal(started) {
+				t.Errorf("started = %v, want %v", it.Started, started)
+			}
+			if it.Title != "Old chat" {
+				t.Errorf("title = %q", it.Title)
+			}
+			oldWire = &struct {
+				Origin  string
+				Started *time.Time
+				Title   string
+			}{it.Origin, it.Started, it.Title}
+		}
+		if it.ID == "no-title" && it.Title != "" {
+			t.Errorf("a title equal to the directory base is hidden: %q", it.Title)
+		}
+		if it.Origin == "" {
+			t.Errorf("origin must default to %q for %s", conversationhistory.DefaultOrigin, it.ID)
+		}
+	}
+	if oldWire == nil {
+		t.Fatal("old conversation missing from the full page")
+	}
+	if full.NextOffset != nil {
+		t.Fatalf("a full page must not report next offset: %d", *full.NextOffset)
+	}
+
+	page2 := conversationhistory.Page(pageOptions(now.Add(-45*24*time.Hour), now, 2, 2), list)
+	if len(page2.Items) != 1 || page2.Items[0].ID != "old" {
+		t.Fatalf("offset page = %+v, want [old]", page2.Items)
+	}
+	if page2.NextOffset != nil {
+		t.Fatal("last offset page has no next offset")
+	}
+}
+
+func TestPageUntilFiltersByStarted(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	list := []proto.Session{
+		{SessionID: "started-before", UpdatedAt: now.Add(-1 * time.Hour)},
+		{SessionID: "started-after", UpdatedAt: now.Add(-1 * time.Hour)},
+		{SessionID: "started-unknown", UpdatedAt: now.Add(-1 * time.Hour)},
+	}
+	res := conversationhistory.Page(conversationhistory.Options{
+		Since: now.Add(-30 * 24 * time.Hour), Until: now.Add(-10 * 24 * time.Hour), Limit: 50,
+		StartedAt: func(id string) (time.Time, bool) {
+			switch id {
+			case "started-before":
+				return now.Add(-20 * 24 * time.Hour), true
+			case "started-after":
+				return now.Add(-2 * 24 * time.Hour), true
+			default:
+				return time.Time{}, false
+			}
+		},
+	}, list)
+	var ids []string
+	for _, it := range res.Items {
+		ids = append(ids, it.ID)
+	}
+	// Equal UpdatedAt keeps the input stable order: started-before (started before `until`, kept),
+	// started-after (started after `until`, dropped), started-unknown (kept).
+	if len(ids) != 2 || ids[0] != "started-before" || ids[1] != "started-unknown" {
+		t.Fatalf("until filter ids = %v", ids)
+	}
+}
+
+func TestRunMergesHistoryDedupAndVisibility(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	since := now.Add(-30 * 24 * time.Hour)
+	live := []proto.Session{
+		{SessionID: "live-only", MachineID: "m1", Title: "Live", UpdatedAt: now.Add(-2 * time.Hour)},
+		{SessionID: "dup", MachineID: "m1", Title: "Live decorated title", Archived: false, UpdatedAt: now.Add(-3 * time.Hour)},
+	}
+	historyRows := []sessionhistory.Row{
+		{Session: proto.Session{SessionID: "dup", MachineID: "m1", Title: "Disk title", Archived: true, UpdatedAt: now.Add(-4 * time.Hour)}},
+		{Session: proto.Session{SessionID: "old-archived", MachineID: "m1", Title: "Old archived", Archived: true, UpdatedAt: now.Add(-20 * 24 * time.Hour)}},
+		{Session: proto.Session{SessionID: "guest", MachineID: "m1", Title: "Guest", UpdatedAt: now.Add(-20 * 24 * time.Hour)}},
+		{Session: proto.Session{SessionID: "hidden", MachineID: "m1", Title: "Hidden", UpdatedAt: now.Add(-20 * 24 * time.Hour)}},
+	}
+	call := func(ctx context.Context, machine, method string, params, out any) error {
+		if method != "sessions.history" || machine != "m1" {
+			t.Fatalf("unexpected call %s/%s", machine, method)
+		}
+		ans := out.(*sessionhistory.Answer)
+		ans.Rows = historyRows
+		ans.Complete = true
+		return nil
+	}
+	res := conversationhistory.Run(context.Background(), conversationhistory.Options{
+		Since: since, Limit: 50, Machines: []string{"m1"}, Canonical: func(m string) string { return m },
+		Call: call, Now: func() time.Time { return now },
+		IsGuest: func(ctx context.Context, machine, id string) bool { return id == "guest" },
+		Hidden:  func(ctx context.Context, c proto.Session) bool { return c.SessionID == "hidden" },
+	}, live)
+	var got []string
+	var dupTitle string
+	var dupArchived bool
+	for _, it := range res.Items {
+		got = append(got, it.ID)
+		if it.ID == "dup" {
+			dupTitle = it.Title
+			dupArchived = it.Archived
+		}
+	}
+	for _, id := range got {
+		if id == "guest" || id == "hidden" {
+			t.Errorf("visibility filter leaked %s", id)
+		}
+	}
+	if dupTitle != "Live decorated title" {
+		t.Errorf("live row must win dedup, title = %q", dupTitle)
+	}
+	if dupArchived {
+		t.Error("the live dup row's archive mark (false) must win over the history row's true")
+	}
+	if !containsID(got, "old-archived") {
+		t.Errorf("old archived history conversation missing: %v", got)
+	}
+	if !containsID(got, "live-only") {
+		t.Errorf("live-only conversation missing: %v", got)
+	}
+}
+
+func TestRunSkipsHistoryForRecentNonArchived(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	called := false
+	res := conversationhistory.Run(context.Background(), conversationhistory.Options{
+		Since: now.Add(-1 * 24 * time.Hour), Limit: 50, Machines: []string{"m1"},
+		Call: func(ctx context.Context, machine, method string, params, out any) error {
+			called = true
+			return nil
+		},
+		Now: func() time.Time { return now },
+	}, []proto.Session{{SessionID: "live", UpdatedAt: now.Add(-time.Hour)}})
+	if called {
+		t.Fatal("recent window without archived must not call the node history")
+	}
+	if len(res.Items) != 1 || res.Items[0].ID != "live" {
+		t.Fatalf("live result = %+v", res.Items)
+	}
+}
+
+func TestFetchMachinePagesWithCursorAndToleratesFailure(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	var cursors []string
+	call := func(ctx context.Context, machine, method string, params, out any) error {
+		raw, _ := json.Marshal(params)
+		var p struct {
+			Cursor    string `json:"cursor"`
+			Assistant bool   `json:"assistant"`
+			Limit     int    `json:"limit"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if !p.Assistant || p.Limit != sessionhistory.MaxLimit {
+			t.Errorf("history params wrong: %+v", p)
+		}
+		cursors = append(cursors, p.Cursor)
+		ans := out.(*sessionhistory.Answer)
+		switch p.Cursor {
+		case "":
+			ans.Rows = []sessionhistory.Row{{Session: proto.Session{SessionID: "a"}}}
+			ans.NextCursor = "page-2"
+		case "page-2":
+			ans.Rows = []sessionhistory.Row{{Session: proto.Session{SessionID: "b"}}}
+			ans.NextCursor = ""
+		default:
+			t.Fatalf("unexpected cursor %q", p.Cursor)
+		}
+		return nil
+	}
+	rows, err := conversationhistory.FetchMachine(ctx, call, "m1", now.Add(-30*24*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Session.SessionID != "a" || rows[1].Session.SessionID != "b" {
+		t.Fatalf("paged rows = %+v", rows)
+	}
+	if len(cursors) != 2 || cursors[0] != "" || cursors[1] != "page-2" {
+		t.Fatalf("cursor sequence = %v", cursors)
+	}
+
+	wantErr := errors.New("node offline")
+	if _, err := conversationhistory.FetchMachine(ctx, func(context.Context, string, string, any, any) error {
+		return wantErr
+	}, "m1", now, now); !errors.Is(err, wantErr) {
+		t.Fatalf("fetch error = %v, want %v", err, wantErr)
+	}
+}
+
+func containsID(xs []string, want string) bool {
+	for _, x := range xs {
+		if x == want {
+			return true
+		}
+	}
+	return false
+}

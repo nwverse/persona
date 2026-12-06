@@ -8,12 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -199,38 +199,38 @@ func (s *Service) extensionConversations(ctx context.Context, p assistantwire.As
 	if err != nil {
 		return out, err
 	}
+	// The live inventory is bounded by the node's 7-day / 100-conversation offline caps and skips Codex's
+	// archived_sessions; conversationhistory adds the node's assistant history window for older or archived
+	// requests and owns the wire mapping, sort and offset paging (the assistant root ratchet stays closed).
+	here := s.settings(ctx)
+	machines := []string{here.MachineID}
+	primaryCanon := s.canonical(here.MachineID)
+	for _, mid := range s.assistantMachines(ctx, here) {
+		if canon := s.canonical(mid); canon != "" && canon != primaryCanon {
+			machines = append(machines, mid)
+		}
+	}
 	origins, _ := s.conversationOrigins()
-	var hits []assistantwire.AssistantConversation
-	for _, c := range list {
-		if c.UpdatedAt.Before(since) {
-			continue
-		}
-		_, started := s.titleOf(c.SessionID)
-		if !until.IsZero() && !started.IsZero() && !started.Before(until) {
-			continue
-		}
-		e := assistantwire.AssistantConversation{ID: c.SessionID, Title: ownTitle(c), Main: c.SessionID == main, Archived: c.Archived,
-			Origin: c.Origin, Updated: c.UpdatedAt}
-		if o, ok := origins[c.SessionID]; ok && e.Origin == "" {
-			e.Origin = o.origin
-		}
-		if e.Origin == "" {
-			e.Origin = OriginUser // what the hub cannot tell is the user's (origins.go)
-		}
-		if !started.IsZero() {
-			e.Started = &started
-		}
-		hits = append(hits, e)
-	}
-	sort.SliceStable(hits, func(i, j int) bool { return hits[i].Updated.After(hits[j].Updated) })
-	out.Total = len(hits)
-	if p.Offset < len(hits) {
-		end := min(p.Offset+p.Limit, len(hits))
-		out.Items = hits[p.Offset:end]
-		if end < len(hits) {
-			out.NextOffset = &end
-		}
-	}
+	res := conversationhistory.Run(ctx, conversationhistory.Options{
+		Since: since, Until: until, Limit: p.Limit, Offset: p.Offset,
+		IncludeArchived: p.IncludeArchived, Main: main, Machines: machines,
+		Canonical: s.canonical, Call: s.call, Now: time.Now,
+		IsGuest: func(ctx context.Context, machine, id string) bool { return s.isGuest(ctx, machine, id) },
+		Hidden:  func(ctx context.Context, c proto.Session) bool { return s.extensionHidesConversation(ctx, c) },
+		Origins: func(id string) (string, bool) {
+			if o, ok := origins[id]; ok {
+				return o.origin, true
+			}
+			return "", false
+		},
+		StartedAt: func(id string) (time.Time, bool) {
+			_, started := s.titleOf(id)
+			return started, !started.IsZero()
+		},
+	}, list)
+	out.Total = res.Total
+	out.NextOffset = res.NextOffset
+	out.Items = res.Items
 	return out, nil
 }
 
