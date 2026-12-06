@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -9,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/feishubot"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -17,14 +19,13 @@ import (
 // be saved, every way to accept (the web button, the card's button, a reply) says the service is unavailable, never
 // "already handled" or "verified", and the task does not move on. Once the store answers, the same press accepts.
 func TestAcceptStoreFailureIsNotAccepted(t *testing.T) {
+	needsLarkLayer(t)
 	ctx := context.Background()
 	e := newBriefEnv(t)
 	e.verify("todo_v1", "Fix the login crash", 2*time.Hour)
 	unavailable := i18n.T(e.s.botLang(ctx), "http-status.unavailable")
 	failPut := func(err error) {
-		e.st.mu.Lock()
-		e.st.failPut = err
-		e.st.mu.Unlock()
+		e.st.FailPuts(err)
 	}
 	stage := func() string {
 		e.s.todos.mu.Lock()
@@ -39,14 +40,14 @@ func TestAcceptStoreFailureIsNotAccepted(t *testing.T) {
 		}
 		return textOf(e.texts[len(e.texts)-1])
 	}
-	press := func(asked string) *feishubot.CardResponse {
-		var a feishubot.CardAction
+	press := func(asked string) *botcard.CardResponse {
+		var a botcard.CardAction
 		a.Action.Value = map[string]any{"a": "accept", "id": "todo_v1"}
 		if asked != "" {
 			a.Action.Value["asked_at"] = asked
 		}
 		a.Context.MessageID = "om_todo_v1"
-		return e.s.botCardAction(ctx, &a, "")
+		return e.s.larkModule().Action(ctx, &a, "")
 	}
 	asked := askOf(e.s, "todo_v1").AskedAt.Format(timeKeyLayout)
 	route := func(s *Service) int {
@@ -62,7 +63,7 @@ func TestAcceptStoreFailureIsNotAccepted(t *testing.T) {
 	}
 
 	failPut(errors.New("database unavailable"))
-	if ok, err := e.s.acceptTry(ctx, "todo_v1", ""); ok || !errors.Is(err, errAcceptStore) {
+	if ok, err := e.s.acceptTry(ctx, "todo_v1", ""); ok.taken || !errors.Is(err, errAcceptStore) {
 		t.Fatalf("acceptTry with the save failing = %v, %v; want errAcceptStore", ok, err)
 	}
 	notAccepted("acceptTry")
@@ -99,18 +100,14 @@ func TestAcceptStoreFailureIsNotAccepted(t *testing.T) {
 	r.s.todos.todos["todo_v1"] = &Todo{ID: "todo_v1", Title: "Fix the login crash", Origin: "conv1"}
 	r.s.todos.mu.Unlock()
 	asked = at.Format(timeKeyLayout)
-	st.mu.Lock()
-	st.failSetting = errors.New("database unavailable")
-	st.mu.Unlock()
-	if ok, err := r.s.acceptTryFromBrief(ctx, "todo_v1", asked); ok || !errors.Is(err, errAcceptStore) {
-		t.Fatalf("acceptTryFromBrief with the asks unreadable = %v, %v; want errAcceptStore", ok, err)
+	st.FailSettings(errors.New("database unavailable"))
+	if ok, err := r.s.acceptReviewRound(ctx, "todo_v1", asked); ok.taken || !errors.Is(err, errAcceptStore) {
+		t.Fatalf("acceptReviewRound with the asks unreadable = %v, %v; want errAcceptStore", ok, err)
 	}
 	if code := route(r.s); code != http.StatusServiceUnavailable {
 		t.Fatalf("the web button with the asks unreadable: %d, want 503", code)
 	}
-	st.mu.Lock()
-	st.failSetting = nil
-	st.mu.Unlock()
+	st.FailSettings(nil)
 	if code := route(r.s); code != http.StatusOK || askOf(r.s, "todo_v1").AcceptedAt.IsZero() {
 		t.Fatalf("the web button once the asks read: %d", code)
 	}

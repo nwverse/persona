@@ -1,6 +1,7 @@
 package persona.core.domain.sort
 
 import persona.core.contracts.AgentState
+import persona.core.contracts.api.SpaceOrderRef
 import java.time.Instant
 
 // A computer's projects page (iOS `MachineSpacesView` with `BusySpaceRow` and `QuietSpaceRow`, #4338 A11): the projects (herdr
@@ -16,7 +17,7 @@ data class StateTally(val needsYou: Int = 0, val working: Int = 0, val unread: I
 
 /** The [StateTally] of these agents. */
 fun List<AgentSession>.stateTally(): StateTally {
-    val rows = filterNot { it.isNestedSubtask }
+    val rows = foldRows(this).filterNot { it.isNestedSubtask }
     return StateTally(
         needsYou = rows.count { it.state == AgentState.NeedsYou },
         working = rows.count { it.state == AgentState.Working && !it.waitsInBackground },
@@ -68,12 +69,19 @@ data class MachineProjects(
  * its spaces (`SpaceGroup.build`); a [pins]ned one is in [MachineProjects.busy] whatever it does, a quiet one by iOS's rule
  * ([AgentSpace.quiet], with the [mutes]) is in [MachineProjects.idle].
  */
-fun machineProjects(rows: List<AgentSession>, machineId: String, pins: AgentPreferences, mutes: AgentPreferences): MachineProjects {
-    val mine = rows.filter { it.session.machineId == machineId && it.isLive && !it.session.assistant && !it.isNestedSubtask }
-    val all = agentSpaces(mine)
+fun machineProjects(
+    rows: List<AgentSession>,
+    machineId: String,
+    pins: AgentPreferences,
+    mutes: AgentPreferences,
+    spaceOrder: List<SpaceOrderRef>? = null,
+): MachineProjects {
+    val mine = foldRows(rows).filter { it.session.machineId == machineId && it.isLive && !it.session.assistant && !it.isNestedSubtask }
+    val local = agentSpaces(mine)
         .sortedWith(compareBy<AgentSpace> { space -> space.members.minOf { it.countedPriority } }
             .thenByDescending { space -> space.members.mapNotNull { it.sortDate }.maxOrNull() ?: Instant.MIN }
             .thenBy { it.id })
+    val all = orderSpacesByHub(local, spaceOrder)
         .map { space ->
             MachineProject(
                 space, pinned = space.preferenceKey in pins.spaces, muted = space.preferenceKey in mutes.spaces,

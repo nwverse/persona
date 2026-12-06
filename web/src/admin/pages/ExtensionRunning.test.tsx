@@ -19,6 +19,7 @@ vi.mock("../api", async (importOriginal) => ({
 }));
 
 import { AdminError } from "../api";
+import { AdminExtensionAssistant } from "../extension-scope";
 import type { ExtensionMetrics, LogsPage, MetricsWindow } from "../types";
 import { ExtensionRunning } from "./ExtensionRunning";
 
@@ -31,8 +32,14 @@ const flush = async () => {
   for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
 };
 const text = () => host.textContent ?? "";
-const render = async (id: string) => {
-  await act(async () => root.render(<ExtensionRunning id={id} />));
+const render = async (id: string, assistantId?: string) => {
+  await act(async () =>
+    root.render(
+      <AdminExtensionAssistant.Provider value={assistantId}>
+        <ExtensionRunning id={id} />
+      </AdminExtensionAssistant.Provider>,
+    ),
+  );
   await flush();
 };
 const pick = async (label: string) => {
@@ -80,7 +87,7 @@ describe("ExtensionRunning", () => {
     await render("ext.a");
     expect(text()).toContain("4,321");
     await pick("7 天");
-    expect(api.metrics).toHaveBeenLastCalledWith("ext.a", "7d");
+    expect(api.metrics).toHaveBeenLastCalledWith("ext.a", "7d", undefined);
     expect(text()).not.toContain("4,321");
     expect(text()).toContain("加载中");
     await act(async () => week.resolve(metrics(98765)));
@@ -122,6 +129,32 @@ describe("ExtensionRunning", () => {
     expect(host.querySelector("section")).not.toBeNull();
     expect(text()).toContain("555");
   });
+
+  it("drops previous assistant's figures and 404 absence when switching assistants for the same extension", async () => {
+    const second = deferred<ExtensionMetrics>();
+    api.metrics.mockImplementation((_id: string, _win: MetricsWindow, assistantId?: string) =>
+      assistantId === "assistant-b" ? second.promise : Promise.resolve(metrics(4321)),
+    );
+    await render("ext.a", "assistant-a");
+    expect(text()).toContain("4,321");
+
+    await render("ext.a", "assistant-b");
+    expect(api.metrics).toHaveBeenLastCalledWith("ext.a", "24h", "assistant-b");
+    expect(text()).not.toContain("4,321");
+    expect(text()).toContain("加载中");
+    await act(async () => second.resolve(metrics(8765)));
+    await flush();
+    expect(text()).toContain("8,765");
+
+    api.metrics.mockImplementation((_id: string, _win: MetricsWindow, assistantId?: string) =>
+      assistantId === "assistant-old" ? Promise.reject(new AdminError(404, "not found", {})) : Promise.resolve(metrics(222)),
+    );
+    await render("ext.a", "assistant-old");
+    expect(host.querySelector("section")).toBeNull();
+    await render("ext.a", "assistant-new");
+    expect(host.querySelector("section")).not.toBeNull();
+    expect(text()).toContain("222");
+  });
 });
 
 describe("ExtensionLogs", () => {
@@ -141,8 +174,14 @@ describe("ExtensionLogs", () => {
     await act(async () => { vi.advanceTimersByTime(300); });
     await flush();
   };
-  const start = async (id = "ext.a") => {
-    await act(async () => root.render(<ExtensionRunning id={id} />));
+  const start = async (id = "ext.a", assistantId?: string) => {
+    await act(async () =>
+      root.render(
+        <AdminExtensionAssistant.Provider value={assistantId}>
+          <ExtensionRunning id={id} />
+        </AdminExtensionAssistant.Provider>,
+      ),
+    );
     await act(async () => { vi.advanceTimersByTime(300); });
     await flush();
   };
@@ -157,7 +196,7 @@ describe("ExtensionLogs", () => {
     await start();
     expect(logs()).toContain("alpha old");
     await search("beta");
-    expect(api.logs).toHaveBeenLastCalledWith("ext.a", "beta");
+    expect(api.logs).toHaveBeenLastCalledWith("ext.a", "beta", undefined, undefined);
     expect(logs()).not.toContain("alpha old");
     expect(logs()).toContain("加载中");
   });
@@ -192,7 +231,7 @@ describe("ExtensionLogs", () => {
     await start();
     const follow = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("实时跟随"))!;
     await act(async () => follow.click());
-    expect(api.follow).toHaveBeenLastCalledWith("ext.a", 9, expect.any(Function), expect.any(Function));
+    expect(api.follow).toHaveBeenLastCalledWith("ext.a", 9, expect.any(Function), expect.any(Function), undefined);
     api.follow.mockClear();
     await search("beta");
     // nothing follows the new search before its answer says where its lines end
@@ -200,6 +239,31 @@ describe("ExtensionLogs", () => {
     await act(async () => newer.resolve(page(20, "beta new")));
     await flush();
     expect(api.follow).toHaveBeenCalledTimes(1);
-    expect(api.follow).toHaveBeenLastCalledWith("ext.a", 19, expect.any(Function), expect.any(Function));
+    expect(api.follow).toHaveBeenLastCalledWith("ext.a", 19, expect.any(Function), expect.any(Function), undefined);
+  });
+
+  it("drops previous assistant's logs and waits for the new assistant's cursor before following", async () => {
+    const second = deferred<LogsPage>();
+    api.logs.mockImplementation((_id: string, _q: string, _since: number | undefined, assistantId?: string) =>
+      assistantId === "assistant-b" ? second.promise : Promise.resolve(page(500, "from assistant a")),
+    );
+    await start("ext.a", "assistant-a");
+    expect(logs()).toContain("from assistant a");
+    const follow = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("实时跟随"))!;
+    await act(async () => follow.click());
+    expect(api.follow).toHaveBeenLastCalledWith("ext.a", 499, expect.any(Function), expect.any(Function), "assistant-a");
+    api.follow.mockClear();
+
+    await start("ext.a", "assistant-b");
+    expect(logs()).not.toContain("from assistant a");
+    expect(logs()).toContain("加载中");
+    // Must not start following assistant-b using assistant-a's stale cursor (499).
+    expect(api.follow).not.toHaveBeenCalled();
+
+    await act(async () => second.resolve(page(12, "from assistant b")));
+    await flush();
+    expect(logs()).toContain("from assistant b");
+    expect(api.follow).toHaveBeenCalledTimes(1);
+    expect(api.follow).toHaveBeenLastCalledWith("ext.a", 11, expect.any(Function), expect.any(Function), "assistant-b");
   });
 });

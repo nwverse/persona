@@ -5,12 +5,19 @@
 // Driving it (the default where the hub can, `terminal_control`): the pane takes the panel's columns × rows, so the
 // program lays itself out for the panel; keys, the wheel and clicks go to it. Watching: xterm is the pane's own size
 // and the panel scrolls over it; nothing goes in.
+//
+// A terminal read by screen takes typing too (#19343), as on Android and iOS: what is typed goes through
+// `POST …/keys` as text and key names (lib/terminal-keys.ts), and the node's typing gate decides. On a touch device
+// the page asks the hub to fit such a terminal (an Orca one) to the panel while it drives it (`fit`, feature
+// `terminal_fit`, docs/integrations/terminal.md "32. Orca terminals at the phone's size"): `terminal_control`
+// `fitted`, then the screen is read at that size. Watch, leaving and the page going give the computer's size back.
 import type { Terminal as XTerm } from "@xterm/xterm";
 import type { FitAddon as XFit } from "@xterm/addon-fit";
 import type { SearchAddon as XSearch } from "@xterm/addon-search";
 import { api, errorText, isAbort, sessionPath } from "../../../lib/api";
 import { openLink } from "../../../lib/links";
 import { getSession, getState, isOpen, onHubEvent, send } from "../../../lib/store";
+import { sessionEngineName } from "../../../lib/engine-names";
 import { passesToApp } from "../../../lib/shortcuts";
 import {
   ANSWER_LIMIT_MS,
@@ -23,6 +30,7 @@ import {
   decodeBase64,
   encodeKey,
   historyAnchor,
+  historyEnd,
   isStale,
   keyDecision,
   keyNameForBytes,
@@ -34,6 +42,8 @@ import {
   modifiersPressed,
   parseTerminalPush,
   pasteBytes,
+  pollDelay,
+  POLL_MS,
   typedWithModifiers,
   usableGrid,
   withModifiers,
@@ -42,6 +52,8 @@ import {
   type TerminalFrame,
   type TerminalPalette,
 } from "../../../lib/terminal";
+import { KeyBatcher, keyInputsForBytes, type KeyInput } from "../../../lib/terminal-keys";
+import { isPaneAddress } from "../../../lib/terminals";
 import { gridRow, parseAnsiRows, plainRow, type CellRow } from "../../../lib/terminal-cells";
 import {
   CellThrottle,
@@ -65,6 +77,7 @@ import {
 } from "../../../lib/terminal-details";
 import { FIND_LIMIT, findIndex, findInLines, marksFor, stepFind, type FindMarks, type FindPos, type RowMatch } from "../../../lib/terminal-search";
 import { subscribeAppearance } from "../../../lib/terminal-appearance";
+import { readTerminalRenderer, writeTerminalRenderer, type TerminalRenderer } from "../../../lib/labs";
 import { toast } from "../../../ui/atoms";
 import { copyNotice, copyWith, osc52Text, transferFiles } from "../../../lib/terminal-clipboard";
 import { cjkFontStack, terminalFontReady } from "./cjk";
@@ -74,8 +87,9 @@ import { FileTransfer } from "./transfer";
 import { t } from "../../../i18n";
 
 /** Driving: not asked (off), asked (starting), granted (active), another program holds it and the user is to say
- * whether to take it (busy), or watching although it wanted to drive (declined, `why`). */
-export type Control = "off" | "starting" | "active" | "busy" | "declined";
+ * whether to take it (busy), or watching although it wanted to drive (declined, `why`). A terminal nothing streams can
+ * be fitted to the panel instead (fitted, #19343): read by screen at that size, typed into through `POST …/keys`. */
+export type Control = "off" | "starting" | "active" | "busy" | "declined" | "fitted";
 export type Why = "" | "taken" | "lost" | "unsupported" | "chosen";
 
 export interface FeedView {
@@ -87,6 +101,15 @@ export interface FeedView {
   note: string;
   /** The user wants to drive it ("Take control") rather than watch ("View only"); remembered across terminals. */
   wants: boolean;
+  /** Keys go in now: into the stream while driving it, or through `POST …/keys` while the screen is read (#19343). */
+  typing: boolean;
+  /** The screen is read and this terminal can take keys through `POST …/keys` (a session's: a pane address has none). */
+  screenKeys: boolean;
+  /** This page asks the hub to fit a terminal it reads by screen to the panel when it drives one: a touch device, on a
+   *  hub that fits (`terminal_fit`). A desktop browser keeps the computer's size. */
+  phoneFit: boolean;
+  /** The size the computer gave the terminal for this panel while `fitted`. */
+  fit: { cols: number; rows: number } | null;
   /** xterm is the pane's size (watching): the panel scrolls over it instead of fitting it. */
   pinned: boolean;
   cols: number;
@@ -117,6 +140,10 @@ export interface FeedView {
   hasOlder: boolean;
   /** The page reached the start of what herdr keeps (about 1000 lines). */
   atLimit: boolean;
+  /** The page reached the start of what the computer keeps, and older output was let go (#17048). */
+  dropped: boolean;
+  /** Polling, the computer lets the screen be read several times a second while it changes (`refresh_ms`, #17048). */
+  pollFast: boolean;
   /** "Wrap": long rows fold at the panel's width while watching (remembered). */
   wrap: boolean;
   fontSize: number;
@@ -126,10 +153,16 @@ export interface FeedView {
   screen: ScreenRows | null;
   /** xterm's colors, for the rows the page draws (the terminal's Appearance: the page's light / dark, or its own). */
   palette: TerminalPalette | null;
-  /** "Cursor style" / "Blinking cursor" / "WebGL rendering": the options in "Terminal settings" (remembered). */
+  /** "Cursor style" / "Blinking cursor": options in "Terminal settings" (remembered). */
   cursorStyle: CursorStyle;
   cursorBlink: boolean;
-  webgl: boolean;
+  /** Settings › Labs › Terminal renderer as this view opened with it (lib/labs.ts): read once, when the view is made, so
+   *  changing it in Labs leaves this view as it is and applies to the next terminal opened. */
+  rendererChosen: TerminalRenderer;
+  /** What draws this view right now: "standard" until the WebGL addon has loaded, and again after it failed. */
+  renderer: TerminalRenderer;
+  /** WebGL was chosen but failed in this view (no WebGL, or the GPU context was lost): it draws with the standard renderer. */
+  rendererFellBack: boolean;
   /** The search: the current match (0-based, -1 when none is current) among `count`; null while not searching. */
   find: { index: number; count: number } | null;
   /** The page's own rows (history, and the screen when the page draws it) that hold a match. */
@@ -144,7 +177,6 @@ export interface ScreenRows {
 
 const TICK_MS = 250;
 const RESIZE_MS = 250;
-const POLL_MS = 1000;
 const WHEEL_MS = 50;
 const LINK_DOWN = t("session-terminal-feed.hub_unreachable");
 const WATCH_KEY = "persona.terminal.watch";
@@ -152,11 +184,31 @@ const WRAP_KEY = "persona.terminal.wrap";
 const FONT_KEY = "persona.terminal.fontSize";
 const CURSOR_KEY = "persona.terminal.cursorStyle";
 const BLINK_KEY = "persona.terminal.cursorBlink";
-const WEBGL_KEY = "persona.terminal.webgl";
 const MOUSE_KEY = "persona.terminal.mouse";
 export const FONT_SIZES = { min: 9, max: 20, default: 13 };
 /** Frames held while history is read; past this the screen starts over from a whole frame instead. */
 const HELD_MAX = 4 << 20;
+/** How long one `POST …/keys` may take before what it carried, and what waits behind it, is given up. */
+const KEYS_TIMEOUT_MS = 15_000;
+/** A browser whose ResizeObserver has not reported by then: the fit is asked at the size measured. */
+const SETTLE_LIMIT_MS = 1_000;
+
+/** Whether keys go in, given the view: into the stream while driving it, or through `/keys` while the screen is read
+ *  and the user chose to type (Control), the terminal not asked for, fitted to the panel, or left at the computer's
+ *  size (a desktop, a node that cannot fit). Waiting for the hub's answer, taken back or busy: not. */
+function typingIn(v: Pick<FeedView, "control" | "mode" | "wants" | "screenKeys">): boolean {
+  if (v.control === "active") return true;
+  return v.screenKeys && v.wants && (v.control === "off" || v.control === "fitted");
+}
+
+/** Disposes a renderer addon that may already be gone (a lost context disposes parts of it itself). */
+function disposeQuietly(addon: { dispose(): void }) {
+  try {
+    addon.dispose();
+  } catch {
+    // already disposed
+  }
+}
 
 function savedFontSize(): number {
   const n = Number(localStorage.getItem(FONT_KEY));
@@ -191,6 +243,11 @@ export class TerminalFeed {
   /** The grid that fits the panel: what driving asks for. */
   private grid: { cols: number; rows: number } | null = null;
   private gridTimer = 0;
+  /** A new panel size waits for RESIZE_MS before it becomes the grid. */
+  private measuring = false;
+  /** The panel was laid out (its ResizeObserver reported), and when the terminal opened. */
+  private laidOut = false;
+  private mountedAt = 0;
   private polling: AbortController | null = null;
   private lastPoll: string | null = null;
   private wheel = new WheelLines();
@@ -208,6 +265,8 @@ export class TerminalFeed {
   private focusedOnce = false;
   /** The last screen read while polling (its rows, when the page draws them). */
   private pollText = "";
+  /** When a poll last found the screen changed: the node's quicker pace holds for a while after (pollDelay). */
+  private pollChangedAt = 0;
   /** The plain lines of `older` (what the next page is located by). */
   private olderPlain: string[] = [];
   /** Frames that arrived while history is read, applied on "Back to latest". */
@@ -234,6 +293,13 @@ export class TerminalFeed {
     screen: { index: -1, count: 0 },
   };
   private recountFrame = 0;
+  /** Typed into a terminal read by screen and not sent yet (`POST …/keys`, one request on its way at a time). */
+  private keyQueue = new KeyBatcher();
+  private keysSending = false;
+  /** A pane's address (`pane:<id>`): it has no session, so it takes no `/keys` and is never fitted. */
+  private readonly paneAddress: boolean;
+  /** A finger is the pointer (a phone, a tablet): the key bar's default, and where the page asks for the fit. */
+  private readonly coarse = typeof matchMedia === "function" ? matchMedia("(pointer: coarse)") : null;
   /** The pane's working directory when the page knows it: a dropped Files entry is named relative to it. */
   cwd = "";
 
@@ -263,13 +329,21 @@ export class TerminalFeed {
       { notDriving: t("session-terminal-feed.take_control_to_paste"), changed: t("session-terminal-feed.switched_during_upload"), released: t("session-terminal-feed.released_during_upload") },
     );
     const feed = this;
+    this.paneAddress = isPaneAddress(sid);
+    const wants = localStorage.getItem(WATCH_KEY) !== "1";
     this.view = {
       ready: false,
       mode: "poll",
       control: "off",
       why: "",
       note: "",
-      wants: localStorage.getItem(WATCH_KEY) !== "1",
+      wants,
+      typing: false, // worked out once the terminal opens (patch): not before the first screen or the hub's answer
+      // read by screen until a stream starts: the switch and the key bar are laid out from the first frame, so the
+      // first grid (what a fit is asked at) already leaves room for them
+      screenKeys: !this.paneAddress,
+      phoneFit: false,
+      fit: null,
       pinned: false,
       cols: 0,
       rows: 0,
@@ -288,6 +362,8 @@ export class TerminalFeed {
       loadingOlder: false,
       hasOlder: true,
       atLimit: false,
+      dropped: false,
+      pollFast: false,
       wrap: localStorage.getItem(WRAP_KEY) === "1",
       fontSize: savedFontSize(),
       fontFamily: "",
@@ -295,7 +371,9 @@ export class TerminalFeed {
       palette: null,
       cursorStyle: parseCursorStyle(localStorage.getItem(CURSOR_KEY)),
       cursorBlink: parseFlag(localStorage.getItem(BLINK_KEY)),
-      webgl: parseFlag(localStorage.getItem(WEBGL_KEY)),
+      rendererChosen: readTerminalRenderer().value,
+      renderer: "standard",
+      rendererFellBack: false,
       find: null,
       marks: null,
     };
@@ -318,12 +396,16 @@ export class TerminalFeed {
   }
 
   private patch(p: Partial<FeedView>) {
-    // The key bar's ctrl / alt / shift go with the keys: its caps are disabled once control leaves, and a disabled cap
-    // gets no pointerup, so a modifier held, tapped or locked then would chord the first key typed when it comes back.
-    if (p.control !== undefined && p.control !== "active") p = { ...p, mods: NO_MODIFIERS };
     const v = this.view as unknown as Record<string, unknown>;
     if (!Object.entries(p).some(([k, x]) => v[k] !== x)) return;
-    this.view = { ...this.view, ...p };
+    const next = { ...this.view, ...p };
+    next.screenKeys = next.mode === "poll" && !this.paneAddress;
+    next.typing = typingIn(next);
+    // The key bar's ctrl / alt / shift go with the keys: its caps are disabled once typing stops, and a disabled cap
+    // gets no pointerup, so a modifier held, tapped or locked then would chord the first key typed when it comes back.
+    if (!next.typing && next.mods !== NO_MODIFIERS && (p.control !== undefined || this.view.typing)) next.mods = NO_MODIFIERS;
+    if (next.typing !== this.view.typing && this.term) this.term.options.disableStdin = !next.typing;
+    this.view = next;
     this.listeners.forEach((l) => l());
   }
 
@@ -351,7 +433,7 @@ export class TerminalFeed {
       cursorBlink: this.view.cursorBlink,
       cursorStyle: this.view.cursorStyle,
       cursorInactiveStyle: "outline",
-      disableStdin: true,
+      disableStdin: !this.view.typing,
       allowProposedApi: true, // the search addon marks its matches with decorations
       macOptionIsMeta: true,
       theme: this.view.palette ?? undefined,
@@ -395,10 +477,18 @@ export class TerminalFeed {
     const colors = new MutationObserver(this.recolor);
     colors.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
     const appearance = subscribeAppearance(this.recolor);
-    const sizes = new ResizeObserver(() => this.measure());
+    const sizes = new ResizeObserver(() => {
+      this.laidOut = true;
+      this.measure();
+    });
+    this.mountedAt = Date.now();
     sizes.observe(viewport);
     const offs = [onHubEvent("terminal", this.onTerminal), onHubEvent("terminal_control", this.onControl), onHubEvent("hello", this.onHello)];
     const tick = window.setInterval(this.tick, TICK_MS);
+    // The page closing (or going into the back-forward cache) lets go of the terminal, as leaving the panel does: the
+    // pane goes back to the computer's size at once rather than when the hub notices the socket went.
+    window.addEventListener("pagehide", this.pageHide);
+    window.addEventListener("pageshow", this.pageShow);
     this.cleanup.push(
       () => data.dispose(),
       () => resized.dispose(),
@@ -422,11 +512,13 @@ export class TerminalFeed {
       () => sizes.disconnect(),
       ...offs,
       () => clearInterval(tick),
+      () => window.removeEventListener("pagehide", this.pageHide),
+      () => window.removeEventListener("pageshow", this.pageShow),
     );
 
     this.measure(true); // the first grid sizes the empty terminal and is what driving asks for
     this.patch({ ready: true, fontFamily: family });
-    if (this.view.webgl) void this.enableWebgl();
+    if (this.view.rendererChosen === "webgl") void this.enableWebgl();
     this.tick();
     void cjkFontStack(family).then((stack) => {
       if (!stack || this.disposed || !this.term) return;
@@ -439,8 +531,9 @@ export class TerminalFeed {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
-    if (this.everSubscribed && this.view.mode === "stream") send({ type: "terminal_unsubscribe", ...this.ids() });
+    if (this.everSubscribed) send({ type: "terminal_unsubscribe", ...this.ids() });
     this.polling?.abort();
+    this.keyQueue.clear();
     clearTimeout(this.gridTimer);
     clearTimeout(this.wheelTimer);
     this.cleanup.forEach((f) => f());
@@ -478,9 +571,11 @@ export class TerminalFeed {
   private tick = () => {
     if (!this.term || this.disposed) return;
     const now = Date.now();
+    this.patch({ phoneFit: this.fitsHere() });
     const v = this.view;
     if (v.mode === "poll" && !this.unsupported && this.has("terminal_stream") && this.live()) {
       if (v.wants && this.has("terminal_control") && v.control === "off" && !this.grid) return; // the first layout tells the size
+      if (v.wants && v.control === "off" && this.fitsHere() && !this.settled(now)) return; // a fit is asked once, at the settled size
       this.polling?.abort();
       this.polling = null;
       this.patch({ mode: "stream" });
@@ -505,8 +600,9 @@ export class TerminalFeed {
         else if (!this.subscribed && now >= this.nextTry) this.subscribeNow(true);
         else if (this.subscribed && this.view.loaded && !this.view.failure) this.lastOK = now;
       }
-    } else if (now >= this.nextTry && !this.polling && !v.paused) {
-      void this.poll();
+    } else {
+      this.fitTick(now);
+      if (now >= this.nextTry && !this.polling && !this.view.paused) void this.poll();
     }
     this.patch({ stale: isStale(this.lastOK, this.view.failure, now, this.since) });
   };
@@ -514,6 +610,48 @@ export class TerminalFeed {
   private willDrive() {
     const v = this.view;
     return v.wants && this.has("terminal_control") && usableGrid(this.grid) && v.control !== "declined" && v.control !== "busy";
+  }
+
+  /** A request to drive the terminal asks for the fit here: a touch device, on a hub that fits, a session's terminal. */
+  private fitsHere() {
+    return !this.paneAddress && Boolean(this.coarse?.matches) && this.has("terminal_fit") && this.has("terminal_control");
+  }
+
+  /**
+   * Driving a terminal read by screen (#19343): it is taken again by having the hub fit it (it streams nothing to
+   * subscribe to), at the backoff's turn after a failure; an answer that does not come within ANSWER_LIMIT_MS is given
+   * up at the hub too, as a stream's is, and tried again later.
+   */
+  private fitTick(now: number) {
+    const v = this.view;
+    if (v.control !== "starting" || !v.wants || !v.phoneFit || !this.live()) return;
+    if (this.asked !== null) {
+      if (now - this.asked > ANSWER_LIMIT_MS) {
+        this.drop();
+        this.failed(this.notAnswering());
+      }
+      return;
+    }
+    if (!this.subscribed && now >= this.nextTry && this.settled(now)) this.fitNow();
+  }
+
+  /** Asks the hub to fit the terminal to the panel again (taking it over when the user said so after busy). */
+  private fitNow() {
+    const g = this.grid;
+    if (!usableGrid(g)) return;
+    this.subscribed = this.everSubscribed = true;
+    this.asked = Date.now();
+    const msg: Record<string, unknown> = { type: "terminal_subscribe", ...this.ids(), control: { cols: g.cols, rows: g.rows }, fit: true };
+    if (this.takeover) msg.takeover = true;
+    this.takeover = false;
+    send(msg);
+  }
+
+  /** Subscribes without driving: the hub counts the page as viewing it, and gives back a size it fitted for this page. */
+  private viewOnly() {
+    this.subscribed = this.everSubscribed = true;
+    this.asked = null;
+    send({ type: "terminal_subscribe", ...this.ids() });
   }
 
   private subscribeNow(continuing: boolean) {
@@ -528,6 +666,9 @@ export class TerminalFeed {
     }
     if (this.willDrive() && this.grid) {
       msg.control = { cols: this.grid.cols, rows: this.grid.rows };
+      // A terminal nothing streams can still be driven from here, fitted to the panel and read by screen: said on a
+      // touch device only, so a desktop keeps the computer's size (a node that streams it pays no attention).
+      if (this.fitsHere()) msg.fit = true;
       if (this.view.control === "off") this.patch({ control: "starting" });
     }
     // Answered for sure: a stream from its whole frame, and taking it over (terminal_control). One continuing from the
@@ -566,6 +707,12 @@ export class TerminalFeed {
     return getState().machines.find((m) => m.id === this.mid);
   }
 
+  /** The engine the session's terminal is in, by name ("herdr", "Orca"): the words for a session that isn't running say
+   *  where (#17053). A pane address names its own host. */
+  private engineName(): string {
+    return sessionEngineName(getSession(this.mid, this.sid), this.machine(), this.sid.startsWith("pane:") ? this.sid.slice(5) : undefined);
+  }
+
   /** Why the terminal hasn't come: its computer is offline, or isn't answering. */
   private notAnswering() {
     const m = this.machine();
@@ -574,10 +721,41 @@ export class TerminalFeed {
   }
 
   private onHello = () => {
-    if (this.view.mode !== "stream" || this.disposed) return;
+    if (this.disposed) return;
+    this.subscribeAgain();
+  };
+
+  /** The hub forgot this page's subscription (a new connection, the page back from the back-forward cache): subscribe
+   *  again as the page wants it. A fit went with the old connection (the hub gave the size back): it is asked again. */
+  private subscribeAgain() {
     this.subscribed = false;
+    if (this.view.mode !== "stream") {
+      const c = this.view.control;
+      if (this.view.wants && this.fitsHere() && (c === "fitted" || c === "starting")) {
+        this.asked = null;
+        this.patch({ control: "starting" });
+        this.inputMode();
+        if (this.live()) this.fitNow();
+      } else if (this.everSubscribed && this.live()) this.viewOnly();
+      return;
+    }
     this.linkLost();
     if (this.live()) this.subscribeNow(true);
+  }
+
+  /** The page is going (closed, or into the back-forward cache): let go of the terminal now, as leaving the panel does. */
+  private pageHide = () => {
+    if (this.disposed || !this.everSubscribed) return;
+    send({ type: "terminal_unsubscribe", ...this.ids() });
+    this.subscribed = false;
+    this.asked = null;
+  };
+
+  /** Back from the back-forward cache: what the hub knew of this page went when it was hidden. */
+  private pageShow = (e: PageTransitionEvent) => {
+    if (!e.persisted || this.disposed || !this.everSubscribed) return;
+    this.nextTry = 0;
+    this.subscribeAgain();
   };
 
   /** The link went (or the hub started over): it no longer knows who drives. Keep the wish, so subscribing asks for
@@ -643,18 +821,23 @@ export class TerminalFeed {
     this.asked = null;
     this.order.reset();
     const c = this.view.control;
-    const taking = c === "active" || c === "starting";
+    // A fitted terminal's drive ends here too when its node's connection goes: it is fitted again once it is back.
+    const taking = c === "active" || c === "starting" || c === "fitted";
     if (unsupported) {
       this.unsupported = true;
       this.nextTry = 0;
-      this.patch({ mode: "poll", control: taking ? "off" : c }); // a screen read can't be driven: it only watches
+      // Read by screen from now on: typed into through /keys at the computer's size (nothing fitted it to the panel). A
+      // stream taken by someone else is nothing to take back here, unless this page can have it fitted (a touch device).
+      const again = taking || (c === "declined" && this.view.why !== "chosen" && !this.fitsHere());
+      this.patch({ mode: "poll", control: again ? "off" : c, fit: null, ...(again ? { why: "" as const, note: "" } : {}) });
+      if (this.view.typing) this.focusOnce();
     } else {
       const offline = error.includes("not running");
       // Nothing runs it: nothing to take over. Otherwise it still takes the terminal over, and the label says so until the
       // next try is answered ("View only" between tries read as a mirror that had given up, #6327).
       this.patch({ offline, loaded: true, control: taking ? (offline ? "off" : "starting") : c });
       // An offline computer in the page's words, whatever the hub's error says (it may name the machine by id).
-      this.failed(offline ? t("session-terminal-feed.not_in_herdr") : this.machine()?.online === false ? this.notAnswering() : error);
+      this.failed(offline ? t("session-terminal-feed.not_running_in", { engine: this.engineName() }) : this.machine()?.online === false ? this.notAnswering() : error);
     }
     this.inputMode();
   }
@@ -662,52 +845,105 @@ export class TerminalFeed {
   private onControl = (msg: Record<string, unknown>) => {
     if (msg.machine_id !== this.mid || msg.session_id !== this.sid || !this.term) return;
     const why = typeof msg.error === "string" ? msg.error : "";
+    const wasFitted = this.view.control === "fitted";
     switch (msg.state) {
       case "active":
         this.leaveHistory();
         this.patch({ control: "active", why: "", note: "" });
-        if (!this.focusedOnce) {
-          this.focusedOnce = true;
-          this.term.focus();
-        }
+        this.focusOnce();
+        break;
+      case "fitted":
+        this.fitted(msg);
         break;
       case "busy":
         this.term.blur(); // the question's buttons take the keys, not the terminal (Esc would reach the program)
-        this.patch({ control: "busy" });
+        this.patch({ control: "busy", fit: null });
         break;
       case "unsupported":
         this.patch({ control: "declined", why: "unsupported", note: why || t("session-terminal-feed.watch_only_computer") });
         toast(this.view.note);
         break;
       case "taken":
-        this.patch({ control: "declined", why: "taken", note: why || t("session-terminal-feed.taken") });
+        // Fitted, the hub's words say who took it: someone at the computer (Orca's restore), Orca's phone app, or another device.
+        this.patch({ control: "declined", why: "taken", fit: null, note: why || (wasFitted ? t("session-terminal-feed.taken_back") : t("session-terminal-feed.taken")) });
         break;
       default: // lost: the node let go on its own
-        this.patch({ control: "declined", why: "lost", note: why || t("session-terminal-feed.lost") });
+        this.patch({ control: "declined", why: "lost", fit: null, note: why || t("session-terminal-feed.lost") });
     }
-    this.answeredIfSo();
+    // Read by screen, nothing else answers the request: no frame comes.
+    if (this.view.mode === "poll" && this.view.control !== "starting") this.asked = null;
+    else this.answeredIfSo();
     this.inputMode();
   };
+
+  /**
+   * The hub fitted the terminal to this panel (it streams nothing): its screen is read at that size and keys go through
+   * `/keys`. Asked for while the user switched to Watch meanwhile: the hub hears Watch again and gives the size back.
+   */
+  private fitted(msg: Record<string, unknown>) {
+    if (!this.view.wants) return this.viewOnly();
+    const n = (x: unknown) => (typeof x === "number" && Number.isFinite(x) ? Math.floor(x) : 0);
+    const size = { cols: n(msg.cols), rows: n(msg.rows) };
+    const fit = usableGrid(size) ? size : this.grid;
+    this.unsupported = true; // nothing streams it: the subscription is not asked again as a stream
+    this.subscribed = true;
+    this.order.reset();
+    this.held = [];
+    this.heldBytes = 0;
+    this.heldOverflow = false;
+    this.polling?.abort();
+    this.polling = null;
+    this.lastPoll = null; // read again, at the new size
+    this.nextTry = 0;
+    this.patch({ mode: "poll", control: "fitted", why: "", note: "", fit });
+    this.leaveHistory();
+    if (fit) this.resize(fit.cols, fit.rows);
+    this.focusOnce();
+  }
+
+  /** Keys go in now: the keyboard goes to the terminal, the first time only (later the user's own focus stays). */
+  private focusOnce() {
+    if (this.focusedOnce || !this.term) return;
+    this.focusedOnce = true;
+    this.term.focus();
+  }
 
   // ── sizes ─────────────────────────────────────────────
 
   /** The panel changed size (dragged, the window): the first grid at once, later ones once they settle. */
   private measure(now = false) {
     clearTimeout(this.gridTimer);
-    const run = () => {
+    this.measuring = false;
+    const read = () => {
       const g = this.fit?.proposeDimensions();
-      if (g && Number.isFinite(g.cols) && Number.isFinite(g.rows)) this.setGrid({ cols: g.cols, rows: g.rows });
+      return g && Number.isFinite(g.cols) && Number.isFinite(g.rows) ? { cols: g.cols, rows: g.rows } : null;
     };
-    if (now || !this.grid) run();
-    else this.gridTimer = window.setTimeout(run, RESIZE_MS);
+    const run = () => {
+      this.measuring = false;
+      const g = read();
+      if (g) this.setGrid(g);
+    };
+    if (now || !this.grid) return run();
+    const g = read();
+    if (g && g.cols === this.grid.cols && g.rows === this.grid.rows) return; // the same grid: nothing to settle
+    this.measuring = true;
+    this.gridTimer = window.setTimeout(run, RESIZE_MS);
+  }
+
+  /** The panel has its settled size (laid out, no change waiting): a fit is made once per drive, so it is asked at that
+   *  size, the key bar in place, not at the size the panel had before it was laid out. */
+  private settled(now: number) {
+    return (this.laidOut || now - this.mountedAt > SETTLE_LIMIT_MS) && !this.measuring;
   }
 
   private setGrid(g: { cols: number; rows: number }) {
     if (!usableGrid(g) || (this.grid && this.grid.cols === g.cols && this.grid.rows === g.rows)) return;
     this.grid = g;
     const c = this.view.control;
-    if (this.subscribed && (c === "active" || c === "starting")) send({ type: "terminal_input", ...this.ids(), control: g });
-    if (this.view.mode === "poll" || !this.view.loaded) {
+    if (this.subscribed && this.view.mode === "stream" && (c === "active" || c === "starting")) send({ type: "terminal_input", ...this.ids(), control: g });
+    // A fitted terminal keeps the size it was fitted to (one fit per drive: the keyboard coming up does not fit it again),
+    // and the panel scrolls over it.
+    if (c !== "fitted" && (this.view.mode === "poll" || !this.view.loaded)) {
       this.resize(g.cols, g.rows);
       this.lastPoll = null; // read again at the new size
       if (this.view.mode === "poll") this.nextTry = 0;
@@ -721,10 +957,11 @@ export class TerminalFeed {
     this.patch({ cols, rows });
   }
 
-  /** Watching, xterm keeps the pane's size and the panel scrolls over it; otherwise it fills the panel. */
+  /** Watching, xterm keeps the pane's size and the panel scrolls over it; so does a fitted terminal (the size it was
+   *  fitted to); otherwise it fills the panel. */
   private sizeElement() {
     const v = this.view;
-    const pinned = v.mode === "stream" && v.control !== "active" && v.control !== "starting";
+    const pinned = (v.mode === "stream" && v.control !== "active" && v.control !== "starting") || v.control === "fitted";
     const el = this.term?.element;
     const screen = el?.querySelector<HTMLElement>(".xterm-screen");
     if (el) {
@@ -739,13 +976,60 @@ export class TerminalFeed {
   private inputMode() {
     const t = this.term;
     if (!t) return;
-    t.options.disableStdin = this.view.control !== "active";
+    t.options.disableStdin = !this.view.typing;
     this.sizeElement();
     this.screenChanged();
   }
 
+  /** The terminal's bytes: into the stream while driving it; read by screen, as text and key names through `/keys`. */
   private send(text: string) {
-    if (text && this.view.control === "active") send({ type: "terminal_input", ...this.ids(), text });
+    if (!text) return;
+    if (this.view.control === "active") send({ type: "terminal_input", ...this.ids(), text });
+    else if (this.view.typing) keyInputsForBytes(text).forEach((k) => this.keyOut(k));
+  }
+
+  /** Text as the user pasted or saved it: bracketed into a stream when it has several lines; through `/keys` as it is
+   *  (each new line a line feed, as Android sends it). */
+  private sendText(text: string) {
+    if (this.view.control === "active") this.send(pasteBytes(text));
+    else if (this.view.typing) this.keyOut({ text: text.replace(/\r\n?/g, "\n") });
+  }
+
+  /**
+   * One thing typed into a terminal read by screen. Requests go one at a time, what is typed meanwhile rides in the
+   * next (KeyBatcher); the screen is read again as soon as one is through, so the echo shows. A request the hub refuses
+   * (the typing gate, the terminal gone) drops what waits behind it, which would land out of context, and says so.
+   */
+  private keyOut(k: KeyInput) {
+    this.leaveHistory(); // typing shows the screen as it is now
+    this.keyQueue.push(k);
+    if (!this.keysSending) void this.flushKeys();
+  }
+
+  private async flushKeys() {
+    this.keysSending = true;
+    try {
+      for (let r = this.keyQueue.take(); r && !this.disposed; r = this.keyQueue.take()) {
+        try {
+          await api(`${sessionPath(this.mid, this.sid)}/keys`, { method: "POST", json: r, timeout: KEYS_TIMEOUT_MS });
+          if (!this.disposed) this.readNow();
+        } catch (e) {
+          this.keyQueue.clear();
+          if (!this.disposed && !isAbort(e)) toast(t("session-terminal-feed.keys_not_sent", { error: errorText(e) }), "error");
+        }
+      }
+    } finally {
+      this.keysSending = false;
+    }
+  }
+
+  /** Reads the screen now (what was typed shows), and at the node's quicker pace for a while after. */
+  private readNow() {
+    if (this.view.mode !== "poll" || this.view.paused) return;
+    this.pollChangedAt = Date.now();
+    this.polling?.abort();
+    this.polling = null;
+    void this.poll();
   }
 
   /** What xterm makes of the keys typed on it: the terminal's bytes; with the key bar's ctrl / alt / shift down, that key. */
@@ -765,17 +1049,21 @@ export class TerminalFeed {
     this.patch({ mods: modifiersPressed(m) });
   }
 
-  /** A key by herdr's name ("ctrl+c", "up"), as the program asked for its arrows. */
+  /** A key by herdr's name ("ctrl+c", "up"), as the program asked for its arrows; read by screen, by that name. */
   private sendKey(name: string) {
+    if (this.view.control !== "active") {
+      if (this.view.typing) this.keyOut({ key: name });
+      return;
+    }
     const b = encodeKey(name, this.term?.modes.applicationCursorKeysMode ?? false);
     if (b) this.send(b);
   }
 
   // ── the key bar ───────────────────────────────────────
 
-  /** Driving it: keys go in. */
+  /** Keys go in: driving its stream, or typing into it while its screen is read. */
   get driving() {
-    return this.view.control === "active";
+    return this.view.typing;
   }
 
   /** A key of the bar, with the modifiers that are down (then the armed-once ones let go). */
@@ -806,7 +1094,11 @@ export class TerminalFeed {
   /** A saved command: typed into the terminal, and run (with return) when `run`. */
   typeText(text: string, run: boolean) {
     if (!this.driving || !text) return;
-    this.send(pasteBytes(text) + (run ? "\r" : ""));
+    if (this.view.control === "active") this.send(pasteBytes(text) + (run ? "\r" : ""));
+    else {
+      this.sendText(text);
+      if (run) this.sendKey("enter");
+    }
     this.term?.focus();
   }
 
@@ -827,7 +1119,7 @@ export class TerminalFeed {
       this.term?.blur();
       this.patch({ pasting: text });
     } else {
-      this.send(pasteBytes(text));
+      this.sendText(text);
     }
   }
 
@@ -847,7 +1139,7 @@ export class TerminalFeed {
     if (d === "xterm") return true;
     if (e.type === "keydown") {
       if (d === "copy") this.copySelection();
-      else if (d === "newline") this.send("\x1b\r");
+      else if (d === "newline") this.sendKey("shift+enter");
     }
     e.preventDefault();
     e.stopPropagation();
@@ -925,14 +1217,14 @@ export class TerminalFeed {
     e.stopPropagation();
     const files = transferFiles(e.clipboardData);
     if (files.length) return void this.transfer.uploadFiles(files);
-    if (this.view.control !== "active") return;
+    if (!this.view.typing) return;
     const text = e.clipboardData?.getData("text/plain") ?? "";
     if (!text) return;
     if (lineCount(text) > 1) {
       this.term?.blur();
       this.patch({ pasting: text });
     } else {
-      this.send(pasteBytes(text));
+      this.sendText(text);
     }
   };
 
@@ -941,7 +1233,7 @@ export class TerminalFeed {
   confirmPaste(ok: boolean) {
     const text = this.view.pasting;
     this.patch({ pasting: null });
-    if (ok && text) this.send(pasteBytes(text));
+    if (ok && text) this.sendText(text);
     this.term?.focus();
   }
 
@@ -1157,20 +1449,46 @@ export class TerminalFeed {
     if (on === this.view.wants) return;
     if (on) localStorage.removeItem(WATCH_KEY);
     else localStorage.setItem(WATCH_KEY, "1");
-    const control: Control = !on || this.view.control === "declined" ? "off" : this.view.control;
+    const was = this.view.control;
+    const control: Control = !on || was === "declined" ? "off" : was;
     if (on) this.leaveHistory();
-    this.patch({ wants: on, control, why: "", note: "" });
-    if (this.subscribed && this.live()) this.subscribeNow(false);
+    this.patch({ wants: on, control, why: "", note: "", fit: null });
+    if (this.view.mode === "stream") {
+      if (this.subscribed && this.live()) this.subscribeNow(false);
+    } else if (!on) {
+      // Watch: a terminal fitted to the panel (or about to be) goes back to the computer's size; the hub hears it as a
+      // subscription without control.
+      if ((was === "fitted" || was === "starting") && this.live()) this.viewOnly();
+    } else if (this.fitsHere()) {
+      this.askFit();
+    }
     this.inputMode();
   }
 
   /** Take it from the program or device that holds it (after busy, taken, lost). */
   takeOver() {
     this.leaveHistory();
+    if (this.view.mode === "poll") {
+      // Read by screen, it is taken by fitting it to the panel (a touch device); elsewhere it is typed into as it is.
+      if (this.fitsHere()) {
+        this.takeover = true;
+        this.askFit();
+      } else this.patch({ control: "off", why: "", note: "" });
+      return this.inputMode();
+    }
     this.takeover = true;
     this.patch({ control: "starting", why: "", note: "" });
-    if (this.view.mode === "stream" && this.live()) this.subscribeNow(true);
+    if (this.live()) this.subscribeNow(true);
     this.inputMode();
+  }
+
+  /** Drives a terminal read by screen by having the hub fit it to the panel: asked now, and again by fitTick until answered. */
+  private askFit() {
+    this.patch({ control: "starting", why: "", note: "" });
+    this.asked = null;
+    this.subscribed = false;
+    this.nextTry = 0;
+    if (this.live()) this.fitNow();
   }
 
   /** Only watch what another program on the computer drives (the hub already mirrors it). */
@@ -1213,48 +1531,53 @@ export class TerminalFeed {
     if (this.term) this.term.options.cursorBlink = on;
   }
 
-  /** WebGL drawing instead of the DOM renderer (off by default: the default look is unchanged). */
-  setWebgl(on: boolean) {
-    if (on) localStorage.setItem(WEBGL_KEY, "1");
-    else localStorage.removeItem(WEBGL_KEY);
-    this.patch({ webgl: on });
-    if (on) void this.enableWebgl();
-    else this.dropWebgl();
-  }
+  // ── the renderer (Settings › Labs › Terminal renderer, lib/labs.ts) ─────────
 
-  /** The addon loads on first use (its own chunk). A browser without WebGL, or a lost context, goes back to the default renderer. */
+  /** WebGL instead of the DOM renderer, for a view opened with it chosen. The addon loads on first use (its own chunk).
+   *  A browser without WebGL, or a lost GPU context, goes back to the default renderer: see webglFailed. */
   private async enableWebgl() {
     if (this.webglAddon || !this.term) return;
+    let gl: { dispose(): void } | null = null;
     try {
       const { WebglAddon } = await import("@xterm/addon-webgl");
-      if (this.disposed || !this.term || !this.view.webgl || this.webglAddon) return;
-      const gl = new WebglAddon();
-      gl.onContextLoss(() => {
-        this.dropWebgl();
-        this.turnOffWebgl(t("session-terminal-feed.webgl_lost"));
-      });
-      this.term.loadAddon(gl);
-      this.webglAddon = gl;
+      if (this.disposed || !this.term || this.webglAddon || this.view.rendererFellBack) return;
+      const addon = new WebglAddon();
+      gl = addon;
+      addon.onContextLoss(() => this.webglFailed("webgl_lost"));
+      this.term.loadAddon(addon);
+      this.webglAddon = addon;
+      this.patch({ renderer: "webgl" });
     } catch {
-      this.webglAddon = null;
-      if (!this.disposed) this.turnOffWebgl(t("session-terminal-feed.webgl_unavailable"));
+      if (gl && !this.webglAddon) disposeQuietly(gl);
+      if (!this.disposed) this.webglFailed("webgl_unavailable");
     }
   }
 
-  private turnOffWebgl(why: string) {
-    localStorage.removeItem(WEBGL_KEY);
-    this.patch({ webgl: false });
-    toast(why);
+  /** WebGL failed in this view: let go of the GL context so xterm draws with the DOM again (the screen's contents are
+   *  xterm's buffer, untouched by the renderer, so nothing typed or shown is lost), and go back to the standard renderer
+   *  in Labs too, so the next terminal doesn't fail the same way. Terminals already open keep theirs. */
+  private webglFailed(why: "webgl_lost" | "webgl_unavailable") {
+    if (this.view.rendererFellBack) return;
+    this.dropWebgl();
+    this.patch({ renderer: "standard", rendererFellBack: true });
+    const kept = writeTerminalRenderer("standard").ok;
+    if (why === "webgl_lost") toast(kept ? t("session-terminal-feed.webgl_lost") : t("session-terminal-feed.webgl_lost_unsaved"));
+    else toast(kept ? t("session-terminal-feed.webgl_unavailable") : t("session-terminal-feed.webgl_unavailable_unsaved"));
   }
 
-  /** Lets go of the GL context (off, or lost): xterm draws with the DOM again. */
+  /** Lets go of the GL context (lost, or the view closing): xterm draws with the DOM again and repaints what it holds. */
   private dropWebgl() {
     const gl = this.webglAddon;
     this.webglAddon = null;
-    try {
-      gl?.dispose();
-    } catch {
-      // already disposed by the context loss
+    if (!gl) return;
+    disposeQuietly(gl);
+    const term = this.term;
+    if (term && !this.disposed) {
+      try {
+        term.refresh(0, term.rows - 1);
+      } catch {
+        // xterm is closing
+      }
     }
   }
 
@@ -1416,19 +1739,20 @@ export class TerminalFeed {
    */
   async loadOlder() {
     const v = this.view;
-    if (v.loadingOlder || !v.hasOlder || !v.loaded || !this.term || v.control === "active" || v.control === "starting") return;
+    if (v.loadingOlder || !v.hasOlder || !v.loaded || !this.term || v.control === "active" || v.control === "starting" || v.control === "fitted") return;
     const wasPaused = v.paused;
     this.patch({ loadingOlder: true, paused: true });
     const { anchor, loaded } = historyAnchor([...this.olderPlain, ...this.screenPlain()]);
     try {
-      const r = await api<{ text?: string; has_more?: boolean; at_limit?: boolean }>(`${sessionPath(this.mid, this.sid)}/screen/before`, {
+      const r = await api<{ text?: string; has_more?: boolean; at_limit?: boolean; dropped?: boolean }>(`${sessionPath(this.mid, this.sid)}/screen/before`, {
         method: "POST",
         json: { anchor, lines: HISTORY_PAGE, loaded, format: "ansi" },
       });
       if (this.disposed || !this.view.paused) return;
       const rows = r.text ? parseAnsiRows(r.text) : [];
       if (rows.length) this.olderPlain = [...rows.map(plainRow), ...this.olderPlain];
-      this.patch({ older: rows.length ? [...rows, ...this.view.older] : this.view.older, hasOlder: Boolean(r.has_more), atLimit: Boolean(r.at_limit) });
+      const end = historyEnd(r);
+      this.patch({ older: rows.length ? [...rows, ...this.view.older] : this.view.older, hasOlder: end === "more", atLimit: end === "limit", dropped: end === "dropped" });
     } catch (e) {
       if (!this.disposed && !isAbort(e)) toast(t("session-terminal-feed.older_failed", { error: errorText(e) }), "error");
     } finally {
@@ -1445,7 +1769,7 @@ export class TerminalFeed {
     this.olderPlain = [];
     this.recount();
     const wasPaused = this.view.paused;
-    this.patch({ older: [], hasOlder: true, atLimit: false, paused: false, loadingOlder: false });
+    this.patch({ older: [], hasOlder: true, atLimit: false, dropped: false, paused: false, loadingOlder: false });
     if (!wasPaused) return;
     if (this.view.mode === "stream") {
       const held = this.held, overflow = this.heldOverflow;
@@ -1496,8 +1820,8 @@ export class TerminalFeed {
 
   /** The page draws the screen (rather than xterm): "Wrap" is on and the user only watches. */
   private drawn() {
-    const c = this.view.control;
-    return this.view.wrap && c !== "active" && c !== "starting";
+    // typing (into a stream or a screen read), xterm draws it: the keys go to its own input
+    return this.view.wrap && !this.view.typing && this.view.control !== "starting";
   }
 
   /** Something was written (or what draws the screen changed): read the rows again, once per frame. */
@@ -1539,16 +1863,25 @@ export class TerminalFeed {
 
   // ── polling (no stream) ───────────────────────────────
 
+  /** The size the screen is read at: the panel's, or, fitted, the one the computer gave the terminal for it (a later
+   *  panel size does not change it: one fit per drive). */
+  private readSize(): { cols: number; rows: number } | null {
+    return this.view.control === "fitted" && this.view.fit ? this.view.fit : this.grid;
+  }
+
   private async poll() {
     const ctrl = new AbortController();
     this.polling = ctrl;
-    const rows = this.grid?.rows ?? this.term?.rows ?? 40;
+    const rows = this.readSize()?.rows ?? this.term?.rows ?? 40;
     try {
-      const r = await api<{ text?: string; status?: string }>(`${sessionPath(this.mid, this.sid)}/screen?format=ansi&lines=${rows}`, { signal: ctrl.signal });
+      const r = await api<{ text?: string; status?: string; refresh_ms?: number }>(`${sessionPath(this.mid, this.sid)}/screen?format=ansi&lines=${rows}`, { signal: ctrl.signal });
       if (this.disposed || ctrl.signal.aborted || this.view.mode !== "poll" || !this.term) return;
-      if (this.grid) this.resize(this.grid.cols, this.grid.rows);
+      const size = this.readSize();
+      if (size) this.resize(size.cols, size.rows);
       const text = r.text ?? "";
+      const now = Date.now();
       if (text !== this.lastPoll) {
+        if (this.lastPoll !== null) this.pollChangedAt = now;
         this.lastPoll = text;
         this.pollText = text;
         this.term.reset();
@@ -1556,10 +1889,10 @@ export class TerminalFeed {
         this.term.write("\x1b[?25l" + text.replace(/\r?\n/g, "\r\n").replace(/(\r\n)+$/, ""));
         this.screenChanged();
       }
-      const now = Date.now();
       this.healthy(now);
-      this.nextTry = now + POLL_MS;
-      this.patch({ offline: r.status === "offline", loaded: true });
+      // The node's quicker pace only while someone can see the panel: a hidden page reads once a second.
+      this.nextTry = now + pollDelay(document.hidden ? undefined : r.refresh_ms, this.pollChangedAt, now);
+      this.patch({ offline: r.status === "offline", loaded: true, pollFast: pollDelay(r.refresh_ms, now, now) < POLL_MS });
     } catch (e) {
       if (isAbort(e) || this.disposed) return;
       this.failed(errorText(e));

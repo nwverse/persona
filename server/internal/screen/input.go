@@ -367,54 +367,99 @@ var sgrParams = lazyre.New(`^\x1b\[[0-9;:]*m$`)
 // ClearKeys empty a one-row Claude input box: the row after the cursor, then before it (Ovis, measured on 2.1.295).
 var ClearKeys = []string{"ctrl+k", "ctrl+u"}
 
-// selectedRE is a cursor on a numbered choice: `❯ 1. Yes` (Claude), `› 1. Allow` (Codex).
-var selectedRE = lazyre.New(`^\s*[❯›>]\s*\d+\.\s+\S`)
+// selectedRE is a cursor on a numbered choice: `❯ 1. Yes` (Claude, TRAE CLI), `› 1. Allow` (Codex).
+// Markdown blockquotes (`> 1. …`) use ASCII `>`, never `❯` or `›`.
+var selectedRE = lazyre.New(`^[ \t]*[❯›][ \t]*(?:\[[ ✔✓xX]\][ \t]*)?\d+\.[ \t]+\S`)
 
 // footerRE is a dialog's key hint line: `Enter to confirm · Esc to cancel`, `Esc to cancel` under a picker.
-var footerRE = lazyre.New(`(?i)\b(?:esc to (?:cancel|go back|close)|enter to (?:confirm|select|set))\b`)
+var footerRE = lazyre.New(`(?i)\b(?:esc to (?:cancel|go back|close)|enter to (?:confirm|select|set))\b|` + navFooter)
 
-// Choosing: the bottom of the screen is a dialog — a key hint footer, or a numbered choice with a cursor below the
-// last rule (above it is history: an old message may read `❯ 1. …`) — where typed text would pick an option or land
-// in the dialog's own field.
-func Choosing(plain string) bool {
-	lines := strings.Split(strings.ReplaceAll(plain, "\r", ""), "\n")
-	seen := 0
-	for i := len(lines) - 1; i >= 0 && seen < 4; i-- {
-		if strings.TrimSpace(lines[i]) == "" {
+// navFooter is the key hint of a list moved with the arrow keys: `↑/↓ Navigate · enter Confirm` (Antigravity CLI's
+// trust prompt). It names both the move and the confirm, which text typed into a prompt box never does.
+const navFooter = `[↑↓]/[↑↓]\s+navigate\b.*\benter\s+confirm\b`
+
+// navFooterRE matches that footer alone: a `> label` cursor is read as a choice only under it.
+var navFooterRE = lazyre.New(`(?i)` + navFooter)
+
+// A short Enter/Esc hint corroborates a numbered ASCII cursor only when it follows the option.
+func hasDialogFooter(lines []string, numberedAngle bool) bool {
+	for i, seen := len(lines)-1, 0; i >= 0 && seen < 4; i-- {
+		line := lines[i]
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
 		seen++
-		if footerRE.MatchString(lines[i]) {
-			return true
+		if isHistory(line) {
+			break
 		}
-	}
-	for i := len(lines) - 1; i >= 0 && i >= len(lines)-30; i-- {
-		if isRule(lines[i]) {
-			return false
-		}
-		if selectedRE.MatchString(lines[i]) {
+		if !isBlockquote(line) && (footerRE.MatchString(line) || numberedAngle && angleNumberedFooterRE.MatchString(line)) {
 			return true
 		}
 	}
 	return false
 }
 
-// historyRE starts a row of the conversation above a dialog: the user's prompt at the left edge (`❯ fix it`), the
-// agent's words (⏺), a tool's output (⎿), a finished turn (✻). A dialog's cursor on a numbered choice can be at the
-// left edge too (`❯ 1. Preview`, AskUserQuestion 2.1.316): isHistory leaves it out.
-var historyRE = lazyre.New(`^(?:❯ |\s*[⏺⎿✻])`)
+// angleNumberedCursor distinguishes a single selected option from consecutive Markdown quote rows.
+func angleNumberedCursor(live []string, i int) bool {
+	return isBlockquote(live[i]) && numberedRE.MatchString(live[i]) &&
+		(i == 0 || !isBlockquote(live[i-1])) && (i+1 == len(live) || !isBlockquote(live[i+1])) &&
+		hasDialogFooter(live[i+1:], true)
+}
 
-// codexHistoryRE is the same on a Codex screen (#3214), which has no rule under its conversation: a row at the left
-// edge with the agent's or a status's • (`• Ran …`, `• Working (5s • esc to interrupt)`), the user's › (the input box
-// is one too: no dialog is open while it shows), an event's ✔ ✗ ■, or a finished turn's "Worked for 2s • 9:41 PM".
-// Codex indents its dialogs under them; the › at the edge on an approval's option is the cursor (selectedRE).
-var codexHistoryRE = lazyre.New(`^(?:[•✔✗■] |› )|^\s*Worked for \d`)
+// Choosing reports whether the live part of the screen has a dialog footer or a selected numbered option.
+func Choosing(plain string) bool {
+	lines := dialogLines(plain)
+	if hasDialogFooter(lines, false) {
+		return true
+	}
+	for i := len(lines) - 1; i >= max(0, len(lines)-30); i-- {
+		if isRule(lines[i]) || isHistory(lines[i]) {
+			break
+		}
+		if selectedRE.MatchString(lines[i]) {
+			return true
+		}
+	}
+	live := lines[dialogTop(lines):]
+	for i := range live {
+		if angleNumberedCursor(live, i) {
+			return true
+		}
+	}
+	return false
+}
+
+// historyRE starts a row of the conversation above a dialog: the user's prompt at the left edge (`❯ fix it`, or an
+// empty `❯`), the agent's words (⏺), a tool's output (⎿), a finished turn (✻). A dialog's cursor on a numbered choice
+// can be at the left edge too (`❯ 1. Preview`, AskUserQuestion 2.1.316): isHistory leaves it out.
+var historyRE = lazyre.New(`^(?:❯(?: |$)|\s*[⏺⎿✻])`)
+
+// workedForRE ends a Codex or TRAE CLI turn (`  Worked for 2s • 9:41 PM`, `── Worked for 18s ──────`). Unlike a bullet
+// or prompt row, it does not continue onto wrapped list rows below it.
+var workedForRE = lazyre.New(`^\s*(?:─{2,}\s*)?Worked for \d`)
+
+// codexHistoryRE is the same on a Codex or TRAE CLI screen (#3214), which may have no rule under its conversation: a
+// row at the left edge with the agent's or a status's • / ◆ (`• Ran …`, `◆ Summary`), the user's › or /goal mode's »
+// (the input box is one too: no dialog is open while it shows), or an event's ✔ ✗ ■. Codex indents its dialogs under
+// them; the › / ❯ at the edge on an approval's option is the cursor (selectedRE).
+var codexHistoryRE = lazyre.New(`^(?:[•◆✔✗■] |[›»](?: |$))`)
 
 // isHistory leaves out the dialog's own cursor rows: a numbered choice (selectedRE) and a multi-select question's
 // Submit / Next row, which a ❯ puts at the left edge too (`❯    Submit`).
 func isHistory(line string) bool {
-	return (historyRE.MatchString(line) || codexHistoryRE.MatchString(line)) &&
+	return (historyRE.MatchString(line) || codexHistoryRE.MatchString(line) || workedForRE.MatchString(line)) &&
 		!selectedRE.MatchString(line) && !submitRE.MatchString(strings.TrimSpace(line))
+}
+
+func isBlockquote(line string) bool { return strings.HasPrefix(strings.TrimSpace(line), ">") }
+
+// withoutBlankTail is lines without the blank rows they end in.
+func withoutBlankTail(lines []string) []string {
+	n := len(lines)
+	for n > 0 && strings.TrimSpace(lines[n-1]) == "" {
+		n--
+	}
+	return lines[:n]
 }
 
 // dialogTop is the first row of the dialog at the bottom of the screen, on a plain screen's lines: the first row under
@@ -423,15 +468,16 @@ func isHistory(line string) bool {
 // agent's own answer is often a numbered list (#2872: its numbers were read as the notice's options, so dismiss_notice
 // refused the notice and the phone offered the agent's prose as buttons).
 func dialogTop(lines []string) int {
-	top := max(0, len(lines)-DialogLines)
+	end := len(withoutBlankTail(lines)) // blank rows under the dialog are no part of it (ParseDialog)
+	top := max(0, end-DialogLines)
 	start := top
-	for i := len(lines) - 1; i >= top; i-- {
+	for i := end - 1; i >= top; i-- {
 		if isHistory(lines[i]) {
 			if start == top {
 				start = i + 1
-				// A Codex row goes on in the rows right under it, up to a blank line (a prompt wrapped at the pane's
-				// width, an answer's list): they are the conversation too (#3214).
-				if !historyRE.MatchString(lines[i]) {
+				// A Codex or TRAE CLI bullet/prompt row goes on in the rows right under it, up to a blank line (a prompt
+				// wrapped at the pane's width, an answer's list): they are the conversation too (#3214).
+				if codexHistoryRE.MatchString(lines[i]) {
 					for start < len(lines) && strings.TrimSpace(lines[start]) != "" {
 						start++
 					}
@@ -497,7 +543,7 @@ func NoticeOnly(plain string) bool {
 		}
 		t := strings.TrimSpace(lines[i])
 		if selectedRE.MatchString(lines[i]) || numberedRE.MatchString(lines[i]) || cursorRE.MatchString(lines[i]) ||
-			boxRE.MatchString(t) || strings.HasPrefix(t, "❯") || strings.HasPrefix(t, "›") {
+			boxRE.MatchString(t) || strings.HasPrefix(t, "❯") || strings.HasPrefix(t, "›") || strings.HasPrefix(t, "»") {
 			return false
 		}
 	}

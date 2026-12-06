@@ -1,0 +1,4 @@
+{
+  "clear_seen": "清理已看（{count}）",
+  "clear_seen_hint": "将已查看的 Agent 移出当前分组。"
+}

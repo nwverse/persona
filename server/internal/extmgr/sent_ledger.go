@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector/serve"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
-	"github.com/nwverse/persona/server/internal/mail"
+	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -57,13 +57,23 @@ type sentTrace struct {
 // newConnectors is the connectors' registry for the gate's rules, with the ledger listening to what goes out.
 func (h *Manager) newConnectors(rules []connector.Rule) *connector.Registry {
 	r := connector.NewRegistry(rules)
+	if len(h.cfg.ConnectorAutoConfirm) > 0 {
+		if err := r.SetAutoConfirmPolicies(h.cfg.ConnectorAutoConfirm); err != nil {
+			h.logf("connector_auto_confirm: %v", err)
+		}
+	}
 	r.SetSent(h.recordSent)
+	r.SetUserRuleUsed(h.recordUserRuleUsed)
+	r.SetLedgerGuard(h.ledgerGuard)
 	return r
 }
 
 // recordSent writes a row for a write that went out. A row that cannot be written does not undo the write, which
 // already happened: it is logged, without the text.
 func (h *Manager) recordSent(ctx context.Context, s connector.Sent) {
+	if s.Connector == "mail" && s.Action == mailwire.ToolMove {
+		return // Moving a message between mailboxes does not send anything as the owner.
+	}
 	st, _ := h.store.(sentStore)
 	if st == nil {
 		return
@@ -108,6 +118,36 @@ func sentRow(s connector.Sent, trace *sentTrace) db.SentAsUser {
 				through["answered_by"] = trace.answeredBy
 			}
 		}
+	case connector.ThroughAutoConfirm:
+		if ac := s.Through.AutoConfirm; ac != nil {
+			if v := shortValue(ac.Policy); v != "" {
+				through["policy"] = v
+			}
+			if v := shortValue(ac.Extension); v != "" {
+				through["extension"] = v
+			}
+			if v := shortValue(ac.Version); v != "" {
+				through["version"] = v
+			}
+			if v := shortValue(ac.Source); v != "" {
+				through["source"] = v
+			}
+			if v := shortValue(ac.Protocol); v != "" {
+				through["protocol"] = v
+			}
+			through["owner_authorized"] = ac.OwnerAuthorized
+		}
+	case connector.ThroughLedger, connector.ThroughBatch:
+		p := s.Through
+		for k, v := range map[string]string{"ledger": p.Ledger, "resource": p.Resource, "conversation": p.Conversation,
+			"extension": p.Extension, "interaction_id": p.Card} {
+			if v = shortValue(v); v != "" {
+				through[k] = v
+			}
+		}
+		if !p.Expires.IsZero() {
+			through["expires_at"] = p.Expires.UTC().Format(time.RFC3339)
+		}
 	}
 	row.LetThrough = mustJSON(through)
 	return row
@@ -147,7 +187,7 @@ func sentTarget(action string, args json.RawMessage) (map[string]any, string) {
 		if t, brief, ok := githubTarget(action, args); ok {
 			return t, brief
 		}
-	case mail.ToolSend:
+	case mailwire.ToolSend:
 		if t, brief, ok := mailTarget(args); ok {
 			return t, brief
 		}
@@ -182,11 +222,11 @@ func githubTarget(action string, args json.RawMessage) (map[string]any, string, 
 }
 
 func mailTarget(args json.RawMessage) (map[string]any, string, bool) {
-	var req mail.SendRequest
+	var req mailwire.SendRequest
 	if json.Unmarshal(args, &req) != nil || len(req.To) == 0 {
 		return nil, "", false
 	}
-	emails := func(list []mail.Address) []string {
+	emails := func(list []mailwire.Address) []string {
 		var out []string
 		for _, a := range list {
 			out = append(out, cutRunes(cleanText(a.Email), sentValueMost))
@@ -201,7 +241,7 @@ func mailTarget(args json.RawMessage) (map[string]any, string, bool) {
 		target["bcc"] = emails(req.Bcc)
 	}
 	if req.AccountID != "" {
-		target["account_id"] = cutRunes(cleanText(req.AccountID), sentValueMost)
+		target["account_id"] = cutRunes(cleanText(req.AccountID.String()), sentValueMost)
 	}
 	brief := "to " + strings.Join(emails(req.To), ", ")
 	if req.Subject != "" {
@@ -211,7 +251,7 @@ func mailTarget(args json.RawMessage) (map[string]any, string, bool) {
 }
 
 // targetFields are the arguments connectors usually name their destination by, in the order a row says them.
-var targetFields = []string{"chat", "thread", "channel", "conversation", "recipient", "to", "reply_to", "subject", "repo", "number"}
+var targetFields = []string{"chat", "thread", "channel", "conversation", "session_key", "account_id", "recipient", "to", "reply_to", "subject", "repo", "number"}
 
 func genericTarget(args json.RawMessage) (map[string]any, string) {
 	var fields map[string]any
@@ -421,8 +461,8 @@ func (h *Manager) RecordNodeSent(ctx context.Context, machineID string, raw json
 	}
 	method := strings.ToUpper(strings.TrimSpace(p.Method))
 	path := cutRunes(strings.TrimSpace(cleanText(p.Path)), sentValueMost)
-	if !nodeWriteMethods[method] || !strings.HasPrefix(path, "/") {
-		return nil, &rpc.Error{Code: "invalid_params", Message: "lark.sent: method and path of a write (POST, PUT, PATCH, DELETE or OPTIONS, and a path from /)"}
+	if !nodeSentWrite(method, path) || !strings.HasPrefix(path, "/") {
+		return nil, &rpc.Error{Code: "invalid_params", Message: "lark.sent: method and path must name a write or an Agent API side-effecting GET/HEAD"}
 	}
 	through, err := nodeLetThrough(p.LetThrough)
 	if err != nil {
@@ -477,6 +517,12 @@ func (h *Manager) isUserLarkRule(r *proto.LarkRule) bool {
 		!slices.ContainsFunc(connector.LarkRules(h.cfg.ConnectorGate, h.cfg.LarkGate), same)
 }
 
+// nodeSentWrite matches the gate's write classification. Ordinary GET/HEAD
+// reports are refused; the Agent API's explicit side-effecting routes are writes.
+func nodeSentWrite(method, path string) bool {
+	return nodeWriteMethods[method] || proto.AgentAPIWriteGET(method, path)
+}
+
 // nodeWriteMethods are the methods the gate treats as writes (node/larkgate_rules.go larkRead: all but GET and HEAD).
 var nodeWriteMethods = map[string]bool{"POST": true, "PUT": true, "PATCH": true, "DELETE": true, "OPTIONS": true}
 
@@ -511,6 +557,9 @@ func nodeLetThrough(t proto.LarkLetThrough) (map[string]any, error) {
 			through["interaction_id"] = v
 			if by := cutRunes(strings.TrimSpace(cleanText(t.AnsweredBy)), sentValueMost); by != "" {
 				through["answered_by"] = by
+			}
+			if original := cutRunes(cleanText(t.EditedFrom), connector.SentTextMost); original != "" {
+				through["edited_from"] = original
 			}
 		}
 	default:

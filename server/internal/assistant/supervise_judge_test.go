@@ -1,25 +1,22 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// fastJudgeRetry makes a failed judgment's second call come at once.
-func fastJudgeRetry(t *testing.T) {
-	t.Helper()
-	old := taskDoneRetryAfter
-	taskDoneRetryAfter = time.Millisecond
-	t.Cleanup(func() { taskDoneRetryAfter = old })
-}
-
-func text(role, s string) proto.Item { return proto.Item{Kind: proto.KindText, Role: role, Text: s} }
 
 const fullReport = "Super Relay 新空间加模型做完了：PR https://github.com/o/r/pull/77 已合并，已部署，接口实测返回新模型列表。"
 
@@ -46,7 +43,7 @@ func TestSupervisedDoneAfterTheUsersOwnCheck(t *testing.T) {
 	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 })
 
 	n := entryLine(f.notices()[0])
-	if !strings.Contains(n, "hub 判断做完了，等你验收（已合并并部署）") || strings.Contains(n, "没做完") || strings.Contains(n, "没判断出来") {
+	if !strings.Contains(n, "待逐项复核，不代表完成（已合并并部署）") || strings.Contains(n, "没做完") || strings.Contains(n, "没判断出来") {
 		t.Fatalf("message:\n%s", n)
 	}
 	if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending {
@@ -62,8 +59,8 @@ func TestSupervisedDoneAfterTheUsersOwnCheck(t *testing.T) {
 	}
 }
 
-// A judgment that fails is asked once more; failing again (or unsure), the supervisor hears the hub could not tell,
-// never that the agent stopped short.
+// A transient judgment failure is asked again inline. A valid unsure verdict still tells the supervisor the hub could
+// not tell, never that the agent stopped short.
 func TestSupervisedUnjudgedIsNotStoppedShort(t *testing.T) {
 	fastJudgeRetry(t)
 	s, f, todo := newSupervisedService(t)
@@ -74,21 +71,44 @@ func TestSupervisedUnjudgedIsNotStoppedShort(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, fullReport, 0)
 	waitFor(t, "the review message", func() bool { return len(f.notices()) == 1 })
-	if n := f.notices()[0]; !strings.Contains(n, "hub 判断做完了，等你验收") {
+	if n := f.notices()[0]; !strings.Contains(n, "待逐项复核，不代表完成") {
 		t.Fatalf("after one failure:\n%s", n)
 	}
 	if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending {
 		t.Fatalf("not waiting for review: %+v", v)
 	}
 
-	// More work, and the judge keeps failing.
-	f.judge = ""
+	// More work, and this time the judge returns a valid unsure verdict.
+	f.judge = `{"verdict":"unsure","reason":"证据不足"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "又改了一处", 0)
 	waitFor(t, "the second message", func() bool { return len(f.notices()) == 2 })
 	n := entryLine(f.notices()[1])
-	if !strings.Contains(n, "Agent 停下了，hub 没判断出来是不是做完了（不是说没做完）（判定模型出错）") || strings.Contains(n, "停下了，但没做完") {
-		t.Fatalf("after failures:\n%s", n)
+	if !strings.Contains(n, "Agent 停下了，hub 没判断出来是不是做完了（不是说没做完）（看不出做没做完：证据不足）") || strings.Contains(n, "停下了，但没做完") {
+		t.Fatalf("after an unsure judgment:\n%s", n)
+	}
+}
+
+// With no model set up for the judge, the supervisor hears that the judge has no model, not that the model erred: a
+// retry will not mend it, and the supervisor reads the reply itself.
+func TestSupervisedUnjudgedSaysTheJudgeHasNoModel(t *testing.T) {
+	fastJudgeRetry(t)
+	s, f, _ := newSupervisedService(t)
+	f.pageTurns = true
+	f.mu.Lock()
+	f.hello.Models.AI, f.hello.Models.TriageAI = ai.Config{}, nil
+	f.mu.Unlock()
+	s.settingsChanged(context.Background())
+	if _, err := s.models().PurposeModel("inbox.judge").Complete(context.Background(), "", "reply", 16); !ai.IsNotConfigured(err) {
+		t.Fatalf("the judge has a model: %v", err)
+	}
+	f.setItems(text("assistant", fullReport))
+	agentTurn(s, f, proto.StatusWorking, "", 0)
+	agentTurn(s, f, proto.StatusDone, fullReport, 0)
+	waitFor(t, "the supervisor's message", func() bool { return len(f.notices()) == 1 })
+	n := entryLine(f.notices()[0])
+	if !strings.Contains(n, "signal=unjudged") || !strings.Contains(n, "（判定模型未配置）") || strings.Contains(n, "判定模型出错") {
+		t.Fatalf("no model for the judge:\n%s", n)
 	}
 }
 
@@ -103,7 +123,7 @@ func TestAcceptedTaskFollowUpIsNotStoppedShort(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, fullReport, 0)
 	waitFor(t, "the review message", func() bool { return len(f.notices()) == 1 })
-	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "可以"})
+	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "可以", "checks": completeReviewChecks(todoNow(s, todo.ID))})
 	if _, err := s.runTool(ctx, "server", "conv1", "task_review", raw); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +131,11 @@ func TestAcceptedTaskFollowUpIsNotStoppedShort(t *testing.T) {
 		t.Fatalf("not closed: %+v", got)
 	}
 
-	// Its agent is sent more: the task is open again.
+	// Its agent is sent more (the owner's message on its card: a turn nobody sent leaves it closed, #7539): the task
+	// is open again.
+	if _, err := s.routeToTask(ctx, "conv1", todo.ID, "顺手把 README 也改一下"); err != nil {
+		t.Fatal(err)
+	}
 	f.setItems(text("assistant", fullReport), text("user", "顺手把 README 也改一下"), text("assistant", "README 改了一半"))
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	reopened := todoNow(s, todo.ID)
@@ -132,15 +156,23 @@ func TestAcceptedTaskFollowUpIsNotStoppedShort(t *testing.T) {
 			t.Fatalf("%+v %v: told %s", j.c, j.err, k)
 		}
 	}
-	// The same stop of a task never reviewed is told (the guard is only for one closed by review).
-	open := reopened
-	sup := *open.Supervision
-	sup.State = ""
-	open.Supervision = &sup
-	s.superviseJudged(ctx, open, time.Now(), taskDoneCheck{Verdict: verdictNotDone, Reason: "还差一处"}, nil)
+	// The same stop of a task never reviewed is told (the guard is only for one closed by review). The judgment reads
+	// the task as it is now (#21624), so the ledger itself goes back to unreviewed for this, then to accepted again.
+	setReviewState := func(state string) {
+		t.Helper()
+		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+			v.State = state
+			return true
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setReviewState("")
+	s.superviseJudged(ctx, todoNow(s, todo.ID), time.Now(), taskDoneCheck{Verdict: verdictNotDone, Reason: "还差一处"}, nil)
 	if k := stopSignals(s, todo.ID); k != sigIdle {
 		t.Fatalf("an open task's stop: %q", k)
 	}
+	setReviewState(reviewAccepted)
 	s.supervise.mu.Lock()
 	delete(s.supervise.pending, todo.ID+"|"+sigIdle)
 	s.supervise.mu.Unlock()
@@ -149,7 +181,7 @@ func TestAcceptedTaskFollowUpIsNotStoppedShort(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "README 也改好了", 0)
 	waitFor(t, "the review again", func() bool { return len(f.notices()) == 2 })
-	if n := f.notices()[1]; !strings.Contains(n, "hub 判断做完了，等你验收（README 也改好了）") {
+	if n := f.notices()[1]; !strings.Contains(n, "待逐项复核，不代表完成（README 也改好了）") {
 		t.Fatalf("message:\n%s", n)
 	}
 }
@@ -201,13 +233,270 @@ func TestEarlierReportNotForSideTurns(t *testing.T) {
 	peer := text("user", "好了吗？")
 	peer.From = "another-agent"
 	f.setItems(text("assistant", fullReport), peer, text("assistant", "好了，全部完成。"))
-	replies, _ := s.taskReplies(context.Background(), todoNow(s, todo.ID))
+	replies, _, _ := s.taskReplies(context.Background(), todoNow(s, todo.ID))
 	if len(replies) != 1 || replies[0].Source != "peer" || replies[0].Earlier != "" {
 		t.Fatalf("replies = %+v", replies)
 	}
 	f.setItems(text("assistant", fullReport), text("user", "好了吗？"), text("assistant", "好了，全部完成。"))
-	replies, _ = s.taskReplies(context.Background(), todoNow(s, todo.ID))
+	replies, _, _ = s.taskReplies(context.Background(), todoNow(s, todo.ID))
 	if len(replies) != 1 || replies[0].Source != "" || replies[0].Earlier != fullReport {
 		t.Fatalf("own follow-up: %+v", replies)
+	}
+}
+
+type judgeRunDevs struct {
+	fakeDevices
+	err error
+	hub *fakeHub
+	saw []proto.ModelRunParams
+}
+
+func (d *judgeRunDevs) Has(id string) bool { return id == "server" || id == "box" }
+func (d *judgeRunDevs) Summary(id string) (devices.Summary, bool) {
+	if id == "server" || id == "box" {
+		return devices.Summary{ID: id, Online: true}, true
+	}
+	return devices.Summary{}, false
+}
+func (d *judgeRunDevs) Sessions(id string) ([]proto.Session, bool) {
+	d.hub.mu.Lock()
+	defer d.hub.mu.Unlock()
+	list, ok := d.hub.sessions[id]
+	return append([]proto.Session(nil), list...), ok
+}
+func (d *judgeRunDevs) SessionsWhere(id string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
+	list, ok := d.Sessions(id)
+	var out []proto.Session
+	for i := range list {
+		if keep(&list[i]) {
+			out = append(out, list[i])
+		}
+	}
+	return out, ok
+}
+func (d *judgeRunDevs) Session(id, sid string) (proto.Session, bool) {
+	list, ok := d.Sessions(id)
+	if !ok {
+		return proto.Session{}, false
+	}
+	for _, c := range list {
+		if c.SessionID == sid {
+			return c, true
+		}
+	}
+	return proto.Session{}, false
+}
+
+func (d *judgeRunDevs) CallNode(_ context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
+	if method != proto.MethodModelRun || id != "server" {
+		return nil, fmt.Errorf("unexpected %s on %s", method, id)
+	}
+	var p proto.ModelRunParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, err
+	}
+	d.saw = append(d.saw, p)
+	if p.Prompt == "probe" || strings.Contains(p.Prompt, "修登录崩溃") {
+		return nil, d.err
+	}
+	return json.Marshal(proto.ModelRunAnswer{Text: cmp.Or(`{"state":"finished"}`, p.Prompt), Model: "m-run"})
+}
+
+// startJudgeRecovery takes one closed agent turn through the supervision sweep without a separate turn-ended event.
+func startJudgeRecovery(t *testing.T, s *Service, f *fakeHub, todo Todo, reply string) {
+	t.Helper()
+	f.pageTurns = true
+	f.setItems(turnPage("turn-1", reply, true)...)
+	agentTurn(s, f, proto.StatusWorking, "", 0)
+	agentTurn(s, f, proto.StatusDone, reply, 0)
+	waitFor(t, "the initial judgment to start", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.judged > 0
+	})
+	turnsQuiet(t, s, todo.ID)
+}
+
+// A call failure is not an unjudged outcome. The existing sweep retries it with backoff and tells the supervisor once,
+// with the service failure named, only after the bounded retries have all failed.
+func TestSupervisedJudgeServiceErrorRetriesThenReportsOnce(t *testing.T) {
+	fastJudgeRetry(t)
+	shortTurnRetries(t, 0)
+	s, f, todo := newSupervisedService(t)
+	f.judge = "not-json" // a 200 reply that cannot be parsed as a judgment
+	startJudgeRecovery(t, s, f, todo, "the work is finished")
+	if got := f.judged; got != 2 {
+		t.Fatalf("the initial pass made %d calls, want the existing immediate retry (2)", got)
+	}
+	for retry := 0; retry < 4; retry++ {
+		if got := stopSignals(s, todo.ID); got != "" {
+			t.Fatalf("before deferred retry %d: told %q instead of waiting", retry+1, got)
+		}
+		sweeps(t, s, todo.ID, 1)
+	}
+	waitFor(t, "one exhausted judgment-service signal", func() bool { return len(f.notices()) == 1 })
+	if got := f.judged; got != 6 {
+		t.Fatalf("model calls = %d, want two immediate plus four deferred (6)", got)
+	}
+	n := entryLine(f.notices()[0])
+	if !strings.Contains(n, "signal=unjudged") || !strings.Contains(n, "判定服务出错（自动重判 4 次仍失败）") {
+		t.Fatalf("the exhausted signal does not name the service failure and retries:\n%s", n)
+	}
+	before := f.judged
+	stillTurns(t, "no duplicate after exhaustion", turnCounts{receipts: 1, judgments: 6, messages: 1}, s, todo.ID, f)
+	if f.judged != before {
+		t.Fatalf("the exhausted turn was judged again: %d → %d", before, f.judged)
+	}
+}
+
+// A request failure that recovers before the deferred retry produces no unjudged signal. The retry reads the reply as
+// it is then, rather than judging the snapshot that failed earlier.
+func TestSupervisedJudgeRetryUsesLatestReply(t *testing.T) {
+	fastJudgeRetry(t)
+	shortTurnRetries(t, 0)
+	s, f, todo := newSupervisedService(t)
+	f.judgeFails = 2 // both calls of the initial pass fail; the deferred pass can answer
+	startJudgeRecovery(t, s, f, todo, "the earlier reply")
+	if got := stopSignals(s, todo.ID); got != "" {
+		t.Fatalf("the failed initial pass told %q before its deferred retry", got)
+	}
+	row := turnRow(proto.StatusDone, 4, "the latest reply")
+	f.setItems(turnPage("turn-1", "the latest reply", true)...)
+	f.setSessions("box", row)
+	s.tasks.mu.Lock()
+	s.tasks.working[todo.ID] = time.Now() // a start heard while the retry was pending: judge that stretch, not e.Work
+	s.tasks.mu.Unlock()
+	s.watchTurn(context.Background(), todo, []proto.Session{row})
+	turnsQuiet(t, s, todo.ID)
+	waitFor(t, "the recovered review", func() bool { return len(f.notices()) == 1 })
+	if got := f.judged; got != 3 {
+		t.Fatalf("model calls = %d, want two failed calls and one deferred success", got)
+	}
+	f.mu.Lock()
+	last := f.judgeAsked[len(f.judgeAsked)-1]
+	f.mu.Unlock()
+	if !strings.Contains(last, "the latest reply") || strings.Contains(last, "the earlier reply") {
+		t.Fatalf("the deferred judgment did not read the latest reply:\n%s", last)
+	}
+	if got := entryLine(f.notices()[0]); !strings.Contains(got, "signal=review") || strings.Contains(got, "没判断出来") {
+		t.Fatalf("the recovered judgment produced the wrong signal:\n%s", got)
+	}
+}
+
+// An expired judge context still belongs to the service-failure path: it gets the same bounded deferred retries and
+// exhausted wording rather than falling through to the generic "judgment did not land" cap.
+func TestSupervisedJudgeTimeoutUsesDeferredRetry(t *testing.T) {
+	oldTimeout := taskDoneTimeout
+	taskDoneTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { taskDoneTimeout = oldTimeout })
+	shortTurnRetries(t, 0)
+	s, f, todo := newSupervisedService(t)
+	f.mu.Lock()
+	f.judgeDelay = time.Second // the caller's much shorter context expires first
+	f.sessionsContextCheck = true
+	f.mu.Unlock()
+	startJudgeRecovery(t, s, f, todo, "the work is finished")
+	if got := f.judged; got != 1 {
+		t.Fatalf("a timed-out initial call was retried inline: %d calls, want 1", got)
+	}
+	for retry := 0; retry < 4; retry++ {
+		if got := stopSignals(s, todo.ID); got != "" {
+			t.Fatalf("before deferred retry %d after timeout: told %q", retry+1, got)
+		}
+		sweeps(t, s, todo.ID, 1)
+	}
+	waitFor(t, "one exhausted timeout signal", func() bool { return len(f.notices()) == 1 })
+	if got := f.judged; got != 5 {
+		t.Fatalf("model calls = %d, want one initial plus four deferred (5)", got)
+	}
+	if got := entryLine(f.notices()[0]); !strings.Contains(got, "signal=unjudged") || !strings.Contains(got, "判定服务出错（自动重判 4 次仍失败）") {
+		t.Fatalf("the exhausted timeout was mislabeled:\n%s", got)
+	}
+}
+
+// A valid unsure verdict is a judgment, not a service failure: it keeps the existing immediate unjudged behavior.
+func TestSupervisedJudgeUnsureStillReportsImmediately(t *testing.T) {
+	s, f, todo := newSupervisedService(t)
+	f.judge = `{"verdict":"unsure","reason":"not enough evidence"}`
+	startJudgeRecovery(t, s, f, todo, "the work is finished")
+	if got := stopSignals(s, todo.ID); got != sigUnjudged {
+		t.Fatalf("a valid unsure judgment was deferred or changed: %q", got)
+	}
+	if got := f.judged; got != 1 {
+		t.Fatalf("a valid unsure judgment made %d model calls, want 1", got)
+	}
+	waitFor(t, "the immediate unjudged signal", func() bool { return len(f.notices()) == 1 })
+	if got := entryLine(f.notices()[0]); !strings.Contains(got, "看不出做没做完") || strings.Contains(got, "判定服务出错") {
+		t.Fatalf("a valid unsure judgment was mislabeled:\n%s", got)
+	}
+}
+
+// When inbox.judge runs through model.run (such as codex exec) and hits quota exhaustion or a rate limit, modelRunErr
+// wraps ai.PausedError so done.go skips the inline retry and deferTaskDoneJudgment short-circuits immediately instead
+// of burning four deferred backoff passes and reporting exhausted retries.
+func TestSupervisedJudgeCodexQuotaAndRateLimitShortCircuitRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantQuota bool
+	}{
+		{
+			name:      "coded codex quota",
+			err:       &rpc.Error{Code: proto.CodeModelRunQuota, Message: "model.run: You've hit your usage limit. Try again at 5:00 PM."},
+			wantQuota: true,
+		},
+		{
+			name:      "uncoded usage_limit_reached fallback",
+			err:       errors.New("model.run: usage_limit_reached: weekly quota exhausted"),
+			wantQuota: true,
+		},
+		{
+			name:      "coded codex rate limit",
+			err:       &rpc.Error{Code: proto.CodeModelRunRateLimit, Message: "model.run: 429 Too Many Requests: rate limit reached"},
+			wantQuota: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastJudgeRetry(t)
+			shortTurnRetries(t, 0)
+			s, f, todo := newSupervisedService(t)
+			f.mu.Lock()
+			f.hello.Models.TriageAI = &ai.Config{BaseURL: "http://unused.invalid", ViaMachine: "server", RunLauncher: "codex", Model: "gpt-6.1-terra"}
+			f.mu.Unlock()
+			s.settingsChanged(context.Background())
+			devs := &judgeRunDevs{err: tc.err, hub: f}
+			s.devs = devs
+
+			_, probeErr := s.models().PurposeModel("inbox.judge").Complete(context.Background(), "", "probe", 16)
+			if paused, quota := modelPaused(probeErr); !ai.IsPaused(probeErr) || !paused || quota != tc.wantQuota {
+				t.Fatalf("purposeModel err = %v; IsPaused=%v modelPaused=(%v,%v), want quota=%v", probeErr, ai.IsPaused(probeErr), paused, quota, tc.wantQuota)
+			}
+			devs.saw = nil
+
+			f.pageTurns = true
+			f.setItems(turnPage("turn-1", "the work is finished", true)...)
+			agentTurn(s, f, proto.StatusWorking, "", 0)
+			agentTurn(s, f, proto.StatusDone, "the work is finished", 0)
+			waitFor(t, "immediate unjudged signal without deferred retries", func() bool { return len(f.notices()) == 1 })
+			turnsQuiet(t, s, todo.ID)
+
+			judgeCalls := 0
+			for _, p := range devs.saw {
+				if strings.Contains(p.Prompt, "修登录崩溃") {
+					judgeCalls++
+				}
+			}
+			if judgeCalls != 1 {
+				t.Fatalf("codex inbox.judge model.run calls = %d (total=%d), want 1 (no inline or deferred retries)", judgeCalls, len(devs.saw))
+			}
+			e, ok := s.turnOf(context.Background(), todo.ID)
+			if !ok || e.JudgeFailures != 0 || e.Signal == nil || e.Signal.Kind != sigUnjudged {
+				t.Fatalf("turn ledger = %+v; want JudgeFailures=0 and sigUnjudged", e)
+			}
+			n := entryLine(f.notices()[0])
+			if !strings.Contains(n, "signal=unjudged") || strings.Contains(n, "自动重判") {
+				t.Fatalf("expected immediate unjudged without exhausted-retry label, got:\n%s", n)
+			}
+		})
 	}
 }

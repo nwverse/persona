@@ -41,6 +41,36 @@ func (s *Service) openTodoSessionIDs(ctx context.Context, machine string) (map[s
 	return out, true
 }
 
+// sessionMatchesTaskDir reports whether sess runs in cwd on the target machine,
+// folding symlinked home spellings through dirKey.
+func sessionMatchesTaskDir(dirKey func(string) string, sess proto.Session, cwd string) bool {
+	if cwd == "" {
+		return false
+	}
+	want := dirKey(cwd)
+	if want == "" {
+		return false
+	}
+	if sess.Cwd != "" && dirKey(sess.Cwd) == want {
+		return true
+	}
+	return sess.WorkspaceCwd != "" && dirKey(sess.WorkspaceCwd) == want
+}
+
+// sessionLinkedToOpenTodo reports whether sess or any of its aliases is already
+// linked to an open to-do in linked.
+func sessionLinkedToOpenTodo(linked map[string]bool, sess proto.Session) bool {
+	if linked[sess.SessionID] {
+		return true
+	}
+	for _, al := range sess.Aliases() {
+		if linked[al] {
+			return true
+		}
+	}
+	return false
+}
+
 // adoptStartedSession finds the session an unanswered start created.
 //
 // First choice is expectID, the session id the hub itself put on this session.start: only the session that start
@@ -51,7 +81,7 @@ func (s *Service) openTodoSessionIDs(ctx context.Context, machine string) (map[s
 // The heuristic takes a session not in the pre-start snapshot (knownIDs), hub-started, a non-assistant agent of the
 // same launcher and directory, with a fresh sign of life, that no open todo has linked yet; newest wins. It lists
 // twice, since the hub's held sessions can lag the node by a changed event. nil knownIDs (the pre-start list failed)
-// means nothing is adopted.
+// disables only this heuristic: the exact expectID above still needs no snapshot and must keep running (#7772).
 //
 // Limits of the fallback (only reachable on a node too old to honor session_id): two unanswered starts in the same
 // directory and launcher at the same instant cannot be told apart, so one could adopt the other's session (a
@@ -61,7 +91,7 @@ func (s *Service) openTodoSessionIDs(ctx context.Context, machine string) (map[s
 // node is what closes that risk. A session already on an open todo is never taken, so a task can never steal another
 // task's agent; and an unreadable todo book fails closed instead of guessing.
 func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, cwd, expectID string, knownIDs map[string]bool) (proto.Session, bool) {
-	if knownIDs == nil {
+	if knownIDs == nil && expectID == "" {
 		return proto.Session{}, false
 	}
 	// The open-todo exclusion is read once and shared by both list attempts: the reconciliation is one decision
@@ -75,6 +105,12 @@ func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, c
 			return proto.Session{}, false
 		}
 	}
+	// Use m's home directly without extra devices.list RPCs, and only resolve
+	// wantAgent lazily when matching a managed Antigravity launcher whose
+	// companion row reports launcher="agy".
+	dirKey := func(dir string) string { return homeDirKey(dir, m.Home, m.HomeReal) }
+	wantAgentResolved := false
+	wantAgent := ""
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
 			select {
@@ -95,6 +131,10 @@ func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, c
 					return sess, true
 				}
 			}
+			if knownIDs == nil {
+				// Without the pre-start snapshot there is no safe heuristic; the next attempt remains exact-only.
+				continue
+			}
 			// The node did not list the expected id (an older node ignores session_id, or its list still lags): load
 			// the open-todo book now, lazily, so a new-node exact match never pays for it, then keep the old
 			// heuristic without taking a session another open todo already links.
@@ -109,8 +149,16 @@ func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, c
 		var best proto.Session
 		found := false
 		for _, sess := range list {
-			if knownIDs[sess.SessionID] || !sess.StartedByPersona || sess.Assistant || sess.Launcher != launcher ||
-				(sess.Cwd != cwd && sess.WorkspaceCwd != cwd) || sess.UpdatedAt.IsZero() || linked[sess.SessionID] {
+			launcherMatch := sess.Launcher == launcher
+			if !launcherMatch && launcher != "" && sess.Agent == "agy" && (sess.Launcher == "" || sess.Launcher == "agy") {
+				if !wantAgentResolved {
+					wantAgentResolved = true
+					wantAgent = s.models().LauncherAgent(ctx, m.ID, launcher)
+				}
+				launcherMatch = wantAgent == "agy"
+			}
+			if knownIDs[sess.SessionID] || !sess.StartedByPersona || sess.Assistant || !launcherMatch ||
+				!sessionMatchesTaskDir(dirKey, sess, cwd) || sess.UpdatedAt.IsZero() || sessionLinkedToOpenTodo(linked, sess) {
 				continue
 			}
 			if time.Since(sess.UpdatedAt) > agentStartAdoptWindow || found && !sess.UpdatedAt.After(best.UpdatedAt) {

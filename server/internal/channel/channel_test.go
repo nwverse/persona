@@ -42,21 +42,106 @@ func TestItemValidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	bad := map[string]func(*Item){
-		"reserved id":  func(i *Item) { i.ID = "feishu" },
-		"uuid-like id": func(i *Item) { i.ID = "cafebabe" },
-		"no name":      func(i *Item) { i.Name = " " },
-		"kind":         func(i *Item) { i.Kind = KindApp },
-		"format":       func(i *Item) { i.Capabilities.Format = "html" },
-		"asks":         func(i *Item) { i.Capabilities.Asks = "cards" },
-		"max_text":     func(i *Item) { i.Capabilities.MaxText = 50 },
-		"bind alone":   func(i *Item) { i.Connector = "" },
-		"bind value":   func(i *Item) { i.Bind = BindNone },
+		"reserved id":     func(i *Item) { i.ID = "feishu" },
+		"uuid-like id":    func(i *Item) { i.ID = "cafebabe" },
+		"no name":         func(i *Item) { i.Name = " " },
+		"kind":            func(i *Item) { i.Kind = KindApp },
+		"format":          func(i *Item) { i.Capabilities.Format = "html" },
+		"asks":            func(i *Item) { i.Capabilities.Asks = "cards" },
+		"max_text":        func(i *Item) { i.Capabilities.MaxText = 50 },
+		"bind alone":      func(i *Item) { i.Connector = "" },
+		"bind value":      func(i *Item) { i.Bind = BindNone },
+		"reply_only+push": func(i *Item) { i.Capabilities.ReplyOnly = true; i.Capabilities.Push = true },
 	}
 	for what, f := range bad {
 		it := good
 		f(&it)
 		if it.Validate() == nil {
 			t.Errorf("%s: accepted", what)
+		}
+	}
+	replyOnly := good
+	replyOnly.Capabilities.ReplyOnly = true
+	if err := replyOnly.Validate(); err != nil {
+		t.Fatalf("reply_only rejected: %v", err)
+	}
+}
+
+// A mention channel is a host-supported contribution too: it answers in someone else's chat, and may opt into the
+// main conversation through its ordinary target setting. The other kinds remain invalid for an extension (#11130).
+func TestMentionItemValidate(t *testing.T) {
+	it := Item{ID: "examplechat", Name: "Example Chat", Kind: KindMention,
+		Capabilities: Capabilities{Format: FormatPlain, MaxText: 4000, Asks: AsksNone}}
+	if err := it.Validate(); err != nil {
+		t.Fatalf("a mention contribution: %v", err)
+	}
+	it.Kind = KindVoice
+	if err := it.Validate(); err == nil {
+		t.Fatal("a voice contribution was accepted as a channel plugin")
+	}
+}
+
+// /agent may have no words of its own: the owner asks from the conversation, topic and gathered context instead (#11130).
+func TestMentionMessageWithOnlyOriginIsARequest(t *testing.T) {
+	var m Message
+	if err := json.Unmarshal([]byte(`{"id":"om_empty","chat":"Release chat","topic":"Release 1.3","owner":true}`), &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Empty() {
+		t.Fatal("a mention with its origin was dropped as an empty message")
+	}
+}
+
+func TestMessageGroupTopicRoutingFieldsAndEmpty(t *testing.T) {
+	var m Message
+	raw := `{"id":"om_1","text":"hello","chat_id":"oc_group_1","chat_kind":"topic","topic_id":"omt_42","thread":"legacy_key"}`
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.ChatID != "oc_group_1" || m.ChatKind != ChatKindTopic || m.TopicID != "omt_42" || m.Thread != "legacy_key" {
+		t.Fatalf("decoded routing fields = %+v", m)
+	}
+	// Routing metadata alone does not constitute message content.
+	onlyRouting := Message{ID: "om_2", ChatID: "oc_group_1", ChatKind: ChatKindGroup, TopicID: "omt_42", Thread: "legacy_key"}
+	if !onlyRouting.Empty() {
+		t.Fatalf("message with only routing metadata should be empty: %+v", onlyRouting)
+	}
+}
+
+func TestThreadModeAndIdleHoursValidation(t *testing.T) {
+	for _, tc := range []struct {
+		mode ThreadMode
+		ok   bool
+	}{
+		{ThreadModeChannelDefault, true},
+		{ThreadModePerGroupAndTopic, true},
+		{ThreadModePerTopic, true},
+		{"", false},
+		{"per_group", false},
+	} {
+		if err := tc.mode.Check(); (err == nil) != tc.ok {
+			t.Errorf("ThreadMode(%q).Check() = %v, want ok=%v", tc.mode, err, tc.ok)
+		}
+	}
+	if got := ThreadMode("").ForDisplay(false); got != ThreadModeChannelDefault {
+		t.Fatalf("ForDisplay empty = %q, want %q", got, ThreadModeChannelDefault)
+	}
+	if got := ThreadModePerTopic.ForDisplay(false); got != ThreadModePerTopic {
+		t.Fatalf("ForDisplay per_topic = %q, want %q", got, ThreadModePerTopic)
+	}
+	for _, tc := range []struct {
+		hours int
+		ok    bool
+	}{
+		{0, true},
+		{1, true},
+		{24, true},
+		{MaxThreadIdleHours, true},
+		{-1, false},
+		{MaxThreadIdleHours + 1, false},
+	} {
+		if err := CheckThreadIdleHours(tc.hours); (err == nil) != tc.ok {
+			t.Errorf("CheckThreadIdleHours(%d) = %v, want ok=%v", tc.hours, err, tc.ok)
 		}
 	}
 }
@@ -85,6 +170,9 @@ func TestPluginFeatures(t *testing.T) {
 		t.Fatal(got)
 	}
 	if got := ids(PluginFeatures("", Capabilities{Asks: AsksNone}, nil)); got != "" {
+		t.Fatal(got)
+	}
+	if got := ids(PluginFeatures("", Capabilities{Asks: AsksText, Push: true, ReplyOnly: true}, nil)); got != "asks,all_asks" {
 		t.Fatal(got)
 	}
 }
@@ -126,6 +214,44 @@ func TestRunCheck(t *testing.T) {
 	}
 }
 
+// Holding for a continuation does not move the run's original start, including when another continuation is held later.
+func TestRunHoldPreservesStarted(t *testing.T) {
+	r := &Run{Started: t0, Base: 5, MsgIDs: []string{"wechat-1"}, Probe: "original"}
+	r.Hold(10, t0.Add(time.Hour))
+	r.Hold(20, t0.Add(90*time.Minute))
+	if !r.Started.Equal(t0) {
+		t.Fatalf("Started = %v after repeated holds, want the original %v", r.Started, t0)
+	}
+}
+
+// HeldMost bounds the whole run from its original message; holding again must not renew the two-hour window.
+func TestRunHeldMostStartsAtOriginalMessage(t *testing.T) {
+	r := &Run{Started: t0}
+	r.Hold(10, t0.Add(time.Hour))
+	r.Hold(20, t0.Add(90*time.Minute))
+	step := r.Check(Look{Now: t0.Add(HeldMost + time.Second), Exists: true})
+	if step.Do != Finish || step.End != EndGaveUp {
+		t.Fatalf("past HeldMost from the original start: %+v, want Finish/EndGaveUp", step)
+	}
+}
+
+// Each hold still gets its own read and quiet-end grace, even though the absolute held deadline stays at the original
+// message. A delayed wake or late words are not cut off merely because the original turn was old.
+func TestRunHoldRenewsPerHoldGrace(t *testing.T) {
+	r := &Run{Started: t0}
+	r.Hold(10, t0.Add(time.Hour))
+	r.Hold(20, t0.Add(90*time.Minute))
+	if step := r.Check(Look{Now: t0.Add(90*time.Minute + 5*time.Second), Exists: true}); step.Do != Wait {
+		t.Fatalf("new hold did not get its read grace: %+v", step)
+	}
+	if res := r.Decide(Reading{Found: true}, Look{Now: t0.Add(90*time.Minute + 5*time.Minute)}); res != nil {
+		t.Fatalf("new hold did not get its quiet-end grace: %+v", res)
+	}
+	if res := r.Decide(Reading{Found: true}, Look{Now: t0.Add(90*time.Minute + HeldIdleMost + time.Second)}); res == nil || !res.Quiet {
+		t.Fatalf("per-hold quiet grace did not expire: %+v", res)
+	}
+}
+
 // Decide: background work answers now and holds; a held run whose work ended quietly says nothing; no words yet waits.
 func TestRunDecide(t *testing.T) {
 	r := &Run{Started: t0, Seen: true}
@@ -145,6 +271,9 @@ func TestRunDecide(t *testing.T) {
 	}
 	if res := (&Run{Started: t0, Seen: true}).Decide(Reading{Answer: "写了一半", Found: true}, Look{Now: t0.Add(time.Minute), Offline: true}); res.End != EndOffline {
 		t.Fatalf("offline with words: %+v", res)
+	}
+	if res := (&Run{Started: t0, Seen: true}).Decide(Reading{Answer: "已经写完", Found: true, Words: true, Completed: true}, Look{Now: t0.Add(time.Minute), Offline: true}); res.End != EndDone {
+		t.Fatalf("offline after completed turn: %+v", res)
 	}
 	if res := r.Decide(Reading{Found: true, Last: 21}, Look{Now: t0.Add(2 * time.Minute)}); res != nil {
 		t.Fatalf("held, quiet, soon: %+v", res)
@@ -218,6 +347,49 @@ func TestFindAndFold(t *testing.T) {
 	}
 }
 
+func TestPluginRunReplyDestinations(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		threads bool
+		first   Message
+		second  Message
+		shared  bool
+	}{
+		{"plain IM", false, Message{Chat: "Chat", Topic: "Topic"}, Message{Chat: "Chat", Topic: "Topic"}, true},
+		{"different chats", false, Message{Chat: "First", Topic: "Topic"}, Message{Chat: "Second", Topic: "Topic"}, false},
+		{"different topics", false, Message{Chat: "Chat", Topic: "First"}, Message{Chat: "Chat", Topic: "Second"}, false},
+		{"same chat name", false, Message{Chat: "Chat", ChatID: "first"}, Message{Chat: "Chat", ChatID: "second"}, false},
+		{"top-level requests", true, Message{Chat: "Chat"}, Message{Chat: "Chat"}, false},
+		{"shared thread", true, Message{Thread: "root"}, Message{Thread: "root"}, true},
+		{"different threads", true, Message{Thread: "first"}, Message{Thread: "second"}, false},
+		{"shared structured topic", true, Message{ChatID: "chat", TopicID: "topic"}, Message{ChatID: "chat", TopicID: "topic"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := View{Kind: KindIM, Capabilities: Capabilities{Threads: tc.threads}}
+			tc.first.ID, tc.second.ID = "message-1", "message-2"
+			first := Run{Ext: tc.first.PluginRunExt(v)}
+			second := Run{Ext: tc.second.PluginRunExt(v)}
+			if first.Ext["chat"] != tc.first.Chat || first.Ext["thread"] != tc.first.Topic {
+				t.Fatalf("run lost incoming chat or topic: %v", first.Ext)
+			}
+			if first.SharesReplyDestination(&second) != tc.shared {
+				t.Fatalf("reply destinations %v and %v, want shared = %v", first.Ext, second.Ext, tc.shared)
+			}
+		})
+	}
+}
+
+func TestPlaceholder(t *testing.T) {
+	for _, s := range []string{"No response requested.", " no response requested ", "(no content)"} {
+		if !Placeholder(s) {
+			t.Fatalf("%q", s)
+		}
+	}
+	if Placeholder("No response requested, but here is the answer") {
+		t.Fatal("an answer counted as a placeholder")
+	}
+}
+
 func TestAnswerIsTheLastWords(t *testing.T) {
 	items := []proto.Item{
 		{Role: "assistant", Kind: proto.KindText, Text: "先看看"},
@@ -252,6 +424,21 @@ func TestAnswerKeepsAReportBeforeAToolCall(t *testing.T) {
 	got := Answer(items)
 	if len(got) != 2 || got[0].Text != report || got[1].Text != "已经发给它了。" {
 		t.Fatalf("answer %+v, want the report then the closing line", got)
+	}
+}
+
+func TestAnswerSeparatesWokenReplyFromPriorDeliveredReply(t *testing.T) {
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, Text: "Run the checks."},
+		{Role: "assistant", Kind: proto.KindText, Text: "Initial complete report."},
+		{Role: "system", Kind: proto.KindNotice, Wake: true, Text: "后台任务有更新"},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read"},
+		{Role: "user", Kind: proto.KindToolResult, Text: "ok"},
+		{Role: "assistant", Kind: proto.KindText, Text: "Follow-up task finished."},
+	}
+	got := Answer(items)
+	if len(got) != 1 || got[0].Text != "Follow-up task finished." {
+		t.Fatalf("answer %+v, want only the woken reply after the wake notice", got)
 	}
 }
 

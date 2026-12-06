@@ -20,6 +20,10 @@ XCODE_RUNNER="${PERSONA_XCODE_RUNNER:-$HOME/.local/bin/xcode-slot}"
 if [ -x "$XCODE_RUNNER" ] && [ "${PERSONA_XCODE_SLOT_HELD:-}" != 1 ]; then
   exec env PERSONA_XCODE_SLOT_HELD=1 "$XCODE_RUNNER" bash "$PWD/scripts/release/release.sh" "$@"
 fi
+if [ -n "${PERSONA_RELEASE_SOURCE:-}" ]; then
+  echo "Using the staged Apple release source and its Meta-specific resolved package input: $PERSONA_RELEASE_SOURCE"
+  cd "$PERSONA_RELEASE_SOURCE"
+fi
 _env=$(python3 scripts/persona_config.py env) || exit $?
 eval "$_env"; unset _env
 python3 scripts/persona_config.py xcconfig
@@ -41,16 +45,25 @@ OUT=build-release
 BUILD="${1:-$(date +%Y%m%d%H%M)}"
 # Keep every archive where Xcode Organizer looks, so each version's dSYMs stay around for symbolicating crashes.
 ARCHIVE="$HOME/Library/Developer/Xcode/Archives/$(date +%Y-%m-%d)/Persona $BUILD.xcarchive"
-AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+AUTH=()
+if [ -n "${ASC_KEY_PATH:-}" ] && [ -f "$ASC_KEY_PATH" ]; then
+  AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+fi
 
 mkdir -p "$OUT"
 cd apple
+# The whole project, whatever the shell exported: the switch that leaves the watch app and the share extension out is for
+# sim.sh's development builds only (apple/lean-dev-build.yml).
+unset PERSONA_LEAN_DEV_BUILD
 xcodegen generate -q
 cd ..
 
+# Package.resolved is a pinned superset that includes the opt-in Meta SDK. Do not let an optional overlay rewrite its
+# originHash or pins in the tracked worktree; with the pin already present, both configurations use the same resolved file.
 xcodebuild -project apple/Persona.xcodeproj -scheme Persona -configuration Release \
   -destination 'generic/platform=iOS' -archivePath "$ARCHIVE" -derivedDataPath "$OUT/DerivedData" \
-  CURRENT_PROJECT_VERSION="$BUILD" "${AUTH[@]}" clean archive | grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)"
+  -disableAutomaticPackageResolution \
+  CURRENT_PROJECT_VERSION="$BUILD" ${AUTH[@]+"${AUTH[@]}"} clean archive | grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)"
 
 APP="$ARCHIVE/Products/Applications/Persona.app"
 WATCH="$APP/Watch/Persona.app"
@@ -61,42 +74,59 @@ if [ -d "$WATCH" ]; then python3 scripts/release/check_bundle_strings.py "$WATCH
 python3 scripts/release/check_bundle_privacy.py "$APP"
 # Siri / Shortcuts only see the intents if their metadata was extracted at build time.
 [ -f "$APP/Metadata.appintents/extract.actionsdata" ] || { echo "missing AppIntents metadata in $APP"; exit 1; }
-# Release must not contain the DEBUG-only simulator switches (apple/Persona/App/PersonaApp.swift).
-if strings "$APP/Persona" | grep -qxE '(showRecordingEnd|showWatchNote|pairURL|openMachineFiles|showFolderUpload|showFilesDrop|openProviderWizard|scrollTrace|scrollTracePath|unfoldTrace|showUnfoldLab|showSearchTrace|searchTracePath|openSession|showNewChat|openSplitFresh|swapTreeAt|swapTreeAway|swapTreeWhole|showNewMain|openAssistant|openAssistantSidebar|openAssistantManager|newAssistant|openFirstImage|openViewedImage|showViewerChromeHidden|showViewerInfo|showViewerDecodeDelay|showViewerDecodeDuringPan|showViewerPagingProbe|showDocCommentReply|showDocCommentDraft|openTerminalPane|showPad|showKeyMods|focusTerminalInput|openShortcutsPanel|openTerminalSettings|openTerminalTips|showInfo|loadAll|showFromSeq|showLark|larkTop|larkFocus|inboxDrawer|larkProfile|larkPicker|larkMoments|openWorkbench|addMail|dropUsers|openPane|simulateTap|showMenu|showRewind|showLiftLines|openFilePath|openFileLine|jumpEnd|showOldest|openAllWork|showSupervisionOpen|openAgent|focusComposer|openSlashMenu|openMentionMenu|terminalPages|openEditor|openLinkURL|openChatInfo|openChatInfoPage|openChatInfoFrom|openThreadAt|openPeople|openMomentsTab|openMailLabel|openPeopleQuery|openFeishuDoc|openFeishuDocHeading|showFeishuDocSheet|openFeishuWikiSpace|openFeishuWikiNode|showFeishuWikiUpdates|openSearch|openSearchTab|openSearchFeed|openSearchFilter|openSearchFirst|openCalendarDate|openCalendarEvent|showCalendarNow|showClockAt|showDetailBottom|openMeeting|openMinutes|showMinutesTab|showMinutesPlaying|showMinutesSearch|openTask|openTaskScope|openOKR|showWorkBottom|showFeishuDocTableEnd|openMailThread|showMailAttachment|showMailBottom|showCloseAgent|showDeleteSession|openSpaceFromChat|openOverSpace|showHerdrStart|showShareCard|showCompactChrome|showSampleQuestion|showRecapDrawer|openAssistantPage|showAutoScroll|showScrollToOldest|openStorage|showFoldProbe|showBlankLanding|openInboxFirst|showInboxAction|showInboxMutes|showInboxPicked|showInboxPickedDone|showInboxDue|showInboxMerge|showInboxTodo|showInboxDone|showInboxPickGroups|showInboxJump|showInboxDoneFolded|showInboxSuggestionEdit|showInboxSuggestionStale|showHandOffNewAgent|openMachinePage|openTerminalsPage|showTerminalsUnlinked|showAsUnread|showEdgeScrub|showSampleScreen|showTestNotification|showTestNotificationIn|openNotificationSettings|openWorkoutReports|showPushHealth|openSendMessage|openUploadDemo|showReportUpload|showReportUploadMB|showReportDelete|openReportRecord|showFleetSample|fleetDetails|fleetIsland|showFleetCount|openIslandSettings|openIslandDiagnostics|showConnection|showConnectionCycle|showToasts|simulateOffline|openConnectionDetails|openSendDelay|openMonitor|openAgentsFresh|openChatsFresh|openImagesFresh|openRecapsFresh|openScreenFresh|openScreenDemo|showScreenStatsDemo|showScreenRoutes|showScreenFallbackDemo|showScreenVideoDemo|showScreenMobileData|openLiveScreenSettings|showLarkSendFresh|perfCounts|openWelcome|openMonitorRange|openMonitorScrub|openMachines|openMachineDetail|openDevices|openConnectDevice|openConnectorMail|openConnectorFeishu|openConnectorBot|openConnectorGitHub|openConnectorTelegram|openConnectorPlugin|openConnectorMessages|openMessagesChats|openMessagesChat|openConnectorDevice|showFullOutput|showComposerPhoto|showAttachCamera|showFreezeProbe|showScrollState|showChatDump|showClearConfirm|showCleanUpConfirm|showPromptMenu|openModelLaunchers|openModelConfiguration|openModelPurpose|showModelSearch|showDeleteConfirm|showLauncherCheck|openModelLauncher|showKnowledgeEntry|showKnowledgeSearch|showKnowledgeLower|showKnowledgeKind|openFromDoneNotice|holdChromeOpen|showErrorDetails|openPersona|showPersonaState|openTranslationSettings|openTriageSettings|openKnowledgeSelection|openLauncherPage|openLauncherEditor|openAppearance|showFilePerf|showFileAutoScroll|showFileAutoScrollSpeed|showSpaceTabs|showDrawerProbe|showDrawerAutoDrag|openInboxItem|openInboxAsk|openShellPage|showShellPagerAt|showDesktopSample|openDesktopSheet|showSamplePermission|showSampleCodexApproval|showSampleCodexQuestion|showKnowledgeDay|showKnowledgePoint|showKnowledgeMap|showKnowledgeMapPoint|showKnowledgeDelete|showKnowledgeFacts|showKnowledgeUnlink|showToolDetails|showSubagentDetails|showMailAskClaude|openPairSheet|openPairSSH|openPairLink|openPairLinkTimes|showPerfGlide|showPerfChurn|showPerfChanges|showPerfSeconds|showPerfSpeed|showPerfPoint|showPerfQuit|showPerfOut|showPerfDelay|showPerfRun|showPerfSections|showPerfRounds|openEngineStep|showPushKey|showRunsOpen|showPlanSheet|openQuietSpaces|showHomeState|openCodexSettings|openClaudeSettings|showPagePerf|showPagePerfSpeed|showPagePerfSeconds|showPagePerfRepeat|showAnswerWhole|showAnswerPartLines|showSwiftUIJumps|showJumpPerf|showListOffset|showFrameProbe|showPopFrames|openRecording|showRecordingSample|openHubUpdate|openManagers|openManagerPage|showManagerCode|openSentAsYou|openConnectors|openSkills|openPlugins|openPlugin|openPluginPage|openPluginMarket|openPluginMarkets|openMarketPlugin|openExtensions|openExtension|openExtensionPage|openSubscriptions|openInboxSources|openSourcesGraph|openExtensionManager|openExtensionMarket|openExtensionMarkets|openMarketExtension|openChannels|openChannel|openHub|openHubs|openSSHTunnel|seedSSHTunnel|seedSSHKey|showSSHViaTunnel|openLocalProxy|seedLocalProxy|openCloudflareAccess|seedCloudflareAccess|openHubAddresses|seedHubAddresses|showPairAccess|pairURL2|pairURL3|showLarkAttachmentDraft|showLarkQuoteDraft|showLarkThreadAttachmentDraft|showContexts|showSampleQuotes|showDictationSample|showTaskDetail|showTaskBoard|openTodoDetail|showTodoHandoff|openMacSection|openMacPluginPage|openMacExtensionPage|showAgentInfo|openMacTodo|showDoneTodos|openTodoTitled|showModelConfigSheet|showDiscardConfirm|showUnlockWithoutAuth|showPiPSource|showSampleHTMLCard|showHealthTrends|showMacHover|showMacKeyScript|openMacListFocus|showMacDropCover|showTerminalUpload|showVoiceOrbs|showVoiceSample|openVoice|showLoopDraft|showLookBlink|showAddComputer|wizardPreset|wizardKey|showRemovalWarnings|openChangeAnswer|openLauncherPicker|showLauncherHelp|openLauncherDetails|showRunAgentHere|showRunHereLauncher|showInboxRules|openInboxRule|openNewAgentAttachments|showPushAsk|showAvatarCrop|showAvatarCropName|showAvatarDelete|showMeetingSample|showCameraRows|showGitReload|showSampleComments|openDraftsFresh|openMachineClipboard|openBrowserLogins|showClipboardFetch|showClipboardHint|openProviderComputers|openMeetingSettings|showAssistantSwitcher|openPreviewServers|showPreviewPicking|showNewAgentPrompt|showDaySample|openDayRecap|openDayCatchUp|showHomeWidgets|showHomeWidgetSample|openRescheduleTitled|showWholeBubbles|showCloseoutSample|showButtonContrast|showPlainBubbleOpen)'; then
-  echo "DEBUG switches found in the Release binary" >&2; exit 1
-fi
-# Nor the runtime CLI (apple/Persona/Debug/, docs/operations/runtime-cli.md): its switches, its type, the accessibility hook it turns on.
-if strings "$APP/Persona" | grep -qE 'runtimeCLI|RuntimeCLI|showActionTray|openNeedsRow|openReceiptAll|_AXSSet(Automation|ReduceMotion)Enabled'; then
-  echo "DEBUG runtime or snapshot switches found in the Release binary" >&2; exit 1
-fi
+# Release must not contain the DEBUG-only simulator switches (apple/Persona/App/PersonaApp.swift and the pages they open),
+# listed one per line in scripts/release/debug_switches.txt, nor the runtime CLI (apple/Persona/Debug/,
+# docs/operations/runtime-cli.md): its switches, its type, the accessibility hooks it turns on. One read of all of
+# `strings`: piped into `grep -q` under pipefail, an early match passed (#10616, #10654).
+python3 scripts/release/debug_switches.py check "$APP/Persona"
 
 # Every bundle signed with its target's keychain groups (the app shares the Live Activity's persona with PersonaWidgets,
 # the push key with PersonaNotify): build 92 shipped without them (docs/operations/release.md "entitlements").
 python3 scripts/release/entitlements.py check "$ARCHIVE"
+# An iPhone app on a Mac must not strongly bind a symbol the Mac's frameworks lack (dyld stops before app code).
+python3 scripts/release/check_mac_imports.py "$APP/Persona"
+# Static archives linked without -force_load can silently drop cross-file Swift conformances such as
+# MarkdownUI.BlockNode: SwiftUI.View (#17178), causing swift_getAssociatedTypeWitnessSlow to abort at runtime.
+python3 scripts/release/check_swift_conformances.py "$APP/Persona"
 
-OPTS=$(mktemp -t export).plist
+OPTS_DIR=""
+IPA_DIR=""
+cleanup() {
+  [ -z "$OPTS_DIR" ] || rm -rf "$OPTS_DIR"
+  [ -z "$IPA_DIR" ] || rm -rf "$IPA_DIR"
+}
+trap cleanup EXIT
+
+_tmpdir="${TMPDIR:-/tmp}"
+OPTS_DIR="$(mktemp -d "${_tmpdir%/}/persona-export.XXXXXX")"
+unset _tmpdir
+OPTS="$OPTS_DIR/export-options.plist"
 if [ -n "$EXPORT_ONLY" ]; then
-  python3 scripts/persona_config.py export-options "$OPTS" export
+  (umask 077 && python3 scripts/persona_config.py export-options "$OPTS" export)
   rm -rf "$OUT/export"
 else
-  python3 scripts/persona_config.py export-options "$OPTS" upload
+  (umask 077 && python3 scripts/persona_config.py export-options "$OPTS" upload)
 fi
 # The archive itself is signed automatically with a development profile (that is why its aps-environment reads
 # `development`); this step re-signs both bundles with the App Store profiles, which is where the shipped binary gets
 # aps-environment=production.
-xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$OPTS" -exportPath "$OUT/export" "${AUTH[@]}" \
+xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$OPTS" -exportPath "$OUT/export" ${AUTH[@]+"${AUTH[@]}"} \
   | grep -E "error:|EXPORT (SUCCEEDED|FAILED)|Upload"
+rm -rf "$OPTS_DIR"
+OPTS_DIR=""
 
 if [ -n "$EXPORT_ONLY" ]; then
   # Check the binary that would have been uploaded: re-signed entitlements must carry production push.
-  rm -rf "$OUT/ipa"
-  unzip -o -q "$OUT/export/Persona.ipa" -d "$OUT/ipa"
-  if ! codesign -d --entitlements :- "$OUT/ipa/Payload/Persona.app" 2>/dev/null | grep -q "<key>aps-environment</key><string>production</string>"; then
+  IPA_DIR="$PWD/$OUT/ipa"
+  rm -rf "$IPA_DIR"
+  unzip -o -q "$OUT/export/Persona.ipa" -d "$IPA_DIR"
+  if ! codesign -d --entitlements :- "$IPA_DIR/Payload/Persona.app" 2>/dev/null | grep -q "<key>aps-environment</key><string>production</string>"; then
     echo "aps-environment is not production in the exported ipa:" >&2
-    codesign -d --entitlements :- "$OUT/ipa/Payload/Persona.app" 2>/dev/null >&2
+    codesign -d --entitlements :- "$IPA_DIR/Payload/Persona.app" 2>/dev/null >&2
     exit 1
   fi
-  rm -rf "$OUT/ipa"
+  rm -rf "$IPA_DIR"
+  IPA_DIR=""
   python3 scripts/release/entitlements.py check "$OUT/export/Persona.ipa"
 fi
 if [ -z "${NO_UPLOAD:-}" ] && [ "${UPLOADER:-}" = asc ]; then

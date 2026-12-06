@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { BOARD_ORDER, boardSectionOf, boardSections, type BoardSectionKey } from "./task-board";
 import type { ReviewState } from "./supervision";
 import type { Session } from "./types";
-import type { Todo, TodoStatus } from "./todos";
+import { todoRank, type Todo, type TodoStatus } from "./todos";
 
 const todo = (id: string, created_at: string): Todo => ({ id, title: id, created_at, updated_at: created_at });
 const session = (sid: string): Session => ({ machine_id: "m", session_id: sid, title: sid, cwd: "/w", status: "idle", state: "idle" }) as Session;
@@ -20,7 +20,8 @@ describe("the task board (iOS TaskBoardSheet)", () => {
     ["interrupted", null, "waiting"],
     ["usage_limit", null, "waiting"],
     ["working", null, "working"],
-    ["not_started", null, "working"],
+    ["queued", null, "queued"],
+    ["not_started", null, "not_started"],
     ["unread", null, "unread"],
     ["follow_up", null, "stopped"],
     ["done", null, "done"],
@@ -35,7 +36,7 @@ describe("the task board (iOS TaskBoardSheet)", () => {
     ["done", "pending_review", "done"],
     ["follow_up", "", "stopped"],
     ["follow_up", "rework", "stopped"],
-    ["follow_up", "needs_user", "stopped"],
+    ["follow_up", "needs_user", "waiting"],
     ["follow_up", "accepted", "stopped"],
     ["unread", "cancelled", "unread"],
   ];
@@ -45,8 +46,47 @@ describe("the task board (iOS TaskBoardSheet)", () => {
     expect(boardSectionOf({ todo: td, status })).toBe(key);
   });
 
-  it("puts what the user must act on first: 等你, 待验收, 没开起来, then 在做, 做完了, 停着, 已完成 (#4896)", () => {
-    expect(BOARD_ORDER).toEqual(["waiting", "review", "failed", "working", "unread", "stopped", "done"]);
+  it("keeps cancelled tasks out of Done for both API representations", () => {
+    const doneAt = "2026-11-06T01:00:00Z";
+    const additive = { ...todo("additive-cancelled", "2026-11-06T00:00:00Z"), done_at: doneAt, done_by: "cancelled", cancelled_at: doneAt };
+    const legacy = supervised("legacy-cancelled", "cancelled", { done_at: doneAt, done_by: "review" });
+    const ordinaryDone = { ...todo("ordinary-done", "2026-11-06T00:00:00Z"), done_at: doneAt };
+    for (const td of [additive, legacy]) {
+      expect(boardSectionOf({ todo: td, status: "done" })).toBe("cancelled");
+      expect(todoRank(td, "done")).toBeGreaterThan(todoRank(ordinaryDone, "done"));
+    }
+    expect(boardSectionOf({ todo: ordinaryDone, status: "done" })).toBe("done");
+    expect(boardSections([
+      { todo: ordinaryDone, status: "done" },
+      { todo: additive, status: "done" },
+      { todo: legacy, status: "done" },
+    ], []).map((section) => [section.key, section.rows.map((row) => row.todo.id)])).toEqual([
+      ["done", ["ordinary-done"]],
+      ["cancelled", ["additive-cancelled", "legacy-cancelled"]],
+    ]);
+  });
+
+  it("keeps an unaccepted live delivery awaiting review", () => {
+    const td = { ...todo("live", "2026-11-06T00:00:00Z"), delivery: { state: "live" as const, at: "2026-11-06T01:00:00Z" } };
+    expect(boardSectionOf({ todo: td, status: "unread" })).toBe("review");
+    expect(boardSectionOf({ todo: { ...td, done_at: "2026-11-06T02:00:00Z" }, status: "done" })).toBe("done");
+  });
+
+  it("puts accepted and owner-waiting live deliveries before review", () => {
+    const delivery = { state: "live" as const, at: "2026-11-06T01:00:00Z" };
+    const accepted = {
+      ...supervised("accepted", "accepted", { delivery }),
+      supervision: { supervisor: "main", state: "accepted" as const, reviews: [{ at: "2026-11-06T02:00:00Z", verdict: "accepted" as const }] },
+    };
+    expect(boardSectionOf({ todo: accepted, status: "follow_up" })).toBe("done");
+    expect(todoRank(accepted, "follow_up")).toBe(8);
+    const waiting = supervised("waiting", "needs_user", { delivery });
+    expect(boardSectionOf({ todo: waiting, status: "follow_up" })).toBe("waiting");
+    expect(todoRank(waiting, "follow_up")).toBe(0);
+  });
+
+  it("places owner actions and reviews first, then running, queued and not started work", () => {
+    expect(BOARD_ORDER).toEqual(["waiting", "review", "failed", "working", "queued", "not_started", "parked", "unread", "stopped", "done", "cancelled"]);
     const rows = [
       { todo: todo("done", "2026-11-06T07:00:00Z"), status: "done" as const },
       { todo: todo("stopped", "2026-11-06T06:00:00Z"), status: "follow_up" as const },
@@ -71,12 +111,15 @@ describe("the task board (iOS TaskBoardSheet)", () => {
     const rows = [
       { todo: todo("old", "2026-11-01T00:00:00Z"), status: "working" as const },
       { todo: todo("new", "2026-11-03T00:00:00Z"), status: "not_started" as const },
+      { todo: todo("queued", "2026-11-03T00:00:00Z"), status: "queued" as const },
       { todo: todo("bad", "2026-11-02T00:00:00Z"), status: "failed" as const },
     ];
     const sections = boardSections(rows, [{ session: session("a"), state: "needs_you" }, { session: session("b"), state: "working" }]);
-    expect(sections.map((s) => s.key)).toEqual(["waiting", "failed", "working"]);
+    expect(sections.map((s) => s.key)).toEqual(["waiting", "failed", "working", "queued", "not_started"]);
     expect(sections[0].agents.map((a) => a.session.session_id)).toEqual(["a"]);
-    expect(sections[2].rows.map((r) => r.todo.id)).toEqual(["new", "old"]);
+    expect(sections[2].rows.map((r) => r.todo.id)).toEqual(["old"]);
+    expect(sections[3].rows.map((r) => r.todo.id)).toEqual(["queued"]);
+    expect(sections[4].rows.map((r) => r.todo.id)).toEqual(["new"]);
     expect(sections[2].agents.map((a) => a.session.session_id)).toEqual(["b"]);
   });
 

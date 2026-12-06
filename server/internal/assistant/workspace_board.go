@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workspaceboard"
 )
@@ -34,14 +37,25 @@ type workspaceBoardStore interface {
 	SaveWorkspaceSnapshot(context.Context, string, json.RawMessage) error
 }
 
-// boardBook serializes workspace discovery so a slow earlier request cannot overwrite a later snapshot.
+// boardBook admits one catalog refresh at a time without holding a lock during node IO.
 type boardBook struct {
-	discoverMu sync.Mutex
+	discoverMu      sync.Mutex
+	discovery       *workspaceDiscovery
+	discoveryErrors []workspaceDiscoveryError
+	mutateMu        sync.Mutex
+}
+
+type workspaceDiscovery struct {
+	done     chan struct{}
+	response map[string]any
+	err      error
 }
 
 func (s *Service) workspaceBoardRoutes() {
 	s.handle("GET /api/v1/workspace-board", s.getWorkspaceBoard)
 	s.handle("POST /api/v1/workspace-board", s.mutateWorkspaceBoard)
+	s.handle("GET /api/v1/workspace-board/activity", s.getWorkspaceBoardActivity)
+	s.handle("GET /api/v1/workspace-board/activity/{revision}", s.getWorkspaceBoardActivityDetail)
 	s.handle("GET /api/v1/workspaces", s.getWorkspaces)
 	s.workspaceBoardSettingsRoutes()
 }
@@ -115,10 +129,13 @@ func (s *Service) presentBoard(state workspaceboard.State) workspaceboard.State 
 }
 
 func (s *Service) writeBoard(w http.ResponseWriter, r *http.Request, state workspaceboard.State) {
+	_, activity := s.store().(workspaceBoardActivityStore)
 	apierr.WriteJSON(w, struct {
 		workspaceboard.State
-		CanWrite bool `json:"can_write"`
-	}{s.presentBoard(state), fullRole(r)})
+		CanWrite   bool `json:"can_write"`
+		BatchCards bool `json:"batch_cards"`
+		Activity   bool `json:"activity"`
+	}{s.presentBoard(state), fullRole(r), true, activity})
 }
 
 func (s *Service) getWorkspaceBoard(w http.ResponseWriter, r *http.Request) {
@@ -143,7 +160,7 @@ func (s *Service) mutateWorkspaceBoard(w http.ResponseWriter, r *http.Request) {
 	if store == nil {
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
 	var fields map[string]json.RawMessage
 	if err != nil || json.Unmarshal(body, &fields) != nil || fields["revision"] == nil || strings.TrimSpace(string(fields["revision"])) == "null" {
 		writeBodyErr(w, err, i18n.Err("hub-workspace_board.err_bad_request"))
@@ -156,6 +173,27 @@ func (s *Service) mutateWorkspaceBoard(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, 400, err)
 		return
 	}
+	// Keep single-card writes at their original bound. Batches can include up to
+	// 1000 card IDs, column IDs and anchors, each bounded by the domain model.
+	if op.Action != "batch_cards" && len(body) > 64<<10 {
+		writeBodyErr(w, &http.MaxBytesError{Limit: 64 << 10}, nil)
+		return
+	}
+	if op.Action == "batch_cards" {
+		for key := range fields {
+			if key != "revision" && key != "action" && key != "changes" {
+				apierr.Write(w, 400, workspaceboard.ErrInvalid)
+				return
+			}
+		}
+	} else if _, hasChanges := fields["changes"]; hasChanges {
+		apierr.Write(w, 400, workspaceboard.ErrInvalid)
+		return
+	}
+	// Serialize the revision check with node-side project and directory creation.
+	// Two requests at one revision must not both create before one board save loses.
+	s.board.mutateMu.Lock()
+	defer s.board.mutateMu.Unlock()
 	state, err := store.WorkspaceBoard(r.Context())
 	if err != nil {
 		apierr.Write(w, 503, err)
@@ -165,14 +203,29 @@ func (s *Service) mutateWorkspaceBoard(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteCode(w, 409, "conflict", db.ErrWorkspaceBoardConflict)
 		return
 	}
+	creating := op.CreateDirectory || op.DesktopApp != ""
+	if creating {
+		// Validate the board change before a node can create anything. A later
+		// conflict retains the directory and project, and a retry reuses them.
+		if err := validateBoardProject(state, op); err != nil {
+			apierr.Write(w, 400, err)
+			return
+		}
+	}
 	switch op.Action {
 	case "add_card":
-		if err := s.resolveBoardCard(r.Context(), &op); err != nil {
+		var boundDirectories []string
+		for _, card := range state.Cards {
+			if s.effectiveBoardMachine(card.MachineID) == s.effectiveBoardMachine(op.MachineID) {
+				boundDirectories = append(boundDirectories, card.Cwd)
+			}
+		}
+		if err := s.resolveBoardCard(r.Context(), &op, boundDirectories...); err != nil {
 			apierr.Write(w, 400, err)
 			return
 		}
 		for _, card := range state.Cards {
-			if s.effectiveBoardMachine(card.MachineID) == op.MachineID && workspaceDirectory(card.Cwd) == workspaceDirectory(op.Cwd) {
+			if s.effectiveBoardMachine(card.MachineID) == op.MachineID && workspaceboard.CwdKey(card.Cwd) == workspaceboard.CwdKey(op.Cwd) {
 				apierr.Write(w, 400, i18n.Err("hub-workspace_board.err_already_bound"))
 				return
 			}
@@ -200,7 +253,7 @@ func (s *Service) mutateWorkspaceBoard(w http.ResponseWriter, r *http.Request) {
 }
 
 // Only the node can resolve a directory on its filesystem; the HTTP caller cannot forge discovery metadata.
-func (s *Service) resolveBoardCard(ctx context.Context, op *workspaceboard.Mutation) error {
+func (s *Service) resolveBoardCard(ctx context.Context, op *workspaceboard.Mutation, boundDirectories ...string) error {
 	m, ok := s.boardMachineOf(op.MachineID)
 	if !ok {
 		return i18n.Err("hub-workspace_board.err_unknown_machine")
@@ -209,13 +262,17 @@ func (s *Service) resolveBoardCard(ctx context.Context, op *workspaceboard.Mutat
 		return i18n.Err("hub-workspace_board.err_offline")
 	}
 	op.MachineID = m.ID
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	timeout := 12 * time.Second
+	if op.CreateDirectory || op.DesktopApp != "" {
+		timeout = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var selected *proto.Workspace
 	if op.WorkspaceID != "" {
 		sessions, _ := s.boardSessions(m.ID)
 		for _, session := range sessions {
-			candidate := workspaceForSession(m.ID, session)
+			candidate := session.workspace(m.ID)
 			if candidate.Cwd != "" && candidate.ID == op.WorkspaceID {
 				selected = &candidate
 				break
@@ -247,7 +304,17 @@ func (s *Service) resolveBoardCard(ctx context.Context, op *workspaceboard.Mutat
 		return i18n.Err("hub-workspace_board.err_pick_directory")
 	}
 	var resolved proto.Workspace
-	if err := s.nodeCall(ctx, m.ID, "workspace.resolve", map[string]any{"path": op.Cwd}, &resolved); err != nil {
+	method := "workspace.resolve"
+	params := map[string]any{"path": op.Cwd}
+	if op.CreateDirectory || op.DesktopApp != "" {
+		method = "workspace.create"
+		params["bound_directories"] = boundDirectories
+		title := strings.TrimSpace(*op.Title)
+		key := sha256.Sum256([]byte(m.ID + "\x00" + workspaceboard.CwdKey(op.Cwd) + "\x00" + title + "\x00" + op.DesktopApp))
+		params["name"], params["desktop_app"] = title, op.DesktopApp
+		params["create_directory"], params["idempotency_key"] = op.CreateDirectory, "persona-project-"+hex.EncodeToString(key[:])
+	}
+	if err := s.nodeCall(ctx, m.ID, method, params, &resolved); err != nil {
 		return i18n.Err("hub-workspace_board.err_resolve_failed", i18n.Args{"error": err.Error()})
 	}
 	if resolved.Cwd == "" || !resolved.Available {
@@ -272,6 +339,24 @@ func (s *Service) resolveBoardCard(ctx context.Context, op *workspaceboard.Mutat
 	return nil
 }
 
+func validateBoardProject(state workspaceboard.State, op workspaceboard.Mutation) error {
+	if op.Action != "add_card" || op.WorkspaceID != "" || op.Title == nil {
+		return i18n.Err("hub-workspace_board.err_project_binding")
+	}
+	if op.DesktopApp != "" && op.DesktopApp != "codex_app" && op.DesktopApp != "claude_desktop" {
+		return i18n.Err("hub-workspace_board.err_desktop_application")
+	}
+	if strings.TrimSpace(op.Cwd) == "" {
+		return i18n.Err("hub-workspace_board.err_project_directory")
+	}
+	// Apply checks the title, destination column and capacity before filesystem
+	// work. Discovery fields below are placeholders; the node supplies the real ones.
+	op.ID, op.WorkspaceID, op.Source = "validation_"+randomHex(12), "validation", "directory"
+	op.Cwd = "/persona-project-validation/" + op.ID
+	_, err := workspaceboard.Apply(state, op)
+	return err
+}
+
 func workspaceDirectory(p string) string {
 	if canonical, err := workspaceboard.CanonicalCwd(p); err == nil {
 		return canonical
@@ -290,41 +375,89 @@ func qualifyWorkspace(machine string, w proto.Workspace) proto.Workspace {
 	if w.SourceID == "" {
 		w.SourceID = w.Cwd
 	}
-	sum := sha256.Sum256([]byte(machine + "\x00" + w.Source + "\x00" + w.SourceID))
+	identity := machine + "\x00" + w.Source + "\x00" + w.SourceID
+	if w.Source == "codex_app" || w.Source == proto.SourceClaudeDesktop {
+		// A native desktop project can have several roots, each selectable on the board.
+		identity += "\x00" + workspaceboard.CwdKey(w.Cwd)
+	}
+	sum := sha256.Sum256([]byte(identity))
 	w.ID, w.MachineID = "ws_"+hex.EncodeToString(sum[:12]), machine
+	w.HiddenByDirectory = false
 	return w
 }
 
-func sessionBoardDirectory(s proto.Session) string {
-	if s.WorkspaceCwd != "" {
-		return workspaceDirectory(s.WorkspaceCwd)
+// numberNativePins keeps one computer's native pins (proto.Workspace.PinOrder) numbered 1, 2, … in one order, whatever
+// mix of rows the catalog was merged from: the order its node decided (node's rankNativePins), the pins an older node
+// gave only a time (pinned_at) after those, newest first, and the rows of a source that failed this time (kept, from the
+// snapshot) after the rows listed now, each in its own order. Numbering a catalog that is already consistent changes
+// nothing, so a snapshot read back while its computer is unreachable keeps its order.
+func numberNativePins(rows []proto.Workspace, kept map[string]bool) {
+	type pin struct {
+		row   int
+		kept  bool
+		order int
+		at    time.Time
 	}
-	return workspaceDirectory(s.Cwd)
+	var pins []pin
+	for i := range rows {
+		at, err := time.Parse(time.RFC3339Nano, rows[i].PinnedAt)
+		if err != nil {
+			at = time.Time{}
+		}
+		if rows[i].PinOrder <= 0 && at.IsZero() {
+			rows[i].PinOrder = 0
+			continue
+		}
+		pins = append(pins, pin{row: i, kept: kept[rows[i].ID], order: max(rows[i].PinOrder, 0), at: at})
+	}
+	slices.SortStableFunc(pins, func(a, b pin) int {
+		switch {
+		case a.kept != b.kept:
+			if b.kept {
+				return -1
+			}
+			return 1
+		case (a.order > 0) != (b.order > 0):
+			if a.order > 0 {
+				return -1
+			}
+			return 1
+		case a.order > 0:
+			return cmp.Compare(a.order, b.order)
+		}
+		return b.at.Compare(a.at)
+	})
+	for i, p := range pins {
+		rows[p.row].PinOrder = i + 1
+	}
 }
 
-// boardSessions are, of a machine's sessions, the first to name each directory (WorkspaceCwd, else Cwd), in list order,
-// and how many its node listed. The board reads a directory's first session only: a later one in the same directory
-// is either taken as that first one was or skipped, since sessionBoardDirectory canonicalizes a path to one it leaves
-// as it is. So a machine listing thousands of sessions in a few directories copies a few.
-func (s *Service) boardSessions(machine string) ([]proto.Session, int) {
+type sessionDirectory struct {
+	cwd   string
+	title string
+}
+
+// boardSessions projects the first session naming each directory. Keep only
+// the fields used by workspace discovery while walking the device inventory.
+func (s *Service) boardSessions(machine string) ([]sessionDirectory, int) {
 	named := map[string]bool{}
-	return s.nodeSessionsWhere(machine, func(sess *proto.Session) bool {
+	var dirs []sessionDirectory
+	_, listed := s.nodeSessionsWhere(machine, func(sess *proto.Session) bool {
 		dir := cmp.Or(sess.WorkspaceCwd, sess.Cwd)
 		if dir == "" || named[dir] {
-			return false // none (sessionBoardDirectory ""), or one already read
+			return false
 		}
 		named[dir] = true
-		return true
+		if !identity.IsGoSuiteScratch(dir) {
+			dirs = append(dirs, sessionDirectory{cwd: workspaceDirectory(dir), title: cmp.Or(sess.SpaceName, sess.Cwd)})
+		}
+		return false // the projection above is all we need from this session
 	})
+	return dirs, listed
 }
 
-func workspaceForSession(machine string, s proto.Session) proto.Workspace {
-	title := s.SpaceName
-	if title == "" {
-		title = s.Cwd
-	}
-	cwd := sessionBoardDirectory(s)
-	return qualifyWorkspace(machine, proto.Workspace{Source: "session-directory", SourceID: cwd, Title: title, Cwd: cwd})
+func (d sessionDirectory) workspace(machine string) proto.Workspace {
+	return qualifyWorkspace(machine, proto.Workspace{Source: "session-directory", SourceID: d.cwd, Title: d.title, Cwd: d.cwd})
 }
 
 type workspaceDiscoveryError struct {
@@ -332,33 +465,122 @@ type workspaceDiscoveryError struct {
 	Error     string `json:"error"`
 }
 
+// getWorkspaces serves persisted catalogs while one bounded refresh runs independently
+// of the requesting client. Cold callers share that refresh instead of queueing node IO.
 func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
-	l := s.requestLang(r)
 	store := s.boardStore(w)
 	if store == nil {
 		return
 	}
-	// Serialize discovery so a slow earlier request cannot overwrite a later snapshot in this hub.
-	s.board.discoverMu.Lock()
-	defer s.board.discoverMu.Unlock()
 	cached, err := store.ListWorkspaceSnapshots(r.Context())
 	if err != nil {
 		apierr.Write(w, 503, err)
 		return
 	}
+	fresh := r.URL.Query().Get("fresh") == "1"
+	waitCtx := r.Context()
+	var fallback map[string]any
+	if fresh {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(waitCtx, 1500*time.Millisecond)
+		defer cancel()
+		fallback, err = s.workspaceCatalog(r, store, true)
+		if err != nil {
+			apierr.Write(w, 503, err)
+			return
+		}
+	}
+	writeStale := func() {
+		if r.Context().Err() == nil {
+			fallback["stale"] = true
+			apierr.WriteJSON(w, fallback)
+		}
+	}
+	s.board.discoverMu.Lock()
+	flight := s.board.discovery
+	if fresh && flight != nil {
+		// An earlier poll may already have read the host before the mutation.
+		// Drain it before starting (or sharing) a read admitted after this request.
+		s.board.discoverMu.Unlock()
+		select {
+		case <-flight.done:
+		case <-waitCtx.Done():
+			writeStale()
+			return
+		}
+		s.board.discoverMu.Lock()
+		flight = s.board.discovery
+	}
+	if flight == nil {
+		flight = &workspaceDiscovery{done: make(chan struct{})}
+		s.board.discovery = flight
+		ctx, cancel := context.WithTimeout(s.runCtx(), 2*time.Second)
+		refresh := r.Clone(ctx)
+		go func() {
+			defer cancel()
+			flight.response, flight.err = s.workspaceCatalog(refresh, store, false)
+			s.board.discoverMu.Lock()
+			s.board.discovery = nil
+			if flight.response != nil {
+				s.board.discoveryErrors, _ = flight.response["errors"].([]workspaceDiscoveryError)
+			}
+			close(flight.done)
+			s.board.discoverMu.Unlock()
+		}()
+	}
+	s.board.discoverMu.Unlock()
+	var response map[string]any
+	if fresh || len(cached) == 0 {
+		select {
+		case <-flight.done:
+			response, err = flight.response, flight.err
+			if fresh {
+				if err != nil || response == nil {
+					writeStale()
+					return
+				}
+				response = maps.Clone(response)
+				failures, _ := response["errors"].([]workspaceDiscoveryError)
+				response["stale"] = len(failures) != 0
+			}
+		case <-waitCtx.Done():
+			if fresh {
+				writeStale()
+			}
+			return
+		}
+	} else {
+		response, err = s.workspaceCatalog(r, store, true)
+	}
+	if err != nil {
+		apierr.Write(w, 503, err)
+		return
+	}
+	apierr.WriteJSON(w, response)
+}
+
+func (s *Service) workspaceCatalog(r *http.Request, store workspaceBoardStore, cachedOnly bool) (map[string]any, error) {
+	l := s.requestLang(r)
+	cached, err := store.ListWorkspaceSnapshots(r.Context())
+	if err != nil {
+		return nil, err
+	}
 	// Keep the newest raw snapshot per effective machine. Decode and qualify it only when discovery needs a fallback.
 	byMachine := map[string]db.WorkspaceSnapshotRow{}
 	for _, row := range cached {
 		machine := s.effectiveBoardMachine(row.MachineID)
-		if previous, ok := byMachine[machine]; ok && !row.UpdatedAt.After(previous.UpdatedAt) {
-			continue
+		if previous, ok := byMachine[machine]; ok {
+			// Windows can stamp successive snapshots with the same clock value.
+			// On a tie, the current machine's catalog supersedes an absorbed alias.
+			if row.UpdatedAt.Before(previous.UpdatedAt) || (row.UpdatedAt.Equal(previous.UpdatedAt) && (previous.MachineID == machine || row.MachineID != machine)) {
+				continue
+			}
 		}
 		byMachine[machine] = row
 	}
 	state, err := store.WorkspaceBoard(r.Context())
 	if err != nil {
-		apierr.Write(w, 503, err)
-		return
+		return nil, err
 	}
 	state = s.presentBoard(state)
 	type discovered struct {
@@ -367,6 +589,8 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 		err          error
 		at           time.Time
 		directories  map[string]bool
+		sessions     []sessionDirectory
+		listed       int
 		sourceErrors []proto.WorkspaceSourceError
 	}
 	machines := s.boardMachines()
@@ -374,30 +598,44 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 	for _, m := range machines {
 		go func(m boardMachine) {
 			v := discovered{machine: m, at: time.Now().UTC()}
-			if !s.boardMachineOnline(m.ID) {
+			v.sessions, v.listed = s.boardSessions(m.ID)
+			if cachedOnly || !s.boardMachineOnline(m.ID) {
 				results <- v
 				return
 			}
-			ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 			defer cancel()
+			var paths []string
 			var response proto.WorkspacesResponse
 			v.err = s.nodeCall(ctx, m.ID, "workspaces.list", map[string]any{}, &response)
 			v.sourceErrors = response.Errors
 			if v.err == nil {
 				v.workspaces = make([]proto.Workspace, 0, len(response.Workspaces))
 				for _, item := range response.Workspaces {
+					if identity.IsGoSuiteScratch(item.Cwd) {
+						continue
+					}
 					item = qualifyWorkspace(m.ID, item)
 					item.Online = true
 					item.LastSeen = v.at.Format(time.RFC3339Nano)
 					v.workspaces = append(v.workspaces, item)
+					if item.Available && item.Cwd != "" {
+						paths = append(paths, item.Cwd)
+					}
 				}
 			}
-			var paths []string
+			for _, session := range v.sessions {
+				paths = append(paths, session.cwd)
+			}
 			for _, c := range state.Cards {
 				if c.MachineID == m.ID {
 					paths = append(paths, c.Cwd)
 				}
 			}
+			// Check availability on the owning computer. A connected node may hold stale
+			// engine workspaces and session metadata for directories that are gone.
+			slices.Sort(paths)
+			paths = slices.Compact(paths)
 			v.directories = map[string]bool{}
 			for start := 0; start < len(paths); start += 200 {
 				end := min(start+200, len(paths))
@@ -419,6 +657,11 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []proto.Workspace{}
 	errs := []workspaceDiscoveryError{}
+	if cachedOnly {
+		s.board.discoverMu.Lock()
+		errs = append(errs, s.board.discoveryErrors...)
+		s.board.discoverMu.Unlock()
+	}
 	known := map[string]bool{}
 	for range machines {
 		result := <-results
@@ -436,6 +679,13 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if cachedOnly {
+			result.directories = map[string]bool{}
+			for _, item := range entries {
+				result.directories[item.Cwd] = item.Available
+			}
+		}
+		kept := map[string]bool{} // the rows of a source that failed this time, kept from the snapshot
 		if len(result.sourceErrors) > 0 {
 			failed := map[string]bool{}
 			present := map[string]bool{}
@@ -454,37 +704,46 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 						if failed[item.Source] && !present[item.ID] {
 							item.Available = false
 							entries = append(entries, item)
+							kept[item.ID] = true
 						}
 					}
 				}
 			}
 		}
+		// Old snapshots can still contain scratch entries from before discovery skipped them.
+		entries = slices.DeleteFunc(entries, func(item proto.Workspace) bool { return identity.IsGoSuiteScratch(item.Cwd) })
 		for i := range entries {
-			entries[i] = qualifyWorkspace(m.ID, entries[i])
-			entries[i].Online = online
-			if result.err != nil || !online {
-				entries[i].Available = false
+			item := &entries[i]
+			item.Online = online
+			exists, checked := result.directories[item.Cwd]
+			if item.Source == "session-directory" {
+				item.Available = online && exists
+				if item.Available && !cachedOnly {
+					item.LastSeen = result.at.Format(time.RFC3339Nano)
+				}
+			} else if result.err != nil || !online || (checked && !exists) {
+				item.Available = false
 			}
 		}
 		if result.err != nil {
 			errs = append(errs, workspaceDiscoveryError{m.ID, i18n.Localize(result.err, l)})
 		}
-		sessions, listed := s.boardSessions(m.ID)
 		containsDirectory := func(cwd string) bool {
 			for _, item := range entries {
-				if workspaceDirectory(item.Cwd) == workspaceDirectory(cwd) {
+				if workspaceboard.CwdKey(item.Cwd) == workspaceboard.CwdKey(cwd) {
 					return true
 				}
 			}
 			return false
 		}
-		for _, session := range sessions {
-			if sessionBoardDirectory(session) == "" || containsDirectory(sessionBoardDirectory(session)) {
+		for _, session := range result.sessions {
+			cwd := session.cwd
+			if containsDirectory(cwd) {
 				continue
 			}
-			item := workspaceForSession(m.ID, session)
-			item.Online, item.Available = online, online
-			if online {
+			item := session.workspace(m.ID)
+			item.Online, item.Available = online, online && result.directories[cwd]
+			if item.Available && !cachedOnly {
 				item.LastSeen = result.at.Format(time.RFC3339Nano)
 			}
 			entries = append(entries, item)
@@ -497,17 +756,18 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 		}
 		for i := range entries {
 			for _, card := range state.Cards {
-				if card.MachineID == m.ID && workspaceDirectory(card.Cwd) == entries[i].Cwd {
+				if card.MachineID == m.ID && workspaceboard.CwdKey(card.Cwd) == workspaceboard.CwdKey(entries[i].Cwd) {
 					entries[i].Available = online && result.directories[card.Cwd]
-					if entries[i].Available {
+					if entries[i].Available && !cachedOnly {
 						entries[i].LastSeen = result.at.Format(time.RFC3339Nano)
 					}
 					break
 				}
 			}
 		}
+		numberNativePins(entries, kept)
 		// Persist the merged directory catalog, not only spaces that still have a host terminal.
-		if online && (result.err == nil || listed > 0) {
+		if !cachedOnly && online && (result.err == nil || result.listed > 0) {
 			raw, _ := json.Marshal(entries)
 			if err := store.SaveWorkspaceSnapshot(r.Context(), m.ID, raw); err != nil {
 				errs = append(errs, workspaceDiscoveryError{m.ID, i18n.T(l, "hub-workspace_board.err_snapshot_save")})
@@ -523,7 +783,7 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 	for _, card := range state.Cards {
 		found := false
 		for _, item := range out {
-			if item.MachineID == card.MachineID && workspaceDirectory(item.Cwd) == card.Cwd {
+			if item.MachineID == card.MachineID && workspaceboard.CwdKey(item.Cwd) == workspaceboard.CwdKey(card.Cwd) {
 				found = true
 				break
 			}
@@ -532,13 +792,27 @@ func (s *Service) getWorkspaces(w http.ResponseWriter, r *http.Request) {
 			out = append(out, proto.Workspace{ID: card.WorkspaceID, MachineID: card.MachineID, Source: card.Source, SourceID: card.SourceID, Title: card.Title, Cwd: card.Cwd, Branch: card.Branch})
 		}
 	}
+	// Decorate hidden_by_directory on the response only (after snapshots are persisted), so enabling, disabling or
+	// removing a hidden_agent_dirs rule takes effect immediately without leaving stale flags in workspace_snapshots.
+	if s.agentDirs != nil {
+		matchers := map[string]func(string) bool{}
+		for i := range out {
+			mid := out[i].MachineID
+			match, seen := matchers[mid]
+			if !seen {
+				match = s.workspaceDirHidden(r.Context(), mid)
+				matchers[mid] = match
+			}
+			out[i].HiddenByDirectory = match != nil && match(out[i].Cwd)
+		}
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].MachineID != out[j].MachineID {
 			return out[i].MachineID < out[j].MachineID
 		}
 		return out[i].ID < out[j].ID
 	})
-	apierr.WriteJSON(w, map[string]any{"workspaces": out, "errors": errs})
+	return map[string]any{"workspaces": out, "errors": errs}, nil
 }
 
 // requestLang is the language the request asked for (the hub's relay passes Accept-Language on), else the user's.

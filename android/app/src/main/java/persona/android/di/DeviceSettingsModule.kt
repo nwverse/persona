@@ -62,6 +62,8 @@ class WiredDeviceSettings @Inject constructor(
                                     throw error
                                 }
                             }
+                            override suspend fun browserLogin(id: String, hub: String, allow: Boolean?) =
+                                checked { http.browserLogin(id, hub, allow) }
                             override suspend fun devices() = checked { http.devices() }
                             override suspend fun revoke(credentialId: String) = checked { http.revoke(credentialId) }
                             override suspend fun preferences() = checked { http.preferences() }.also { mutablePreferences.value = it }
@@ -71,6 +73,10 @@ class WiredDeviceSettings @Inject constructor(
                             override suspend fun pairCode() = checked { http.pairCode() }
                             override suspend fun saveMutedManagers(ids: List<String>) = checked { http.saveMutedManagers(ids) }
                                 .also { saved -> mutablePreferences.update { it?.copy(mutedManagers = saved) } }
+                            override suspend fun saveQuietHours(quiet: QuietHours) = checked { http.saveQuietHours(quiet) }
+                                .also { saved -> mutablePreferences.update { it?.copy(quiet = saved) } }
+                            override suspend fun lowDistraction() = checked { http.lowDistraction() }
+                            override suspend fun saveLowDistraction(on: Boolean) = checked { http.saveLowDistraction(on) }
                         }
                     }
                     mutableBinding.value = SettingsBinding(data.scope.path, adapter, address)
@@ -90,6 +96,9 @@ class WiredDeviceSettings @Inject constructor(
     }
 
     override suspend fun refreshPreferences(): DeviceNotificationPreferences? = binding.value?.deviceSettings?.preferences()
+
+    override suspend fun refreshPreferencesForGroup(namespace: String?): DeviceNotificationPreferences? =
+        runtime.groups.value.firstOrNull { it.namespace == namespace }?.let { catchUpPreferences(it) }
 
     override suspend fun refreshPreferencesForCatchUp(): Map<String?, DeviceNotificationPreferences> =
         runtime.groups.value.associate { group -> group.namespace to catchUpPreferences(group) }

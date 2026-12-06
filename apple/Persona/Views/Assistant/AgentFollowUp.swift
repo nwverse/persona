@@ -29,23 +29,29 @@ import SwiftUI
     /// One field of the page, as it is written.
     enum Change: Equatable {
         case startRequested(Bool)
+        case defaultPermission(String)
         case workspace(String)
+        case orchestrationPolicy(String)
         case mainSupervises(Bool)
         case agentTasks(Bool)
+        case closeEndedTerminals(Bool)
         case idleHours(Int)
         case archiveDays(Int)
         case naming(Bool)
         case namingMax(Int)
         case namingInterval(Int)
 
-        enum Field: Hashable { case startRequested, workspace, mainSupervises, agentTasks, idleHours, archiveDays, naming, namingMax, namingInterval }
+        enum Field: Hashable { case startRequested, defaultPermission, workspace, orchestrationPolicy, mainSupervises, agentTasks, closeEndedTerminals, idleHours, archiveDays, naming, namingMax, namingInterval }
 
         var field: Field {
             switch self {
             case .startRequested: .startRequested
+            case .defaultPermission: .defaultPermission
             case .workspace: .workspace
+            case .orchestrationPolicy: .orchestrationPolicy
             case .mainSupervises: .mainSupervises
             case .agentTasks: .agentTasks
+            case .closeEndedTerminals: .closeEndedTerminals
             case .idleHours: .idleHours
             case .archiveDays: .archiveDays
             case .naming: .naming
@@ -59,9 +65,12 @@ import SwiftUI
             var b = APIClient.AssistantConfigBody()
             switch self {
             case .startRequested(let on): b.startRequestedTasks = on
+            case .defaultPermission(let mode): b.defaultPermissionMode = mode
             case .workspace(let value): b.taskWorkspacePreference = value
+            case .orchestrationPolicy(let value): b.orchestrationPolicy = value
             case .mainSupervises(let on): b.mainSupervisesOwnTasks = on
             case .agentTasks(let on): b.agentTasks = on
+            case .closeEndedTerminals(let on): b.closeEndedTerminals = on
             case .idleHours(let hours): b.idleCloseHours = hours
             case .archiveDays(let days): b.archiveClosedDays = days
             case .naming(let on): b.agentAutoNaming = on
@@ -74,9 +83,12 @@ import SwiftUI
         func apply(to s: inout APIClient.AssistantState) {
             switch self {
             case .startRequested(let on): s.startRequestedTasks = on
+            case .defaultPermission(let mode): s.defaultPermissionMode = mode
             case .workspace(let value): s.taskWorkspacePreference = value
+            case .orchestrationPolicy(let value): s.orchestrationPolicy = value
             case .mainSupervises(let on): s.mainSupervisesOwnTasks = on
             case .agentTasks(let on): s.agentTasks = on
+            case .closeEndedTerminals(let on): s.closeEndedTerminals = on
             case .idleHours(let hours): s.idleCloseHours = hours
             case .archiveDays(let days): s.archiveClosedDays = days
             case .naming(let on): s.agentAutoNaming = on
@@ -90,9 +102,12 @@ import SwiftUI
     static func copy(_ field: Change.Field, from source: APIClient.AssistantState, to target: inout APIClient.AssistantState) {
         switch field {
         case .startRequested: if let v = source.startRequestedTasks { target.startRequestedTasks = v }
+        case .defaultPermission: if let v = source.defaultPermissionMode { target.defaultPermissionMode = v }
         case .workspace: if let v = source.taskWorkspacePreference { target.taskWorkspacePreference = v }
+        case .orchestrationPolicy: if let v = source.orchestrationPolicy { target.orchestrationPolicy = v }
         case .mainSupervises: if let v = source.mainSupervisesOwnTasks { target.mainSupervisesOwnTasks = v }
         case .agentTasks: if let v = source.agentTasks { target.agentTasks = v }
+        case .closeEndedTerminals: if let v = source.closeEndedTerminals { target.closeEndedTerminals = v }
         case .idleHours: if let v = source.idleCloseHours { target.idleCloseHours = v }
         case .archiveDays: if let v = source.archiveClosedDays { target.archiveClosedDays = v }
         case .naming: if let v = source.agentAutoNaming { target.agentAutoNaming = v }
@@ -133,11 +148,12 @@ import SwiftUI
         return !(s.manager ?? "").isEmpty && (1...AgentFollowUpText.maxNames).contains(max) && (0...AgentFollowUpText.maxHours).contains(every)
     }
 
-    /// Whether the hub has any of the page's settings: the profile shows its row only then.
+    /// Whether the hub has any of this page's settings: the profile shows its row only then. Default Permissions lives
+    /// in Settings › Agent and the Direction sheet, so that field alone must not open a page with none of its own rows.
     static func offered(_ s: APIClient.AssistantState?) -> Bool {
         guard let s else { return false }
-        return s.startRequestedTasks != nil || s.taskWorkspacePreference != nil || s.mainSupervisesOwnTasks != nil || s.agentTasks != nil
-            || s.idleCloseHours != nil || s.archiveClosedDays != nil || s.agentAutoNaming != nil
+        return s.startRequestedTasks != nil || s.taskWorkspacePreference != nil || !(s.orchestrationPolicy ?? "").isEmpty || s.mainSupervisesOwnTasks != nil || s.agentTasks != nil
+            || s.idleCloseHours != nil || s.archiveClosedDays != nil || s.agentAutoNaming != nil || s.closeEndedTerminals != nil
     }
 
     func load() async {
@@ -174,6 +190,15 @@ import SwiftUI
         defer { saving.remove(change.field) }
         do {
             let answer = try await api.setAssistant(change.body)
+            if case .defaultPermission(let mode) = change, answer.defaultPermissionMode != mode {
+                throw APIError(status: 0, message: String(localized: "The hub did not confirm the new-conversation permission."))
+            }
+            if case .orchestrationPolicy(let policy) = change {
+                let ownerMatches = (before.manager ?? "").isEmpty || answer.manager == before.manager
+                if !ownerMatches || answer.orchestrationPolicy != policy {
+                    throw APIError(status: 0, message: String(localized: "The assistant did not confirm the task orchestration policy. Reload before trying again."))
+                }
+            }
             if var now = state { Self.copy(change.field, from: answer, to: &now); state = now }
             deps.saved(answer)
         } catch {
@@ -181,6 +206,74 @@ import SwiftUI
             let text = error.shown ?? String(localized: "Can't reach the hub")
             deps.toast(Toast(String(localized: "Couldn't save: \(text) [Agent Follow-Up]"), style: .error))
         }
+    }
+}
+
+/// The shared new-conversation permission control. Settings › Agent and a direction's title menu use this same picker,
+/// backed by the manager's `default_permission_mode`; neither place creates a second setting.
+struct DefaultPermissionPicker: View {
+    let page: AgentFollowUpModel
+    let mode: String
+
+    var body: some View {
+        Picker(selection: Binding(get: { mode }, set: { value in
+            guard value != mode else { return }
+            Task { await page.set(.defaultPermission(value)) }
+        })) {
+            ForEach(SessionModes.listed(SessionModes.assistantModes, current: mode)) { option in
+                Text(option.title).lineLimit(1).tag(option.id)
+            }
+        } label: {
+            Label { Text("New Conversation Permissions").lineLimit(2) } icon: { ThemedIcon(Theme.Icon.permissions) }
+        }
+        .pickerStyle(.menu)
+        .disabled(page.saving.contains(.defaultPermission))
+        .accessibilityIdentifier("default-permission-mode")
+    }
+}
+
+/// A section with the hub's current value, an immediate local choice and a sparse confirmed write. A hub from before the
+/// setting leaves it out, as Agent Follow-Up's other optional rows do.
+struct DefaultPermissionsSettingsSection: View {
+    @State private var page = AgentFollowUpModel()
+
+    var body: some View {
+        Group {
+            if let mode = page.state?.defaultPermissionMode {
+                Section {
+                    DefaultPermissionPicker(page: page, mode: mode)
+                    if let option = SessionModes.assistantModes.first(where: { $0.id == mode }) {
+                        Text(option.detail).font(Theme.Font.caption)
+                            .foregroundStyle(mode == "bypassPermissions" ? Theme.danger : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } header: {
+                    Text("Default Permissions")
+                } footer: {
+                    Text("Applies to new conversations without an explicit choice. Existing conversations keep their current permission mode.")
+                }
+            } else if page.state == nil {
+                Section {
+                    if let error = page.error {
+                        Label(error, systemImage: Theme.Icon.error).font(Theme.Font.label).foregroundStyle(Theme.danger)
+                        Button("Reload [Lark Chat Pins View 7bdd5c]") { Task { await page.load() } }.lineLimit(1)
+                    } else {
+                        ProgressView().frame(maxWidth: .infinity).padding(.vertical, Theme.Space.xl)
+                    }
+                }
+            }
+        }
+        .task { await page.load() }
+    }
+}
+
+/// The direction title menu's destination: exactly the section in Settings › Agent, not a direction-specific override.
+struct DefaultPermissionsView: View {
+    var body: some View {
+        SettingsForm { DefaultPermissionsSettingsSection() }
+            .themedGroupedPage()
+            .detailTitle(String(localized: "Default Permissions"))
+            .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -196,6 +289,15 @@ enum AgentFollowUpText {
     /// 1000 is the hub's most, shown as Unlimited.
     static let namePresets = [1, 3, 5, 10, maxNames]
     static let intervalPresets = [6, 12, 24, 48, 168]
+    static let orchestrationPolicies = ["guided", "model_led"]
+
+    static func orchestrationPolicyLabel(_ value: String) -> String {
+        switch value {
+        case "guided": String(localized: "Guided (default)")
+        case "model_led": String(localized: "Model-led")
+        default: value
+        }
+    }
 
     /// "12 hours", "2 days", "1 week": the largest whole unit; 0 is `never`.
     static func hours(_ h: Int, never: String) -> String {
@@ -272,8 +374,10 @@ struct AgentFollowUpView: View {
         SettingsForm {
             if let s = page.state {
                 startingSection(s)
+                orchestrationSection(s)
                 followUpSection(s)
                 tidyingSection(s)
+                terminalsSection(s)
                 if page.namesShown { namesSection(s) }
             } else if let error = page.error {
                 EmptyStateView(symbol: Theme.Icon.error, title: String(localized: "Couldn't load [Agent Follow-Up]"), message: error,
@@ -331,6 +435,31 @@ struct AgentFollowUpView: View {
         }
     }
 
+    @ViewBuilder private func orchestrationSection(_ s: APIClient.AssistantState) -> some View {
+        if let policy = s.orchestrationPolicy, !policy.isEmpty {
+            Section {
+                Picker(selection: Binding(get: { policy }, set: { value in
+                    guard value != policy, AgentFollowUpText.orchestrationPolicies.contains(value) else { return }
+                    Task { await page.set(.orchestrationPolicy(value)) }
+                })) {
+                    if !AgentFollowUpText.orchestrationPolicies.contains(policy) {
+                        Text(policy).lineLimit(1).tag(policy)
+                    }
+                    ForEach(AgentFollowUpText.orchestrationPolicies, id: \.self) { option in
+                        Text(AgentFollowUpText.orchestrationPolicyLabel(option)).lineLimit(1).tag(option)
+                    }
+                } label: {
+                    Label { Text("Task Orchestration").lineLimit(1) } icon: { ThemedIcon(Theme.Icon.supervised) }
+                }
+                .pickerStyle(.menu)
+                .disabled(page.saving.contains(.orchestrationPolicy))
+                .accessibilityIdentifier("followup-orchestration-policy")
+            } footer: {
+                Text("Model-led keeps safety and approval guardrails, replaces step-by-step workflow rules with concise principles, and shows unstarted backlog after task closeout. Best with flagship models.")
+            }
+        }
+    }
+
     @ViewBuilder private func followUpSection(_ s: APIClient.AssistantState) -> some View {
         if s.mainSupervisesOwnTasks != nil || s.agentTasks != nil {
             Section {
@@ -368,7 +497,22 @@ struct AgentFollowUpView: View {
             } header: {
                 Text("Tidying up [Agent Follow-Up]")
             } footer: {
-                Text("By default an idle Agent stops after 12 hours and keeps its terminal, and a closed session with no open task moves to Archived after 3 idle days.")
+                Text("By default an idle Agent stops after 12 hours and keeps its terminal (Close ended terminals closes it too), and a closed session with no open task moves to Archived after 3 idle days.")
+            }
+        }
+    }
+
+    /// Closing an Agent's terminal when its session ends (#10355): off by default, only from a hub that has it.
+    @ViewBuilder private func terminalsSection(_ s: APIClient.AssistantState) -> some View {
+        if let on = s.closeEndedTerminals {
+            Section {
+                SettingsSwitchRow(title: String(localized: "Close an Agent's Terminal When It Ends"), symbol: Theme.Icon.closeTab, titleLines: 2,
+                                  accessibilityID: "followup-close-ended-terminals", isOn: binding(on) { .closeEndedTerminals($0) })
+                    .disabled(page.saving.contains(.closeEndedTerminals))
+            } header: {
+                Text("Terminals [Agent Follow-Up]")
+            } footer: {
+                Text("Off by default. When an Agent Persona started is done, cancelled or quits, its terminal tab closes too. Busy Agents and terminals you opened yourself are never closed; the conversation is kept and can be resumed.")
             }
         }
     }

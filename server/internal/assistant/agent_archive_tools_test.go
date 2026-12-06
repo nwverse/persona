@@ -1,8 +1,9 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -10,22 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// answerArchiveCard answers the next card on the phone (allow or decline) and returns it; fails when none comes.
-func answerArchiveCard(t *testing.T, s *Service, allow bool, shown chan<- proto.Interaction) {
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		if qs := s.pendingQuestions(); len(qs) == 1 {
-			raw, _ := json.Marshal(proto.Resolution{Allow: &allow})
-			if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: qs[0].ID, Answer: raw}); err != nil {
-				t.Error(err)
-			}
-			shown <- qs[0]
-			return
-		}
-	}
-	t.Error("no card on the phone")
-	close(shown)
-}
 
 func archiveTool(t *testing.T, ft *fleetTest, name string, args map[string]any) (string, error) {
 	t.Helper()
@@ -110,6 +95,7 @@ func TestAgentArchiveToolRefusesBusy(t *testing.T) {
 // agent_archive with close asks on the phone every time: declined, nothing changes; allowed, it is archived and closed.
 func TestAgentArchiveCloseToolConfirms(t *testing.T) {
 	ft, row := closeTestService(t, nil)
+	ft.f.hello.Assistant.AutoApproveReversibleSettings = true
 	args := map[string]any{"machine": "mac", "session_id": row.SessionID, "close": true}
 	shown := make(chan proto.Interaction, 1)
 	go answerArchiveCard(t, ft.s, false, shown)

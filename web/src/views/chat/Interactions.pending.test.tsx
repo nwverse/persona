@@ -16,13 +16,16 @@ vi.mock("../../lib/ops", () => ({
 }));
 import { InteractionCard } from "./Interactions";
 import { PENDING_LINE_MS } from "../../lib/card-answer";
-import { getState, reset, upsertSession } from "../../lib/store";
+import { getState, reset, upsertSession, useStore } from "../../lib/store";
 import { t } from "../../i18n";
 import type { Interaction, Session } from "../../lib/types";
+import { loadPages } from "../../lib/lazy-page";
+
+await loadPages();
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const permission = { id: "p_1", machine_id: "m", session_id: "s", kind: "permission", tool_name: "Bash", tool_input: { command: "npm test" } } as Interaction;
+const permission = { id: "p_1", machine_id: "m", session_id: "s", kind: "permission", tool_name: "Bash", tool_input: { command: "git status" } } as Interaction;
 
 let host: HTMLDivElement;
 let root: Root;
@@ -80,6 +83,84 @@ describe("an answer on its way", () => {
     act(() => vi.advanceTimersByTime(PENDING_LINE_MS));
     expect(host.querySelector("[data-card-pending]")?.textContent).toBe(t("chat-interactions.pending_sending", { answer: t("lib-answered.allowed") }));
     vi.useRealTimers();
+    await act(async () => sent.finish(Promise.reject(new Error("Synthetic refusal"))));
+    await flush();
+  });
+
+  it("keeps a queued terminal answer visible and locked until the hub closes the card", async () => {
+    const question = {
+      id: "cxq_queue", machine_id: "m", session_id: "s", kind: "question", tool_name: "request_user_input_async", can_queue_answer: true,
+      created_at: "2026-01-01T00:00:00Z",
+      questions: [{ question: "Color?", multi_select: false, options: [{ label: "Green" }, { label: "Blue" }] }],
+    } as Interaction;
+    Object.assign(getState(), { interactions: [question], answered: {} });
+    function CardFromStore() {
+      const ix = useStore((state) => state.interactions.find((card) => card.id === question.id));
+      return ix ? <InteractionCard ix={ix} /> : null;
+    }
+    act(() => root.render(<CardFromStore />));
+    act(() => host.querySelector<HTMLButtonElement>("button[aria-pressed]")!.click());
+    await act(async () => sent.finish({ ok: true, status: "queued" }));
+    await flush();
+    expect(sent.calls).toEqual([{ answers: { "Color?": "Green" } }]);
+    expect(getState().interactions[0]?.answer_delivery).toBe("queued");
+    expect(host.querySelector("[data-card-pending]")?.textContent).toBe(t("chat-interactions.answer_queued"));
+    expect(host.querySelector("fieldset[disabled]")).toBeTruthy();
+  });
+
+  it("shows the server wait reason and elapsed time, and interrupts the existing delivery only once", async () => {
+    const at = Date.now();
+    const now = vi.spyOn(Date, "now").mockReturnValue(at + 12000);
+    const question = {
+      id: "q_wait", machine_id: "m", session_id: "s", kind: "question", tool_name: "request_user_input_async",
+      answer_delivery: "queued", answer_queued_at: new Date(at).toISOString(),
+      answer_wait_reason: "native_unavailable", can_interrupt_answer: true,
+      questions: [{ question: "Which?", multi_select: false, options: [{ label: "One" }] }],
+    } as Interaction;
+    try {
+      act(() => root.render(<InteractionCard ix={question} />));
+      expect(host.textContent).toContain(t("chat-interactions.answer_wait_native"));
+      expect(host.textContent).toContain(t("chat-interactions.answer_wait_elapsed", { seconds: 12 }));
+      const interrupt = button(t("chat-interactions.interrupt_deliver"));
+      expect(locked(interrupt)).toBe(false);
+      act(() => interrupt.click());
+      act(() => interrupt.click());
+      expect(sent.calls).toEqual([{ action: "interrupt_and_deliver" }]);
+      await act(async () => sent.finish({ status: "queued" }));
+    } finally { now.mockRestore(); }
+  });
+
+  it("reads an older manager queued card without a timestamp or recovery capability", () => {
+    const question = {
+      id: "q_legacy", machine_id: "m", session_id: "s", kind: "question", tool_name: "request_user_input_async",
+      answer_delivery: "queued",
+      questions: [{ question: "Which?", multi_select: false, options: [{ label: "One" }] }],
+    } as Interaction;
+    act(() => root.render(<InteractionCard ix={question} />));
+    expect(host.querySelector("[data-card-pending]")?.textContent).toBe(t("chat-interactions.answer_queued"));
+    expect(host.textContent).not.toContain(t("chat-interactions.interrupt_deliver"));
+    expect(host.querySelector("fieldset[disabled]")).toBeTruthy();
+  });
+
+  it("blocks QuestionCard global digit shortcuts across a remount while an offline answer is pending", async () => {
+    const question = {
+      id: "q_pending", machine_id: "m", session_id: "s", kind: "question", tool_name: "AskUserQuestion",
+      questions: [{ question: "Which?", multi_select: false, options: [{ label: "One" }, { label: "Two" }] }],
+    } as Interaction;
+    Object.assign(getState(), { interactions: [question], answered: {} });
+    act(() => root.render(<InteractionCard ix={question} />));
+    act(() => host.querySelectorAll<HTMLButtonElement>("button[aria-pressed]")[0]!.click());
+    expect(sent.calls).toEqual([{ answers: { "Which?": "One" } }]);
+    // Leave and reopen the chat: QuestionCard remounts with busy=false while fieldset stays disabled.
+    act(() => root.render(null));
+    act(() => root.render(<InteractionCard ix={question} />));
+    expect(host.querySelector("fieldset[disabled]")).toBeTruthy();
+    act(() => {
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "2", bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(host.querySelectorAll<HTMLButtonElement>("button[aria-pressed]")[1]!.getAttribute("aria-pressed")).toBe("false");
+    expect(sent.calls).toEqual([{ answers: { "Which?": "One" } }]);
     await act(async () => sent.finish(Promise.reject(new Error("Synthetic refusal"))));
     await flush();
   });

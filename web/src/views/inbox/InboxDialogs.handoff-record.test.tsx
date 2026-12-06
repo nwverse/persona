@@ -20,12 +20,17 @@ vi.mock("../../lib/router", () => ({ navigate: vi.fn() }));
 vi.mock("../../lib/new-agent", async (orig) => ({ ...(await orig<typeof import("../../lib/new-agent")>()), openNewAgent: vi.fn() }));
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 
+import { setPairedToken, setToken } from "../../lib/api";
 import { reloadInbox, resetInboxForTests, type InboxItem } from "../../lib/inbox";
+import { resetMessageFeedback, settleMessageEcho } from "../../lib/message-send";
 import { openNewAgent, type NewAgentPreset } from "../../lib/new-agent";
 import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
+import { keepFailed, outboxEntry, retryOutbox } from "../../lib/outbox";
 import { navigate } from "../../lib/router";
 import type { Session } from "../../lib/types";
+import { HandOffToasts } from "./InboxHandOff";
 import { HandOffDialog } from "./InboxDialogs";
+import { handOffs } from "./handoff-send";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -47,6 +52,8 @@ const hub = { record: 200 as number, start: 200 as number, startTitle: "Tool set
 beforeEach(() => {
   calls.length = 0;
   localStorage.clear();
+  resetMessageFeedback();
+  setToken("synthetic-handoff-token");
   resetManagerChoice();
   resetInboxForTests();
   setRosterDefault("assistant");
@@ -61,6 +68,7 @@ beforeEach(() => {
     const path = String(url);
     const method = init?.method ?? "GET";
     calls.push({ url: path, method, header: new Headers(init?.headers).get("X-Persona-Manager"), body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    if (path.endsWith("/handoff/queue")) return answer(404, {});
     if (path.endsWith("/handoff") && method === "POST") {
       // the main conversation's own hand-off carries the text; a record does not
       const json = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
@@ -85,8 +93,11 @@ function answer(status: number, body: unknown) {
 }
 
 afterEach(() => {
+  handOffs.reset();
   act(() => root.unmount());
   host.remove();
+  setToken("");
+  resetMessageFeedback();
   resetManagerChoice();
   resetInboxForTests();
   vi.unstubAllGlobals();
@@ -104,6 +115,90 @@ const pick = (label: string) => {
 const sendButton = () => [...document.body.querySelectorAll("button")].find((b) => b.textContent?.trim() === "发送") as HTMLButtonElement;
 const sends = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/handoff"));
 const records = () => sends().filter((c) => !("text" in (c.body ?? {})));
+const messageCalls = () => calls.filter((c) => c.method === "POST" && c.url === "/api/v1/sessions/mac/s1/messages");
+
+/** Starts the real dialog-to-outbox path but leaves each message POST under the test's control. */
+async function sendAgentHeld() {
+  await reloadInbox();
+  const fetcher = vi.mocked(fetch);
+  const answer0 = fetcher.getMockImplementation()!;
+  const pending: { resolve: (r: Response) => void; reject: (e: unknown) => void }[] = [];
+  fetcher.mockImplementation((url, init) => {
+    if (String(url) === "/api/v1/sessions/mac/s1/messages") {
+      calls.push({
+        url: String(url), method: init?.method ?? "GET", header: new Headers(init?.headers).get("X-Persona-Manager"),
+        body: init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined,
+      });
+      return new Promise<Response>((resolve, reject) => pending.push({ resolve, reject }));
+    }
+    return answer0(url, init);
+  });
+  render();
+  pick("Release check");
+  await act(async () => sendButton().click());
+  await vi.waitFor(() => expect(messageCalls()).toHaveLength(1));
+  const body = messageCalls()[0].body!;
+  return {
+    id: String(body.client_msg_id),
+    text: String(body.text),
+    count: () => pending.length,
+    respond(index: number, status: number, responseBody: unknown = {}) {
+      pending[index].resolve(answer(status, responseBody));
+    },
+    fail(index: number, error: unknown) {
+      pending[index].reject(error);
+    },
+  };
+}
+
+describe("durable Inbox handoff feedback", () => {
+  it("closes immediately, opens an existing chat on admission, and removes its bubble on refusal", async () => {
+    const fetcher = vi.mocked(fetch);
+    const otherwise = fetcher.getMockImplementation()!;
+    const started = { machine_id: "mac", session_id: "side", title: "Planning" };
+    let operation = "";
+    let posts = 0;
+    let accept: ((response: Response) => void) | undefined;
+    let refuse: ((response: Response) => void) | undefined;
+    fetcher.mockImplementation((url, init) => {
+      const path = String(url);
+      if (path.endsWith("/handoff/queue")) {
+        posts++;
+        const input = JSON.parse(String(init?.body));
+        operation = input.client_id;
+        expect(input.text).toContain("Full context in the open detail");
+        expect(input.session).toEqual({ machine_id: "mac", session_id: "side" });
+        return new Promise<Response>((resolve) => { accept = resolve; });
+      }
+      if (path.endsWith(`/assistant/turns/${operation}`)) {
+        return new Promise<Response>((resolve) => { refuse = resolve; });
+      }
+      return otherwise(url, init);
+    });
+    const page = { ...item(), context: "Full context in the open detail", handoff: {
+      presets: [], targets: [], more: 0, conversations: [{ ...started, active_at: "2026-11-01T09:00:00Z" }],
+    } } as unknown as InboxItem;
+    const onClose = vi.fn(() => root.render(<HandOffToasts />));
+    act(() => root.render(<><HandOffDialog item={item()} page={page} onClose={onClose} /><HandOffToasts /></>));
+    pick("Planning");
+    const button = sendButton();
+    await act(async () => { button.click(); button.click(); });
+    expect(onClose).toHaveBeenCalled();
+    expect(posts).toBe(1);
+    expect(host.querySelector('[data-handoff-toast="sending"]')).toBeTruthy();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(calls.filter(({ url }) => url.endsWith(`/inbox/${page.id}`))).toHaveLength(0);
+    await act(async () => accept!(answer(202, { operation_id: operation, state: "queued", target: started })));
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith(expect.objectContaining({ sid: "side" })));
+    expect(outboxEntry("mac", "side", operation)?.state).toBe("sending");
+    await vi.waitFor(() => expect(refuse).toBeDefined());
+    await act(async () => refuse!(answer(200, { operation_id: operation, state: "failed", error: { error: "Computer is unavailable" } })));
+    expect(outboxEntry("mac", "side", operation)).toBeUndefined();
+    expect(host.querySelector('[data-handoff-toast="failed"]')).toBeTruthy();
+    expect(records()).toHaveLength(0);
+    expect(posts).toBe(1);
+  });
+});
 
 describe("Hand to AI: where the item went", () => {
   it("a new Persona chat records the conversation it started, with no text", async () => {
@@ -262,6 +357,66 @@ describe("Hand to AI: nothing records what did not get there", () => {
     act(() => ([...document.body.querySelectorAll('[role="radio"]')].find((b) => b.textContent?.includes("Release check")) as HTMLButtonElement).click());
     await act(async () => sendButton().click());
     await vi.waitFor(() => expect(calls.some((c) => c.url === "/api/v1/sessions/mac/s1/messages")).toBe(true));
+    await flush();
+    expect(records()).toHaveLength(0);
+  });
+});
+
+describe("Hand to AI: delivery authority", () => {
+  it("records hub acceptance, not the local enqueue", async () => {
+    const held = await sendAgentHeld();
+    await flush();
+    expect(records()).toHaveLength(0);
+
+    held.respond(0, 200);
+    await vi.waitFor(() => expect(records()).toHaveLength(1));
+    expect(records()[0].body!.session).toEqual({ machine_id: "mac", session_id: "s1" });
+  });
+
+  it("records a current flight that already echoed even when its HTTP response later fails", async () => {
+    const held = await sendAgentHeld();
+    settleMessageEcho("mac", "s1", held.id);
+    held.respond(0, 409, { error: "late refusal", delivered: "none" });
+    await vi.waitFor(() => expect(records()).toHaveLength(1));
+  });
+
+  it("does not record a failure after a same-id retry replaced the flight", async () => {
+    const held = await sendAgentHeld();
+    // Another view has exposed Retry for this unconfirmed send. The real retry keeps its id and supersedes its flight.
+    keepFailed("mac", "s1", { id: held.id, text: held.text, images: [], at: Date.now() }, new TypeError("Failed to fetch"));
+    const retried = retryOutbox("mac", "s1", held.id);
+    try {
+      held.respond(0, 409, { error: "superseded refusal", delivered: "none" });
+      await vi.waitFor(() => expect(held.count()).toBe(2));
+      expect(messageCalls()[1].body!.client_msg_id).toBe(held.id);
+      await flush();
+      expect(records()).toHaveLength(0);
+    } finally {
+      if (held.count() > 1) {
+        held.respond(1, 409, { error: "retry refused", delivered: "none" });
+        expect(await retried).toBe(false);
+      }
+    }
+  });
+
+  it("does not record a failure after the login identity changed", async () => {
+    const held = await sendAgentHeld();
+    setPairedToken("synthetic-replacement-token");
+    held.respond(0, 409, { error: "retired refusal", delivered: "none" });
+    await flush();
+    expect(records()).toHaveLength(0);
+  });
+
+  it("does not record a cancelled send", async () => {
+    const held = await sendAgentHeld();
+    held.fail(0, new DOMException("cancelled", "AbortError"));
+    await flush();
+    expect(records()).toHaveLength(0);
+  });
+
+  it("does not record an ordinary send failure", async () => {
+    const held = await sendAgentHeld();
+    held.respond(0, 500, { error: "send failed", delivered: "none" });
     await flush();
     expect(records()).toHaveLength(0);
   });

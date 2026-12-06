@@ -101,9 +101,13 @@ func (v *workView) session(machine, sid string) (proto.Session, bool) {
 func (v *workView) isMuted(machine, sid string) bool {
 	if m, ok := v.one(machine); ok { // as mutedSessions says of the row
 		c, found := v.session(machine, sid)
-		return found && v.s.mutedAs(m.ID, sid, c.SpaceName)
+		return found && (c.HiddenByDirectory() || v.s.mutedAs(m.ID, sid, c.SpaceName))
 	}
-	v.sessions(machine)
+	for _, c := range v.sessions(machine) {
+		if c.SessionID == sid && c.HiddenByDirectory() {
+			return true
+		}
+	}
 	return v.muted[machine][sid]
 }
 
@@ -119,7 +123,9 @@ func (v *workView) listedSessions(machine string) []proto.Session {
 	}
 	list, err := v.s.listedSessions(v.ctx, machine)
 	if err != nil {
-		v.s.logf("work: sessions of %s: %v", machine, err)
+		if err != errUnknownSessionList { // the index reader logs the outage
+			v.s.logf("work: sessions of %s: %v", machine, err)
+		}
 		v.failed[machine] = true
 	}
 	v.listed[machine] = list

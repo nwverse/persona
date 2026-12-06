@@ -1,15 +1,13 @@
 import { t } from "../i18n";
+import { findLeadingContextBlocks } from "./compatibility";
 import type { Injected, Item, MessageSource } from "./types";
 
-const LEADING_CONTEXT = /^\s*<persona-context\b([^>]*)>([\s\S]*?)<\/persona-context>\s*/;
 const RELAY_TITLE = /\btitle="来自对话「(.*?)」"/u; // i18n-ignore: canonical relay template
 const RELAY_BODY = /^这条消息不是用户本人发的，是 Persona 的另一段对话（([^\s（）]+)）用 (conversation_send|conversation_new) 发来的，第 ([0-9]+) 跳（最多 ([0-9]+) 跳）。\n按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$/u; // i18n-ignore: canonical relay template
 
 function* leadingContexts(raw: string): Generator<{ attrs: string; text: string }> {
-  let text = raw;
-  for (let match = LEADING_CONTEXT.exec(text); match; match = LEADING_CONTEXT.exec(text)) {
-    yield { attrs: match[1], text: match[2].trim() };
-    text = text.slice(match[0].length);
+  for (const block of findLeadingContextBlocks(raw).blocks) {
+    yield { attrs: block.attrs, text: block.body.trim() };
   }
 }
 
@@ -35,6 +33,12 @@ function sourceMetadata(raw: string): { found: boolean; source?: MessageSource }
 export function userSourceSentinel(text: string): boolean {
   const metadata = sourceMetadata(text);
   return metadata.found && !metadata.source;
+}
+
+/** Explicit persisted message-source metadata kind, when present (empty kind indicates user sentinel or malformed block). */
+export function sourceMetadataKind(text: string): { found: boolean; kind?: string } {
+  const metadata = sourceMetadata(text);
+  return { found: metadata.found, kind: metadata.source?.kind };
 }
 
 const unescape = (value: string) => value.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
@@ -65,11 +69,12 @@ export function sourceOf(item: Item, injected: Injected | null): MessageSource |
     kind: injected.state === "daily" || injected.state === "interval" ? "patrol" : "followup",
     title: injected.title,
   };
+  if (injected?.kind === "extension_event") return { kind: "extension" };
   return legacyConversationSource(item.text ?? "");
 }
 
 export function sourceLabel(source: MessageSource): string {
-  return source.title?.trim() || t(`chat-messages.source_${["conversation", "patrol", "followup", "supervision"].includes(source.kind) ? source.kind : "other"}`);
+  return source.title?.trim() || t(`chat-messages.source_${["conversation", "patrol", "followup", "supervision", "scheduled_task", "extension"].includes(source.kind) ? source.kind : "other"}`);
 }
 
 /** Equal titles alone must not merge different originating conversations. */

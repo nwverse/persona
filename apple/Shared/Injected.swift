@@ -1,12 +1,14 @@
 import Foundation
+import PersonaWire
 
 /// Pure, round-wide visibility policy shared by every chat UI. Pass all items in the round (including continuations
 /// after recaps), and a result index from the complete loaded transcript: a receipt can arrive after the next input.
 nonisolated enum Supervision {
     /// Only these bare tools or tools in Persona's exact MCP namespaces count, never unrelated servers with the same
     /// suffix. Plugin namespaces and the compatibility server id follow the web's `supervisionTool` contract.
-    static func tool(_ name: String?) -> String? {
-        guard var name else { return nil }
+    static func tool(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var name = HubNaming.canonicalMCPTool(raw)
         if name.hasPrefix("mcp__") {
             let rest = String(name.dropFirst(5))
             guard let separator = rest.range(of: "__", options: .backwards) else { return nil }
@@ -21,11 +23,33 @@ nonisolated enum Supervision {
         }
     }
 
-    static func visible(_ items: [Item], results: [String: Item], live: Bool) -> Bool {
+    /// A completed round whose canonical finish receipt succeeded with `visibility: "silent"`, and which nothing
+    /// promoted to the user. This is deliberately narrower than `!visible`: a legacy quiet round without that receipt
+    /// keeps its existing record line, while a failed or malformed receipt never removes history from the main chat.
+    static func completedSilent(_ items: [Item], results: [String: Item], live: Bool,
+                                showReply: (Item) -> Bool = { _ in true },
+                                needsAttention: (Item) -> Bool = { _ in false }) -> Bool {
+        guard !live, !visible(items, results: results, live: live, showReply: showReply, needsAttention: needsAttention) else { return false }
+        for use in items where use.kind == .toolUse && tool(use.toolName) == "supervision_finish" {
+            guard let result = use.toolUseID.flatMap({ results[$0] }), result.isError != true,
+                  finishVisibility(result) == "silent" else { continue }
+            return true
+        }
+        return false
+    }
+
+    /// `replyFallback`: a finished round's final reply makes it visible when nothing else decided (#10440). Off for an
+    /// unpromoted supervision round of the main conversation, which only an explicit promotion shows, missing or
+    /// rejected receipt included, as on the web (#22931, #24154).
+    static func visible(_ items: [Item], results: [String: Item], live: Bool,
+                        showReply: (Item) -> Bool = { _ in true },
+                        needsAttention: (Item) -> Bool = { _ in false },
+                        replyFallback: Bool = true) -> Bool {
         if items.contains(where: { it in
             it.supervisionUser == true || it.fold?.supervisionUser == true ||
                 (Injected.of(it).map { $0.isSupervision && $0.level == "user" } ?? false)
         }) { return true }
+        var silent = false
         for use in items where use.kind == .toolUse {
             guard let name = tool(use.toolName) else { continue }
             guard let result = use.toolUseID.flatMap({ results[$0] }) else {
@@ -38,12 +62,47 @@ nonisolated enum Supervision {
                 if case .string(let verdict)? = use.toolInput?["verdict"], verdict == "accepted" || verdict == "needs_user" { return true }
             } else if name != "supervision_finish" {
                 return true
-            } else if let text = result.text, let receipt = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)),
-                      case .string("user")? = receipt["visibility"] {
-                return true // Only the successful receipt, never the call's requested visibility or prose.
+            } else if let disposition = finishVisibility(result) {
+                if disposition == "user" { return true }
+                if disposition == "silent" { silent = true }
             }
         }
-        return false
+        guard replyFallback else { return false }
+        let reply = backgroundReply(items)
+        let attention = reply.map(needsAttention) ?? false
+        return !live && (!silent || attention) && reply.map(showReply) == true
+    }
+
+    private static func finishVisibility(_ result: Item) -> String? {
+        guard let text = result.text else { return nil }
+        let cleaned = HubNaming.stripToolResultTimestampHeaders(text)
+        guard let receipt = try? JSONDecoder().decode(JSONValue.self, from: Data(cleaned.utf8)),
+              case .string(let disposition)? = receipt["visibility"] else { return nil }
+        return disposition
+    }
+
+    /// A pending card in the main conversation's own attention list, not an Agent's general Needs-you state.
+    /// Current non-delegating questions / elicitations and owner-proposal permissions stay; Agent permissions,
+    /// plan approvals, terminal dialogs and cards still being delegated do not.
+    static func directUserRequest(_ interaction: Interaction) -> Bool {
+        if interaction.isDelegating { return false }
+        if interaction.kind == .question || interaction.kind == .elicitation { return true }
+        return interaction.kind == .permission && interaction.ownerProposal == true
+    }
+
+    private static func backgroundReply(_ items: [Item]) -> Item? {
+        // Display lines can put a tool before the latest text even when the tool came after that text.
+        let last = items.lazy.filter { item in
+            item.wake == true || item.modelRefusal != nil || isTurnInterrupt(item) ||
+                item.kind == .toolUse || item.kind == .thinking || item.kind == .fold || isAnswerText(item)
+        }.max { ($0.seq, $0.part) < ($1.seq, $1.part) }
+        guard let last, isAnswerText(last), last.narration != true, last.codexHeartbeatQuiet != true else { return nil }
+        return last
+    }
+
+    static func isAnswerText(_ item: Item) -> Bool {
+        item.kind == .text && item.role == "assistant" &&
+            !(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 
@@ -113,7 +172,6 @@ nonisolated struct Injected: Codable, Hashable, Sendable {
     private static let noticeHead = try! NSRegularExpression(pattern: #"^🔔 任务「(.+)」(做完了|在等用户|被模型服务出错打断了|没开起来)(?:（(.+)）)?$"#) // i18n-ignore: matches the hub's text
     private static let followupHead = try! NSRegularExpression(pattern: #"^⏰ (.+)（(你之前安排的跟进|定时任务(?:，每 [^）]+)?)）$"#) // i18n-ignore: matches the hub's text
     private static let wakeHead = try! NSRegularExpression(pattern: #"^⏰（Persona 叫醒你，第 \d+ 次）你上一轮停下时说在等「(.*?)」"#) // i18n-ignore: matches the hub's text
-    private static let leadContext = try! NSRegularExpression(pattern: #"^\s*<"# + HubNaming.contextPattern + #"\b[^>]*>[\s\S]*?</"# + HubNaming.contextPattern + ">") // i18n-ignore: matches the hub's text
     private static let supervisionHead = try! NSRegularExpression(pattern: #"^📋 督办：你派出去的任务有 (\d+) 个要你处理$"#) // i18n-ignore: matches the hub's text
     private static let supervisionMarker = "这是 Persona 的督办消息" // i18n-ignore: matches the hub's text
     private static let supervisionLevel = try! NSRegularExpression(pattern: #"(?m)^\s*<persona-supervision level="(triage|user)"\s*/>\s*$"#)
@@ -134,12 +192,7 @@ nonisolated struct Injected: Codable, Hashable, Sendable {
 
     private static func compute(_ raw: String) -> Injected? {
         guard !MessageSource.protectsUser(raw) else { return nil }
-        var text = raw
-        while let m = leadContext.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let r = Range(m.range, in: text) {
-            text = String(text[r.upperBound...])
-        }
-        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = HubNaming.stripLeadingContextBlocks(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         // The way Go's strings.Cut and the regexes see it: lines split at \n only (a \r\n stays in the line).
         let head: String, rest: String
         if let nl = text.firstIndex(of: "\n") {

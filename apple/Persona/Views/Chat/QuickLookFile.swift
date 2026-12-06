@@ -2,9 +2,6 @@ import CryptoKit
 import ImageIO
 import QuickLook
 import SwiftUI
-#if os(macOS)
-import Quartz
-#endif
 
 /// Files the file viewer hands to the system's QuickLook (docs/apple/ios.md「File viewer」): Office and iWork documents and
 /// RTF, which no viewer of ours draws. Feishu attachments open the same way (`LarkAttachmentView`).
@@ -32,6 +29,7 @@ enum MachineFileDownload {
     }
 
     /// The file at path on ref's machine, saved under name (the viewer's Download, before the file's details are here).
+    /// A ref to a file inside an archive (`FileRef.entry`, #23801) gets that one entry from `…/file/archive/entry`.
     static func fetch(_ ref: FileRef, path: String, name: String, api: APIClient, prefix: String,
                       progress: @escaping @MainActor @Sendable (Int64, Int64) -> Void) async throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
@@ -39,8 +37,9 @@ enum MachineFileDownload {
         var kept = false
         defer { if !kept { try? FileManager.default.removeItem(at: directory) } }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try await api.download("/api/v1/machines/\(ref.machineID)/file/download",
-                               query: ["path": path, "cwd": ref.cwd ?? ""], to: url) { received, total in
+        let (route, query) = ref.entry.map { (APIClient.archiveEntryPath(machine: ref.machineID), $0.query(cwd: ref.cwd)) }
+            ?? ("/api/v1/machines/\(ref.machineID)/file/download", ["path": path, "cwd": ref.cwd ?? ""])
+        try await api.download(route, query: query, to: url) { received, total in
             Task { @MainActor in progress(received, total) }
         }
         try Task.checkCancellation()
@@ -61,6 +60,8 @@ final class QuickLookFileModel {
     @ObservationIgnored private let api: APIClient?
     private(set) var localURL: URL?
     private(set) var error: String?
+    /// Plain-language refusal when opening a file inside an archive (`ref.entry`, #23801).
+    private(set) var archiveProblem: ArchiveProblem?
     private(set) var received: Int64 = 0
     private(set) var total: Int64 = 0
     @ObservationIgnored private var generation = 0
@@ -75,6 +76,7 @@ final class QuickLookFileModel {
     func load() async {
         stop()
         error = nil
+        archiveProblem = nil
         received = 0
         guard let api else {
             error = String(localized: "Not connected to the hub [App Model 93d955]")
@@ -91,7 +93,11 @@ final class QuickLookFileModel {
             localURL = url
         } catch {
             guard generation == mine, !Task.isCancelled else { return }
-            self.error = error.shown
+            if ref.entry != nil {
+                archiveProblem = ArchiveProblem.of(error, listing: false) ?? .failed(listing: false, detail: error.shown)
+            } else {
+                self.error = error.shown
+            }
         }
     }
 
@@ -131,7 +137,6 @@ struct QuickLookFileView: View {
     }
 }
 
-#if os(iOS) || os(visionOS)
 /// QuickLook's preview of one local file, embedded (no bars of its own: the page's toolbar has the menu).
 struct QuickLookView: UIViewControllerRepresentable {
     var url: URL
@@ -157,25 +162,6 @@ struct QuickLookView: UIViewControllerRepresentable {
         func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem { url as NSURL }
     }
 }
-#else
-/// QuickLook's preview of one local file, embedded (the Mac's `QLPreviewView`).
-struct QuickLookView: NSViewRepresentable {
-    var url: URL
-
-    func makeNSView(context: Context) -> QLPreviewView {
-        let view = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView()
-        view.autostarts = true
-        view.previewItem = url as NSURL
-        return view
-    }
-
-    func updateNSView(_ view: QLPreviewView, context: Context) {
-        if (view.previewItem as? NSURL) as URL? != url { view.previewItem = url as NSURL }
-    }
-
-    static func dismantleNSView(_ view: QLPreviewView, coordinator: ()) { view.close() }
-}
-#endif
 
 /// Thumbnails for the file list (the Files tab) and the chat's file cards, drawn by the machine (`GET …/file/thumb`, hub
 /// feature `file_thumb`, docs/protocol/protocol.md「File preview」), three at a time, kept in memory and on disk:
@@ -292,11 +278,7 @@ final class FileThumbnails {
         guard let data, let src = CGImageSourceCreateWithData(data as CFData, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
         if document, let light = lightness(cg), light < 0.35 { return nil }
-        #if os(iOS) || os(visionOS)
         return UIImage(cgImage: cg)
-        #else
-        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-        #endif
     }
 
     /// How light a picture is on the whole, 0 (black) to 1 (white): drawn into 8 × 8 gray pixels over white.

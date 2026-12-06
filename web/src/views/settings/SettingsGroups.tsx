@@ -1,7 +1,6 @@
 // Settings' three groups (docs/assistant/managers.md "The current assistant", docs/web/web.md "Settings"): "<name>'s
 // settings" (the current assistant's avatar and name, a Switch that opens the sidebar's list of assistants, and a line
-// saying only its own settings are shown), "This device" and "Hub" (with a line saying those two are the same whichever
-// assistant is current). The phone's list and the wide sidebar both draw them from here.
+// explaining how to change assistants), "This device" and the server group (whose settings apply to every assistant). The phone's list and the wide sidebar both draw them from here.
 import { t } from "../../i18n";
 import { pickedName, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { managerOf, statusLine, useRoster } from "../../lib/managers";
@@ -29,6 +28,7 @@ export function GroupTitle({ group, compact = false }: { group: NavGroup; compac
   const me = useSettingsAssistant();
   if (group === "device") return <>{t("settings-nav.group_device")}</>;
   if (group === "hub") return <>{t("settings-nav.group_hub")}</>;
+  if (group === "labs") return null;
   return (
     <span className="flex min-w-0 items-center gap-1.5" data-settings-assistant={me.id ?? ""}>
       {me.id && <AssistantAvatar id={me.id} name={me.name} isDefault={me.isDefault} size={compact ? 16 : 18} status={me.tone} ring={compact ? "ring-(--color-inset)" : "ring-page"} />}
@@ -43,14 +43,12 @@ export function GroupAction({ group }: { group: NavGroup }) {
   return group === "assistant" ? <span className="-my-0.5 flex shrink-0"><AssistantSwitchButton route={SETTINGS_ROUTE} /></span> : null;
 }
 
-/** The line under a group: whose settings the first one shows, and that the other two don't depend on it (said once,
- *  under the last). */
+/** Scope and switching guidance for the groups that need it. */
 export function GroupFooter({ group }: { group: NavGroup }) {
-  const { name } = useSettingsAssistant();
-  if (group === "assistant") return <>{t("settings-nav.assistant_footer", { name })}</>;
+  if (group === "assistant") return <>{t("settings-nav.assistant_footer")}</>;
   if (group === "hub") return <>{t("settings-nav.hub_footer")}</>;
   return null;
 }
 
 /** Whether a group has a line under it. */
-export const hasFooter = (group: NavGroup) => group !== "device";
+export const hasFooter = (group: NavGroup) => group === "assistant" || group === "hub";

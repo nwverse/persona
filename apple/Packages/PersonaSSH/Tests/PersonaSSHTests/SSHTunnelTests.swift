@@ -53,6 +53,7 @@ struct SSHTunnelTests {
     @Test func forwardsRequestsToTheHub() async throws {
         let sshd = try server()
         let t = tunnel(sshd, pinned: sshd.fingerprint)
+        trace("forwarding test begin: \(t.traceID)")
         defer { t.stop() }
         let port = try await t.start()
         #expect(port > 0 && port != hub.port)
@@ -63,7 +64,12 @@ struct SSHTunnelTests {
             for _ in 0..<20 { group.addTask { try await Self.health(port)["ok"] as? Bool == true } }
             for try await ok in group { #expect(ok) }
         }
-        #expect(sshd.log.components(separatedBy: "Accepted publickey").count - 1 == 1)
+        trace("forwarding health complete: \(t.traceID)")
+        let log = sshd.log
+        let accepted = log.components(separatedBy: "Accepted publickey").count - 1
+        trace("forwarding session count \(accepted): \(t.traceID)")
+        if accepted != 1 { sshd.traceFailure() }
+        #expect(accepted == 1, "unexpected SSH sessions; server log: \(log)")
     }
 
     @Test func firstConnectionAsksForTheHostKey() async throws {
@@ -198,7 +204,7 @@ struct SSHTunnelTests {
         let t = tunnel(sshd, pinned: sshd.fingerprint)
         let port = try await t.start()
         t.stop()
-        try await Self.until { !FreePort.isListening(port) }
+        try await Self.until { !FreePort.isListening(port) && t.phase == .idle }
         #expect(t.phase == .idle)
     }
 
@@ -219,7 +225,9 @@ extension SSHTunnelTimings {
         var t = SSHTunnelTimings()
         t.connect = 3
         t.handshake = 5
-        t.open = 3
+        // A real sshd can take just over three seconds to open a forwarded channel on a loaded CI host. Keep the
+        // production deadline here: the assertion requires one session, not a shorter test-only timeout.
+        t.open = 10
         t.backoffBase = 0.2
         t.backoffCap = 1
         return t

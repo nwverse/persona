@@ -9,6 +9,7 @@ import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import persona.core.designsystem.PersonaTheme
 import persona.core.domain.PathRef
@@ -22,6 +23,8 @@ import java.net.URLEncoder
  * reply's Markdown gets `[path](persona-path:…)` links ([markdown]), which [handler] opens instead of the page's
  * link host. A path with a line (`src/a.kt:12`, `a.kt#L12`) opens the file at that line (iOS `PathLinkURL`).
  */
+internal data class PathLinkEdit(val range: IntRange, val replacement: String)
+
 internal object PathLinks {
     const val SCHEME = "persona-path:"
 
@@ -48,24 +51,31 @@ internal object PathLinks {
     private val special = Regex("[\\\\`*_\\[\\]<>]")
 
     /** A reply's Markdown with the paths in [linkable] (as asked: [asked]) written as links. */
-    fun markdown(text: String, linkable: Set<String>): String {
-        if (linkable.isEmpty()) return text
+    fun markdown(text: String, linkable: Set<String>): String = apply(text, edits(text, linkable))
+
+    /** Source replacements made by [markdown], so incremental callers can retain settled edits. */
+    fun edits(text: String, linkable: Set<String>): List<PathLinkEdit> {
+        if (linkable.isEmpty()) return emptyList()
         val closed = blocked.findAll(text).map { it.range }.toMutableList()
         closed += ChatLinks.matches(text).map { it.start until it.end }
-        val edits = ArrayList<Pair<IntRange, String>>()
+        val edits = ArrayList<PathLinkEdit>()
         for (m in codeSpan.findAll(text)) {
             if (closed.any { m.range.first in it }) continue
             val ref = PathRefs.codePath(m.groupValues[1])
-            if (ref != null && ref.path in linkable) edits += m.range to "[${m.value}](${uri(ref.path, ref.line)})"
+            if (ref != null && ref.path in linkable) edits += PathLinkEdit(m.range, "[${m.value}](${uri(ref.path, ref.line)})")
             closed += m.range
         }
         for (ref in PathRefs.findAscii(text)) {
             val range = ref.start until ref.end
             if (ref.path !in linkable || closed.any { it.first <= range.last && range.first <= it.last }) continue
-            edits += range to "[${special.replace(text.substring(ref.start, ref.end)) { "\\" + it.value }}](${uri(ref.path, ref.line)})"
+            edits += PathLinkEdit(range, "[${special.replace(text.substring(ref.start, ref.end)) { "\\" + it.value }}](${uri(ref.path, ref.line)})")
         }
+        return edits.sortedBy { it.range.first }
+    }
+
+    /** Apply [edits] to the same source they were computed from. */
+    fun apply(text: String, edits: List<PathLinkEdit>): String {
         if (edits.isEmpty()) return text
-        edits.sortBy { it.first.first }
         return buildString {
             var at = 0
             for ((range, link) in edits) {
@@ -76,11 +86,32 @@ internal object PathLinks {
         }
     }
 
-    /** Opens `persona-path:` links with [open] (the path, its line); every other link goes on to [outer] (the page's link host). */
-    fun handler(outer: UriHandler, open: (String, Int?) -> Unit): UriHandler = object : UriHandler {
+    /**
+     * Opens `persona-path:` links and local Markdown file links (`[label](/path/to/file.md)`, `./notes.md#L12`,
+     * `C:/Users/me/doc.md`) with [open] (or [openImage] when the path is a message image); web, app (`persona:`), and
+     * non-local schemes go on to [outer].
+     */
+    fun handler(outer: UriHandler, open: (String, Int?) -> Unit): UriHandler =
+        handler(outer, open = open, openImage = null)
+
+    fun handler(outer: UriHandler, open: ((String, Int?) -> Unit)?, openImage: ((String) -> Boolean)?): UriHandler = object : UriHandler {
         override fun openUri(uri: String) {
             val path = pathOf(uri)
-            if (path != null) open(path, lineOf(uri)) else outer.openUri(uri)
+            if (path != null) {
+                val line = lineOf(uri)
+                if (line == null && openImage?.invoke(path) == true) return
+                if (open != null) open(path, line)
+                return
+            }
+            val local = LocalMarkdownPath.parseLocalPath(uri)
+            if (local != null) {
+                if (local.line == null && openImage?.invoke(local.path) == true) return
+                if (open != null) {
+                    open(local.path, local.line)
+                    return
+                }
+            }
+            outer.openUri(uri)
         }
     }
 
@@ -105,10 +136,10 @@ internal fun messageLinkAnnotations(text: String): AnnotatedString {
     val asked = remember(refs) { PathRefs.unique(refs) }
     LaunchedEffect(presence, asked) { presence.ask(asked) }
     val linked = PathLinks.plainLinks(text, refs, presence::linkable) // reads the answers: redraws when they come
-    val color = PersonaTheme.palette.accent
+    val color = PersonaTheme.palette.link
     val urls = remember(text) { ChatLinks.matches(text) }
     return remember(text, color, linked, open) {
-        val style = TextLinkStyles(SpanStyle(color = color, textDecoration = TextDecoration.Underline))
+        val style = TextLinkStyles(SpanStyle(color = color, fontWeight = FontWeight.Medium, textDecoration = TextDecoration.Underline))
         buildAnnotatedString {
             append(text)
             urls.forEach { addLink(LinkAnnotation.Url(it.url, style), it.start, it.end) }

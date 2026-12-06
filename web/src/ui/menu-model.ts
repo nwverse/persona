@@ -1,7 +1,7 @@
 // The pure half of the menu in atoms.tsx (#2329): what a key does in an open menu, whether a row needs a second
 // activation, where the context-menu key opens it. No React, so every rule is tested without a DOM.
 import type { ReactNode } from "react";
-import type { AgentState } from "../lib/types";
+import type { StatusMarkState } from "../lib/types";
 import type { IconName } from "./icons";
 
 /** Sidebar header menus: the earlier product menu and the assistant roster, in pixels. */
@@ -39,12 +39,18 @@ export interface MenuItem {
   tag?: string;
   /** How many things wait behind the row (an assistant's agents and inbox items), as a count at its end; 0: none. */
   badge?: number;
+  /** The badge's color: "needs" (the default) is the Needs-you system blue for things waiting for you; "neutral" is a
+   *  plain count with no call to act (starred messages), so it never borrows the Needs-you color. */
+  badgeTone?: "needs" | "neutral";
   /** What a screen reader says for `badge` ("3 things waiting for you"); the number alone without it. */
   badgeLabel?: string;
   /** The whole row is drawn faded (an offline assistant) yet chosen like any other, unlike `disabled`. */
   dim?: boolean;
-  state?: AgentState;
+  state?: StatusMarkState;
   checked?: boolean;
+  /** The row is the page on screen (a list of places, as the pinned Agents' menu): drawn in the sidebar's current-row
+   *  shade, aria-current. */
+  current?: boolean;
   /** The row is one choice of a set and `checked` marks the chosen one (permission mode, effort, model): it is a
    *  menuitemradio with aria-checked, so screen readers say which is selected. A row that sets only `checked` (an
    *  on/off toggle, a filter) stays a plain menuitem. */

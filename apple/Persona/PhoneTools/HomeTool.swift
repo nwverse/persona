@@ -2,6 +2,7 @@ import Foundation
 #if os(iOS)
 import HomeKit
 #endif
+import PersonaWire
 
 /// Home accessories and scenes through HomeKit (#2285). Every change is approved on the phone, one at a time; locks,
 /// garage doors and security systems say so on the card. Needs the HomeKit capability in the build (`HomeAccess.isBuilt`):
@@ -348,6 +349,7 @@ enum HomeAccess {
         case .granted, .limited, .notNeeded: break
         case .denied: throw ToolFailure(.denied, "Home")
         case .notDetermined: throw ToolFailure(.denied, "Home access has not been requested yet")
+        case .unavailable: throw ToolFailure(.unavailable, "Home is not available on this device")
         }
         await manager().ready()
         return manager().manager.homes

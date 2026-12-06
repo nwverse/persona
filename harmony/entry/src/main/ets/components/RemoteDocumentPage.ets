@@ -1,11 +1,68 @@
 import { common } from '@kit.AbilityKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
+import { IconActions } from '../design/IconActions';
+import { Colors } from '../design/Colors';
+import { ButtonStyles } from '../design/Controls';
 import { ClientModel } from '../models/ClientModel';
+import { segment } from '../models/HubRepository';
 import { RemoteDocument, loadRemoteDocument } from '../models/RemoteDocument';
-import { ResourceRow } from '../models/Wire';
+import { ResourceRow, Wire } from '../models/Wire';
 import { previewDocument } from '../platform/NativePreview';
-import { MarkdownText } from './MarkdownText';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
+import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { archiveBaseName, isArchiveFile } from '../core/FileArchive';
+import { ArchivePreviewView } from './ArchivePreviewView';
+import { RichFileContentView } from './RichFileContentView';
+
+function decodeBase64ForResource(raw: string): Uint8Array {
+  const clean = raw.replace(/[\r\n\s]+/g, '');
+  if (!clean) return new Uint8Array(0);
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const lookup = new Int16Array(128).fill(-1);
+  for (let i = 0; i < alphabet.length; i++) lookup[alphabet.charCodeAt(i)] = i;
+  let padding = 0;
+  if (clean.endsWith('==')) padding = 2;
+  else if (clean.endsWith('=')) padding = 1;
+  const outLen = Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+  const out = new Uint8Array(outLen);
+  let pos = 0;
+  for (let i = 0; i + 3 < clean.length; i += 4) {
+    const c0 = clean.charCodeAt(i);
+    const c1 = clean.charCodeAt(i + 1);
+    const c2 = clean.charCodeAt(i + 2);
+    const c3 = clean.charCodeAt(i + 3);
+    const v0 = c0 < 128 ? lookup[c0] : -1;
+    const v1 = c1 < 128 ? lookup[c1] : -1;
+    const v2 = c2 === 61 ? 0 : c2 < 128 ? lookup[c2] : -1;
+    const v3 = c3 === 61 ? 0 : c3 < 128 ? lookup[c3] : -1;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return new Uint8Array(0);
+    const triplet = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    if (pos < outLen) out[pos++] = (triplet >> 16) & 0xff;
+    if (pos < outLen) out[pos++] = (triplet >> 8) & 0xff;
+    if (pos < outLen) out[pos++] = triplet & 0xff;
+  }
+  return out;
+}
+
+function encodeUtf8ForResource(text: string): Uint8Array {
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+        i++;
+      }
+    }
+    if (cp < 0x80) bytes.push(cp);
+    else if (cp < 0x800) { bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)); }
+    else if (cp < 0x10000) { bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
+    else { bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
+  }
+  return new Uint8Array(bytes);
+}
 
 @ComponentV2
 export struct RemoteDocumentPage {
@@ -17,33 +74,184 @@ export struct RemoteDocumentPage {
   @Local loading: boolean = true;
   @Local error: string = '';
   @Local opening: boolean = false;
+  @Local archiveDownloading: boolean = false;
+  @Local archiveDownloadError: string = '';
   private revision: number = 0;
   private visible: boolean = false;
-  aboutToAppear(): void { this.visible = true; this.load(); }
+
+  aboutToAppear(): void { this.visible = true; void this.load(); }
   aboutToDisappear(): void { this.visible = false; this.revision++; this.document = undefined; }
-  @Monitor('model.connected', 'active') changed(): void { if (this.active && this.visible && !this.document) this.load(); }
+  @Monitor('model.connected', 'active', 'row') changed(): void {
+    if (this.active && this.visible && (!this.document || this.isArchiveTarget())) void this.load();
+  }
+
+  private isArchiveTarget(): boolean {
+    return isArchiveFile(this.row.path || this.row.title);
+  }
+
   private async load(): Promise<void> {
-    const revision = ++this.revision, key = this.row.key(), generation = this.model.connectionGeneration(), scope = this.model.scope(); this.loading = true; this.error = '';
+    const revision = ++this.revision, key = this.row.key(), generation = this.model.connectionGeneration(), scope = this.model.scope();
+    this.error = '';
+    this.archiveDownloadError = '';
+    if (this.isArchiveTarget()) {
+      this.document = undefined;
+      this.loading = false;
+      return;
+    }
+    this.loading = true;
     const valid = (): boolean => this.visible && this.active && revision === this.revision && this.row.key() === key && this.model.owns(generation, scope);
-    try { const document = await loadRemoteDocument(this.model, this.row, valid); if (valid()) this.document = document; }
-    catch (error) { if (valid()) this.error = error instanceof Error && error.message === 'request_updated' ? 'request_updated' : 'preview_unavailable'; }
-    finally { if (valid()) this.loading = false; }
+    try {
+      const document = await loadRemoteDocument(this.model, this.row, valid);
+      if (valid()) this.document = document;
+    } catch (error) {
+      if (valid()) this.error = error instanceof Error && error.message === 'request_updated' ? 'request_updated' : 'preview_unavailable';
+    } finally {
+      if (valid()) this.loading = false;
+    }
   }
+
+  private async fetchSiblingResource(path: string): Promise<Uint8Array | undefined> {
+    if (!this.row.machine || this.row.manager !== this.model.profile.manager) return undefined;
+    const generation = this.model.connectionGeneration(), scope = this.model.scope(), repo = this.model.repo();
+    try {
+      if (this.model.demo) {
+        const result = await repo.call('/api/v1/machines/' + segment(this.row.machine) + '/file?path=' + segment(path));
+        if (!this.visible || !this.active || !this.model.owns(generation, scope) || this.model.repo() !== repo) return undefined;
+        if (typeof result['data'] === 'string' && (result['data'] as string).length > 0) {
+          return decodeBase64ForResource(result['data'] as string);
+        }
+        const text = Wire.text(result, 'text');
+        return text ? encodeUtf8ForResource(text) : undefined;
+      }
+      const response = await repo.transport.requestBytes('/api/v1/machines/' + segment(this.row.machine) + '/file/download?path=' + segment(path));
+      if (!this.visible || !this.active || !this.model.owns(generation, scope) || this.model.repo() !== repo) return undefined;
+      return new Uint8Array(response.data);
+    } catch (_) {
+      return undefined;
+    }
+  }
+
   private async preview(): Promise<void> {
-    const document = this.document, host = this.getUIContext().getHostContext(); if (!document || !host || this.opening) return;
-    const revision = this.revision, generation = this.model.connectionGeneration(), scope = this.model.scope(); this.opening = true;
-    try { await previewDocument(host as common.UIAbilityContext, this.model.profile.hubId || this.model.profile.id, document.data, document.name, document.mime,
-      (): boolean => this.visible && this.active && revision === this.revision && this.model.owns(generation, scope)); }
-    catch (_) { if (this.visible && revision === this.revision) this.error = 'preview_unavailable'; }
-    finally { if (revision === this.revision) this.opening = false; }
+    const document = this.document, host = this.getUIContext().getHostContext();
+    if (!document || !host || this.opening) return;
+    const revision = this.revision, generation = this.model.connectionGeneration(), scope = this.model.scope();
+    this.opening = true;
+    try {
+      await previewDocument(host as common.UIAbilityContext, this.model.profile.hubId || this.model.profile.id, document.data, document.name, document.mime,
+        (): boolean => this.visible && this.active && revision === this.revision && this.model.owns(generation, scope));
+    } catch (_) {
+      if (this.visible && revision === this.revision) this.error = 'preview_unavailable';
+    } finally {
+      if (revision === this.revision) this.opening = false;
+    }
   }
+
+  private async downloadWholeArchive(): Promise<void> {
+    if (!this.row.machine || !this.row.path || this.archiveDownloading) return;
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!host) return;
+    const revision = this.revision, key = this.row.key(), generation = this.model.connectionGeneration(), scope = this.model.scope(), repo = this.model.repo();
+    const targetName = archiveBaseName(this.row.path || this.row.title) || 'archive';
+    const valid = (): boolean => this.visible && this.active && revision === this.revision && this.row.key() === key && this.model.owns(generation, scope);
+    this.archiveDownloading = true;
+    this.archiveDownloadError = '';
+    try {
+      let bytes: ArrayBuffer;
+      if (this.model.demo) {
+        const doc = await loadRemoteDocument(this.model, this.row, valid);
+        bytes = doc.data;
+      } else {
+        if (!this.model.features.includes('file_download')) throw new Error('preview_unavailable');
+        const response = await repo.transport.requestBytes(
+          '/api/v1/machines/' + segment(this.row.machine) + '/file/download?path=' + segment(this.row.path),
+          'GET'
+        );
+        if (!valid() || this.model.repo() !== repo) throw new Error('request_updated');
+        bytes = response.data;
+      }
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [targetName];
+      const viewPicker = new picker.DocumentViewPicker(host);
+      const uris = await viewPicker.save(options);
+      if (!uris || uris.length === 0) return;
+      if (!valid()) throw new Error('request_updated');
+      const output = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE);
+      try {
+        const written = fileIo.writeSync(output.fd, bytes);
+        if (written !== bytes.byteLength) throw new Error('file_write_failed');
+      } finally {
+        fileIo.closeSync(output.fd);
+      }
+    } catch (error) {
+      if (this.visible && revision === this.revision) {
+        this.archiveDownloadError = error instanceof Error && error.message === 'request_updated' ? 'request_updated' : 'preview_unavailable';
+      }
+    } finally {
+      if (revision === this.revision) this.archiveDownloading = false;
+    }
+  }
+
   build() {
     Column({ space: Tokens.gap }) {
+      if (this.isArchiveTarget()) {
+        if (this.archiveDownloadError) {
+          Text(tr(this.archiveDownloadError))
+            .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab))
+            .fontColor(Colors.danger)
+            .width('100%')
+        }
+        ArchivePreviewView({
+          model: this.model,
+          machineId: this.row.machine,
+          filePath: this.row.path,
+          fileName: this.row.title || archiveBaseName(this.row.path),
+          cwd: '',
+          active: this.active,
+          isCompact: nativeEnvironment.isCompactSlab,
+          downloadingWhole: this.archiveDownloading,
+          onDownloadWhole: (): void => { void this.downloadWholeArchive(); },
+          onOpenLink: (address: string): void => this.onLink(address)
+        })
+      } else {
       if (this.loading) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
-      if (this.error) { Text(tr(this.error)).fontSize(Tokens.meta); Button(tr('retry')).onClick(() => this.load()) }
+      if (this.error) {
+        Text(tr(this.error))
+          .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)])
+        }
+        .attributeModifier(ButtonStyles.icon)
+        .accessibilityText(tr('retry'))
+        .bindTips(tr('retry'))
+        .onClick(() => { void this.load(); })
+      }
       if (this.document) {
-        if (this.document.text) Scroll() { MarkdownText({ text: this.document.text, onLink: (address: string) => this.onLink(address) }) }.layoutWeight(1).width('100%')
-        Button(tr('session_tools_preview_file')).enabled(!this.opening).onClick(() => this.preview()).id('document.preview')
+        RichFileContentView({
+          fileName: this.document.name,
+          filePath: this.row.path,
+          mime: this.document.mime,
+          text: this.document.text,
+          isText: !!this.document.text,
+          bytes: this.document.data,
+          renderMarkdownForMd: true,
+          fetchResource: (path: string): Promise<Uint8Array | undefined> => this.fetchSiblingResource(path),
+          onOpenLink: (address: string): void => this.onLink(address)
+        })
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph(IconActions.symbol('session_tools_preview_file')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('session_tools_preview_file', false)])
+        }
+        .attributeModifier(ButtonStyles.icon)
+        .accessibilityText(tr('session_tools_preview_file'))
+        .bindTips(tr('session_tools_preview_file'))
+        .enabled(!this.opening)
+        .onClick(() => { void this.preview(); })
+        .id('document.preview')
+      }
       }
     }.padding(Tokens.page).width('100%').height('100%')
   }

@@ -3,6 +3,16 @@ package prompts
 // RenderQuestionCancelled reports a closed question without inventing an answer.
 func RenderQuestionCancelled() string { return render("agents/question_cancelled", nil) }
 
+// QuestionTimedOut is the answer an Agent's question gets when nobody answered it within the owner's question timeout
+// (assistant.question_timeout_minutes, docs/assistant/agent-work.md "Unanswered questions: go on with best judgment"):
+// go on with its best judgment and state the assumption it made.
+type QuestionTimedOut struct {
+	Language string // Owner language; empty is Chinese.
+	Minutes  int    // how long the question waited
+}
+
+func RenderQuestionTimedOut(q QuestionTimedOut) string { return render("agents/question_timed_out", q) }
+
 // RenderQuestionUserSpoke tells ask_user's caller why a waiting question was withdrawn: the user wrote in the conversation.
 func RenderQuestionUserSpoke() string { return render("agents/question_user_spoke", nil) }
 
@@ -52,4 +62,17 @@ func RenderSettingUnanswered() string { return render("agents/setting_unanswered
 // as with wait false.
 func RenderQuestionReleased(q QuestionAskedLater) string {
 	return render("agents/question_released", q)
+}
+
+// OutboundUnanswered is what a tool says when the confirmation card it raised before handing something out of the
+// conversation (an Agent's words, a new Agent, a to-do change, a write) ended without the user's own allow or
+// decline: Outcome (proto.Resolution.Outcome) says how it ended (expired, withdrawn, cleared, answered by someone else,
+// closed), Nothing what did not happen ("nothing was sent to that agent"). Never that the user declined.
+type OutboundUnanswered struct {
+	Outcome string
+	Nothing string
+}
+
+func RenderOutboundUnanswered(o OutboundUnanswered) string {
+	return render("agents/outbound_unanswered", o)
 }

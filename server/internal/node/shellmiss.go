@@ -135,6 +135,15 @@ func localShellMiss(line string, known func(string) bool, startFile string) (she
 	if shell == "" && (startFile == "" || prefix != startFile) {
 		return shellMiss{}, false
 	}
+	// Match the known path before splitting fields: a Windows drive colon belongs to the path, and gettext may
+	// put a space before the message separator. A suffix such as .old must still name a different file.
+	if tail, ok := strings.CutPrefix(strings.TrimSpace(rest), startFile); shell != "" && startFile != "" && ok && known(startFile) {
+		for _, separator := range []string{":", "："} {
+			if reason, ok := strings.CutPrefix(strings.TrimSpace(tail), separator); ok && strings.TrimSpace(reason) != "" {
+				return shellMiss{Word: startFile, Kind: missNoSuchFile, Shell: shell, Line: line}, true
+			}
+		}
+	}
 	parts := strings.FieldsFunc(rest, func(r rune) bool { return r == ':' || r == '：' })
 	word, others := "", 0
 	for _, part := range parts {
@@ -183,6 +192,36 @@ func parseShellMiss(line string) (shellMiss, bool) {
 	return shellMiss{}, false
 }
 
+// startFileShellMiss handles Bash errors that name the exact start file. A drive colon or spaces in its path do not
+// fit the ordinary shell-error patterns.
+func startFileShellMiss(line, startFile string, known func(string) bool) (shellMiss, bool) {
+	if startFile == "" {
+		return shellMiss{}, false
+	}
+	line = strings.TrimSpace(line)
+	if rest, ok := strings.CutPrefix(line, startFile+": "); ok {
+		if m, ok := parseShellMiss("bash: " + rest); ok {
+			m.Line = line
+			return m, true
+		}
+		if known != nil {
+			if m, ok := localShellMiss("bash: "+rest, known, ""); ok {
+				m.Line = line
+				return m, true
+			}
+		}
+	}
+	if prefix, rest, ok := cutShellPrefix(line); ok && shellPrefix(prefix) != "" {
+		if reason, ok := strings.CutPrefix(strings.TrimSpace(rest), startFile+": "); ok {
+			if m, ok := parseShellMiss(prefix + ": /start-file: " + reason); ok {
+				m.Word, m.Line = startFile, line
+				return m, true
+			}
+		}
+	}
+	return shellMiss{}, false
+}
+
 // shellMissAt is a not-found line on a start's screen, and whether it comes after the last line holding the start's
 // anchor: a shell slow to read its rc file has the terminal echo the typed command first, then prints the rc file's
 // own lines, then its prompt and the command again; only what comes after that is the command's.
@@ -225,6 +264,8 @@ func shellMisses(screen, anchor string, known func(string) bool, startFile strin
 		}
 		if m, ok := parseShellMiss(lines[i]); ok {
 			out = append(out, shellMissAt{m, i > last})
+		} else if m, ok := startFileShellMiss(lines[i], startFile, known); ok {
+			out = append(out, shellMissAt{m, i > last})
 		} else if known != nil {
 			if m, ok := localShellMiss(lines[i], known, startFile); ok {
 				out = append(out, shellMissAt{m, i > last})
@@ -247,6 +288,11 @@ type startProbe struct {
 	// startFile is the start file the typed line sources ("" when the command was typed out), firstWord the typed
 	// line's first word: the shell answering for either one did not take the line itself (rejects, #2570).
 	startFile, firstWord string
+	// acceptBypass: the start asked Claude for bypass itself (--permission-mode bypassPermissions, or a plan that goes on
+	// in bypass), the user's choice in Persona, so waitReady accepts Claude Code's Bypass Permissions confirmation.
+	acceptBypass bool
+	// declineExternalImports is set for starts inside the node's disposable plugin worktrees.
+	declineExternalImports bool
 }
 
 // typed has the probe know the line a start typed (typedStart): the start file it sources and its first word.
@@ -304,12 +350,25 @@ var (
 		lazyre.New(`^fish: Unexpected end of string, quotes are not balanced$`),
 	}
 	shellContinuation = lazyre.New(`^(?:[a-z]+ )*(?:quote|dquote|bquote)>\s*$`)
+	// PowerShell 5.1 prints CategoryInfo ... ParserError; PowerShell 7 starts with ParserError and prints
+	// Unexpected token details. An unterminated string likewise carries ParserError / TerminatorExpectedAtEndOfString.
+	powerShellParseError = lazyre.New(`^(?:ParserError:|.*:\s*ParserError:|.*\bUnexpected token\b)`)
 )
 
-// mayBeRejected: the screen has a word of a shell's parse error or ends on a continuation prompt.
+// mayBeRejected: the screen has a word of a POSIX shell's parse error or ends on a continuation prompt.
 func mayBeRejected(screen string) bool {
 	return strings.Contains(screen, "parse error") || strings.Contains(screen, "syntax error") ||
 		strings.Contains(screen, "quotes are not balanced") || shellContinuation.MatchString(lastLine(screen))
+}
+
+// mayBeRejected adds PowerShell's words only for a start that actually typed the PowerShell handoff. In particular,
+// JavaScript's ordinary "Unexpected token" output cannot cause an extra full-screen read for a POSIX start.
+func (p *startProbe) mayBeRejected(screen string) bool {
+	if mayBeRejected(screen) {
+		return true
+	}
+	return p != nil && p.firstWord == "&" &&
+		(strings.Contains(screen, "ParserError") || strings.Contains(screen, "Unexpected token"))
 }
 
 // rejectedLine is the line of screen saying the shell did not take the start's typed line as it was: a parse error
@@ -319,21 +378,32 @@ func (p *startProbe) rejectedLine(screen string) string {
 		return ""
 	}
 	lines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
-	last := -1
+	first, last := -1, -1
 	for i, l := range lines {
 		if strings.Contains(l, p.anchor) && !fishTrace.MatchString(l) {
+			if first < 0 {
+				first = i
+			}
 			last = i
 		}
 	}
 	if last < 0 {
 		return ""
 	}
-	for _, l := range lines[last+1:] {
+	from := last + 1
+	if p.firstWord == "&" {
+		// PowerShell repeats the typed command inside its parser-error block, so its error can precede the last anchor.
+		from = first + 1
+	}
+	for _, l := range lines[from:] {
 		l = strings.TrimSpace(l)
 		for _, re := range shellParseErrors {
 			if re.MatchString(l) {
 				return l
 			}
+		}
+		if p.firstWord == "&" && powerShellParseError.MatchString(l) {
+			return l
 		}
 	}
 	if l := lastLine(screen); shellContinuation.MatchString(l) {
@@ -350,6 +420,10 @@ func (n *Node) probeFor(ctx context.Context, id, launcher string, shells []strin
 	}
 	shell := ""
 	for _, sh := range shells {
+		if sh == windowsGitBashShell {
+			shell = "bash"
+			break
+		}
 		if sh != "" { // herdr on Windows names none
 			shell = strings.TrimSuffix(strings.TrimPrefix(filepath.Base(sh), "-"), ".exe")
 			break
@@ -461,7 +535,7 @@ func (n *Node) shellBackOrUnknown(ctx context.Context, pane string) bool {
 		return true
 	}
 	for _, name := range names {
-		if !shellProgram(name) {
+		if !paneShellProgram(name) {
 			return false
 		}
 	}

@@ -65,6 +65,16 @@ func (s webSub) subscription() webpush.Subscription {
 	return webpush.Subscription{Endpoint: s.Endpoint, P256DH: s.P256DH, Auth: s.Auth}
 }
 
+func (s webSub) sameRegistration(other webSub) bool {
+	return s.UpdatedAt.Equal(other.UpdatedAt) && s.Credential == other.Credential &&
+		s.subscription() == other.subscription() && s.Key == other.Key
+}
+
+func (w *webPusher) currentLocked(s webSub) bool {
+	cur, ok := w.subs[s.Device]
+	return ok && cur.sameRegistration(s) && !w.isRevoked(s.Credential)
+}
+
 // webDelivery is how the last push to a browser went; in memory, as a phone's pushFailure is.
 type webDelivery struct {
 	OKAt     *time.Time `json:"last_ok_at,omitempty"`
@@ -73,32 +83,60 @@ type webDelivery struct {
 	Error    string     `json:"error,omitempty"`
 }
 
+// webPushSubscription identifies one subscription's delivery queue. An endpoint rotation is a new queue: an old push
+// service that is slow or no longer answers cannot hold up the browser's replacement endpoint.
+type webPushSubscription struct {
+	device   string
+	endpoint string
+}
+
+// webPushQueued is one dispatch. done closes only after its complete delivery attempt, including all of its retries.
+type webPushQueued struct {
+	sub       webSub
+	plaintext []byte
+	message   webpush.Message
+	done      chan struct{}
+}
+
 type webPusher struct {
-	store Store
-	logf  func(string, ...any)
-	now   func() time.Time
+	store   Store
+	quiesce *writeQuiescer
+	logf    func(string, ...any)
+	now     func() time.Time
 	// client posts to the push services; check vets an endpoint (tests let their own server through).
 	client     *http.Client
 	check      func(string) (string, error)
 	retryWaits []time.Duration
 	// sent tells tests a push's outcome, after it is noted.
 	sent func(device string, status int, err error)
+	// revoked reports whether a credential has been revoked (Hub.isDeviceRevoked).
+	// Must acquire only leaf locks (h.devtok.mu).
+	revoked func(credential string) bool
 	// storeTimeout bounds each settings read or write.
 	storeTimeout time.Duration
 
 	keyMu sync.Mutex // making the key: one at a time
 	keys  webpush.Keys
 
-	saveMu sync.Mutex // one write of the list at a time, the latest state
-	mu     sync.Mutex
-	subs   map[string]webSub // by device
-	last   map[string]webDelivery
+	saveMu         sync.Mutex // one write of the list at a time, the latest state
+	mu             sync.Mutex
+	subs           map[string]webSub // by device
+	last           map[string]webDelivery
+	pendingForgets []webSub
+	// pendingPushes holds per-subscription queue heads deferred while a
+	// snapshot pause prevented creating the hub's first VAPID key; each entry's
+	// done channel stays open until replayed so newer dispatches cannot overtake it.
+	pendingPushes []*webPushQueued
+
+	queueMu sync.Mutex
+	tails   map[webPushSubscription]*webPushQueued // the last dispatch queued for each browser endpoint
 }
 
 func newWebPusher(store Store, logf func(string, ...any)) *webPusher {
 	w := &webPusher{store: store, logf: logf, now: time.Now, client: &http.Client{Timeout: webPushTimeout},
 		check: webpush.CheckEndpoint, retryWaits: []time.Duration{time.Second, 4 * time.Second},
-		storeTimeout: deviceStoreTimeout, subs: map[string]webSub{}, last: map[string]webDelivery{}}
+		storeTimeout: deviceStoreTimeout, subs: map[string]webSub{}, last: map[string]webDelivery{},
+		tails: map[webPushSubscription]*webPushQueued{}}
 	if store == nil {
 		return w
 	}
@@ -125,30 +163,44 @@ func newWebPusher(store Store, logf func(string, ...any)) *webPusher {
 // key is the hub's VAPID key pair, made and stored the first time it is needed. A pair another hub process stored
 // meanwhile (blue-green) wins over the one made here: what is stored is what is read back.
 func (w *webPusher) key(ctx context.Context) (webpush.Keys, error) {
+	keys, _, err := w.keyOrDefer(ctx, nil)
+	return keys, err
+}
+
+func (w *webPusher) keyOrDefer(ctx context.Context, onPaused func()) (webpush.Keys, bool, error) {
 	if w == nil {
-		return webpush.Keys{}, errors.New("web push: no pusher")
+		return webpush.Keys{}, false, errors.New("web push: no pusher")
 	}
 	w.keyMu.Lock()
 	defer w.keyMu.Unlock()
 	if w.keys.Valid() {
-		return w.keys, nil
+		return w.keys, false, nil
 	}
 	if w.store != nil {
 		var stored webpush.Keys
 		if ok, err := w.store.Setting(ctx, webPushKeysSetting, &stored); err != nil {
-			return webpush.Keys{}, err
+			return webpush.Keys{}, false, err
 		} else if ok && stored.Valid() {
 			w.keys = stored
-			return stored, nil
+			return stored, false, nil
+		}
+		if !quiesceHeld(ctx) {
+			if !w.quiesce.beginOrDefer(onPaused) {
+				if onPaused != nil {
+					return webpush.Keys{}, true, nil
+				}
+				return webpush.Keys{}, false, i18n.Err("hub-selfupdate.err_quiesced")
+			}
+			defer w.quiesce.end()
 		}
 	}
 	made, err := webpush.NewKeys()
 	if err != nil {
-		return webpush.Keys{}, err
+		return webpush.Keys{}, false, err
 	}
 	if w.store != nil {
 		if err := w.store.PutSetting(ctx, webPushKeysSetting, made); err != nil {
-			return webpush.Keys{}, err
+			return webpush.Keys{}, false, err
 		}
 		var stored webpush.Keys
 		if ok, err := w.store.Setting(ctx, webPushKeysSetting, &stored); err == nil && ok && stored.Valid() {
@@ -157,10 +209,35 @@ func (w *webPusher) key(ctx context.Context) (webpush.Keys, error) {
 	}
 	w.keys = made
 	w.logf("web push: made the VAPID key")
-	return made, nil
+	return made, false, nil
 }
 
-// currentKey is the key without making one ("" when none was made yet).
+// resumeWrites replays subscription drops and first-key dispatches deferred
+// while a snapshot paused writes.
+func (w *webPusher) resumeWrites() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	forgets := w.pendingForgets
+	w.pendingForgets = nil
+	pushes := w.pendingPushes
+	w.pendingPushes = nil
+	w.mu.Unlock()
+	for _, queued := range pushes {
+		key := webPushSubscription{device: queued.sub.Device, endpoint: queued.sub.Endpoint}
+		go w.runQueued(key, nil, queued)
+	}
+	if len(forgets) == 0 {
+		return
+	}
+	go func() {
+		for _, s := range forgets {
+			w.forgetIfCurrent(s)
+		}
+	}()
+}
+
 func (w *webPusher) currentKey() string {
 	if w == nil {
 		return ""
@@ -193,21 +270,47 @@ func (w *webPusher) get(device string) (webSub, bool) {
 // save stores the list change makes of the current one, then makes it current: a write that fails changes nothing.
 // change returns false to store nothing.
 func (w *webPusher) save(change func(map[string]webSub) bool) error {
+	return w.saveChecked(func(next map[string]webSub) (bool, error) {
+		return change(next), nil
+	}, nil)
+}
+
+// saveChecked holds saveMu continuously across cloning the current list, mutating it, persisting to the store,
+// running an optional postWriteCheck before publishing w.subs (rolling back the store to prev on rejection), and
+// finally updating w.subs.
+func (w *webPusher) saveChecked(change func(map[string]webSub) (bool, error), postWriteCheck func() error) error {
 	w.saveMu.Lock()
 	defer w.saveMu.Unlock()
 	w.mu.Lock()
-	next := maps.Clone(w.subs)
+	prev := maps.Clone(w.subs)
 	w.mu.Unlock()
-	if !change(next) {
+	next := maps.Clone(prev)
+	ok, err := change(next)
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return nil
 	}
-	if w.store != nil {
-		list := slices.SortedFunc(maps.Values(next), func(a, b webSub) int { return strings.Compare(a.Device, b.Device) })
+	put := func(subs map[string]webSub) error {
+		if w.store == nil {
+			return nil
+		}
+		list := slices.SortedFunc(maps.Values(subs), func(a, b webSub) int { return strings.Compare(a.Device, b.Device) })
 		ctx, cancel := context.WithTimeout(context.Background(), w.storeTimeout)
 		err := w.store.PutSetting(ctx, webPushSubsSetting, list)
 		cancel()
-		if err != nil {
-			w.logf("web push: save subscriptions: %v", err)
+		return err
+	}
+	if err := put(next); err != nil {
+		w.logf("web push: save subscriptions: %v", err)
+		return err
+	}
+	if postWriteCheck != nil {
+		if err := postWriteCheck(); err != nil {
+			if rerr := put(prev); rerr != nil {
+				w.logf("web push: rollback subscriptions: %v", rerr)
+			}
 			return err
 		}
 	}
@@ -230,11 +333,18 @@ func (w *webPusher) save(change func(map[string]webSub) bool) error {
 // errWebPushOwned: the device's subscription is another credential's, and the request does not hold its endpoint.
 var errWebPushOwned = errors.New("web push: another device's subscription")
 
+func (w *webPusher) isRevoked(credential string) bool {
+	return w != nil && credential != "" && w.revoked != nil && w.revoked(credential)
+}
+
 // subscribe keeps s for its device. A subscription made with another credential is replaced only by a request that
 // presents its endpoint (the same browser, signed in again); at webPushMax the one renewed longest ago goes.
 func (w *webPusher) subscribe(s webSub) error {
 	s.UpdatedAt = w.now().UTC()
-	return w.saveErr(func(next map[string]webSub) (bool, error) {
+	return w.saveChecked(func(next map[string]webSub) (bool, error) {
+		if w.isRevoked(s.Credential) {
+			return false, errCredentialRevoked
+		}
 		cur, had := next[s.Device]
 		if had && cur.Credential != "" && cur.Credential != s.Credential && cur.Endpoint != s.Endpoint {
 			return false, errWebPushOwned
@@ -261,18 +371,17 @@ func (w *webPusher) subscribe(s webSub) error {
 			delete(next, oldest)
 		}
 		return true, nil
+	}, func() error {
+		if w.isRevoked(s.Credential) {
+			return errCredentialRevoked
+		}
+		return nil
 	})
 }
 
 // saveErr is save with a change that may refuse (its error, nothing stored).
 func (w *webPusher) saveErr(change func(map[string]webSub) (bool, error)) error {
-	var refused error
-	err := w.save(func(next map[string]webSub) bool {
-		ok, err := change(next)
-		refused = err
-		return ok && err == nil
-	})
-	return cmp.Or(refused, err)
+	return w.saveChecked(change, nil)
 }
 
 // unsubscribe drops device's subscription for credential (or for whoever presents its endpoint). ok false: there was
@@ -313,10 +422,18 @@ func (w *webPusher) signedOut(credential string) {
 
 // forgetIfCurrent drops a subscription the push service says is no more, while it is still that one.
 func (w *webPusher) forgetIfCurrent(s webSub) {
+	if !w.quiesce.beginOrDefer(func() {
+		w.mu.Lock()
+		w.pendingForgets = append(w.pendingForgets, s)
+		w.mu.Unlock()
+	}) {
+		return
+	}
+	defer w.quiesce.end()
 	dropped := false
 	_ = w.save(func(next map[string]webSub) bool {
 		cur, ok := next[s.Device]
-		if dropped = ok && cur.Endpoint == s.Endpoint; dropped {
+		if dropped = ok && cur.sameRegistration(s); dropped {
 			delete(next, s.Device)
 		}
 		return dropped
@@ -340,7 +457,7 @@ func (w *webPusher) delivery(device string) webDelivery {
 func (w *webPusher) noted(s webSub, status int, err error) {
 	at := w.now().UTC()
 	w.mu.Lock()
-	if cur, ok := w.subs[s.Device]; ok && cur.Endpoint == s.Endpoint {
+	if cur, ok := w.subs[s.Device]; ok && cur.sameRegistration(s) {
 		d := w.last[s.Device]
 		if err == nil {
 			d.OKAt, d.FailedAt, d.Status, d.Error = &at, nil, status, ""
@@ -358,15 +475,23 @@ func (w *webPusher) noted(s webSub, status int, err error) {
 // push posts plaintext to s, tried again after each of retryWaits while the failure may pass. It returns the push
 // service's status (0: none came) and, when it did not take it, why. A subscription that is gone is dropped.
 func (w *webPusher) push(ctx context.Context, s webSub, plaintext []byte, m webpush.Message) (int, error) {
-	keys, err := w.key(ctx)
+	status, _, err := w.deliver(ctx, s, plaintext, m, nil)
+	return status, err
+}
+
+func (w *webPusher) deliver(ctx context.Context, s webSub, plaintext []byte, m webpush.Message, onPaused func()) (int, bool, error) {
+	keys, deferred, err := w.keyOrDefer(ctx, onPaused)
+	if deferred {
+		return 0, true, nil
+	}
 	if err != nil {
 		w.noted(s, 0, err)
-		return 0, err
+		return 0, false, err
 	}
 	if s.Key != "" && s.Key != keys.Public {
 		err := errors.New("subscribed with another key")
 		w.noted(s, 0, err)
-		return 0, err
+		return 0, false, err
 	}
 	status, err := w.postOnce(ctx, s, keys, plaintext, m)
 	for _, wait := range w.retryWaits {
@@ -382,14 +507,16 @@ func (w *webPusher) push(ctx context.Context, s webSub, plaintext []byte, m webp
 	if webpush.Gone(status) {
 		w.forgetIfCurrent(s) // before noted: what it tells (tests) finds the subscription gone
 		w.noted(s, status, err)
-		return status, err
+		return status, false, err
 	}
 	w.noted(s, status, err)
 	if err != nil {
 		w.logf("web push %s: %v", cmp.Or(s.Browser, s.Device), err)
 	}
-	return status, err
+	return status, false, err
 }
+
+var errWebPushRetired = errors.New("web push subscription is no longer current")
 
 func (w *webPusher) postOnce(ctx context.Context, s webSub, keys webpush.Keys, plaintext []byte, m webpush.Message) (int, error) {
 	if _, err := w.check(s.Endpoint); err != nil {
@@ -398,6 +525,13 @@ func (w *webPusher) postOnce(ctx context.Context, s webSub, keys webpush.Keys, p
 	req, err := webpush.NewRequest(ctx, s.subscription(), keys, webPushSubject, plaintext, m, w.now())
 	if err != nil {
 		return -1, err
+	}
+	// The FIFO wait and retry delays can outlive the signed-in browser.
+	w.mu.Lock()
+	current := w.currentLocked(s)
+	w.mu.Unlock()
+	if !current {
+		return -1, errWebPushRetired
 	}
 	resp, err := w.client.Do(req)
 	if err != nil {
@@ -411,24 +545,58 @@ func (w *webPusher) postOnce(ctx context.Context, s webSub, keys webpush.Keys, p
 	return resp.StatusCode, fmt.Errorf("%d %s", resp.StatusCode, strings.TrimSpace(string(text)))
 }
 
-// dispatch sends plaintext to s in the background, the delivery bounded by webPushTimeout and its retries.
+// dispatch sends plaintext to s in the background, the delivery bounded by webPushTimeout and its retries. Dispatches
+// to one subscription run in FIFO order, including the whole retry loop; different subscriptions stay concurrent.
 func (w *webPusher) dispatch(s webSub, plaintext []byte, m webpush.Message) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), webPushTimeout*time.Duration(len(w.retryWaits)+1)+10*time.Second)
-		defer cancel()
-		_, _ = w.push(ctx, s, plaintext, m)
+	key := webPushSubscription{device: s.Device, endpoint: s.Endpoint}
+	queued := &webPushQueued{sub: s, plaintext: plaintext, message: m, done: make(chan struct{})}
+	// Append before starting the worker: a later dispatch must see this tail even if this worker has not run yet.
+	w.queueMu.Lock()
+	previous := w.tails[key]
+	w.tails[key] = queued
+	w.queueMu.Unlock()
+	go w.runQueued(key, previous, queued)
+}
+
+func (w *webPusher) runQueued(key webPushSubscription, previous, queued *webPushQueued) {
+	deferred := false
+	defer func() {
+		if deferred {
+			// Keep queued.done open and queued in w.tails[key] until
+			// resumeWrites replays it, preserving FIFO order for later dispatches.
+			return
+		}
+		close(queued.done)
+		w.queueMu.Lock()
+		if w.tails[key] == queued { // a newer dispatch owns the queue now; its completion cleans it up
+			delete(w.tails, key)
+		}
+		w.queueMu.Unlock()
 	}()
+	if previous != nil {
+		<-previous.done
+	}
+	// Queued waiting is not part of the delivery's timeout. Cancellation, Gone and every other non-deferred return
+	// still close done above, allowing the next dispatch to proceed.
+	ctx, cancel := context.WithTimeout(context.Background(), webPushTimeout*time.Duration(len(w.retryWaits)+1)+10*time.Second)
+	defer cancel()
+	_, deferred, _ = w.deliver(ctx, queued.sub, queued.plaintext, queued.message, func() {
+		w.mu.Lock()
+		w.pendingPushes = append(w.pendingPushes, queued)
+		w.mu.Unlock()
+	})
 }
 
 // webPushNotify sends a notify event (notifyWSFrom's msgIn) to every subscribed browser with no Persona page open
 // now that has the capability it requires and whose settings take it (wantsOn, the decision a socket gets: manager
 // mutes, the "Needs you" and "Done" choices, quiet hours, posted without a sound inside them). Called under h.mu by
-// notifyWSFrom: what is sent goes in the background.
-func (h *Hub) webPushNotify(kind string, required []string, wantsOn func(device string) (ok, quiet bool), msgIn func(i18n.Lang) map[string]any) {
+// notifyWSFrom: what is sent goes in the background. It returns how many browsers it was handed to (sent) and how many
+// could take this kind before their settings decided (capable).
+func (h *Hub) webPushNotify(kind string, required []string, wantsOn func(device string) (ok, quiet bool), msgIn func(i18n.Lang) map[string]any) (sent, capable int) {
 	w := h.push.webPusher()
 	subs := w.list()
 	if len(subs) == 0 {
-		return
+		return 0, 0
 	}
 	open := h.openWebDevicesLocked()
 	for _, s := range subs {
@@ -438,6 +606,7 @@ func (h *Hub) webPushNotify(kind string, required []string, wantsOn func(device 
 		if len(required) > 0 && !slices.Contains(s.Features, required[0]) {
 			continue
 		}
+		capable++
 		ok, quiet := wantsOn(s.Device)
 		if !ok {
 			continue
@@ -449,7 +618,9 @@ func (h *Hub) webPushNotify(kind string, required []string, wantsOn func(device 
 			continue
 		}
 		w.dispatch(s, plain, webpush.Message{TTL: webPushTTL, Urgency: webPushUrgency(kind), Topic: webpush.TopicFor(webPushTag(msg))})
+		sent++
 	}
+	return sent, capable
 }
 
 // credentialKey keys a connection by its credential in openWebDevicesLocked, apart from device ids.
@@ -488,7 +659,7 @@ func webPushLang(s webSub, user func() i18n.Lang) i18n.Lang {
 // hub writes for a phone, what the notification is about, and whether it comes without a sound.
 func webPushMessage(kind string, notify map[string]any, quiet bool) map[string]any {
 	msg := map[string]any{"v": 1, "kind": kind}
-	for _, k := range []string{"title", "subtitle", "body", "machine_id", "session_id", "interaction_id", "id", "recording_id"} {
+	for _, k := range []string{"title", "subtitle", "body", "machine_id", "session_id", "interaction_id", "id", "recording_id", "link"} {
 		if v, ok := notify[k]; ok && v != nil && v != "" {
 			msg[k] = v
 		}
@@ -517,8 +688,8 @@ func todoID(v any) string {
 
 // webPushTag is the tag the service worker shows msg under, the one the page gives the same event (web
 // lib/attention-signals.ts notify): `<machine>/<session>#needs` or `#finished`, `card:<id>#needs` for a card no session
-// has, `todo:<id>`, `alert:<id>`; "" for one that replaces nothing. The Topic is made from it, so pushes waiting at the
-// push service replace each other the way the notifications do.
+// has, `todo:<id>`, `call:<id>` for an urgent call's ring (urgent_call_web.go), `alert:<id>`; "" for one that replaces nothing. The Topic is made from it, so pushes waiting at the
+// push service replace each other the way the notifications do; one with no tag goes without a Topic (TopicFor).
 func webPushTag(msg map[string]any) string {
 	str := func(k string) string { s, _ := msg[k].(string); return s }
 	mid, sid, ix := str("machine_id"), str("session_id"), str("interaction_id")
@@ -538,6 +709,10 @@ func webPushTag(msg map[string]any) string {
 		if t := str("todo_id"); t != "" {
 			return "todo:" + t
 		}
+	case "call":
+		if id := str("id"); id != "" {
+			return "call:" + id
+		}
 	}
 	if id := str("id"); id != "" {
 		return "alert:" + id
@@ -548,7 +723,7 @@ func webPushTag(msg map[string]any) string {
 // webPushUrgency: something waiting on the user goes at once, even to a browser saving battery.
 func webPushUrgency(kind string) string {
 	switch kind {
-	case "interaction", "reply", "assistant":
+	case "interaction", "reply", "assistant", "call":
 		return webpush.UrgencyHigh
 	}
 	return webpush.UrgencyNormal

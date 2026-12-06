@@ -1,4 +1,5 @@
 import SwiftUI
+import PersonaWire
 
 // MARK: - API
 
@@ -9,17 +10,6 @@ extension APIClient {
     /// GET one Lark gateway agent route, decoded. `path` has no leading slash, e.g. "documents/recent".
     func larkRaw<T: Decodable>(_ path: String, query: [String: String] = [:], as: T.Type = T.self) async throws -> T {
         try await get("/api/v1/lark/raw/" + path, query: query)
-    }
-
-    /// GET one route as untyped JSON (for shapes that vary).
-    func larkRawJSON(_ path: String, query: [String: String] = [:]) async throws -> JSONValue {
-        try await get("/api/v1/lark/raw/" + path, query: query)
-    }
-
-    /// The Lark gateway's paged, filtered search (`POST search/page`, read-only): tab, query, cursor, limit and filters
-    /// (senderIds, chatIds, feedId, startTime, endTime, docTypes, ownerIds, sortType…).
-    func larkSearchPage<T: Decodable>(_ body: [String: JSONValue], as: T.Type = T.self) async throws -> T {
-        try JSON.decoder.decode(T.self, from: try await request("POST", "/api/v1/lark/raw/search/page", body: body))
     }
 }
 
@@ -68,19 +58,17 @@ private struct FeishuLinkHandling: ViewModifier {
     var open: ((FeishuRoute) -> Void)?
     var manager: String?
     @State private var link: LinkTarget?
+    /// A to-do, knowledge entry or computer a link to one of Persona's pages opened (#9926).
+    @State private var hubSheet: HubLinkSheet?
 
     func body(content: Content) -> some View {
-        #if os(macOS)
-        content.environment(\.openURL, OpenURLAction { url in
-            if let open, case .route(let route) = FeishuLinks.target(url, lark: model.larkFeatures, manager: manager) {
-                open(route)
-                return .handled
-            }
-            return LinkPolicy.system(url) // NSWorkspace would run any scheme it names
-        })
-        #else
         content
             .environment(\.openURL, OpenURLAction { url in
+                // A page of Persona's own (a link to a paired hub's page, an app link) opens in the app (#9926).
+                if let opened = model.openOwnLink(url) {
+                    if case .sheet(let page) = opened { hubSheet = page }
+                    return .handled
+                }
                 switch FeishuLinks.target(url, lark: model.larkFeatures, manager: manager) {
                 case .route(let route) where open != nil:
                     open?(route)
@@ -104,7 +92,7 @@ private struct FeishuLinkHandling: ViewModifier {
             .sheet(item: $link) { t in
                 if let assistant { LinkSheet(target: t, key: assistant) }
             }
-        #endif
+            .hubLinkSheet($hubSheet)
     }
 
     private var assistant: SessionKey? { model.assistantMain ?? model.assistantCurrent }

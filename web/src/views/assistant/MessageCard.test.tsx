@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import type { FeedItem } from "../../lib/feed";
 import { draftTasks } from "./Tasks";
 import MessageDraft from "./MessageDraft";
+import { when, whenExact } from "../../lib/format";
+import { t } from "../../i18n";
 
 // The card "Reply drafted from the task's progress" (#1519): drawn from what the hub records on it, so a reload keeps it sent.
 describe("a message card", () => {
@@ -13,9 +15,16 @@ describe("a message card", () => {
 
   it("offers the draft to send while it is not sent", () => {
     const html = renderToStaticMarkup(<MessageDraft tasks={draftTasks} item={card()} />);
-    expect(html).toContain("按任务进度起草的回复");
+    expect(html).toContain("根据任务进度起草的回复");
     expect(html).toContain("<textarea");
     expect(html).toContain("发送");
+  });
+
+  it("offers its ⋯ (Later, Don't handle) as the hub declares them, and as before without a declaration (#24222)", () => {
+    const more = `aria-label="${t("assistant-task-actions.more_actions")}"`;
+    expect(renderToStaticMarkup(<MessageDraft tasks={draftTasks} item={card()} />)).toContain(more);
+    expect(renderToStaticMarkup(<MessageDraft tasks={draftTasks} item={card({ card: { card_class: "confirm_send", actions: [{ key: "later" }] } })} />)).toContain(more);
+    expect(renderToStaticMarkup(<MessageDraft tasks={draftTasks} item={card({ card: { card_class: "confirm_send" } })} />)).not.toContain(more);
   });
 
   it("names the draft's editor by its visible heading (axe: label)", () => {
@@ -24,7 +33,7 @@ describe("a message card", () => {
     expect(by).toBeTruthy();
     const at = html.indexOf(`<span id="${by}"`);
     expect(at).toBeGreaterThanOrEqual(0);
-    expect(html.slice(at, html.indexOf("</span>", at))).toContain("按任务进度起草的回复");
+    expect(html.slice(at, html.indexOf("</span>", at))).toContain("根据任务进度起草的回复");
   });
 
   it("draws a token focus ring on the draft's editor, since the global ring covers only buttons and links", () => {
@@ -43,24 +52,35 @@ describe("a message card", () => {
     expect(html).not.toContain("稍后");
   });
 
-  it("says a card sent before the hub recorded it is sent, with its draft", () => {
+  it("writes the send's time by the one time rule, with the exact time for hover and screen readers", () => {
+    const at = "2026-11-04T10:23:00Z";
+    const html = renderToStaticMarkup(<MessageDraft tasks={draftTasks} item={card({ sent_at: at, sent: "确实是 bug，谢谢指出（改过）" })} />);
+    expect(html).toContain("<time");
+    expect(html).toContain(at); // the moment itself, for anything reading the markup
+    expect(html).toContain(`title="${whenExact(at)}"`); // hover
+    expect(html).toContain(`<span class="sr-only">${whenExact(at)}</span>`); // screen readers
+    expect(html).toContain(`>${when(at)}<`); // the words on screen: how long ago today, the date before today
+  });
+
+  it("keeps a recorded send without showing the draft as the sent text", () => {
     const html = renderToStaticMarkup(<MessageDraft tasks={draftTasks} item={card({ sent_at: "2026-11-04T10:23:00Z" })} />);
     expect(html).toContain("已以你的名义回复");
-    expect(html).toContain("确实是 bug，谢谢指出");
+    expect(html).not.toContain("确实是 bug，谢谢指出");
     expect(html).not.toContain("发送");
   });
 
   it("offers no 发送 or editor once the thing was handled elsewhere, and says nothing went out (#4797)", () => {
     const html = renderToStaticMarkup(<MessageDraft tasks={draftTasks} item={card({ filed_at: "2026-11-05T09:00:00Z", draft: "确实是 bug，【预计几点前】修好" })} />);
-    expect(html).toContain("这件事已经处理过了，没有发出去");
+    expect(html).toContain("该事项此前已处理，未发送任何消息");
+    expect(html).not.toContain("已以你的名义回复");
     expect(html).not.toContain("<textarea");
     expect(html).not.toContain("<button");
-    expect(html).not.toContain("草稿里还有没填的");
+    expect(html).not.toContain("草稿中仍有未填写的");
   });
 
   it("draws a handled card plainly, not as a draft waiting on you (#5095)", () => {
     const html = renderToStaticMarkup(<MessageDraft tasks={draftTasks} item={card({ filed_at: "2026-11-05T09:00:00Z" })} />);
-    expect(html).not.toContain("按任务进度起草的回复");
+    expect(html).not.toContain("根据任务进度起草的回复");
     expect(html).not.toContain("bg-accent-tint");
     expect(html).toContain("已处理");
     expect(html).toContain("确实是 bug，谢谢指出");
@@ -68,7 +88,7 @@ describe("a message card", () => {
 
   it("holds a draft with a blank to fill in", () => {
     const html = renderToStaticMarkup(<MessageDraft tasks={draftTasks} item={card({ draft: "确实是 bug，【预计今晚 / 几点前】修好" })} />);
-    expect(html).toContain("草稿里还有没填的「【预计今晚 / 几点前】」");
+    expect(html).toContain("草稿中仍有未填写的「【预计今晚 / 几点前】」");
     expect(html).toMatch(/<button[^>]*disabled[^>]*>(?:(?!<\/button>).)*发送/);
   });
 });

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -22,20 +24,10 @@ func TestGoldenAgentCloseoutBrief(t *testing.T) {
 	golden(t, "agent_closeout_brief", brief(prompts.AgentCloseoutBrief{Language: "English"}))
 	golden(t, "agent_closeout_brief.after_delivery", brief(prompts.AgentCloseoutBrief{AfterDelivery: true}))
 	golden(t, "agent_closeout_brief.session", brief(prompts.AgentCloseoutBrief{Session: true}))
-	// The delivery standard when the form follows it; without, it is pinned by the hub package's task_delivery golden.
-	golden(t, "task_delivery.closeout", prompts.RenderTaskDelivery(true))
-}
-
-// closeoutOn turns the triage and its closeout switch on.
-func closeoutOn(t *testing.T, s *Service) {
-	t.Helper()
-	if err := s.putTriageSwitches(context.Background(), TriageSwitches{Enabled: true, Closeout: true}); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // A task's agent is told the closeout's form with its prompt only while the switches are on; with the delivery
-// standard on too, one instruction: the delivery line, then the block after it.
+// standard on too, the one block also carries delivery disposition and responsibility.
 func TestTaskPromptCarriesTheCloseoutForm(t *testing.T) {
 	s, f := newTaskService(t)
 	ctx := context.Background()
@@ -54,28 +46,27 @@ func TestTaskPromptCarriesTheCloseoutForm(t *testing.T) {
 	if err := s.putTriageSwitches(ctx, TriageSwitches{Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	if p := start(edit); p != "修好登录" {
+	if p := start(edit); !strings.HasPrefix(p, "修好登录") || !strings.Contains(p, "file: <这台电脑上的绝对路径>") || strings.Contains(p, "收尾记录") {
 		t.Fatalf("the closeout switch is off, yet the prompt is %q", p)
 	}
 	if err := s.putTriageSwitches(ctx, TriageSwitches{Closeout: true}); err != nil {
 		t.Fatal(err)
 	}
-	if p := start(edit); p != "修好登录" {
+	if p := start(edit); !strings.HasPrefix(p, "修好登录") || !strings.Contains(p, "file: <这台电脑上的绝对路径>") || strings.Contains(p, "收尾记录") {
 		t.Fatalf("the triage is off, yet the prompt is %q", p)
 	}
 
 	closeoutOn(t, s)
 	p := start(edit)
-	if !strings.HasPrefix(p, "修好登录\n\n收尾记录") || !strings.Contains(p, `<closeout status="done|not_done|blocked"`) ||
+	if !strings.HasPrefix(p, "修好登录") || !strings.Contains(p, "file: <这台电脑上的绝对路径>") || !strings.Contains(p, "收尾记录") || !strings.Contains(p, `<closeout status="done|not_done|blocked"`) ||
 		strings.Contains(p, "交付：") {
 		t.Fatalf("closeout only:\n%s", p)
 	}
 
 	deliveryOn(t, s)
 	p = start(edit)
-	line, form := strings.Index(p, "交付：<已上线并实测"), strings.Index(p, `<closeout status=`)
-	if line < 0 || form < line || strings.Contains(p, "最后一行固定这样写") || !strings.Contains(p, "放在「交付：」那一行的后面") {
-		t.Fatalf("both asked for, the delivery line first:\n%s", p)
+	if strings.Contains(p, "交付：<已上线并实测") || strings.Count(p, "<closeout status=") != 1 || !strings.Contains(p, "delivery:") || !strings.Contains(p, "unblock:") || !strings.Contains(p, "delivery_pr") {
+		t.Fatalf("both switches must request one structured record:\n%s", p)
 	}
 	if p := start(read); strings.Contains(p, "交付：") || !strings.Contains(p, "收尾记录") || strings.Contains(p, "那一行的后面") {
 		t.Fatalf("a read-only task has no delivery line to put the block after:\n%s", p)
@@ -104,21 +95,6 @@ func TestStartedAgentsCarryTheCloseoutForm(t *testing.T) {
 	}
 	if p, _ := df.starts[0]["prompt"].(string); !strings.Contains(p, "run the Linux tests\n\n收尾记录") || strings.Count(p, "<closeout status=") != 1 {
 		t.Fatalf("dispatch_start:\n%s", p)
-	}
-}
-
-// The delivery line is read as before when a closeout block follows it, and wins over what the block says.
-func TestDeliveryLineBeforeACloseout(t *testing.T) {
-	reply := "做完了，PR 开了。\n\n交付：停在 PR；卡点：等用户批准合并；谁来解：用户\n" +
-		"<closeout status=\"done\" merged=\"no\" deployed=\"no\">\ndid: 修了重试\nartifact: pr https://github.com/example/app/pull/12\n" +
-		"missing: 合并要用户点头\n</closeout>"
-	d, ok := deliveryMark(reply)
-	if !ok || d.State != deliveryPR || d.Gate != "等用户批准合并" || d.Unblock != unblockUser {
-		t.Fatalf("delivery %+v %v", d, ok)
-	}
-	// The block's own lines are not taken for a delivery line.
-	if d, ok := deliveryMark("好了。\n交付：已上线并实测；卡点：无；谁来解：无\n<closeout status=\"done\" merged=\"yes\" deployed=\"no\">\ndid: x\n</closeout>"); !ok || d.State != deliveryLive {
-		t.Fatalf("the line did not win: %+v %v", d, ok)
 	}
 }
 
@@ -286,7 +262,8 @@ func TestSnapshotCloseout(t *testing.T) {
 }
 
 // In the live snapshot an agent's line ends with what its closeout claims of merging and deploying, and with the
-// hub's finding where that differs; a turn that is not finished is under "unread" with its line.
+// hub's finding where that differs. Finished-unread agents are a count there (#16606), so the two whose turn is not
+// finished stopped on the user's decision here, which keeps their rows under "unread".
 func TestGoldenAssistantSnapshotCloseout(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	s := ft.s
@@ -304,9 +281,9 @@ func TestGoldenAssistantSnapshotCloseout(t *testing.T) {
 	for sid, w := range map[string]proto.WorkState{
 		"aaaaaaaa-1": {Phase: proto.WorkDone, Line: "登录不再丢会话", Closeout: &proto.Closeout{Status: proto.CloseoutDone,
 			Merged: proto.CloseoutYes, Deployed: proto.CloseoutNo, Checked: &proto.CloseoutChecked{Merged: proto.CloseoutYes, Deployed: proto.CloseoutNo}}},
-		"bbbbbbbb-2": {Line: "没做完：还差线上验证", Closeout: &proto.Closeout{Status: proto.CloseoutNotDone, Merged: proto.CloseoutNo,
+		"bbbbbbbb-2": {Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "没做完：还差线上验证", Closeout: &proto.Closeout{Status: proto.CloseoutNotDone, Merged: proto.CloseoutNo,
 			Missing: "还差线上验证"}},
-		"cccccccc-3": {Line: "说已部署，但线上不是这次的改动", Closeout: &proto.Closeout{Status: proto.CloseoutDone, Merged: proto.CloseoutYes,
+		"cccccccc-3": {Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "说已部署，但线上不是这次的改动", Closeout: &proto.Closeout{Status: proto.CloseoutDone, Merged: proto.CloseoutYes,
 			Deployed: proto.CloseoutYes, Checked: &proto.CloseoutChecked{Merged: proto.CloseoutYes, Deployed: proto.CloseoutNo}}},
 		"dddddddd-4": {Phase: proto.WorkDone, Line: "文档写好了", Closeout: &proto.Closeout{Status: proto.CloseoutDone}},
 	} {

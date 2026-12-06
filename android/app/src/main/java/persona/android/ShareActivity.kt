@@ -42,6 +42,8 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.AndroidEntryPoint
 import dagger.hilt.android.lifecycle.HiltViewModel
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.RetainedTextDensity
+import persona.core.designsystem.currentTextDensities
 import persona.core.designsystem.dense
 import persona.core.designsystem.dismissKeyboardOnBlankTap
 import persona.core.contracts.SessionKey
@@ -52,7 +54,6 @@ import persona.core.contracts.api.SessionsRepository
 import persona.feature.agents.AgentsPreferences
 import persona.feature.agents.AgentsPreferencesSnapshot
 import persona.core.domain.sort.AgentSession
-import persona.core.domain.sort.agentRank
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
@@ -84,7 +85,9 @@ class ShareActivity : ComponentActivity() {
                         finish()
                     }
                 }
+                val densities = currentTextDensities()
                 ModalBottomSheet(onDismissRequest = { finish() }, sheetState = sheet) {
+                    RetainedTextDensity(densities) {
                     Column(
                         Modifier.fillMaxWidth().dismissKeyboardOnBlankTap().verticalScroll(rememberScrollState())
                             .padding(horizontal = 24.dp.dense).padding(bottom = 24.dp.dense),
@@ -117,7 +120,7 @@ class ShareActivity : ComponentActivity() {
                                     sorting.seen[session.key.path] == version) session.copy(state = "idle") else session
                                 AgentSession(visible, session.stateSince, session.subagents.orEmpty().any { it.running == true })
                             }
-                            .sortedWith(compareBy<AgentSession> { agentRank(it, sorting.mutes) }
+                            .sortedWith(compareBy<AgentSession> { it.view.rank }
                                 .thenByDescending { it.sortDate }.thenBy { it.session.sessionId }.thenBy { it.id })
                         // Until the user picks, the sheet is on the last target if it was used within a day and is listed.
                         val selected = model.selected(rows.mapTo(HashSet()) { it.session.key })
@@ -161,6 +164,7 @@ class ShareActivity : ComponentActivity() {
                                 }
                             }
                         }
+                    }
                     }
                 }
             }
@@ -372,7 +376,8 @@ internal suspend fun <T> sendSharedContent(
 ) {
     val paths = attachments.map { upload(it) }
     beforeSend()
-    sender.send(target, formatSharedContent(title, text, paths, note, asContext, untitled), id)
+    sender.send(target, formatSharedContent(title, text, paths, note, asContext, untitled), id,
+        null, null, null, persona.core.contracts.api.MessageVia.Share)
 }
 
 /** [untitled] is the context card's title when the share has none, in the app's language (`app_share_content`). */

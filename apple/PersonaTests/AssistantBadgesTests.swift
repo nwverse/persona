@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// What waits at each assistant, for the switcher's counts and the mark on the sidebar's head
 /// (docs/assistant/managers.md "Counts"): an agent with a pending card or in Needs You once, quiet and muted ones left
@@ -127,6 +128,7 @@ struct AssistantBadgesTests {
         let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "assistant-badges-" + UUID().uuidString))
         model.linkHooksForTests = (transport: try #require(hub.client.transport), socket: { SyncSocket() })
         model.connectOnly(.demo)
+        model.countsHello(HubHello(), group: "")
         model.managerRosters[""] = roster
         return model
     }

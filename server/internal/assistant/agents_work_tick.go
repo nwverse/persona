@@ -6,9 +6,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // ---- the tick ----
@@ -40,13 +42,17 @@ func (s *Service) workTick(ctx context.Context, now time.Time) {
 	full := s.workOn(ctx) // off: only transient errors' "Continue" (transient_retry)
 	s.work.mu.Lock()
 	s.work.init()
-	var due, waits, cards [][2]string
+	var due, quotaDue, waits, cards [][2]string
 	agents := map[[2]string]proto.WorkAgent{}
 	for k, e := range s.work.entries {
 		switch {
 		case !full:
-			if e.WakeAt != nil && !e.WakeAt.After(now) && e.Work.On == proto.WaitTransient && e.Work.CI == nil {
-				due = append(due, k)
+			if e.WakeAt != nil && !e.WakeAt.After(now) && e.Work.CI == nil {
+				if e.Work.On == proto.WaitTransient {
+					due = append(due, k)
+				} else if !e.Work.ResetsAt.IsZero() {
+					quotaDue = append(quotaDue, k) // classify outside work.mu; ordinary workers remain untouched
+				}
 			}
 		case e.WakeAt != nil && !e.WakeAt.After(now):
 			due = append(due, k)
@@ -69,6 +75,11 @@ func (s *Service) workTick(ctx context.Context, now time.Time) {
 		s.work.backfillAt = now
 	}
 	s.work.mu.Unlock()
+	for _, k := range quotaDue {
+		if c, ok := v.session(k[0], k[1]); ok && s.protectedQuotaWait(ctx, k[0], c) {
+			due = append(due, k)
+		}
+	}
 	for _, k := range waits {
 		if s.agentStopped(v, agents[k]) {
 			due = append(due, k)
@@ -94,15 +105,16 @@ func (s *Service) workTick(ctx context.Context, now time.Time) {
 		if err := st.PruneSessionWork(ctx, now.Add(-workKeep)); err != nil {
 			s.logf("work: prune: %v", err)
 		}
+		s.ownerWords().Prune(ctx, now.Add(-workKeep)) // the queue of the owner's words is kept as long
 	}
 }
 
 // agentStopped: the agent a session waits for is not working any more (or is gone).
 func (s *Service) agentStopped(v *workView, a proto.WorkAgent) bool {
-	if _, ok := v.device(a.MachineID); !ok {
+	if _, ok := v.device(string(a.MachineID)); !ok {
 		return false // its machine is away: the fallback wake decides
 	}
-	c, ok := v.session(a.MachineID, a.SessionID)
+	c, ok := v.session(string(a.MachineID), string(a.SessionID))
 	return !ok || c.Status != proto.StatusWorking
 }
 
@@ -113,16 +125,18 @@ func (s *Service) wakeWaitersOn(machine, sid string) {
 	s.work.init()
 	now := time.Now().UTC()
 	for _, e := range s.work.entries {
-		if a := e.Work.Agent; e.WakeAt != nil && e.Work.On == proto.WaitAgent && a != nil && a.MachineID == machine && a.SessionID == sid {
-			e.WakeAt, e.Work.WakeAt = &now, &now
+		if a := e.Work.Agent; e.WakeAt != nil && e.Work.On == proto.WaitAgent && a != nil && a.MachineID == wireids.MachineID(machine) && a.SessionID == wireids.SessionID(sid) {
+			e.WakeAt, e.Work.WakeAt = &now, now
 		}
 	}
 }
 
 // workGuard: the manager may act on e now — the session is still stopped on the same turn, nothing pending or queued,
-// not looked at in herdr, its machine up, and its todo not completed. ownCard: the manager's card for it may be pending.
+// not looked at in herdr (apart from an open task's mechanical transient retry), its machine up, and its todo not
+// completed. ownCard: the manager's card for it may be pending.
 func (s *Service) workGuard(v *workView, e db.SessionWork, ownCard bool) (proto.Session, string) {
-	if d, ok := v.device(e.MachineID); !ok || !d.Reachable {
+	d, devOK := v.device(e.MachineID)
+	if !devOK || !d.Reachable {
 		return proto.Session{}, "offline"
 	}
 	c, ok := v.session(e.MachineID, e.SessionID)
@@ -133,7 +147,8 @@ func (s *Service) workGuard(v *workView, e db.SessionWork, ownCard bool) (proto.
 	if err != nil {
 		return c, "todo state unavailable"
 	}
-	if closed {
+	dirKey := func(dir string) string { return homeDirKey(dir, d.Home, d.HomeReal) }
+	if closed || (ok && s.isSupersededWorkspaceOrphanWithKey(v.ctx, e.MachineID, c, dirKey)) {
 		return c, "task done"
 	}
 	if !ownCard && s.followUpsHeld(e.MachineID, e.SessionID) {
@@ -145,12 +160,23 @@ func (s *Service) workGuard(v *workView, e db.SessionWork, ownCard bool) (proto.
 	switch {
 	case !ok:
 		return c, "gone"
+	case c.HiddenByDirectory():
+		return c, "hidden by directory"
+	case proto.UnrecoverableTurnErrorCode(c.TurnError) != "" || c.TurnErrorKind == proto.TurnErrorUnrecoverable:
+		return c, "conversation invalid"
 	case c.ReadOnlyReason != "":
 		return c, "read-only"
 	case c.Status == proto.StatusWorking || !sameTurn(c, e.TurnAt):
 		return c, "moved on"
 	case c.Status == proto.StatusIdle:
-		return c, "looked at in herdr"
+		// Herdr also reports an open task Agent idle after passively observing its failed turn. That is not the owner
+		// taking over, so only the mechanical transient retry survives; every other wake still yields to being seen.
+		if e.Work.On != proto.WaitTransient {
+			return c, "looked at in herdr"
+		}
+		if _, open := s.openTodoOfAgent(e.MachineID, e.SessionID); !open {
+			return c, "looked at in herdr"
+		}
 	case c.Status != proto.StatusDone:
 		return c, "not stopped"
 	case !ownCard && sessionTurnErrorCode(c) == proto.TurnErrorModelFallbackUnavailable:
@@ -166,18 +192,38 @@ func (s *Service) workGuard(v *workView, e db.SessionWork, ownCard bool) (proto.
 // workWake sends what is due for k: "Continue" after a transient error, the continue once a usage limit reset, or a
 // wake for a wait.
 func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now time.Time) {
+	s.work.mu.Lock()
+	s.work.init()
+	if s.work.retrying == nil {
+		s.work.retrying = map[[2]string]bool{}
+	}
+	if s.work.retrying[k] {
+		s.work.mu.Unlock()
+		return
+	}
+	s.work.retrying[k] = true
+	s.work.mu.Unlock()
+	defer func() {
+		s.work.mu.Lock()
+		delete(s.work.retrying, k)
+		s.work.mu.Unlock()
+	}()
 	e, ok := s.workEntry(k)
-	if !ok || e.WakeAt == nil {
+	if !ok || e.WakeAt == nil || e.Work.On == proto.WaitTransient && e.WakeAt.After(now) || !e.Work.RetiredAt.IsZero() {
 		return
 	}
 	// Read again right before acting: the pass's view may be a send or two old.
 	c, why := s.workGuard(s.newWorkView(ctx), e, false)
+	if retired, recovered := retiredRetry(c, e); recovered {
+		s.putWork(ctx, retired)
+		return
+	}
 	switch why {
 	case "":
 	case "offline", "todo state unavailable":
 		before := e
 		at := now.Add(time.Minute).UTC() // try again when it is back
-		e.WakeAt, e.Work.WakeAt = &at, &at
+		e.WakeAt, e.Work.WakeAt = &at, at
 		if before.Work.CI != nil {
 			s.replaceCI(before, e)
 		} else {
@@ -187,7 +233,7 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 	default:
 		s.logf("work %s/%s: not woken: %s", k[0], short(k[1]), why)
 		before := e
-		e.WakeAt, e.Work.WakeAt = nil, nil
+		clearWorkWake(&e)
 		if before.Work.CI != nil {
 			e.Work.CI = nil
 			s.replaceCI(before, e)
@@ -197,9 +243,24 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 		return
 	}
 	sw := s.triageSwitches(ctx)
-	if !sw.wakes(e.Work) {
+	if e.Work.On == proto.WaitTransient {
+		if !turnErrorTransient(c) {
+			clearWorkWake(&e)
+			s.putWork(ctx, e)
+			return
+		}
+		if stopped, backup := s.stopTransientRetry(ctx, k[0], c, &e, s.triageCfg(ctx)); stopped {
+			s.putWork(ctx, e)
+			if backup && sw.transientOn() {
+				s.tryGatewayFallback(ctx, k[0], c)
+			}
+			s.settleRateLimitStop(ctx, c, e)
+			return
+		}
+	}
+	if !sw.wakes(e.Work) && !(!sw.Enabled && sw.transientOn() && !e.Work.ResetsAt.IsZero() && s.protectedQuotaWait(ctx, k[0], c)) {
 		before := e
-		e.WakeAt, e.Work.WakeAt = nil, nil // turned off since it was set
+		clearWorkWake(&e) // turned off since it was set
 		if before.Work.CI != nil {
 			e.Work.CI = nil
 			s.replaceCI(before, e)
@@ -218,9 +279,9 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 			current := e
 			if err != nil {
 				at := now.Add(time.Minute).UTC()
-				current.WakeAt, current.Work.WakeAt = &at, &at
+				current.WakeAt, current.Work.WakeAt = &at, at
 			} else {
-				current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, nil, nil
+				current.WakeAt, current.Work.WakeAt, current.Work.CI = nil, time.Time{}, nil
 			}
 			s.replaceCI(e, current)
 			return
@@ -228,14 +289,14 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 	}
 	if e.Work.CI != nil && e.Work.CI.Message != "" {
 		_, guest, err := s.guestOf(ctx, e.MachineID, e.SessionID)
-		if err != nil || guest || s.isWorkMachine(e.MachineID) {
+		if err != nil || guest {
 			current := e
 			at := e.Work.CI.FallbackAt
 			if at.Before(now) {
 				at = now.UTC()
 			}
 			current.Work.CI = nil
-			current.WakeAt, current.Work.WakeAt = &at, &at
+			current.WakeAt, current.Work.WakeAt = &at, at
 			s.replaceCI(e, current)
 			return
 		}
@@ -261,21 +322,25 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 	}
 	var text, kind string
 	switch {
-	case e.Work.ResetsAt != nil:
+	case !e.Work.ResetsAt.IsZero():
 		if !s.limitStillDue(ctx, &e, c, now) {
 			s.putWork(ctx, e)
 			return
 		}
 		e.Retries++
-		text, kind = prompts.RenderAgentLimitContinue(), "limit_continued"
+		text, kind = prompts.RenderAgentLimitContinue(answerLanguage(s.hello(ctx).Locale)), "limit_continued"
 	case e.Work.On == proto.WaitTransient:
 		e.Retries++
 		text, kind = continueText, "continued"
-		s.logf("work %s/%s: auto-continue: sending %q after a transient model error (attempt %d/%d)", k[0], short(k[1]), text,
-			e.Retries, e.Work.Max)
+		if runtimeStepDesync(c) {
+			text = prompts.RenderRuntimeStepDesyncContinue(answerLanguage(s.hello(ctx).Locale), desyncTools(c.TurnError),
+				desyncCollision(c.TurnError))
+		}
+		s.logf("work %s/%s: auto-continue: sending %q after a transient model error (attempt %d)", k[0], short(k[1]), text,
+			e.Retries)
 	case e.Work.On == proto.WaitExternal || e.Work.On == proto.WaitAgent:
 		e.Wakes++
-		wk := agentWake{Attempt: e.Wakes, Wait: e.Work.Wait, Then: e.Work.Then}
+		wk := agentWake{Language: answerLanguage(s.hello(ctx).Locale), Attempt: e.Wakes, Wait: e.Work.Wait, Then: e.Work.Then}
 		s.work.mu.Lock()
 		if a, ok := s.work.approved[k]; ok && risky(e.Work.Then) && a.covers(&e.Work) {
 			wk.Approved, wk.ApprovedByTask = a.then, a.task != "" // said yes to: the wake must not tell it to ask again
@@ -283,7 +348,7 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 		s.work.mu.Unlock()
 		if a := e.Work.Agent; a != nil && s.agentStopped(v, *a) {
 			wk.Agent = a.Label
-			if as, ok := v.session(a.MachineID, a.SessionID); ok {
+			if as, ok := v.session(string(a.MachineID), string(a.SessionID)); ok {
 				wk.AgentLine = clip(oneLine(as.LastText), 200)
 			}
 		}
@@ -302,27 +367,29 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 		}
 		return
 	}
-	e.WakeAt, e.Work.WakeAt = nil, nil
-	s.putWork(ctx, e)
-	if err := s.sendToSession(ctx, k[0], c.SessionID, text); err != nil {
+	attempt, delivered, err := agentdelivery.DeliverWake(ctx, e, kind, now, kind == "continued" && transientRateLimited(c), c.Launcher,
+		func() (db.SessionWork, bool) { return s.workEntry(k) },
+		func(e db.SessionWork) { s.putWork(ctx, e) },
+		func(ctx context.Context, id string) error {
+			if kind == "continued" {
+				return s.sendModelRetry(ctx, e, text)
+			}
+			return s.sendWorkText(ctx, k[0], c.SessionID, text, kind == "limit_continued", id)
+		})
+	if err != nil {
 		s.logf("work %s/%s: %s: %v", k[0], short(k[1]), kind, err)
-		at := now.Add(2 * time.Minute).UTC()
-		e.WakeAt, e.Work.WakeAt = &at, &at
-		if kind == "woke" {
-			e.Wakes--
-		} else {
-			e.Retries--
-		}
-		s.putWork(ctx, e)
 		return
 	}
-	s.logf("work %s/%s: %s (%d)", k[0], short(k[1]), kind, max(e.Retries, e.Wakes))
-	s.workEvent(k[0], k[1], kind, map[string]any{"attempt": max(e.Retries, e.Wakes), "after": now.Sub(e.TurnAt).Seconds()})
+	if !delivered {
+		return
+	}
+	s.logf("work %s/%s: %s (%d)", k[0], short(k[1]), kind, attempt)
+	s.workEvent(k[0], k[1], kind, map[string]any{"attempt": attempt, "after": now.Sub(e.TurnAt).Seconds()})
 }
 
 // continues: w's wake goes on with what the turn was doing ("Continue" after a transient error, or once a usage limit
 // reset): the auto_continue switch's, not the wake switch's.
-func continues(w proto.WorkState) bool { return w.On == proto.WaitTransient || w.ResetsAt != nil }
+func continues(w proto.WorkState) bool { return w.On == proto.WaitTransient || !w.ResetsAt.IsZero() }
 
 // limitStillDue: e's continue after a usage limit goes now, c being its session as read right before. Not when the
 // CLI now says it goes on by itself (typing would cancel that): the wake is dropped. Not when the limit resets later
@@ -330,12 +397,12 @@ func continues(w proto.WorkState) bool { return w.On == proto.WaitTransient || w
 func (s *Service) limitStillDue(ctx context.Context, e *db.SessionWork, c proto.Session, now time.Time) bool {
 	if c.TurnErrorResumes {
 		s.logf("work %s/%s: not continued: it goes on by itself after the usage limit", e.MachineID, short(e.SessionID))
-		e.WakeAt, e.Work.WakeAt = nil, nil
+		e.WakeAt, e.Work.WakeAt = nil, time.Time{}
 		return false
 	}
 	if reset, ok := usageLimitReset(c); ok && reset.After(now) {
 		at := limitContinueAt(reset, now)
-		e.WakeAt, e.Work.WakeAt, e.Work.ResetsAt = &at, &at, &reset
+		e.WakeAt, e.Work.WakeAt, e.Work.ResetsAt = &at, at, reset
 		e.Work.Line = limitLine(s.lang(ctx), reset, false, now, s.location(ctx))
 		s.logf("work %s/%s: the usage limit resets at %s now: continued then", e.MachineID, short(e.SessionID), reset.UTC().Format(time.RFC3339))
 		return false
@@ -368,7 +435,7 @@ func (s *Service) cardsUp(ctx context.Context) map[string]proto.Interaction {
 // and report their sessions over the next seconds, a node that restarted too before it has read the transcripts —
 // unless the session stays missing from its machine's list (cardSessionGone).
 func (s *Service) cardBack(v *workView, e db.SessionWork, now time.Time) (*proto.Interaction, bool) {
-	if now.After(e.TurnAt.Add(workCardTTL)) || len(e.Work.Questions) == 0 {
+	if e.Work.By == workByConversationReply || e.Work.By == workByModel || now.After(e.TurnAt.Add(workCardTTL)) || len(e.Work.Questions) == 0 {
 		return nil, false
 	}
 	c, why := s.workGuard(v, e, true)
@@ -431,6 +498,12 @@ func (s *Service) cardTick(ctx context.Context, v *workView, k [2]string, now ti
 	if !ok || e.InteractionID == "" {
 		return
 	}
+	if c, listed := v.session(k[0], k[1]); listed {
+		if retired, recovered := retiredRetry(c, e); recovered {
+			s.putWork(ctx, retired)
+			return
+		}
+	}
 	s.work.mu.Lock()
 	_, out := s.work.cards[e.InteractionID]
 	s.work.mu.Unlock()
@@ -488,14 +561,22 @@ func (s *Service) backfillWork(ctx context.Context, v *workView, now time.Time) 
 			if n >= 3 {
 				return
 			}
-			if c.Assistant || c.State != proto.StateUnread || c.Work != nil || now.Sub(c.UpdatedAt) > workBackfill ||
-				now.Sub(c.UpdatedAt) < settle || !full && (c.TurnError == "" || !turnErrorTransient(c)) {
+			if c.HiddenByDirectory() || c.Assistant && !turnErrorTransient(c) && !s.protectedQuotaWait(ctx, d.ID, c) || c.State != proto.StateUnread || c.Work != nil || now.Sub(c.UpdatedAt) > workBackfill ||
+				now.Sub(c.UpdatedAt) < settle || !full && !turnErrorTransient(c) && !s.protectedQuotaWait(ctx, d.ID, c) {
 				continue
 			}
 			k := [2]string{d.ID, c.SessionID}
 			s.work.mu.Lock()
 			tried, ok := s.work.tried[k]
+			e, had := s.work.entries[k]
+			retired := had && workRetiredForTurn(e.Work, c.UpdatedAt)
 			s.work.mu.Unlock()
+			if retired {
+				// A retired turn (a detached retry, retireDetachedRetry) is never triaged again. Checked here, not only in
+				// triageTurn: a goroutine that starts after a new turn ends the retirement would triage this old snapshot,
+				// hold the session's triage, skip the new turn's triage and then drop its own as stale.
+				continue
+			}
 			if ok && sameTurn(c, tried.turn) && now.Sub(tried.at) < workRetryTriage {
 				continue // tried on this turn a moment ago (a failed model call is not retried every pass)
 			}
@@ -510,7 +591,7 @@ func (s *Service) sampleWork(v *workView) {
 	counts := map[string]any{}
 	for _, d := range v.machines() {
 		for _, c := range v.listedSessions(d.ID) { // an archive row is offline: never counted
-			if c.Assistant || c.State == proto.StateOffline {
+			if c.HiddenByDirectory() || c.Assistant || c.State == proto.StateOffline {
 				continue
 			}
 			n, _ := counts[c.State].(int)

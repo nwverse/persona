@@ -5,8 +5,18 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.HubPreferenceSet
 import persona.core.contracts.api.HubPreferencesTransport
 import persona.core.contracts.api.ReadSettings
+import persona.core.contracts.api.AgentDisplayApi
+import persona.core.contracts.api.AgentsDisplayGrouping
+import persona.core.contracts.api.AgentsDisplayRowStyle
+import persona.core.contracts.api.AgentsDisplaySettings
+import persona.core.contracts.api.AgentsDisplaySort
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -18,7 +28,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 class HttpHubPreferencesTransport(
     private val connection: OkHttpHubConnection,
     private val isCurrent: () -> Boolean = { true },
-) : HubPreferencesTransport {
+) : HubPreferencesTransport, AgentDisplayApi {
     private suspend fun request(method: String, segments: List<String>, body: String? = null): String {
         if (!isCurrent()) throw CancellationException("Pairing changed")
         val path = HttpUrl.Builder().scheme("https").host("example.com").apply {
@@ -36,6 +46,12 @@ class HttpHubPreferencesTransport(
     override suspend fun seen(session: SessionKey) {
         request("POST", listOf("sessions", session.machineId, session.sessionId, "seen"), "{}")
     }
+    override suspend fun look(session: SessionKey): Boolean {
+        val answer = request("POST", listOf("sessions", session.machineId, session.sessionId, "seen"), "{}")
+        // `recorded` came with Manual mark as read (#7356); an older hub's answer has none: recorded
+        val recorded = runCatching { JsonCodec.parseToJsonElement(answer).jsonObject["recorded"]?.jsonPrimitive?.booleanOrNull }.getOrNull()
+        return recorded != false
+    }
     override suspend fun markRead(session: SessionKey) {
         request("POST", listOf("sessions", session.machineId, session.sessionId, "seen"), """{"manual":true}""")
     }
@@ -47,4 +63,23 @@ class HttpHubPreferencesTransport(
     }
     override suspend fun putReadSettings(manual: Boolean) =
         JsonCodec.decodeFromString<ReadSettings>(request("PUT", listOf("read-settings"), """{"manual":$manual}"""))
+    override suspend fun read() = JsonCodec.decodeFromString<AgentsDisplaySettings>(request("GET", displayPath))
+    override suspend fun migrateHidden() = JsonCodec.decodeFromString<AgentsDisplaySettings>(
+        request("PUT", displayPath, """{"show_botmux":false,"only_if_unset":true}"""))
+    override suspend fun setUseHerdrTabName(enabled: Boolean) = JsonCodec.decodeFromString<AgentsDisplaySettings>(
+        request("PUT", displayPath, """{"use_herdr_tab_name":$enabled}"""))
+    override suspend fun setGrouping(grouping: AgentsDisplayGrouping) = putDisplayField("grouping", grouping.wire)
+    override suspend fun setSort(sort: AgentsDisplaySort) = putDisplayField("sort", sort.wire)
+    override suspend fun setSortByActivity(enabled: Boolean) = JsonCodec.decodeFromString<AgentsDisplaySettings>(
+        request("PUT", displayPath, """{"sort_by_activity":$enabled}"""))
+    override suspend fun setRowStyle(rowStyle: AgentsDisplayRowStyle) = putDisplayField("row_style", rowStyle.wire)
+    override suspend fun setHideAgentIntroducedUnread(enabled: Boolean) = JsonCodec.decodeFromString<AgentsDisplaySettings>(
+        request("PUT", displayPath, """{"hide_agent_introduced_unread":$enabled}"""))
+
+    private suspend fun putDisplayField(key: String, value: String): AgentsDisplaySettings {
+        val payload = buildJsonObject { put(key, value) }.toString()
+        return JsonCodec.decodeFromString<AgentsDisplaySettings>(request("PUT", displayPath, payload))
+    }
+
+    private companion object { val displayPath = listOf("agents", "display-settings") }
 }

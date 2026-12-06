@@ -28,6 +28,8 @@ var (
 	// fakeEnded are the session labels Cua Driver ended on a fake Mac (#7590): every call under one is refused as Cua
 	// Driver refuses it, until start_session.
 	fakeEnded = map[string]map[string]bool{}
+	// fakeStage answers secret.stage on a fake Mac when set (a computer_run fill, computer_secrets_test.go).
+	fakeStage = map[string]func(json.RawMessage) (any, error){}
 )
 
 // computerCall is one computer.call a fake node got.
@@ -39,6 +41,8 @@ type computerCallSeen struct {
 	ClickSound  string         `json:"click_sound"`
 	CallID      string         `json:"call_id"`
 	WaitMachine string         `json:"wait_machine"`
+	// Secrets are a fill's (computer_secrets.go): the ticket and the references, never a value.
+	Secrets *proto.ComputerSecretFill `json:"secrets"`
 }
 
 // computerMac is a Mac whose node answers computer.status and computer.call as a node with Cua Driver set up does, and
@@ -73,6 +77,23 @@ func computerMac(t *testing.T, h *Manager, id string) (*Machine, func() (statuse
 				return map[string]any{"ok": true}, nil
 			}
 			return map[string]any{"text": board}, nil
+		case "screen.phone": // Phone Screen (#9314): a node that has one session, for pair "P" only
+			var p struct {
+				Pair string `json:"pair"`
+				Op   string `json:"op"`
+				PID  int32  `json:"pid"`
+			}
+			_ = json.Unmarshal(params, &p)
+			calls = append(calls, computerCallSeen{Tool: method + " " + p.Op})
+			switch {
+			case p.Pair != "P":
+				return nil, &rpc.Error{Code: "not_signed_in", Message: "the paired screen-sharing stream has not signed in"}
+			case p.Op == "place" && p.PID == 99:
+				return nil, &rpc.Error{Code: "window_gone", Message: "the window is gone"}
+			case p.Op == "start":
+				return map[string]any{"display": map[string]any{"id": 7, "x": 1920, "y": 0, "width": 540, "height": 1021, "scale": 2}}, nil
+			}
+			return map[string]any{}, nil
 		case "computer.nolock": // kept apart (fakeNoLock): the plugin's changes send it to every Mac
 			var p struct {
 				On bool `json:"on"`
@@ -91,6 +112,14 @@ func computerMac(t *testing.T, h *Manager, id string) (*Machine, func() (statuse
 			fakeCursor[id] = append(fakeCursor[id], p.On)
 			fakeNoLockMu.Unlock()
 			return map[string]any{"restarted": false}, nil
+		case proto.MethodSecretStage:
+			fakeNoLockMu.Lock()
+			stage := fakeStage[id]
+			fakeNoLockMu.Unlock()
+			if stage == nil {
+				return nil, &rpc.Error{Message: "unknown method " + method}
+			}
+			return stage(params)
 		case "computer.lock":
 			calls = append(calls, computerCallSeen{Tool: method})
 			return proto.Computer{Installed: true, Daemon: true, Desktop: "locked", Checked: time.Now()}, nil
@@ -324,7 +353,7 @@ func TestComputerToolsCallTheNode(t *testing.T) {
 		t.Fatal("neither script nor steps")
 	}
 
-	// Asking first, when the user set it: unanswered (or declined), nothing runs.
+	// Asking first, when the user set it: unanswered, nothing runs, and the model is not told the user declined it.
 	if err := h.extensions.reg.SetConfig(ctx, cuaExtensionID, json.RawMessage(`{"machines": ["mac"], "confirm": true, "app_approval": false}`), "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +363,7 @@ func TestComputerToolsCallTheNode(t *testing.T) {
 	defer cancel()
 	res = h.callComputerTool(short, "c", "computer_run", json.RawMessage(`{"machine": "mac", "script": "const a = await cua.getApp(\"Calculator\"); return 1"}`))
 	_, after := seen()
-	if !res.IsError || !strings.Contains(res.Content[0].Text, "declined") {
+	if !res.IsError || strings.Contains(res.Content[0].Text, "declined") || !strings.Contains(res.Content[0].Text, "did NOT decline") {
 		t.Fatalf("not confirmed: %+v", res)
 	}
 	for _, c := range after[len(before):] { // only the look at its apps and windows (#4336)

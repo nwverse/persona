@@ -17,6 +17,9 @@ import { PendingCards } from "./Interactions";
 import { getState, reset, upsertSession, useStore } from "../../lib/store";
 import { t } from "../../i18n";
 import type { Interaction, Session } from "../../lib/types";
+import { loadPages } from "../../lib/lazy-page";
+
+await loadPages();
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -61,19 +64,18 @@ afterEach(() => {
 });
 
 describe("a stopped Agent's manager work card", () => {
-  it("allows defer and dismiss, but disables Continue and a custom answer", async () => {
+  it("allows defer and dismiss, disables Continue and offers no custom answer", async () => {
     act(() => root.render(<Dock />));
     expect(locked(button("Handled, continue"))).toBe(true);
     expect(locked(button("Leave it"))).toBe(false);
     expect(locked(button(t("chat-interactions.hand_back")))).toBe(false);
-    expect(host.querySelector<HTMLInputElement>(`input[aria-label="${t("chat-interactions.custom_answer")}"]`)?.disabled).toBe(true);
+    // what is typed would go to the stopped Agent, so the field is not drawn (#24222, as on iOS)
+    expect(host.querySelector(`input[aria-label="${t("chat-interactions.custom_answer")}"]`)).toBeNull();
     expect(locked(button(t("chat-interactions.send_answer")))).toBe(true);
 
     act(() => button("Handled, continue").click());
     expect(calls).toEqual([]);
     act(() => button("Leave it").click());
-    expect(locked(button(t("chat-interactions.send_answer")))).toBe(false);
-    act(() => button(t("chat-interactions.send_answer")).click());
     await flush();
     expect(calls).toEqual([{ path: "/interactions/work_1/resolve", body: { answers: { [question]: "Leave it" } } }]);
     expect(host.querySelector("[data-card]")).toBeNull();

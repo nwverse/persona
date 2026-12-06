@@ -6,7 +6,7 @@
 //	    printed; without, an allow / deny card. Exit codes: 0 allowed / an option chosen, 1 denied or handed back,
 //	    2 usage, 3 timeout, 4 the phone cannot be reached, 130 interrupted. On 4 (and on a card handed back to the computer) the question
 //	    is asked in the terminal when stdin is one, unless --require-remote.
-//	personad notify "title" [body] [--silent] [--error] [--strict]
+//	personad notify "title" [body] [--silent] [--error] [--push-level P0|P1|P2] [--strict]
 //	    one notification. Best effort: exit 0 whatever happens, unless --strict (the hub must take it, else exit 1).
 //
 // Both are attributed to the herdr pane the caller runs in (HERDR_PANE_ID and its siblings, nodeclient.HookPane).
@@ -15,6 +15,7 @@ package scriptcli
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -42,7 +43,7 @@ const (
 const askUsage = `usage: personad ask "question" [--options a,b,c] [--timeout 10m] [--require-remote]
   exit: 0 allowed / option chosen (printed), 1 denied, 2 usage, 3 timeout, 4 phone unreachable`
 
-const notifyUsage = `usage: personad notify "title" [body] [--silent] [--error] [--strict]
+const notifyUsage = `usage: personad notify "title" [body] [--silent] [--error] [--push-level P0|P1|P2] [--strict] [--deployment-failure JSON] [--deployment-only]
   exit: 0 always (best effort), with --strict 1 when the hub did not take it, 2 usage`
 
 // Runner is what the commands need from the machine they run on (replaced by tests).
@@ -50,13 +51,15 @@ type Runner struct {
 	Dial   nodeclient.Dialer
 	Getenv func(string) string
 	Getwd  func() (string, error)
+	// ReadFile reads a decision's JSON document (replaced by tests).
+	ReadFile func(string) ([]byte, error)
 	// IsTerminal says whether r is a terminal a person types in.
 	IsTerminal func(io.Reader) bool
 }
 
 // Default is the machine this process runs on.
 func Default() Runner {
-	return Runner{Dial: nodeclient.DialInterruptible, Getenv: os.Getenv, Getwd: os.Getwd, IsTerminal: isTerminal}
+	return Runner{Dial: nodeclient.DialInterruptible, Getenv: os.Getenv, Getwd: os.Getwd, ReadFile: os.ReadFile, IsTerminal: isTerminal}
 }
 
 // isTerminal: a person types at r (not /dev/null, which is a character device too).
@@ -147,6 +150,7 @@ func (r Runner) Ask(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return ExitUsage
 	}
 	req.Cwd, _ = r.Getwd()
+	lang := i18n.Terminal()
 
 	// The node answers by the card's expiry; the margin is the time it may spend reconnecting to a restarted hub.
 	parent := ctx
@@ -161,12 +165,12 @@ func (r Runner) Ask(ctx context.Context, args []string, stdin io.Reader, stdout,
 	case err != nil:
 		status = nodeclient.AskUnavailable
 		if errors.Is(err, nodeclient.ErrNoNode) {
-			rep.Error = "没有在运行的 Persona node（hub 没连上这台电脑）"
+			rep.Error = i18n.T(lang, "scriptcli-ask.no_node")
 		} else {
 			rep.Error = err.Error()
 		}
 	case status == "": // a node that does not know ask
-		status, rep.Error = nodeclient.AskUnavailable, "这台电脑上的 personad 太旧，不认识 ask"
+		status, rep.Error = nodeclient.AskUnavailable, i18n.T(lang, "scriptcli-ask.too_old")
 	}
 	switch status {
 	case nodeclient.AskAnswered:
@@ -177,23 +181,23 @@ func (r Runner) Ask(ctx context.Context, args []string, stdin io.Reader, stdout,
 	case nodeclient.AskDenied:
 		return ExitDenied
 	case nodeclient.AskTimeout:
-		fmt.Fprintln(stderr, "personad ask: 超时，手机上没人回答")
+		fmt.Fprintf(stderr, "personad ask: %s\n", i18n.T(lang, "scriptcli-ask.timeout"))
 		return ExitTimeout
 	case nodeclient.AskInvalid:
 		fmt.Fprintf(stderr, "personad ask: %s\n", rep.Error)
 		return ExitUsage
 	case nodeclient.AskDismissed: // handed back to the computer
 		if *remote || !r.IsTerminal(stdin) {
-			fmt.Fprintln(stderr, "personad ask: 手机上选了「交回电脑」")
+			fmt.Fprintf(stderr, "personad ask: %s\n", i18n.T(lang, "scriptcli-ask.dismissed"))
 			return ExitDenied
 		}
-		fmt.Fprintln(stderr, "personad ask: 手机上选了「交回电脑」，在终端里问")
+		fmt.Fprintf(stderr, "personad ask: %s\n", i18n.T(lang, "scriptcli-ask.dismissed_terminal"))
 	default: // unavailable
 		if *remote || !r.IsTerminal(stdin) {
-			fmt.Fprintf(stderr, "personad ask: 联系不上手机：%s\n", rep.Error)
+			fmt.Fprintf(stderr, "personad ask: %s\n", i18n.T(lang, "scriptcli-ask.unreachable", i18n.Args{"reason": rep.Error}))
 			return ExitUnreachable
 		}
-		fmt.Fprintf(stderr, "personad ask: 联系不上手机（%s），在终端里问\n", rep.Error)
+		fmt.Fprintf(stderr, "personad ask: %s\n", i18n.T(lang, "scriptcli-ask.unreachable_terminal", i18n.Args{"reason": rep.Error}))
 	}
 	return askTerminal(parent, req, stdin, stderr, stdout) // parent: the phone's deadline does not limit the person typing
 }
@@ -266,7 +270,10 @@ func (r Runner) Notify(ctx context.Context, args []string, stdout, stderr io.Wri
 	fs := newFlags("notify")
 	silent := fs.Bool("silent", false, "")
 	isErr := fs.Bool("error", false, "")
+	pushLevel := fs.String("push-level", "", "")
 	strict := fs.Bool("strict", false, "")
+	deployment := fs.String("deployment-failure", "", "")
+	deploymentOnly := fs.Bool("deployment-only", false, "")
 	pos, err := split(fs, args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, notifyUsage)
@@ -280,19 +287,42 @@ func (r Runner) Notify(ctx context.Context, args []string, stdout, stderr io.Wri
 		fmt.Fprintf(stderr, "personad notify: a title and at most one body, each quoted\n%s\n", notifyUsage)
 		return ExitUsage
 	}
-	req := nodeclient.NotifyRequest{Title: pos[0], Silent: *silent, Error: *isErr}
+	if *deploymentOnly && *deployment == "" {
+		fmt.Fprintln(stderr, "personad notify: --deployment-only requires --deployment-failure")
+		return ExitUsage
+	}
+	level := strings.TrimSpace(*pushLevel)
+	switch level {
+	case "", "P0", "P1", "P2":
+	default:
+		fmt.Fprintln(stderr, "personad notify: --push-level must be P0, P1 or P2")
+		return ExitUsage
+	}
+	req := nodeclient.NotifyRequest{Title: pos[0], Silent: *silent, Error: *isErr, PushLevel: level, DeploymentOnly: *deploymentOnly}
 	if len(pos) == 2 {
 		req.Body = pos[1]
 	}
 
+	if *deployment != "" {
+		if err := json.Unmarshal([]byte(*deployment), &req.DeploymentFailure); err != nil || req.DeploymentFailure == nil {
+			fmt.Fprintln(stderr, "personad notify: invalid deployment-failure JSON")
+			return ExitUsage
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	rep, err := nodeclient.NotifyNode(ctx, r.Dial, req, nodeclient.HookPane(r.Getenv))
-	lang := i18n.From(ctx).Or(i18n.Default)
+	if req.DeploymentFailure != nil && err == nil {
+		if rep.DeploymentWake == "" && rep.Error == "" && !rep.Queued {
+			rep.Error = "deployment failure reporting is unavailable on this node"
+		}
+		_ = json.NewEncoder(stdout).Encode(rep)
+	}
+	lang := i18n.Terminal()
 	why := ""
 	switch {
 	case errors.Is(err, nodeclient.ErrNoNode):
-		why = "没有在运行的 Persona node"
+		why = i18n.T(lang, "scriptcli-notify.no_node")
 	case err != nil:
 		why = err.Error()
 	case rep.Error != "":
@@ -301,8 +331,8 @@ func (r Runner) Notify(ctx context.Context, args []string, stdout, stderr io.Wri
 		if !*strict {
 			return ExitOK
 		}
-		why = "manager 不在线，node 先存着，回来后再发"
-	case !rep.Sent:
+		why = i18n.T(lang, "scriptcli-notify.queued")
+	case !rep.Sent && !*deploymentOnly:
 		switch rep.Reason {
 		case "no_device":
 			why = i18n.T(lang, "scriptcli-notify.no_device")

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/identity"
 )
 
 // PERSONA_NODE_SESSION_DIR opts a second resident or stdio node into discovering
@@ -71,6 +72,23 @@ func (n *Node) sessionScopeAllows(cwd string) bool {
 	return n.sessionScope == nil || sessionScopeWithin(n.sessionScope.dir, cwd)
 }
 
+// assistantFallbackDir is where an assistant conversation runs when it has no folder of its own: a scoped node's
+// assistant directory (PERSONA_NODE_SESSION_DIR, the only one it lists), else the data directory's assistant directory.
+func (n *Node) assistantFallbackDir() string {
+	if n.sessionScope != nil && n.sessionScope.dir != "" {
+		return n.sessionScope.dir
+	}
+	return identity.AssistantDir(n.home)
+}
+
+// unlistedAssistantDir: dir is the built-in assistant's directory in a scoped node's state root, which that node never
+// lists. Nothing starts a conversation there on purpose: it is the folder storedCwd fell back to before it knew the
+// scope, and a conversation resumed there again dropped out of every list, so the manager ended each channel message
+// to it as gone after channel.MissingAfter.
+func (n *Node) unlistedAssistantDir(dir string) bool {
+	return n.sessionScope != nil && dir != "" && sameScopePath(dir, identity.AssistantDir(n.home)) && !n.sessionScopeAllows(dir)
+}
+
 func (n *Node) scopedTranscript(path string) bool {
 	if n.sessionScope == nil {
 		return true
@@ -119,12 +137,21 @@ func (n *Node) scopedTranscriptAllows(path string) bool {
 		return false
 	}
 	defer f.Close()
-	return n.sessionScopeAllows(scopeTranscriptCwd(f))
+	reader, closeReader, err := codexRolloutReader(f)
+	if err != nil {
+		return false
+	}
+	defer closeReader()
+	return n.sessionScopeAllows(scopeTranscriptCwd(reader))
 }
 
 func (n *Node) offlineCacheKey() string {
+	key := n.home
 	if n.sessionScope != nil {
-		return n.home + "\x00" + n.dir + "\x00" + n.sessionScope.dir
+		key += "\x00" + n.dir + "\x00" + n.sessionScope.dir
 	}
-	return n.home
+	if n.personaStartedSessionsOnly.Load() {
+		key += "\x00persona-started"
+	}
+	return key
 }

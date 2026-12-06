@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
@@ -17,7 +18,9 @@ import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.InteractionCenter
 import persona.core.contracts.api.PairingService
 import persona.core.contracts.api.SessionsRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
@@ -31,6 +34,7 @@ import javax.inject.Singleton
 
 /** The composition root supplies the shared WS stream, never a second hub connection. */
 object Notify {
+    internal val receipts = NotificationReceipts()
     @Volatile internal var events: Flow<ServerEvent> = emptyFlow()
         private set
     internal val visibleSession = MutableStateFlow<SessionKey?>(null)
@@ -98,6 +102,7 @@ internal interface NotifyDependencies {
     fun actionJournal(): NotificationActionJournal
     fun journal(): ExitJournal
     fun runtime(): NotificationRuntime
+    fun extensionNotifications(): ExtensionNotificationEnvironment
 }
 
 @Singleton
@@ -137,7 +142,8 @@ class NotificationRuntime @Inject constructor(
                     .forEach { (tag, before) -> notifier.retractAssistant(tag, before) }
             }
         }
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (!restorePairing()) return@launch
             combine(pairing.isPaired, Notify.foreground, requests.capsule, requests.overlayVisible, HubService.runningState) {
                     paired, foreground, capsule, overlay, running ->
                 paired to (!running && mayStartResidentConnection(paired, journal.userStopped, foreground,
@@ -165,16 +171,36 @@ class NotificationRuntime @Inject constructor(
 
     fun onForeground() {
         start()
-        if (!pairing.isPaired.value) return
-        resume()
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (!restorePairing()) return@launch
+            if (pairing.isPaired.value) resumeAfterRestore()
+        }
     }
 
     fun onUserInteraction() {
         start()
-        if (pairing.isPaired.value && (journal.userStopped || !HubService.running)) resume()
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (!restorePairing()) return@launch
+            if (pairing.isPaired.value && (journal.userStopped || !HubService.running)) resumeAfterRestore()
+        }
     }
 
-    fun resume() {
+    fun resume() = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        if (!restorePairing()) return@launch
+        resumeAfterRestore()
+    }
+
+    private suspend fun restorePairing(): Boolean = try {
+        pairing.restore()
+        true
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Throwable) {
+        Log.w(TAG, "Pairing restore failed: ${failure.javaClass.simpleName}")
+        false
+    }
+
+    private fun resumeAfterRestore() {
         journal.resume()
         notifier.dismissStopped()
         if (pairing.isPaired.value) {
@@ -189,4 +215,8 @@ class NotificationRuntime @Inject constructor(
     }
 
     fun capsuleVisible(visible: Boolean) { requests.overlayVisible(visible) }
+
+    private companion object {
+        const val TAG = "NotificationRuntime"
+    }
 }

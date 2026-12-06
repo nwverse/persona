@@ -180,3 +180,150 @@ test('a frame split at any byte, or a ping between two fragments, still gives th
   assert.deepEqual((await run(long, header)).got, [big.toString('utf8')])
   assert.deepEqual([one, fragmented, long].map((b) => b.toString('hex')), before, 'the chunks fed in are not changed')
 })
+
+test('rejects 1-byte Close payloads and unexpected RSV bits with 1002, and bounds outgoing Close reasons to 123 UTF-8 bytes', () => {
+  const oneByteClose = fakeSocket()
+  const ws1 = new WsClient(oneByteClose)
+  let code1 = 0
+  ws1.once('close', (code) => { code1 = code })
+  oneByteClose.emit('data', frame(0x8, Buffer.from([0x03])))
+  assert.equal(code1, 1002)
+  assert.equal(oneByteClose.written.length, 1)
+  assert.equal(unmasked(oneByteClose.written[0]).readUInt16BE(0), 1002)
+
+  const rsvSock = fakeSocket()
+  const ws2 = new WsClient(rsvSock)
+  let code2 = 0
+  ws2.once('close', (code) => { code2 = code })
+  rsvSock.emit('data', Buffer.from([0xc1, 2, 0x6f, 0x6b]))
+  assert.equal(code2, 1002)
+
+  const longClose = fakeSocket()
+  const ws3 = new WsClient(longClose)
+  ws3.close(1000, '😀'.repeat(50))
+  assert.equal(longClose.written.length, 1)
+  assert.ok((longClose.written[0][1] & 0x7f) <= 125, 'control frame length stays <= 125')
+  const body = unmasked(longClose.written[0])
+  assert.equal(body.readUInt16BE(0), 1000)
+  assert.ok(body.length <= 125)
+  assert.equal(body.subarray(2).toString('utf8'), '😀'.repeat(30))
+})
+
+test('immediately rejects fragmented or oversized (>125) control frames from their 2-byte header', () => {
+  for (const [label, header] of [
+    ['ping len=126', Buffer.from([0x89, 126])],
+    ['ping len=127', Buffer.from([0x89, 127])],
+    ['fragmented ping', Buffer.from([0x09, 10])],
+    ['close len=126', Buffer.from([0x88, 126])],
+  ]) {
+    const sock = fakeSocket()
+    const ws = new WsClient(sock)
+    let code = 0
+    ws.once('close', (c) => { code = c })
+    sock.emit('data', header)
+    assert.equal(code, 1002, `${label} should fail immediately with 1002`)
+    assert.equal(ws.closed, true, `${label} should close immediately`)
+  }
+})
+
+test('drains buffered handshake-tail frames and preserves Close code/reason if the socket closes before setImmediate', async (t) => {
+  const closeBody = Buffer.concat([Buffer.from([4401 >> 8, 4401 & 0xff]), Buffer.from('unauthorized')]) // 4401
+  const rejected = '{"type":"hello.rejected","reason":"bad token"}'
+  const restWithClose = Buffer.concat([frame(0x1, Buffer.from(rejected)), frame(0x8, closeBody)])
+
+  // 1. Deterministic fake-socket close before setImmediate fires.
+  const sock1 = fakeSocket()
+  const ws1 = new WsClient(sock1, restWithClose)
+  const order1 = []
+  ws1.on('message', (m) => order1.push(['message', m]))
+  ws1.on('close', (code, reason) => order1.push(['close', code, reason]))
+  sock1.emit('close')
+  await new Promise((r) => setImmediate(r))
+  assert.deepEqual(order1, [
+    ['message', rejected],
+    ['close', 4401, 'unauthorized'],
+  ])
+
+  // 2. Handshake-tail text frame without a Close frame still delivers the message before 1006 close.
+  const sock2 = fakeSocket()
+  const ws2 = new WsClient(sock2, frame(0x1, Buffer.from('final-word')))
+  const order2 = []
+  ws2.on('message', (m) => order2.push(['message', m]))
+  ws2.on('close', (code, reason) => order2.push(['close', code, reason]))
+  sock2.emit('close')
+  await new Promise((r) => setImmediate(r))
+  assert.deepEqual(order2, [
+    ['message', 'final-word'],
+    ['close', 1006, ''],
+  ])
+
+  // 3. Real loopback server ending the socket immediately after writing 101 + text + Close(4401).
+  const http = createServer()
+  http.on('upgrade', (req, socket) => {
+    const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + GUID).digest('base64')
+    const head = Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    socket.end(Buffer.concat([head, restWithClose]))
+  })
+  await new Promise((r) => http.listen(0, '127.0.0.1', r))
+  t.after(() => http.close())
+
+  const ws3 = await dialWebSocket({ port: http.address().port })
+  const msgs3 = []
+  ws3.on('message', (m) => msgs3.push(m))
+  const closed3 = await new Promise((r) => ws3.once('close', (code, reason) => r([code, reason])))
+  assert.deepEqual(msgs3, [rejected])
+  assert.deepEqual(closed3, [4401, 'unauthorized'])
+})
+
+test('send returns false without throwing on unwritable or throwing sockets, and end clears its destroy timer on close', (t) => {
+  // Unwritable / half-closed sockets must return false instead of writing or throwing.
+  const endedSock = fakeSocket()
+  endedSock.writableEnded = true
+  const wsEnded = new WsClient(endedSock)
+  assert.equal(wsEnded.send('hello'), false)
+  assert.equal(endedSock.written.length, 0)
+
+  const unwritableSock = fakeSocket()
+  unwritableSock.writable = false
+  const wsUnwritable = new WsClient(unwritableSock)
+  assert.equal(wsUnwritable.send('hello'), false)
+  assert.equal(unwritableSock.written.length, 0)
+
+  // Synchronous socket.write error must return false and close the client cleanly.
+  const throwSock = fakeSocket()
+  throwSock.write = () => { throw new Error('EPIPE sync') }
+  const wsThrow = new WsClient(throwSock)
+  let closedEvents = 0
+  wsThrow.on('close', () => { closedEvents++ })
+  assert.equal(wsThrow.send('hello'), false)
+  assert.equal(wsThrow.closed, true)
+  assert.equal(closedEvents, 1)
+
+  // Fallback destroy timer from end() must be cleared when socket closes normally.
+  const timers = []
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms === 1000) {
+      const handle = { fn, cleared: false, unref() { return this } }
+      timers.push(handle)
+      return handle
+    }
+    return origSetTimeout(fn, ms, ...args)
+  })
+  t.mock.method(globalThis, 'clearTimeout', (handle) => {
+    if (handle && typeof handle === 'object' && 'cleared' in handle) {
+      handle.cleared = true
+      return
+    }
+    return origClearTimeout(handle)
+  })
+
+  const sock = fakeSocket()
+  const ws = new WsClient(sock)
+  ws.close(1000, 'bye')
+  assert.equal(timers.length, 1, 'end() arms one fallback destroy timer')
+  assert.equal(timers[0].cleared, false)
+  sock.emit('close')
+  assert.equal(timers[0].cleared, true, 'socket close must clear the fallback destroy timer')
+})

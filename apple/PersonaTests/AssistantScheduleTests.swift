@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Persona › Scheduled Tasks: the rules in words, the times, and what runs next (docs/assistant/assistant.md).
 @MainActor
@@ -12,12 +13,11 @@ struct AssistantScheduleTests {
     }
 
     @Test func rulesInWords() {
-        #expect(AssistantScheduleText.sentence(routine("09:00", [1, 2, 3, 4, 5])) == "每个工作日 上午 9:00")
-        #expect(AssistantScheduleText.sentence(routine("21:30", [])) == "每天 晚上 9:30")
-        #expect(AssistantScheduleText.sentence(routine("17:00", [5])) == "每周五 下午 5:00")
-        #expect(AssistantScheduleText.sentence(routine("08:15", [6, 7])) == "每个周末 早上 8:15")
-        #expect(AssistantScheduleText.sentence(routine("00:05", [1, 3])) == "每周一、三 凌晨 12:05")
-        #expect(AssistantScheduleText.clock("12:30") == "中午 12:30")
+        #expect(AssistantScheduleText.sentence(routine("09:00", [1, 2, 3, 4, 5])) == "每个工作日 09:00")
+        #expect(AssistantScheduleText.sentence(routine("21:30", [])) == "每天 21:30")
+        #expect(AssistantScheduleText.sentence(routine("17:00", [5])) == "每周五 17:00")
+        #expect(AssistantScheduleText.sentence(routine("08:15", [6, 7])) == "每个周末 08:15")
+        #expect(AssistantScheduleText.sentence(routine("00:05", [1, 3])) == "每周一、三 00:05")
         #expect(AssistantScheduleText.sentence(.init(title: "巡检", prompt: "x", repeats: .interval, everyMinutes: 30)) == "每 30 分钟")
         #expect(AssistantScheduleText.every(120) == "每 2 小时")
         #expect(AssistantScheduleText.every(90) == "每 1 小时 30 分钟")
@@ -50,7 +50,7 @@ struct AssistantScheduleTests {
         t.launcher = "claude-fast"
         t.permissionMode = "acceptEdits"
         t.effort = "low"
-        #expect(AssistantScheduleText.runsWith(t)?.text == "claude-fast · 自动改文件 · 思考低")
+        #expect(AssistantScheduleText.runsWith(t)?.text == "claude-fast · 允许编辑 · 思考低")
         #expect(AssistantScheduleText.runsWith(t)?.danger == false)
         t.permissionMode = "bypassPermissions"
         #expect(AssistantScheduleText.runsWith(t)?.danger == true)
@@ -98,11 +98,166 @@ struct AssistantScheduleTests {
         #expect(AssistantScheduleText.ruleLine(t) == "一次 · 新对话 · 只在提醒时推送")
     }
 
+    /// Newly created recurring tasks (daily, interval, cron) and templates default to "asked" and always encode `push` on
+    /// POST (including "" when Every Run is chosen); new one-offs keep Every Run and omit "" on POST (#21168).
+    @Test func templatesAndNewRecurringTasksDefaultToPushAsked() throws {
+        func body(_ t: APIClient.ScheduledTask) throws -> [String: Any] {
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(t)) as! [String: Any]
+        }
+
+        #expect(AssistantRoutineTemplate.blank.push == APIClient.ScheduledTask.pushAsked)
+        #expect(AssistantRoutineTemplate.blank.pushesOnlyAsked)
+        #expect(try body(AssistantRoutineTemplate.blank)["push"] as? String == "asked")
+
+        #expect(!AssistantRoutineTemplate.all.isEmpty)
+        for template in AssistantRoutineTemplate.all {
+            #expect(template.routine.push == APIClient.ScheduledTask.pushAsked, "\(template.routine.title) should default to asked")
+            #expect(template.routine.pushesOnlyAsked)
+            #expect(try body(template.routine)["push"] as? String == "asked")
+        }
+
+        for repeats in [APIClient.ScheduledTask.Repeat.daily, .interval, .cron] {
+            let created = APIClient.ScheduledTask(title: "Watch", prompt: "Check", repeats: repeats)
+            #expect(created.push == APIClient.ScheduledTask.pushAsked)
+            #expect(try body(created)["push"] as? String == "asked")
+
+            let explicitEvery = APIClient.ScheduledTask(title: "Brief", prompt: "Send", repeats: repeats, push: "")
+            #expect(!explicitEvery.pushesOnlyAsked)
+            #expect(try body(explicitEvery)["push"] as? String == "")
+
+            var nilEvery = explicitEvery
+            nilEvery.push = nil
+            #expect(try body(nilEvery)["push"] as? String == "", "nil push on a new recurring task still sends explicit empty string")
+        }
+
+        let once = APIClient.ScheduledTask(title: "", prompt: "Remind me", repeats: .once, at: .now.addingTimeInterval(600))
+        #expect(once.push == nil && !once.pushesOnlyAsked)
+        #expect(try body(once)["push"] == nil, "new one-off pushing every run omits push")
+
+        var onceEvery = once
+        onceEvery.push = ""
+        #expect(try body(onceEvery)["push"] == nil, "new one-off with empty push still omits push")
+
+        var onceAsked = once
+        onceAsked.push = APIClient.ScheduledTask.pushAsked
+        #expect(try body(onceAsked)["push"] as? String == "asked")
+    }
+
+    /// While creating a new task, switching Repeat toggles the untouched push default between Every Run (once) and Only Its
+    /// Alerts (recurring); once the user manually chooses Push When Done, their choice sticks across repeat switches (#21168).
+    @Test func taskEditorPushDefaultsAndRepeatSwitching() throws {
+        func body(_ t: APIClient.ScheduledTask) throws -> [String: Any] {
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(t)) as! [String: Any]
+        }
+
+        var state = AssistantTaskEditor.EditorState(task: AssistantRoutineTemplate.blank)
+        #expect(state.creating && !state.pushTouched)
+        #expect(state.draft.pushesOnlyAsked)
+
+        state.setRepeat(.once)
+        #expect(!state.draft.pushesOnlyAsked && state.draft.push == "")
+        #expect(try body(state.taskForSave())["push"] == nil)
+
+        state.setRepeat(.interval)
+        #expect(state.draft.pushesOnlyAsked && state.draft.push == "asked")
+        #expect(try body(state.taskForSave())["push"] as? String == "asked")
+
+        state.setRepeat(.once)
+        #expect(!state.draft.pushesOnlyAsked)
+
+        state.setRepeat(.cron)
+        #expect(state.draft.pushesOnlyAsked && state.draft.push == "asked")
+        #expect(try body(state.taskForSave())["push"] as? String == "asked")
+
+        // Manual choice sticks across further repeat switches and sends explicit "" on recurring POST.
+        state.setPush("")
+        #expect(state.pushTouched && !state.draft.pushesOnlyAsked)
+        state.setRepeat(.daily)
+        #expect(!state.draft.pushesOnlyAsked && state.draft.push == "")
+        state.setRepeat(.interval)
+        #expect(!state.draft.pushesOnlyAsked && state.draft.push == "")
+        state.draft.title = "Morning brief"
+        state.draft.prompt = "Send summary"
+        #expect(try body(state.taskForSave())["push"] as? String == "")
+
+        // Manual "asked" on a new one-off also sticks across switches and clears sessionID.
+        var oneOff = APIClient.ScheduledTask(title: "", prompt: "Check build", repeats: .once, at: .now.addingTimeInterval(600))
+        oneOff.sessionID = "s1"
+        var onceState = AssistantTaskEditor.EditorState(task: oneOff)
+        #expect(!onceState.draft.pushesOnlyAsked)
+        onceState.setPush(APIClient.ScheduledTask.pushAsked)
+        #expect(onceState.draft.pushesOnlyAsked && onceState.draft.sessionID == nil)
+        onceState.setRepeat(.daily)
+        onceState.setRepeat(.once)
+        #expect(onceState.draft.pushesOnlyAsked)
+        #expect(try body(onceState.taskForSave())["push"] as? String == "asked")
+    }
+
+    /// Editing an existing task never alters its push setting on repeat switches, omits `push` on PUT when unchanged, and
+    /// hides the Push section on hubs without `task_push` for new tasks and legacy tasks (#21168).
+    @Test func taskEditorEditingExistingTaskPreservesPushAndRespectsHubFeature() throws {
+        func body(_ t: APIClient.ScheduledTask) throws -> [String: Any] {
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(t)) as! [String: Any]
+        }
+
+        let legacy = try JSON.decoder.decode(APIClient.ScheduledTask.self,
+                                             from: Data(#"{"id":"rt_old","title":"Legacy","prompt":"Daily report","repeat":"daily","time":"09:00","weekdays":[],"enabled":true}"#.utf8))
+        #expect(legacy.push == nil && !legacy.pushesOnlyAsked)
+        var legacyState = AssistantTaskEditor.EditorState(task: legacy)
+        legacyState.setRepeat(.interval)
+        #expect(legacyState.draft.push == nil && !legacyState.draft.pushesOnlyAsked)
+        #expect(try body(legacyState.taskForSave())["push"] == nil)
+
+        // Switching to asked and back to Every Run is still unchanged vs saved, so PUT omits push.
+        legacyState.setPush(APIClient.ScheduledTask.pushAsked)
+        legacyState.setPush("")
+        legacyState.draft.title = "Legacy renamed"
+        #expect(try body(legacyState.taskForSave())["push"] == nil)
+
+        // Switching legacy to asked includes push on PUT.
+        legacyState.setPush(APIClient.ScheduledTask.pushAsked)
+        #expect(try body(legacyState.taskForSave())["push"] as? String == "asked")
+
+        // Existing asked task keeps asked across repeat switches and omits push on PUT when unchanged.
+        let asked = try JSON.decoder.decode(APIClient.ScheduledTask.self,
+                                            from: Data(#"{"id":"rt_asked","title":"Watch","prompt":"Check","repeat":"daily","time":"09:00","weekdays":[],"enabled":true,"push":"asked"}"#.utf8))
+        var askedState = AssistantTaskEditor.EditorState(task: asked)
+        askedState.setRepeat(.once)
+        #expect(askedState.draft.pushesOnlyAsked)
+        #expect(try body(askedState.taskForSave())["push"] == nil)
+        askedState.setPush("")
+        #expect(try body(askedState.taskForSave())["push"] as? String == "")
+
+        // Hub feature gating: hubs without task_push hide Push on new tasks and legacy tasks, but still show it for existing asked tasks.
+        let withPush: Set<String> = [APIClient.ScheduledTask.pushFeature]
+        let withoutPush: Set<String> = []
+        #expect(AssistantTaskEditor.showsPush(hubFeatures: withPush, task: AssistantRoutineTemplate.blank))
+        #expect(AssistantTaskEditor.showsPush(hubFeatures: withPush, task: legacy))
+        #expect(AssistantTaskEditor.showsPush(hubFeatures: withPush, task: asked))
+        #expect(!AssistantTaskEditor.showsPush(hubFeatures: withoutPush, task: AssistantRoutineTemplate.blank))
+        #expect(!AssistantTaskEditor.showsPush(hubFeatures: withoutPush, task: legacy))
+        #expect(AssistantTaskEditor.showsPush(hubFeatures: withoutPush, task: asked))
+    }
+
     /// 17:00 is "17:00": the system's two-digit hour without AM/PM is 12-hour in a Chinese locale ("05:00").
     @Test func timesAre24Hour() {
         let d = Calendar.current.date(bySettingHour: 17, minute: 5, second: 0, of: .now)!
         #expect(AssistantScheduleText.hm(d) == "17:05")
         #expect(AssistantScheduleText.moment(d) == "今天 17:05")
+    }
+
+    /// A daily rule's time reads like the next run under it (#7499): one clock on a row, with no part of the day. Anything that
+    /// is not a time of day stays as it came.
+    @Test func ruleTimeReadsLikeTheNextRun() {
+        for (hhmm, hour, minute) in [("00:05", 0, 5), ("08:15", 8, 15), ("12:30", 12, 30), ("17:00", 17, 0), ("21:30", 21, 30)] {
+            let next = Calendar.current.date(bySettingHour: hour, minute: minute, second: 0, of: .now)!
+            #expect(AssistantScheduleText.clock(hhmm) == AssistantScheduleText.hm(next))
+            #expect(AssistantScheduleText.sentence(routine(hhmm, [], next: next)).hasSuffix(" " + AssistantScheduleText.hm(next)))
+        }
+        #expect(AssistantScheduleText.clock("9:00") == "09:00")
+        for odd in ["", "9", "24:00", "09:60", "09:", "a:b", "09:00:00"] {
+            #expect(AssistantScheduleText.clock(odd) == odd)
+        }
     }
 
     @Test func upcomingMergesEveryKindSoonestFirst() {

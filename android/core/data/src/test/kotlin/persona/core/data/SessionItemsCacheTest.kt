@@ -1,11 +1,15 @@
 package persona.core.data
 
 import androidx.room.Room
+import java.io.File
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -61,6 +65,19 @@ class SessionItemsCacheTest {
             user(6), user(7), report(8, "later"))
         cache.save(session, items)
         assertEquals(items, SessionItemsCache(database, scope).load(session).items)
+    }
+
+    /** #9140: a wake opens a turn of its own, with no message. The cached tail still starts at a message of the
+     *  user's, the second to last, so woken turns neither shrink it to themselves nor keep the whole chat. */
+    @Test fun theCachedTailStartsAtTheUsersSecondToLastMessageWhateverWokeTheAgentSince() = runBlocking {
+        val cache = SessionItemsCache(database, scope)
+        val session = SessionKey("computer", "woken")
+        fun user(seq: Int) = Item("u$seq", seq, role = "user", kind = "text", text = "Question $seq")
+        fun reply(seq: Int) = Item("a$seq", seq, role = "assistant", kind = "text", text = "Answer $seq")
+        fun wake(seq: Int) = Item("w$seq", seq, role = "system", kind = "notice", text = "Background check finished", wake = true)
+        val items = listOf(user(1), reply(2), user(3), reply(4), user(5), reply(6), wake(7), reply(8), wake(9), reply(10))
+        cache.save(session, items)
+        assertEquals(items.drop(2), SessionItemsCache(database, scope).load(session).items)
     }
 
     @Test fun ledgerAsksForTheFullScanOnlyWhenUnknownOrOverBudget() {
@@ -248,5 +265,154 @@ class SessionItemsCacheTest {
         ItemsDatabase.MIGRATION_4_5.migrate(db)
         db.query("SELECT (SELECT COUNT(*) FROM items) + (SELECT COUNT(*) FROM cursors)").use { it.moveToFirst(); assertEquals(0, it.getInt(0)) }
         db.close()
+    }
+
+    /** Version 6 drops Paseo input cached as the user's raw envelopes; the hub now serves the same lines as messages and notices. */
+    @Test fun migratingToSixEmptiesTheCache() {
+        val db = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
+            androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(RuntimeEnvironment.getApplication()).name(null)
+                .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(5) {
+                    override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE items (scope TEXT, machine TEXT, session TEXT, seq INTEGER, part INTEGER, id TEXT, json TEXT)")
+                        db.execSQL("CREATE TABLE cursors (scope TEXT, machine TEXT, session TEXT)")
+                        db.execSQL("INSERT INTO items VALUES ('s','m','x',1,0,'u','{}')")
+                        db.execSQL("INSERT INTO cursors VALUES ('s','m','x')")
+                    }
+                    override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                }).build()).writableDatabase
+        ItemsDatabase.MIGRATION_5_6.migrate(db)
+        db.query("SELECT (SELECT COUNT(*) FROM items) + (SELECT COUNT(*) FROM cursors)").use { it.moveToFirst(); assertEquals(0, it.getInt(0)) }
+        db.close()
+    }
+
+    /** Version 7 drops Codex coordination items cached as notices; the hub now serves them as tool calls under the same ids. */
+    @Test fun migratingToSevenEmptiesTheCache() {
+        val db = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
+            androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(RuntimeEnvironment.getApplication()).name(null)
+                .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(6) {
+                    override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE items (scope TEXT, machine TEXT, session TEXT, seq INTEGER, part INTEGER, id TEXT, json TEXT)")
+                        db.execSQL("CREATE TABLE cursors (scope TEXT, machine TEXT, session TEXT)")
+                        db.execSQL("INSERT INTO items VALUES ('s','m','x',1,0,'u','{}')")
+                        db.execSQL("INSERT INTO cursors VALUES ('s','m','x')")
+                    }
+                    override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                }).build()).writableDatabase
+        ItemsDatabase.MIGRATION_6_7.migrate(db)
+        db.query("SELECT (SELECT COUNT(*) FROM items) + (SELECT COUNT(*) FROM cursors)").use { it.moveToFirst(); assertEquals(0, it.getInt(0)) }
+        db.close()
+    }
+
+    @Test fun corruptDatabaseFileAndSidecarsAreDeletedAndRebuiltOnOpen() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val dir = File(context.cacheDir, "items-corrupt-${java.util.UUID.randomUUID()}").apply { mkdirs() }
+        val dbPath = File(dir, "items.db")
+        val walPath = File(dir, "items.db-wal")
+        val shmPath = File(dir, "items.db-shm")
+        val journalPath = File(dir, "items.db-journal")
+        try {
+            dbPath.writeText("not a valid sqlite database")
+            walPath.writeText("corrupt wal")
+            shmPath.writeText("corrupt shm")
+            journalPath.writeText("corrupt journal")
+
+            val rebuilt = openItemsDatabase(context, dbPath)
+            try {
+                assertFalse("stale journal sidecar must be removed", journalPath.exists())
+                val cache = SessionItemsCache(rebuilt, scope)
+                val session = SessionKey("computer", "rebuilt")
+                val expected = listOf(Item("1#0", 1, role = "user", kind = "text", text = "hello"))
+                cache.save(session, expected)
+                assertEquals(expected, cache.load(session).items)
+            } finally {
+                rebuilt.close()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun incompatibleSchemaVersionDatabaseIsRebuiltOnOpen() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val dir = File(context.cacheDir, "items-schema-${java.util.UUID.randomUUID()}").apply { mkdirs() }
+        val dbPath = File(dir, "items.db")
+        try {
+            val helper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
+                androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context).name(dbPath.absolutePath)
+                    .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(99) {
+                        override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                            db.execSQL("CREATE TABLE stale (id TEXT PRIMARY KEY)")
+                        }
+                        override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                    }).build()
+            )
+            helper.writableDatabase.close()
+            helper.close()
+
+            val rebuilt = openItemsDatabase(context, dbPath)
+            try {
+                val cache = SessionItemsCache(rebuilt, scope)
+                val session = SessionKey("computer", "schema-rebuilt")
+                val expected = listOf(Item("1#0", 1, role = "user", kind = "text", text = "recovered"))
+                cache.save(session, expected)
+                assertEquals(expected, cache.load(session).items)
+            } finally {
+                rebuilt.close()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun loadSkipsCorruptRowsPrunesThemAndClearsCursor() = runBlocking {
+        val cache = SessionItemsCache(database, scope)
+        val session = SessionKey("computer", "mixed")
+        val good1 = Item("1#0", 1, role = "user", kind = "text", text = "first")
+        val good2 = Item("3#0", 3, role = "assistant", kind = "text", text = "third")
+        cache.save(session, CachedChat(listOf(good1, good2), history = "h1", covered = 3, hasMore = false))
+        database.items().insert(listOf(
+            ItemRow(scope.path, session.machineId, session.sessionId, 2, 0, "bad#0", "{not valid json"),
+        ))
+
+        val loaded = cache.load(session)
+        assertEquals(listOf(good1, good2), loaded.items)
+        assertNull("cursor history must be cleared after dropping corrupt rows", loaded.history)
+        assertEquals(0, loaded.covered)
+        assertNull(loaded.hasMore)
+        assertNull(database.items().cursor(scope.path, session.machineId, session.sessionId))
+        val remainingIds = database.items().stored(scope.path, session.machineId, session.sessionId).map { it.id }
+        assertEquals(listOf("1#0", "3#0"), remainingIds)
+    }
+
+    @Test fun observeSkipsCorruptRowsAndPrunesThem() = runBlocking {
+        val cache = SessionItemsCache(database, scope)
+        val session = SessionKey("computer", "observe-mixed")
+        val good = Item("1#0", 1, role = "user", kind = "text", text = "ok")
+        cache.save(session, CachedChat(listOf(good), history = "h1", covered = 1, hasMore = false))
+        database.items().insert(listOf(
+            ItemRow(scope.path, session.machineId, session.sessionId, 2, 0, "corrupt#0", """{"id":123,"seq":"bad"}"""),
+        ))
+
+        assertEquals(listOf(good), cache.observe(session).first())
+        assertNull(database.items().cursor(scope.path, session.machineId, session.sessionId))
+        assertEquals(listOf("1#0"), database.items().stored(scope.path, session.machineId, session.sessionId).map { it.id })
+    }
+
+    @Test fun retainLoadObserveAndReleaseDegradeWhenTablesAreBroken() = runBlocking {
+        val broken = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), ItemsDatabase::class.java).build()
+        try {
+            val cache = SessionItemsCache(broken, scope)
+            val session = SessionKey("computer", "broken")
+            broken.openHelper.writableDatabase.execSQL("DROP TABLE items")
+            broken.openHelper.writableDatabase.execSQL("DROP TABLE cursors")
+
+            cache.retain(session)
+            assertEquals(CachedChat(), cache.load(session))
+            assertTrue(cache.observe(session).first().isEmpty())
+            cache.release(session)
+            assertTrue(cache.activeSessions().isEmpty())
+        } finally {
+            broken.close()
+        }
     }
 }

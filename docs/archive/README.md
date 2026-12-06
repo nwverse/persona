@@ -9,6 +9,11 @@ Place necessary historical text under its module directory and list it below.
 
 | File | Contents |
 | --- | --- |
+| `operations/2026-12-05-web-memory.md` | Web cache retention measurements, transcript and preview limits, recovery tests and remaining boundaries |
+| `assistant/knowledge-prompt-language-6272.md` | Caller inventory, generated/source-language boundaries and compatibility verification |
+| `assistant/agent-prompt-language-6268.md` | Complete Agent prompt caller/parser inventory, language and source-data boundaries, legacy compatibility and synthetic verification scope (#6268) |
+| `assistant/2026-11-18-inbox-prompt-language.md` | Inbox prompt migration caller/parser inventory, bounded phases, source-language and provenance boundaries (#6271) |
+| `operations/2026-11-16-web-update-review-6923.md` | Web development update: review reproductions, admission/Edge/boot recovery, owned route declarations, retained platform identity, real PostgreSQL dump/restore and recovery input validation (#6923) |
 | `operations/2026-11-12-skill-zip-timeout-5581.md` | Skill ZIP import five-package 600-second timeout reproduction, exact main comparison, fixture boundaries and unresolved verification (#5478 / #5581) |
 | `operations/2026-11-12-server-test-latency-5730.md` | Fixed-revision shared node fixture latency, bounded package-set comparisons, terminal accounting, verifier adoption limits and November 13 main synchronization (#5730) |
 | `operations/cpu-memory-2026-11-13.md` | CPU and memory optimization measurements, equivalence checks and independent round reviews |
@@ -36,6 +41,7 @@ Place necessary historical text under its module directory and list it below.
 | `assistant/assistant-rich-ui-predeployment-2026-11-06.md` | Main chat rich UI: pre-deployment acceptance |
 | `assistant/assistant-records.md` | Main chat before the 2026-10-26 capability upgrade, the tests added for it, and the capability measurements and retest on the production hub (2026-10-26 to 2026-10-31) |
 | `assistant/voice-plan.md` | Voice mode phase one: work breakdown, acceptance and test plan, risks and the design-review answers (2026-11-05 / 06) |
+| `extensions/2026-12-imessage-provider-16271.md` | Isolated-hub Linux verification of the iMessage built-in hand-off to the signed official package (#16271) |
 | `extensions/feishu-records.md` | Lark gateway topic paging: read-only review of the gateway's source (2026-10-31) |
 | `extensions/plan-telegram.md` | Plan: Telegram connector (the user's own account) |
 | `extensions/source-extension-migration-2026-11-07.md` | Server-rendered source extensions: migration and acceptance record |

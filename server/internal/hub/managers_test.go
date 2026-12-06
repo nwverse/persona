@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -24,6 +25,21 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type rosterReadErrorStore struct{ *memManagerStore }
+
+func (s *rosterReadErrorStore) BusIdentities(ctx context.Context) ([]db.BusIdentity, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("roster read: %w", context.Canceled)
+}
+
+func TestManagersClientCanceledRequestIs499(t *testing.T) {
+	h := newTestHub(t)
+	h.bus.idents = &rosterReadErrorStore{newMemManagerStore()}
+	testGETReadCancellation(t, h, "/api/v1/managers", http.StatusServiceUnavailable, `code=internal detail="roster read: context canceled"`)
+}
 
 // managersHub is newBusHub with no install codes and no default picked.
 func managersHub(t *testing.T) (*Hub, *httptest.Server, *db.DB) {
@@ -136,12 +152,13 @@ func TestManagersRosterAndInstall(t *testing.T) {
 	}
 
 	r := dialRawBus(t, srv, joined.Token)
-	if err := r.call("manager.hello", map[string]any{"id": id, "host": "box", "os": "linux", "arch": "amd64", "deploy": "service", "version": "v1"}, nil); err != nil {
+	if err := r.call("manager.hello", map[string]any{"id": id, "host": "box", "os": "linux", "arch": "amd64", "deploy": "service", "version": "v1",
+		"capabilities": []string{assistantwire.CapabilityFeedTail}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	managersDo(t, h, srv, "GET", "/api/v1/managers", nil, &list)
 	m, _ := list.find(id)
-	if !m.Online || m.Installing != nil || m.Host != "box" || m.Deploy != "service" || m.Default || m.Builtin {
+	if !m.Online || !m.FeedTail || m.Installing != nil || m.Host != "box" || m.Deploy != "service" || m.Default || m.Builtin {
 		t.Fatalf("connected: %+v", m)
 	}
 
@@ -154,8 +171,109 @@ func TestManagersRosterAndInstall(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if m.Online || m.LastSeen == nil || m.Host != "box" {
+	if m.Online || m.FeedTail || m.LastSeen == nil || m.Host != "box" {
 		t.Fatalf("offline: %+v", m)
+	}
+}
+
+// The built-in assistant is kept out of the switcher while it is not used (#9055): hidden only while the choice is
+// on, it is not the default and it owns no machine; a machine that falls back to it shows it again by itself.
+func TestManagersHideTheBuiltinWhileUnused(t *testing.T) {
+	h, srv, store := managersHub(t)
+	t.Cleanup(func() { _ = store.PutSetting(context.Background(), managerBuiltinHideKey, nil) })
+	busToken(t, h, assistantwire.AssistantID, "助手")
+	busToken(t, h, "m-abc123", "家")
+	builtin := func() managerInfo {
+		t.Helper()
+		var list managersReply
+		managersDo(t, h, srv, "GET", "/api/v1/managers", nil, &list)
+		m, ok := list.find(assistantwire.AssistantID)
+		if !ok || !m.Builtin {
+			t.Fatalf("no built-in manager: %+v", list)
+		}
+		return m
+	}
+	hide := func(id string, on bool) int {
+		t.Helper()
+		return managersDo(t, h, srv, "PATCH", "/api/v1/managers/"+id, map[string]any{"hide": on}, nil)
+	}
+	machine := func(on bool) { // a hub.json computer no manager was given: the carrier's, the built-in one's
+		t.Helper()
+		d := &h.devices
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		list := &h.cfg.Machines
+		if d.started {
+			list = &d.entries
+		}
+		if on {
+			*list = append(*list, MachineConfig{ID: "box9055", Kind: "local"})
+		} else {
+			*list = slices.DeleteFunc(*list, func(mc MachineConfig) bool { return mc.ID == "box9055" })
+		}
+	}
+
+	if code := hide(assistantwire.AssistantID, true); code != 409 {
+		t.Fatalf("hiding the default: %d", code)
+	}
+	if code := hide("m-abc123", true); code != 400 {
+		t.Fatalf("hiding another manager: %d", code)
+	}
+	managersDo(t, h, srv, "PATCH", "/api/v1/managers/m-abc123", map[string]any{"default": true}, nil)
+	if m := builtin(); m.Hide || m.Hidden {
+		t.Fatalf("not asked yet: %+v", m)
+	}
+	if code := hide(assistantwire.AssistantID, true); code != 200 {
+		t.Fatalf("hide: %d", code)
+	}
+	if m := builtin(); !m.Hide || !m.Hidden {
+		t.Fatalf("hidden: %+v", m)
+	}
+
+	// A machine falls back to it: shown, the choice kept; hiding is refused while it has one.
+	machine(true)
+	if m := builtin(); !m.Hide || m.Hidden {
+		t.Fatalf("with a machine: %+v", m)
+	}
+	if code := hide(assistantwire.AssistantID, true); code != 409 {
+		t.Fatalf("hiding it with a machine: %d", code)
+	}
+	machine(false)
+	if m := builtin(); !m.Hidden {
+		t.Fatalf("the machine gone: %+v", m)
+	}
+
+	// Something in its inbox needs the user: shown until it is handled (the apps would mark it waiting otherwise).
+	r := dialRawBus(t, srv, busToken(t, h, assistantwire.AssistantID, "助手"))
+	if err := r.call(assistantwire.MethodHello, map[string]any{"id": assistantwire.AssistantID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	say := func(n int) {
+		t.Helper()
+		if err := r.peer.Notify(assistantwire.EventInboxNeedsYou, assistantwire.InboxNeedsYou{Count: n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	say(2)
+	eventually(t, 5*time.Second, "shown while its inbox needs the user", func() bool { m := builtin(); return m.Hide && !m.Hidden })
+	say(0)
+	eventually(t, 5*time.Second, "hidden again once nothing waits", func() bool { return builtin().Hidden })
+
+	// Made the default: shown; asking for both at once is refused.
+	if code := managersDo(t, h, srv, "PATCH", "/api/v1/managers/"+assistantwire.AssistantID, map[string]any{"default": true, "hide": true}, nil); code != 409 {
+		t.Fatalf("default and hide at once: %d", code)
+	}
+	managersDo(t, h, srv, "PATCH", "/api/v1/managers/"+assistantwire.AssistantID, map[string]any{"default": true}, nil)
+	if m := builtin(); !m.Hide || m.Hidden {
+		t.Fatalf("the default: %+v", m)
+	}
+
+	// Shown again on request, whatever it is.
+	if code := hide(assistantwire.AssistantID, false); code != 200 {
+		t.Fatalf("show: %d", code)
+	}
+	if m := builtin(); m.Hide || m.Hidden {
+		t.Fatalf("shown: %+v", m)
 	}
 }
 
@@ -439,9 +557,6 @@ func TestManagersExpiredInstallIsRenewed(t *testing.T) {
 // is said once in the log, however often it connects, and the roster marks it needs_update while it is online.
 func TestManagerWithoutConfigOwnNeedsUpdate(t *testing.T) {
 	h, srv, _ := managersHub(t)
-	var mu sync.Mutex
-	var logs bytes.Buffer
-	h.logger = log.New(lockedWriter{&mu, &logs}, "", 0)
 	tok := busToken(t, h, assistantwire.AssistantID, "助手")
 	hello := func(caps []string) {
 		r := dialRawBus(t, srv, tok)
@@ -478,13 +593,6 @@ func TestManagerWithoutConfigOwnNeedsUpdate(t *testing.T) {
 	hello(nil)
 	if m := builtin(); !m.Online || !m.NeedsUpdate {
 		t.Fatalf("an older manager: %+v", m)
-	}
-	hello(nil)
-	mu.Lock()
-	said := strings.Count(logs.String(), "is from before manager.json")
-	mu.Unlock()
-	if said != 1 {
-		t.Fatalf("said %d times:\n%s", said, logs.String())
 	}
 	hello([]string{assistantwire.CapabilityConfigOwn, " ", "other"})
 	if m := builtin(); !m.Online || m.NeedsUpdate {

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { cspFor, previewDocument, relativeRefs, sandboxFor } from "./html-preview";
 
 describe("HTML preview policy", () => {
-  it("is locked down until the user opens it up, and never same-origin", () => {
+  it("keeps scripts and network off by default", () => {
     const off = { scripts: false, network: false };
     expect(sandboxFor(off)).toBe("allow-popups allow-popups-to-escape-sandbox");
     expect(cspFor(off)).toContain("default-src 'none'");
@@ -11,7 +11,15 @@ describe("HTML preview policy", () => {
     expect(cspFor({ scripts: true, network: false })).toContain("script-src 'unsafe-inline'");
     expect(cspFor({ scripts: true, network: false })).toContain("default-src 'none'"); // inline scripts, still no network
     expect(cspFor({ scripts: false, network: true })).toBe("");
-    for (const p of [off, { scripts: true, network: true }]) expect(sandboxFor(p)).not.toContain("allow-same-origin");
+  });
+
+  it.each([
+    { scripts: false, network: false },
+    { scripts: true, network: false },
+    { scripts: false, network: true },
+    { scripts: true, network: true },
+  ])("keeps rendered HTML opaque with scripts=$scripts and network=$network", (policy) => {
+    expect(sandboxFor(policy)).not.toContain("allow-same-origin");
   });
 
   it("puts the policy first, after the doctype", () => {
@@ -23,6 +31,10 @@ describe("HTML preview policy", () => {
 
   it("counts references to files beside the page", () => {
     expect(relativeRefs(`<img src="a.png"><link href='style.css'><a href="https://x.dev">x</a><img src="data:image/png;base64,AA"><a href="#top">t</a><script src=//cdn/x.js></script>`)).toBe(2);
+    expect(relativeRefs(`<style>@import "theme.css"; @import url("dark.css"); body{background:url('bg.png')}</style>`)).toBe(3);
+    expect(relativeRefs(`<div style="background-image: url(hero.png)"></div><video poster="cover.jpg" src="https://cdn.example.com/v.mp4"></video>`)).toBe(2);
+    expect(relativeRefs(`<a href="/about">about</a><img src="/logo.png">`)).toBe(0);
+    expect(relativeRefs(`<img src="my photo.png">`)).toBe(1);
   });
 });
 
@@ -37,7 +49,7 @@ describe("files beside the page", () => {
 
   it("rewrites url() and finds @import in style sheets", async () => {
     const { rewriteCssUrls, cssImports } = await import("./html-preview");
-    expect(rewriteCssUrls(`a{background:url('bg.png')} b{src:url(data:x)} c{x:url( "f.woff2" )}`, (u) => (u.startsWith("data:") ? null : `R(${u})`))).toBe(
+    expect(await rewriteCssUrls(`a{background:url('bg.png')} b{src:url(data:x)} c{x:url( "f.woff2" )}`, (u) => (u.startsWith("data:") ? null : `R(${u})`))).toBe(
       `a{background:url("R(bg.png)")} b{src:url(data:x)} c{x:url("R(f.woff2)")}`,
     );
     expect(cssImports(`@import "base.css"; @import url(theme.css); a{}`)).toEqual(["base.css", "theme.css"]);

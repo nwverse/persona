@@ -21,6 +21,7 @@ struct LarkProfileView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.feishuOpen) private var feishuOpen
     @Environment(\.larkAccount) private var account
+    @Environment(\.messagingSource) private var messagingSource
     @Environment(\.larkManager) private var manager
     @Environment(\.larkGroup) private var group
     var person: LarkPersonRef
@@ -38,7 +39,7 @@ struct LarkProfileView: View {
         } else {
             NavigationStack(path: $path) {
                 card
-                    .pageToolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done [Extension System Presentation c0b3fb]") { dismiss() }.tint(LarkColor.blue) } }
+                    .pageToolbar { SheetClose { dismiss() } }
                     .feishuRoutes()
             }
             .environment(\.feishuOpen) { path.append($0) }
@@ -69,7 +70,7 @@ struct LarkProfileView: View {
         .ignoresSafeArea(edges: .top)
         .task {
             await model.readMessagingSource(group: group, manager: manager) // a profile also opens outside its chat (a document)
-            guard let api = model.larkAPI(group: group, manager: manager, account: account) else { return }
+            guard let api = model.larkAPI(group: group, manager: manager, account: account, source: messagingSource) else { return }
             do { profile = try await api.larkProfile(person.id, feedID: person.feedID) } catch { self.error = error.localizedDescription }
         }
     }
@@ -90,7 +91,7 @@ struct LarkProfileView: View {
                 .frame(maxWidth: .infinity)
                 .clipped()
                 .padding(.horizontal, -16)
-                LarkAvatarImage(name: displayName, url: profile?.avatarUrl ?? person.avatar, size: 80)
+                LarkAvatarImage(name: displayName, url: profile?.picture ?? person.avatar, size: 80)
                     .overlay(Circle().strokeBorder(Color(.systemBackground), lineWidth: 3))
                     .offset(y: 40)
             }
@@ -126,12 +127,12 @@ struct LarkProfileView: View {
     private var messageButton: some View {
         Button {
             Task {
-                guard let api = model.larkAPI(group: group, manager: manager, account: account) else { return }
+                guard let api = model.larkAPI(group: group, manager: manager, account: account, source: messagingSource) else { return }
                 opening = true
                 defer { opening = false }
                 do {
                     let feed = try await api.larkDirectChat(person.id)
-                    var chat = LarkConversation(id: feed, name: displayName, avatar: profile?.avatarUrl ?? person.avatar, isGroup: false)
+                    var chat = LarkConversation(id: feed, name: displayName, avatar: profile?.picture ?? person.avatar, isGroup: false)
                     chat.account = account
                     push(.chat(chat, manager: manager)) // a pushed page doesn't inherit this one's manager
                 } catch {

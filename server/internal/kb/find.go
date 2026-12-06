@@ -113,6 +113,8 @@ func searchable(rel string) bool {
 		return false // photos.json (recording_photos.go): digests and deletions; photos.md has the photos' words
 	case len(parts) >= 3 && parts[0] == KindRecording && strings.HasPrefix(parts[2], hubSegmentsFile):
 		return false // hub_segments.json and its temporary file: transcript.md has the transcript of record
+	case len(parts) >= 3 && parts[0] == KindRecording && strings.HasPrefix(parts[2], speakerTurnsFile):
+		return false // speaker_turns.json and its temporary file: raw speaker timeline, never searched
 	case len(parts) == 3 && parts[0] == KindPerson && parts[2] == "handles.json":
 		return false
 	case len(parts) == 3 && parts[0] == KindPerson && parts[2] == profilesFile:
@@ -504,6 +506,40 @@ func (e *Engine) searchFiles() *searchOrder {
 	sort.Slice(o.moments, func(i, j int) bool { return o.moments[i].path > o.moments[j].path }) // newer post ids first
 	w.search = o
 	return o
+}
+
+// searchFileTier orders profile files scanned by Engine.Search so distilled summaries (projects, topics, recordings,
+// docs, meetings, events, people) are always searched before high-volume chat profiles and metadata.
+func searchFileTier(rel string) int {
+	slash := filepath.ToSlash(rel)
+	kind, _, _ := strings.Cut(slash, "/")
+	base := 50
+	switch kind {
+	case KindProject:
+		base = 0
+	case KindTopic:
+		base = 10
+	case KindRecording:
+		base = 20
+	case KindDoc, KindMeeting, KindEvent:
+		base = 30
+	case KindPerson:
+		base = 40
+	case KindChat:
+		base = 50
+	default:
+		base = 60
+	}
+	switch {
+	case strings.HasSuffix(slash, "/summary.md"), strings.HasSuffix(slash, "/minutes.md"), strings.HasSuffix(slash, "/"+recapMarkdown):
+		return base + 0
+	case strings.HasSuffix(slash, "/log.md"):
+		return base + 1
+	case strings.HasSuffix(slash, "/meta.json"):
+		return base + 2
+	default:
+		return base + 3
+	}
 }
 
 // sortHits puts what says most first: the profile, the timeline, messages, then metadata (a tag, a member's name).

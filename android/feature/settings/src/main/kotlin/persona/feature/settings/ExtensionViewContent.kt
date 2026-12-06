@@ -8,6 +8,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,6 +35,7 @@ import persona.core.contracts.api.ExtensionViewPush
 import persona.core.contracts.api.ExtensionViewSection
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
+import persona.core.domain.views.AssistantOpenTarget
 import kotlinx.coroutines.launch
 
 // Draws an extension's View (docs/extensions/extensions.md "Declarative UI" "UI slots") with this app's design system: each kind of item as
@@ -87,7 +89,8 @@ internal class ExtensionViewHandle(
  */
 @Composable
 internal fun rememberExtensionView(model: ExtensionViewModel, appLink: (String) -> Boolean = { false },
-                                   onPush: (ExtensionViewPush) -> Unit = {}, onPop: () -> Unit = {}): ExtensionViewHandle {
+                                   onPush: (ExtensionViewPush) -> Unit = {}, onPop: () -> Unit = {},
+                                   onOpenTarget: ((AssistantOpenTarget) -> Unit)? = null): ExtensionViewHandle {
     val scope = rememberCoroutineScope()
     val feedback = LocalAppFeedback.current
     val uri = LocalUriHandler.current
@@ -102,10 +105,12 @@ internal fun rememberExtensionView(model: ExtensionViewModel, appLink: (String) 
     val routes by rememberUpdatedState(appLink)
     val push by rememberUpdatedState(onPush)
     val pop by rememberUpdatedState(onPop)
-    val open: (String) -> Unit = { url -> if (!routes(url) && ExtensionViewText.isHttps(url)) runCatching { uri.openUri(url) } }
+    val openTarget by rememberUpdatedState(onOpenTarget)
+    val open: (String) -> Unit = { url -> if (!routes(url) && ExtensionViewText.isHttps(url)) { val _ = runCatching { uri.openUri(url) } } }
     fun show(outcome: ExtensionActionOutcome) {
         outcome.toast?.let { feedback?.notice(it) }
         outcome.error?.let { feedback?.notice(it.text(res)) }
+        outcome.openTarget?.let { target -> openTarget?.invoke(target) }
         outcome.openUrl?.let(open)
         outcome.push?.let(push)
         if (outcome.pop) pop()
@@ -178,10 +183,12 @@ internal fun rememberExtensionView(model: ExtensionViewModel, appLink: (String) 
 
 /**
  * The view's sections and items, into a page's list: [key] keeps two views on one page apart. Rows, links, switches
- * and choices that follow each other form one group; the rest stand on their own.
+ * and choices that follow each other form one group; the rest stand on their own. [columns] is how many columns of
+ * cards the page has room for (UI version 8, [ExtensionColumns.count]): with two or more a columns view is a grid of
+ * cards, a row of them at a time; with one (a phone, and anywhere a page is not measured) it is the stack.
  */
 internal fun LazyListScope.extensionViewItems(key: String, state: ExtensionViewState, handle: ExtensionViewHandle, showTitles: Boolean = true,
-                                             streamSectionKeys: List<String>? = null) {
+                                             streamSectionKeys: List<String>? = null, columns: Int = 1, compactPreview: Boolean = false) {
     val view = state.view ?: return
     view.tabs?.takeIf { it.items.size >= 2 && it.name.isNotEmpty() }?.let { tabs ->
         item("$key-tabs") { ExtensionTabs(tabs, state.values[tabs.name] ?: tabs.value, state, handle, Modifier.padding(bottom = Tokens.Space.s)) }
@@ -196,11 +203,28 @@ internal fun LazyListScope.extensionViewItems(key: String, state: ExtensionViewS
     val split = view.layout == "split"
     val side = if (split) view.sections.filter { it.pane == "side" } else emptyList()
     if (side.isNotEmpty()) item("$key-side") { SidePane(side, state, handle) }
-    view.sections.forEachIndexed { s, section ->
+    // UI version 8: a columns view with room for two columns or more, its cards a row at a time in the page's own list
+    if (ExtensionColumns.grid(view, columns)) {
+        val ids = view.sections.indices.map { s -> streamSectionKeys?.get(s) ?: "s$s" }
+        ExtensionColumns.rows(view.sections, columns).forEachIndexed { r, row ->
+            val full = row.size == 1 && view.sections[row[0]].span == "full"
+            item(row.joinToString("|", prefix = "$key-cards|") { ids[it] }) {
+                ExtensionCardRow(row.size, if (full) 1 else columns,
+                    Modifier.padding(top = if (r == 0) Tokens.Space.s else Tokens.Space.flush, bottom = Tokens.Space.m)) { index ->
+                    val s = row[index]
+                    val sectionHandle = handle.forNode?.invoke(streamSectionKeys?.get(s).orEmpty()) ?: handle
+                    ExtensionSectionCard(s, view.sections[s], state, handle, sectionHandle, stream = streamSectionKeys != null)
+                }
+            }
+        }
+    } else view.sections.forEachIndexed { s, section ->
         if (section in side) return@forEachIndexed
         val sectionKey = streamSectionKeys?.get(s)?.let { "$key-section-$it" } ?: "$key-s$s"
         val title = section.title?.takeIf { it.isNotBlank() }
-        if (title != null && showTitles) item("$sectionKey-title") { JSectionHeader(title) }
+        // UI version 8: the section's icon and link are drawn with its title; a section with neither, as before
+        if ((title != null || ExtensionColumns.head(section)) && showTitles) item("$sectionKey-title") {
+            SectionHead(section, state, handle.forNode?.invoke(streamSectionKeys?.get(s).orEmpty()) ?: handle)
+        }
         else if (s > 0) item("$sectionKey-gap") { Spacer(Modifier.padding(top = Tokens.Space.l)) }
         val items = if (streamSectionKeys != null) section.items else section.items.filter(ExtensionViewText::drawable)
         // The extension's keys keep a list's place when it is drawn again (a page's "Load more", a search).
@@ -210,6 +234,15 @@ internal fun LazyListScope.extensionViewItems(key: String, state: ExtensionViewS
             val start = i
             if (ExtensionViewText.grouped(items[i])) while (i < items.size && ExtensionViewText.grouped(items[i])) i++ else i++
             val run = items.subList(start, i)
+            // UI version 8: a section whose rows go side by side draws a run of them as one block of lines
+            if (ExtensionColumns.sideBySide(section) && ExtensionViewText.grouped(run.first())) {
+                val runKey = keys[start]?.let { if (streamSectionKeys != null) "$key-node-$it" else "$key-s$s-k-$it" } ?: "$key-s$s-i$start"
+                item("$runKey-lines") {
+                    val moving = Modifier.itemMotion(this, PersonaTheme.reduceMotion, PersonaTheme.motion.standard)
+                    SideBySideRows(section, run, state, handle, moving.then(if (start > 0) Modifier.padding(top = Tokens.Space.s) else Modifier))
+                }
+                continue
+            }
             run.forEachIndexed { index, item ->
                 val itemKey = keys[start + index]?.let { if (streamSectionKeys != null) "$key-node-$it" else "$key-s$s-k-$it" }
                     ?: "$key-s$s-i${start + index}"
@@ -221,7 +254,11 @@ internal fun LazyListScope.extensionViewItems(key: String, state: ExtensionViewS
                         JGroupItem(GroupPosition.of(index, run.size), moving.then(if (index == 0 && start > 0) Modifier.padding(top = Tokens.Space.s) else Modifier)) {
                             GroupedItem(item, state, itemHandle)
                         }
-                    } else Box(moving) { StandaloneItem(item, state, itemHandle, first = start == 0) }
+                    } else Box(moving) {
+                        CompositionLocalProvider(LocalExtensionPreviewCompact provides compactPreview) {
+                            StandaloneItem(item, state, itemHandle, first = start == 0)
+                        }
+                    }
                 }
             }
         }
@@ -288,7 +325,7 @@ internal fun GroupedItem(item: ExtensionViewItem, state: ExtensionViewState, han
 private fun ExtensionRow(item: ExtensionViewItem, state: ExtensionViewState, handle: ExtensionViewHandle) {
     val enabled = !state.busy
     val palette = PersonaTheme.palette
-    val action = item.action?.takeIf { it.id.isNotEmpty() || it.push != null }
+    val action = item.action?.takeIf { it.hasTarget() }
     val badge = item.badge?.takeIf { it.text.isNotBlank() }
     val control = item.drawnControl()
     val actions = ExtensionViewText.rowActions(item.actions)
@@ -298,13 +335,25 @@ private fun ExtensionRow(item: ExtensionViewItem, state: ExtensionViewState, han
     val icon = item.icon?.takeIf { it.isNotBlank() }?.let(ExtensionIcons::of)
     val leading = rowLeading(item, handle)
     val busy = action != null && state.acting == action.id
+    val slider = control?.takeIf { it.under() }
+    val rowValue = if (slider == null) item.value?.takeIf { it.isNotBlank() } else null
+    val stackedSpark = spark != null && rowValue != null
     val end = control?.takeIf { !it.under() }
     val flip = end?.takeIf { it.kind == "switch" && it.disabled != true }
+    val rowHandlesSwitch = action == null && flip != null
     val trailing: (@Composable () -> Unit)? = if (busy || badge != null || end != null || spark != null || actions.isNotEmpty()) ({
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-            spark?.let { JSparkline(it) }
+            if (stackedSpark) {
+                val valueStyle = if (PersonaTheme.style == AppStyle.Board) PersonaTheme.type.micro else PersonaTheme.type.callout
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
+                    JChangingText(rowValue, style = valueStyle, color = palette.ink3)
+                    JSparkline(spark)
+                }
+            } else {
+                spark?.let { JSparkline(it) }
+            }
             if (busy) JSpinner() else badge?.let { ExtensionBadge(it) }
-            end?.let { RowControlEnd(it, state, handle) }
+            end?.let { RowControlEnd(it, state, handle, rowHandlesSwitch = rowHandlesSwitch) }
             RowActionsMenu(actions, menu, { menu = it }, handle, enabled = true)
         }
     }) else null
@@ -322,9 +371,8 @@ private fun ExtensionRow(item: ExtensionViewItem, state: ExtensionViewState, han
             role = if (action == null && flip != null) androidx.compose.ui.semantics.Role.Switch else androidx.compose.ui.semantics.Role.Button)
     }
     JSwipeActions(start = start, end = swipeEnd) {
-        val slider = control?.takeIf { it.under() }
         if (slider != null) RowSlider(slider, item.title.orEmpty(), state, handle) { value -> row(value) }
-        else row(item.value?.takeIf { it.isNotBlank() })
+        else row(if (stackedSpark) null else rowValue)
     }
 }
 
@@ -333,37 +381,42 @@ private fun ExtensionRow(item: ExtensionViewItem, state: ExtensionViewState, han
 internal fun StandaloneItem(item: ExtensionViewItem, state: ExtensionViewState, handle: ExtensionViewHandle, first: Boolean) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
-    val top = if (first) Modifier else Modifier.padding(top = Tokens.Space.s)
+    val intelligent = LocalIntelligentCardSurface.current
+    val top = if (first) Modifier else Modifier.padding(top = if (intelligent) Tokens.Space.l else Tokens.Space.s)
     if (handle.nativeItem?.invoke(item, state, top) == true) return
     when (item.type) {
         "text" -> {
             val text = item.text.orEmpty()
+            val v35 = if (intelligent) EditorialV35.of(palette.dark) else null
+            val textMod = if (intelligent) top else top.padding(horizontal = rowPadding)
             when (item.style) {
                 "code" -> JCodeBlock(text, top, small = true)
-                "caption" -> Text(text, top.padding(horizontal = rowPadding), style = type.caption, color = palette.ink3)
-                "secondary" -> Text(text, top.padding(horizontal = rowPadding), style = type.callout, color = palette.ink2)
+                "caption" -> Text(text, textMod, style = type.caption, color = v35?.ink3 ?: palette.ink3)
+                "secondary" -> Text(text, textMod, style = type.callout, color = v35?.ink2 ?: palette.ink2)
                 // UI version 6: a section's big title and a small heading
-                "title" -> Text(text, top.padding(horizontal = rowPadding), style = type.title, color = palette.ink)
-                "headline" -> Text(text, top.padding(horizontal = rowPadding), style = type.headline, color = palette.ink)
-                else -> Text(text, top.padding(horizontal = rowPadding), style = type.body, color = palette.ink)
+                "title" -> Text(text, textMod, style = type.title, color = v35?.ink ?: palette.ink)
+                "headline" -> Text(text, textMod, style = type.headline, color = v35?.ink ?: palette.ink)
+                else -> Text(text, textMod, style = type.body, color = v35?.ink ?: palette.ink)
             }
         }
-        "metric" -> JGroupItem(GroupPosition.Single, top) {
+        "metric" -> ItemPanel(top) {
             Column(Modifier.fillMaxWidth().padding(horizontal = rowPadding, vertical = Tokens.Space.m), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
+                val tone = ExtensionViewText.tone(item.tone)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     item.icon?.takeIf { it.isNotBlank() }?.let {
-                        JIcon(ExtensionIcons.of(it), null, size = Tokens.Space.l, tint = palette.hueOr(ExtensionViewText.hue(item.iconColor)), decorative = true)
+                        val iconTint = ExtensionViewText.hue(item.iconColor)?.let { h -> palette.hue(h).dot }
+                            ?: if (tone == Tone.Neutral) palette.ink2 else palette.tone(tone).dot
+                        JIcon(ExtensionIcons.of(it), null, size = Tokens.Space.l, tint = iconTint, decorative = true)
                         Spacer(Modifier.width(Tokens.Space.xs))
                     }
                     Text(item.label.orEmpty(), style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                val tone = ExtensionViewText.tone(item.tone)
                 JChangingText(item.value.orEmpty(), style = type.number, color = if (tone == Tone.Neutral) palette.ink else palette.tone(tone).text)
                 ExtensionViewText.spark(item.spark)?.let { JSparkline(it, Modifier.fillMaxWidth().height(SparkSize.height)) }
                 item.detail?.takeIf { it.isNotBlank() }?.let { Text(it, style = type.caption, color = palette.ink3) }
             }
         }
-        "progress" -> JGroupItem(GroupPosition.Single, top) {
+        "progress" -> ItemPanel(top) {
             Column(Modifier.fillMaxWidth().padding(horizontal = rowPadding, vertical = Tokens.Space.m), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(item.label.orEmpty(), Modifier.weight(1f), style = type.body, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -376,26 +429,42 @@ internal fun StandaloneItem(item: ExtensionViewItem, state: ExtensionViewState, 
         }
         "button" -> {
             val action = item.action ?: return
-            JButton(item.title.orEmpty(), { handle.press(item, action) }, top.fillMaxWidth(),
-                kind = when {
-                    item.role == "destructive" -> JButtonKind.Destructive
-                    action.submit -> JButtonKind.Primary
-                    else -> JButtonKind.Secondary
-                },
-                loading = state.acting == action.id, enabled = !state.busy)
+            if (intelligent) {
+                EditorialCardButton(
+                    text = item.title.orEmpty(),
+                    onClick = { handle.press(item, action) },
+                    modifier = top,
+                    primary = action.submit,
+                    destructive = item.role == "destructive",
+                    loading = state.acting == action.id,
+                    enabled = !state.busy,
+                )
+            } else {
+                JButton(item.title.orEmpty(), { handle.press(item, action) }, top.fillMaxWidth(),
+                    kind = when {
+                        item.role == "destructive" -> JButtonKind.Destructive
+                        action.submit -> JButtonKind.Primary
+                        else -> JButtonKind.Secondary
+                    },
+                    loading = state.acting == action.id, enabled = !state.busy)
+            }
         }
         "field" -> FieldBox(item, state, handle, top)
-        "divider" -> JDivider(top.padding(vertical = Tokens.Space.s))
-        "chart" -> JGroupItem(GroupPosition.Single, top) { ChartItem(item, Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.m), compact = false) }
-        "stat_grid" -> JGroupItem(GroupPosition.Single, top) {
-            JStatGrid(ExtensionViewText.stats(item), Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.m))
+        "divider" -> if (!intelligent) JDivider(top.padding(vertical = Tokens.Space.s))
+        "chart" -> ItemPanel(top) { ChartItem(item, Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.m), compact = false) }
+        "stat_grid" -> if (intelligent) {
+            ExtensionStatGridV35(ExtensionViewText.stats(item), top)
+        } else {
+            ItemPanel(top) {
+                JStatGrid(ExtensionViewText.stats(item), Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.m))
+            }
         }
         "segmented" -> SegmentedItem(item, state, handle, top)
         "markdown" -> ExtensionMarkdown(item.text.orEmpty(), top.padding(horizontal = rowPadding))
-        "table" -> JGroupItem(GroupPosition.Single, top) { ExtensionTable(item, Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.m), local = handle.nativeLocal) }
+        "table" -> ItemPanel(top) { ExtensionTable(item, Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.m), local = handle.nativeLocal) }
         "empty" -> JEmptyState(item.title.orEmpty(), item.detail.orEmpty(), top, icon = item.icon?.takeIf { it.isNotBlank() }?.let(ExtensionIcons::of),
             iconHue = ExtensionViewText.hue(item.iconColor),
-            action = item.button?.takeIf { it.title.isNotBlank() && it.action.id.isNotEmpty() }?.let { b ->
+            action = item.button?.takeIf { it.title.isNotBlank() && it.action.hasTarget() }?.let { b ->
                 { JButton(b.title, { handle.press(item, b.action) }, kind = JButtonKind.Secondary, loading = state.acting == b.action.id,
                     enabled = !state.busy) }
             })
@@ -412,6 +481,16 @@ internal fun StandaloneItem(item: ExtensionViewItem, state: ExtensionViewState, 
         "image" -> ExtensionImage(item, handle, top)
         "grid" -> ExtensionGrid(item, state, handle, top)
         "carousel" -> ExtensionCarousel(item, state, handle, top)
+        // UI version 10: a card or an in-place reply block shows the same still preview as an overview card.
+        "graph" -> ExtensionGraph(item, state, handle, top, compact = LocalExtensionCard.current || LocalExtensionPreviewCompact.current)
+        "map" -> ExtensionMap(item, state, handle, top, compact = LocalExtensionCard.current || LocalExtensionPreviewCompact.current)
+        "scene" -> ExtensionScene(item, state, handle, top, compact = LocalExtensionCard.current || LocalExtensionPreviewCompact.current)
+        // UI version 14: native reactive visual primitives and controls.
+        "cell_strip" -> ExtensionCellStrip(item, top)
+        "matrix_grid" -> ExtensionMatrixGrid(item, top)
+        "diagram" -> ExtensionDiagram(item, top)
+        "formula" -> ExtensionFormula(item, top)
+        "control_bar" -> ExtensionControlBar(item, top)
     }
 }
 
@@ -420,6 +499,9 @@ internal fun StandaloneItem(item: ExtensionViewItem, state: ExtensionViewState, 
  * drawn at all (the hub never lets an extension's view have one).
  */
 internal val LocalViewHtml = staticCompositionLocalOf<(@Composable (ExtensionViewItem, Modifier) -> Unit)?> { null }
+
+/** Graphs, maps and scenes show previews in embedded cards and replies. */
+private val LocalExtensionPreviewCompact = staticCompositionLocalOf { false }
 
 /**
  * A view drawn in place, not in a lazy list (an assistant's ```persona-view in a reply): the same items in the same
@@ -430,20 +512,30 @@ internal fun ExtensionViewColumn(state: ExtensionViewState, handle: ExtensionVie
     val view = state.view ?: return
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-        view.title?.takeIf { it.isNotBlank() }?.let { Text(it, style = type.headline, color = palette.ink) }
-        view.sections.forEach { section ->
-            section.title?.takeIf { it.isNotBlank() }?.let { Text(it, style = type.caption, color = palette.ink2) }
-            val items = section.items.filter(ExtensionViewText::drawable)
-            var i = 0
-            while (i < items.size) {
-                val start = i
-                if (ExtensionViewText.grouped(items[i])) while (i < items.size && ExtensionViewText.grouped(items[i])) i++ else i++
-                val run = items.subList(start, i)
-                if (ExtensionViewText.grouped(run.first())) JGroup(rows = run.map { item -> { GroupedItem(item, state, handle) } })
-                else run.forEach { StandaloneItem(it, state, handle, first = true) }
+    val intelligent = LocalIntelligentCardSurface.current
+    val v35 = if (intelligent) EditorialV35.of(palette.dark) else null
+    val sectionGap = if (intelligent) Tokens.Space.l else Tokens.Space.s
+    CompositionLocalProvider(LocalExtensionPreviewCompact provides true) {
+        Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(sectionGap)) {
+            view.title?.takeIf { it.isNotBlank() }?.let { Text(it, style = type.headline, color = v35?.ink ?: palette.ink) }
+            view.sections.forEach { section ->
+                // UI version 8: the section's icon and link beside its title, and its rows side by side where there is room
+                if (ExtensionColumns.head(section)) SectionCardHead(section, state, handle)
+                else section.title?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = if (intelligent) type.micro else type.caption, color = v35?.ink3 ?: palette.ink2)
+                }
+                val items = section.items.filter(ExtensionViewText::drawable)
+                var i = 0
+                while (i < items.size) {
+                    val start = i
+                    if (ExtensionViewText.grouped(items[i])) while (i < items.size && ExtensionViewText.grouped(items[i])) i++ else i++
+                    val run = items.subList(start, i)
+                    if (ExtensionViewText.grouped(run.first()) && ExtensionColumns.sideBySide(section)) SideBySideRows(section, run, state, handle)
+                    else if (ExtensionViewText.grouped(run.first())) JGroup(rows = run.map { item -> { GroupedItem(item, state, handle) } })
+                    else run.forEach { StandaloneItem(it, state, handle, first = true) }
+                }
+                section.footer?.takeIf { it.isNotBlank() }?.let { Text(it, style = type.caption, color = v35?.ink3 ?: palette.ink3) }
             }
-            section.footer?.takeIf { it.isNotBlank() }?.let { Text(it, style = type.caption, color = palette.ink3) }
         }
     }
 }
@@ -483,9 +575,29 @@ internal fun ExtensionCardContent(state: ExtensionViewState, handle: ExtensionVi
         view.sections.forEach { section ->
             val items = section.items.filter(ExtensionViewText::drawableOnCard)
             if (items.isEmpty() && section.footer.isNullOrBlank()) return@forEach
-            section.title?.takeIf { it.isNotBlank() }?.let { Text(it, style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-            items.forEach { item -> CardItem(item, state, handle) }
+            // UI version 8: the section's icon and link beside its title, and its rows side by side where there is room
+            if (ExtensionColumns.head(section)) SectionCardHead(section, state, handle)
+            else section.title?.takeIf { it.isNotBlank() }?.let { Text(it, style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            if (ExtensionColumns.sideBySide(section)) CardLines(section, items, state, handle)
+            else items.forEach { item -> CardItem(item, state, handle) }
             section.footer?.takeIf { it.isNotBlank() }?.let { Text(it, style = type.caption, color = palette.ink3) }
+        }
+    }
+}
+
+/** A compact card's items with its rows side by side where the card has room (UI version 8), each line one under another. */
+@Composable
+private fun CardLines(section: ExtensionViewSection, items: List<ExtensionViewItem>, state: ExtensionViewState, handle: ExtensionViewHandle) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val per = ExtensionColumns.perLine(section.columns, maxWidth)
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
+            ExtensionColumns.lines(items, per).forEach { line ->
+                if (line.size == 1 && (line.first().type != "row" || per == 1)) CardItem(line.first(), state, handle)
+                else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
+                    line.forEach { item -> Box(Modifier.weight(1f)) { CardItem(item, state, handle) } }
+                    repeat(per - line.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
         }
     }
 }
@@ -523,8 +635,18 @@ private fun CardItem(item: ExtensionViewItem, state: ExtensionViewState, handle:
         }
         // UI version 6: a card's grid has at most four tiles, its carousel six (the hub holds them to it)
         "image" -> ExtensionImage(item, handle, compact = true)
-        "grid" -> ExtensionGrid(item, state, handle, limit = 4)
-        "carousel" -> ExtensionCarousel(item, state, handle, limit = 6)
+        "grid" -> ExtensionGrid(item, state, handle, limit = 4, compact = true)
+        "carousel" -> ExtensionCarousel(item, state, handle, limit = 6, compact = true)
+        // UI version 10: a still preview; only its whole surface opens the full-screen canvas.
+        "graph" -> ExtensionGraph(item, state, handle, compact = true)
+        "map" -> ExtensionMap(item, state, handle, compact = true)
+        "scene" -> ExtensionScene(item, state, handle, compact = true)
+        // UI version 14: native reactive visual primitives and controls.
+        "cell_strip" -> ExtensionCellStrip(item, compact = true)
+        "matrix_grid" -> ExtensionMatrixGrid(item, compact = true)
+        "diagram" -> ExtensionDiagram(item, compact = true)
+        "formula" -> ExtensionFormula(item, compact = true)
+        "control_bar" -> ExtensionControlBar(item, compact = true)
     }
 }
 

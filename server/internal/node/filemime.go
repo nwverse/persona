@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // sniffBytes is how much of a file's start decides its type (what http.DetectContentType looks at).
@@ -35,11 +37,22 @@ var previewMimes = map[string]string{
 	".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".wav": "audio/wav", ".flac": "audio/flac",
 	".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg", ".caf": "audio/x-caf",
 	".zip": "application/zip",
+	".tar": "application/x-tar", ".tgz": "application/gzip", ".gz": "application/gzip",
+	".bz2": "application/x-bzip2", ".tbz2": "application/x-bzip2", ".tbz": "application/x-bzip2",
+	".xz": "application/x-xz", ".txz": "application/x-xz",
+	".zst": "application/zstd", ".tzst": "application/zstd",
+	".7z": "application/x-7z-compressed", ".rar": "application/vnd.rar",
 }
 
 // fileMime is a file's type from its name, else from its first bytes (head; may be empty).
 func fileMime(name string, head []byte) string {
 	ext := strings.ToLower(filepath.Ext(name))
+	if proto.ScriptOrStreamExt(ext) { // TypeScript or video: only the bytes tell (#7974)
+		if m := proto.ScriptOrStream(head); m != "" {
+			return m
+		}
+		return sniff(head)
+	}
 	if m, ok := previewMimes[ext]; ok {
 		// .key is also a PEM key: a Keynote document is a zip.
 		if ext == ".key" && len(head) > 0 && !bytes.HasPrefix(head, []byte("PK\x03\x04")) {
@@ -50,6 +63,11 @@ func fileMime(name string, head []byte) string {
 	if m := mime.TypeByExtension(ext); m != "" {
 		return m
 	}
+	return sniff(head)
+}
+
+// sniff is a type from a file's first bytes; "" for none.
+func sniff(head []byte) string {
 	if len(head) == 0 {
 		return ""
 	}
@@ -87,6 +105,21 @@ func readHead(f *os.File) []byte {
 	return buf[:n]
 }
 
+// mimeAt is the type of the regular file at path, named name (a link's own name), from the name and its first
+// bytes; "" when it cannot be read.
+func mimeAt(name, path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	head := readHead(f)
+	if head == nil {
+		return ""
+	}
+	return fileMime(name, head)
+}
+
 // streamedMime: a type whose bytes are never shown as text, so file.read with stream skips reading a page of it.
 func streamedMime(m string) bool {
 	switch {
@@ -95,7 +128,9 @@ func streamedMime(m string) bool {
 	case strings.HasPrefix(m, "image/"), strings.HasPrefix(m, "video/"), strings.HasPrefix(m, "audio/"):
 		return true
 	}
-	for _, p := range []string{"application/pdf", "application/zip", "application/msword", "application/vnd.ms-",
+	for _, p := range []string{"application/pdf", "application/zip", "application/x-tar", "application/gzip",
+		"application/x-bzip2", "application/x-xz", "application/zstd", "application/x-7z-compressed", "application/vnd.rar",
+		"application/x-rar-compressed", "application/msword", "application/vnd.ms-",
 		"application/vnd.openxmlformats", "application/vnd.oasis", "application/vnd.apple."} {
 		if strings.HasPrefix(m, p) {
 			return true

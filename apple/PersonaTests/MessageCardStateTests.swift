@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// A message card's reply: open (Send), sent, or handled elsewhere (#4797). The card's own `sent_at` / `filed_at` from
 /// the hub decide where the inbox list (done items of the last 3 days only) has no word.
@@ -44,8 +45,7 @@ struct MessageCardStateTests {
     }
 
     @Test func theInboxListDecidesWhereItHasTheItem() {
-        #expect(state(card(), item(doneBy: "replied")) == .sent)
-        for way in ["user", "dismissed", "read", "superseded"] {
+        for way in ["user", "dismissed", "read", "superseded", "replied", "source_replied"] {
             #expect(state(card(), item(doneBy: way)) == .filed, "done by \(way)")
         }
         // Moved back to the inbox since the card was read: open again, as the hub would send it.
@@ -59,8 +59,8 @@ struct MessageCardStateTests {
 
     @Test func draftUndoMatchesTheWebWithoutChangingOtherToasts() {
         let action = Toast.Action(title: "Undo") {}
-        #expect(ToastCapsule.shown(Toast("Dismissed", action: action, duration: Theme.Motion.draftUndo)) == .seconds(6))
-        #expect(ToastCapsule.shown(Toast("Other undo", action: action)) == .seconds(5))
+        #expect(ToastCapsule.shown(Toast("Dismissed", action: action, duration: Theme.Motion.draftUndo)) == .seconds(8))
+        #expect(ToastCapsule.shown(Toast("Other undo", action: action)) == .seconds(8))
         #expect(ToastCapsule.shown(Toast("Error", style: .error)) == .seconds(4))
         #expect(ToastCapsule.shown(Toast("Info")) == .seconds(2.5))
     }

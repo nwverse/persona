@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -38,6 +37,7 @@ func (h *Hub) previewRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/machines/{mid}/preview/servers", h.withMachine(h.previewServers))
 	api.HandleFunc("POST /api/v1/machines/{mid}/preview/start", h.withMachine(h.previewStart))
 	api.HandleFunc("GET /api/v1/machines/{mid}/preview/connect", h.withMachine(h.previewConnect))
+	api.HandleFunc("POST /api/v1/machines/{mid}/preview/grant", h.withMachine(h.previewGrant))
 }
 
 // previewable refuses (and says so) a machine whose node has no previews: one from before them.
@@ -62,15 +62,11 @@ func (h *Hub) previewServers(w http.ResponseWriter, r *http.Request, m *Machine)
 	if !h.previewable(w, r, m) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	var out json.RawMessage
-	if err := m.call(ctx, "preview.servers", map[string]any{"cwd": cwd}, &out); err != nil {
-		callErr(w, err)
+	out, ok := h.callNode(w, r, m, "preview.servers", map[string]any{"cwd": cwd}, 15*time.Second, "", nil)
+	if !ok {
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_, _ = w.Write(out)
+	writeRawJSON(w, out)
 }
 
 // previewStart is POST …/preview/start {cwd, name, workspace, kind}: run a launch.json entry in a new terminal tab of
@@ -86,22 +82,22 @@ func (h *Hub) previewStart(w http.ResponseWriter, r *http.Request, m *Machine) {
 		Workspace string `json:"workspace"`
 		Kind      string `json:"kind"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil || body.Cwd == "" || body.Name == "" || body.Workspace == "" {
+	if err := decodeJSONBody(w, r, &body, 64<<10); err != nil {
+		writeBodyErr(w, err, errors.New("cwd, name and workspace are required"))
+		return
+	}
+	if body.Cwd == "" || body.Name == "" || body.Workspace == "" {
 		writeErr(w, http.StatusBadRequest, errors.New("cwd, name and workspace are required"))
 		return
 	}
 	if !h.previewable(w, r, m) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	var out json.RawMessage
-	if err := m.call(ctx, "preview.start", body, &out); err != nil {
-		callErr(w, err)
+	out, ok := h.callNode(w, r, m, "preview.start", body, 30*time.Second, "", nil)
+	if !ok {
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_, _ = w.Write(out)
+	writeRawJSON(w, out)
 }
 
 // previewConnect is GET …/preview/connect?port=&path=&w=&h=&dpr=&mobile=: a WebSocket to a preview of the port.
@@ -135,10 +131,13 @@ func (h *Hub) previewConnect(w http.ResponseWriter, r *http.Request, m *Machine)
 		writeErr(w, http.StatusTooManyRequests, errors.New("too many connections to this machine"))
 		return
 	}
+	// Use the pre-trackRelayed request for the client-close decision so a revoked relay child context is not read as
+	// a 499 client disconnect (#19729 review r4).
+	clientReq := r
 	r, untrack := h.trackRelayed(r)
 	defer untrack()
 	if err := r.Context().Err(); err != nil {
-		callErr(w, err)
+		callErr(w, clientReq, err)
 		return
 	}
 	num := func(k string) float64 { f, _ := strconv.ParseFloat(q.Get(k), 64); return f }

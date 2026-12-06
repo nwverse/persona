@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// A model ID typed by hand (#1644): the same cases as the hub's `TestValidModelID` (server/internal/proto/modelid_test.go)
 /// and the web's model-id.test.ts, so the three say the same thing about every ID.
@@ -53,5 +54,15 @@ struct ModelIDTests {
     @Test func aFieldIsTrimmed() {
         #expect(ModelID.cleaned("  vendor/model-x\n") == "vendor/model-x")
         #expect(ModelID.problem(ModelID.cleaned(" a b ")) == .space)
+    }
+
+    @Test func suggestsValidSlugsFromDisplayNamesAndCandidates() {
+        #expect(ModelID.suggestedSlug(for: "GPT-6.2 Sol") == "gpt-6.2-sol")
+        #expect(ModelID.suggestedSlug(for: "  gpt-6.2-sol\n") == "gpt-6.2-sol")
+        #expect(ModelID.suggestedSlug(for: "Codex Mini", candidates: [("codex-mini-latest", "Codex Mini")]) == "codex-mini-latest")
+        #expect(ModelID.suggestedSlug(for: "gpt 6.2 sol", candidates: [("gpt-6.2-sol", "GPT-6.2 Sol")]) == "gpt-6.2-sol")
+        #expect(ModelID.suggestedSlug(for: "gpt-6.2-sol") == nil)
+        #expect(ModelID.suggestedSlug(for: "a;b") == nil)
+        #expect(ModelID.suggestedSlug(for: "   ") == nil)
     }
 }

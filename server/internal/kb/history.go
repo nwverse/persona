@@ -39,9 +39,12 @@ const (
 
 // HistoryState is how far a chat's import got, kept in history/state/<chat id>.json so a run goes on after a restart.
 type HistoryState struct {
-	Source string `json:"source,omitempty"` // the chat's source, so forgetting it finds the file (ForgetSource)
-	Mode   string `json:"mode"`
-	Cursor string `json:"cursor,omitempty"` // the source's position to read on from (backwards)
+	// Connector and SourceID identify the original conversation even when two raw IDs normalize to the same filename.
+	Connector string `json:"connector,omitempty"`
+	SourceID  string `json:"source_id,omitempty"`
+	Source    string `json:"source,omitempty"` // the chat's source, so forgetting it finds the file (ForgetSource)
+	Mode      string `json:"mode"`
+	Cursor    string `json:"cursor,omitempty"` // the source's position to read on from (backwards)
 	// Read and Written: messages read from the source, and lines that went into the day files (Written counts only
 	// what was new: a page read twice adds nothing).
 	Read      int       `json:"read"`
@@ -59,7 +62,7 @@ type HistoryState struct {
 }
 
 // PositionState is how far an anchor import by position got, for a source whose positions are consecutive numbers
-// and that can search for the anchors (the assistant's driver, assistant/kb_history_anchor.go): the chat's anchors,
+// and that can search for the anchors (the knowledge-history module's driver, modules/knowledge-history/kbhistory/anchor.go): the chat's anchors,
 // the positions read so far, the times of the messages at the windows' edges (to stamp the omission lines), and the
 // calendar years the search found nothing in, which are read backwards through an AnchorFilter afterwards (with
 // HistoryState.Cursor and Filter).
@@ -182,9 +185,17 @@ type HistoryWrite struct {
 	// chat already filed with a kind the selection does not decide about (ChatFacts.Selected) keeps that kind, as
 	// daily ingestion goes by it: everything is written, for text_days.
 	Chat *ChatFacts
+	// Selection is the selection document this batch is judged by. The history import passes its per-source history
+	// view (Selection.HistoryView), whose Messages may be the source's independent History[source].Messages rules;
+	// nil: the engine's current selection (daily rules), as before. The retention ledger records the rules this
+	// selection decides, so a history-specific rule set never leaks into daily ingestion's decisions.
+	Selection *Selection
 	// NearMine says a message is within the mine rule's context of one of the owner's (the caller reads the windows
 	// around them; nil: none is).
 	NearMine func(SourceMessage) bool
+	// NearMention says a message is within the mentions rule's context of one that mentions the owner (the caller
+	// reads the windows around mention anchors; nil: none is).
+	NearMention func(SourceMessage) bool
 }
 
 // TypeOmitted is the type of an omission line (OmissionLine) among the messages an anchor import writes.
@@ -203,8 +214,9 @@ func OmissionLine(at time.Time, n int) SourceMessage {
 
 // WriteHistory writes imported messages of a chat into its day files (MergeMessages), returning how many lines were
 // new. msgs may come in any order and may repeat what is there (duplicates are dropped). With a selection
-// (Engine.Selection) only what it stores is written (Selection.Evaluate, with opt.NearMine for the mine rule's
-// context), each line recorded with its rule in the chat's retention ledger; a message past its rule's days (without
+// (Engine.Selection, or opt.Selection for a history run's per-source view) only what it stores is written
+// (Selection.Evaluate, with opt.NearMine and opt.NearMention for the personal rules' context), each line recorded
+// with its rule in the chat's retention ledger; a message past its rule's days (without
 // a selection: the text retention) is skipped. Omission lines have the chat's usual rule. c names the chat: by ID,
 // or by Source and SourceID, with Kind and Name used when the chat is new. The chat is read again under chatMu and
 // only Messages, Mine, People, HistoryMode and Rule change: never Pending, Cursor or LastAt, which the live archive
@@ -226,18 +238,30 @@ func (e *Engine) WriteHistory(ctx context.Context, c *Chat, msgs []SourceMessage
 	// Whether the chat can be written at all, before anything is downloaded into its directory.
 	source := c.Source
 	facts := ChatFacts{ID: c.SourceID, Kind: c.Kind}
-	outside := false // a chat already filed with a kind the selection does not decide about, as daily ingestion has it
+	// storedOutside: a chat already filed with a kind the selection does not decide about (mail, an issue…) keeps
+	// what daily ingestion wrote for text_days, as the stored kind is the durable contract.
+	storedOutside := false
 	if stored, ok := e.Store.Chat(id); ok {
 		source = stored.Source
 		facts.ID, facts.Kind = stored.SourceID, stored.Kind
-		outside = stored.Kind != "" && !facts.Selected()
+		storedOutside = stored.Kind != "" && !ChatFacts{Kind: stored.Kind}.Selected()
 	} else if source == "" {
 		return 0, fmt.Errorf("history: %s is a new chat without its source", id)
 	}
 	probe := &Chat{ID: id, Source: source}
 	sel, ret := e.selection(), e.Retention()
+	if opt.Selection != nil {
+		sel = opt.Selection // the history run's per-source view: its own MessageRules when configured
+	}
 	facts.Source = source
-	if opt.Chat != nil && !outside {
+	switch {
+	case opt.Chat != nil && opt.Chat.ChatDomain:
+		// The history driver's facts are the unified chat-domain view (unknown/empty kinds normalized to group by
+		// ChatFacts.EffectiveKind). They govern even when the chat record was first filed under a raw kind the daily
+		// path did not normalize; the driver only lists chat-history sources.
+		facts = *opt.Chat
+		facts.Source = source
+	case opt.Chat != nil && !storedOutside:
 		facts = *opt.Chat
 		facts.Source = source
 	}
@@ -259,6 +283,7 @@ func (e *Engine) WriteHistory(ctx context.Context, c *Chat, msgs []SourceMessage
 		}
 		mf := MessageFactsOf(m)
 		mf.NearMine = opt.NearMine != nil && opt.NearMine(m)
+		mf.NearMention = opt.NearMention != nil && opt.NearMention(m)
 		return sel.Evaluate(ret, facts, mf)
 	}
 	var aborted error
@@ -317,7 +342,13 @@ func (e *Engine) WriteHistory(ctx context.Context, c *Chat, msgs []SourceMessage
 		if c.Source == "" {
 			return 0, fmt.Errorf("history: %s is a new chat without its source", id)
 		}
-		cur = &Chat{ID: id, Source: c.Source, SourceID: c.SourceID, Kind: c.Kind, Name: c.Name, Created: time.Now().UTC()}
+		cur = &Chat{ID: id, Source: c.Source, SourceID: c.SourceID, Connector: c.Connector, Kind: c.Kind, Name: c.Name, Created: time.Now().UTC()}
+	}
+	// An existing archive owns this path. A normalized ID alone cannot establish
+	// that a differently named conversation or another connector owns its contents.
+	if c.SourceID != "" && (cur.SourceID != c.SourceID || cur.Source != c.Source ||
+		c.Connector != "" && cur.Connector != "" && cur.Connector != c.Connector) {
+		return 0, errors.New("history: archived conversation identity changed")
 	}
 	if added, err = e.Store.mergeMessages(cur, lines, selecting, usual); err != nil {
 		return added, err

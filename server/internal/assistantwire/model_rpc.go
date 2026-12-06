@@ -1,6 +1,10 @@
 package assistantwire
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/nwverse/persona/server/internal/buswire"
+)
 
 // Model calls by extensions (#6102, docs/extensions/extensions.md "Model calls"): an extension granted the models scope calls
 // model.complete; the manager hands it to the assistant with the extension's id (ExtensionComplete), and the
@@ -24,6 +28,17 @@ const (
 	PluginsModels = "plugins.models"
 )
 
+var (
+	ExtensionIdentityMethod       = buswire.Method[buswire.None, ExtensionIdentityResult]{Name: MethodExtensionIdentity}
+	ModelsExtensionCompleteMethod = buswire.Method[ExtensionComplete, ModelCompleteResult]{Name: MethodModelsExtensionComplete}
+	ModelsPurposeCompleteMethod   = buswire.Method[PurposeComplete, ModelCompleteResult]{Name: MethodModelsPurposeComplete}
+)
+
+// ExtensionIdentityResult reports support for stable extension ownership.
+type ExtensionIdentityResult struct {
+	Supported bool `json:"supported"`
+}
+
 // Error codes of model.complete besides permission_denied, invalid_params and assistant_offline.
 const (
 	// CodeModelUnavailable: the extension's purpose has nothing it can call (no connection with an address, a model
@@ -43,11 +58,29 @@ const (
 	CodeInvalidOutput = "invalid_output"
 	// CodeModelTimeout: the call ran past its timeout_seconds.
 	CodeModelTimeout = "timeout"
+	// CodeModelCandidatesFailed: with two or more candidates, every one failed; data ModelCandidatesFailed names how
+	// each did. A single candidate that fails answers with its own code and data instead.
+	CodeModelCandidatesFailed = "model_candidates_failed"
 )
+
+// ModelCandidatesMost is how many candidate models one call may name.
+const ModelCandidatesMost = 8
 
 // PurposeSubscriptionRecipe drafts a source subscription's recipe (#2040, docs/extensions/subscriptions.md "Drafting
 // with a model"): an API purpose under Information processing (kb), following it until the user picks another.
 const PurposeSubscriptionRecipe = "subscription.recipe"
+
+// PurposeOwnerWordsTriage sorts the owner's own words into their tasks (docs/assistant/owner-utterances.md "Triage",
+// #22829): an API purpose under Sorting (inbox.triage), following its model until it is given its own.
+const PurposeOwnerWordsTriage = "owner_words.triage"
+
+// PurposeOwnerWordsProgress is the progress conversation (docs/assistant/owner-utterances.md "Progress", #22923): a
+// launcher purpose under the main chat (assistant), on its model until it is given its own.
+const PurposeOwnerWordsProgress = "owner_words.progress"
+
+// PurposeOwnerWordsProgressRead reads one task's Agent sessions for a progress run (#22923): an API purpose under
+// Information processing (kb), a mid-tier model, following it until it is given its own.
+const PurposeOwnerWordsProgressRead = "owner_words.progress_read"
 
 // PurposeComplete is a model call the manager makes itself, on a built-in purpose.
 type PurposeComplete struct {
@@ -104,6 +137,33 @@ type ModelCompleteParams struct {
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 	// Label says what the call is for ("daily", "weekly"): it goes in the hub's log line with the usage.
 	Label string `json:"label,omitempty"`
+	// Models are candidate model ids tried in order (#10398): an error, a timeout, an empty reply or one not matching
+	// json_schema moves to the next. Each runs on a provider the user configured that offers it; the user can switch
+	// the list off or replace it in Settings › Model configuration. Empty: the purpose's model, as before.
+	Models []string `json:"models,omitempty"`
+}
+
+// ModelAttempt is one candidate that did not answer: its model, the error code it failed with (one of model.complete's;
+// a reply with no text is model_failed), what happened, how long it took and what it spent.
+type ModelAttempt struct {
+	Model   string `json:"model"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	// Until is model_paused's: when its connection lets go (RFC 3339).
+	Until   string     `json:"until,omitempty"`
+	Seconds float64    `json:"seconds"`
+	Usage   ModelUsage `json:"usage"`
+}
+
+// ModelNotOffered is the data of model_unavailable for a candidate no configured provider offers.
+type ModelNotOffered struct {
+	Model string `json:"model"`
+}
+
+// ModelCandidatesFailed is the data of model_candidates_failed: every candidate's failure in order, and what they spent.
+type ModelCandidatesFailed struct {
+	Attempts []ModelAttempt `json:"attempts"`
+	Usage    ModelUsage     `json:"usage"`
 }
 
 // ModelUsage is what a call spent, every request of it together (a second try for json_schema included).
@@ -125,6 +185,10 @@ type ModelCompleteResult struct {
 	// StopReason is end_turn, or max_tokens when the answer was cut off.
 	StopReason string     `json:"stop_reason"`
 	Usage      ModelUsage `json:"usage"`
+	// Candidate is the entry of the params' models that answered; empty without models.
+	Candidate string `json:"candidate,omitempty"`
+	// Attempts are the candidates that failed before it, in order.
+	Attempts []ModelAttempt `json:"attempts,omitempty"`
 }
 
 // ModelPause is the data of model_paused.

@@ -3,10 +3,14 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -61,8 +65,11 @@ func TestSelfSettingsExtensionList(t *testing.T) {
 	if err != nil || !strings.Contains(list, `"key":"extension.example-chat","title":"示例聊天的设置"`) || !strings.Contains(list, `"actions":["get","set"]`) {
 		t.Fatalf("list: %v\n%s", err, list)
 	}
-	if strings.Contains(list, "example-bare") || strings.Contains(list, "example-fixed") {
-		t.Fatalf("an extension without a form, or set in manager.json, is listed:\n%s", list)
+	if strings.Contains(list, `"key":"extension.example-bare"`) || strings.Contains(list, "example-fixed") {
+		t.Fatalf("an extension without a form has a form entry, or one set in manager.json is listed:\n%s", list)
+	}
+	if !strings.Contains(list, `"key":"extension.example-chat.enabled"`) || !strings.Contains(list, `"key":"extension.example-bare.enabled"`) {
+		t.Fatalf("switchable extensions lack enabled entry:\n%s", list)
 	}
 	got, err := h.toolPersonaSettings(ctx, "server", "s1", json.RawMessage(`{"action":"get","key":"extension.example-chat"}`))
 	if err != nil {
@@ -87,6 +94,33 @@ func TestSelfSettingsExtensionList(t *testing.T) {
 	if _, err := h.toolPersonaSettings(ctx, "server", "s1", json.RawMessage(`{"action":"get","key":"extension.example-fixed"}`)); err == nil {
 		t.Fatal("manager.json's extension read through persona_settings")
 	}
+}
+
+func TestSettingsV2ExtensionCatalog(t *testing.T) {
+	h := extensionSettingsHub(t)
+	for _, tc := range []struct {
+		filter assistantwire.SettingsFilter
+		key    string
+	}{
+		{assistantwire.SettingsFilter{Category: " EXTENSION ", Query: "EXAMPLE-BARE"}, "extension.example-bare.enabled"},
+		{assistantwire.SettingsFilter{Category: "inbox", Query: "agent_rules"}, "inbox.agent_rules"},
+		{assistantwire.SettingsFilter{Category: "inbox", Query: "example-bare"}, ""},
+		{assistantwire.SettingsFilter{Category: "extension", Query: "example-fixed"}, ""},
+	} {
+		catalog, err := h.ListExtensionSettings(t.Context(), tc.filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.key == "" {
+			if len(catalog.Settings) != 0 {
+				t.Fatalf("filter %+v unexpectedly matched %+v", tc.filter, catalog)
+			}
+		} else if len(catalog.Settings) != 1 || catalog.Settings[0].Key != tc.key ||
+			catalog.Settings[0].Category != strings.ToLower(strings.TrimSpace(tc.filter.Category)) {
+			t.Fatalf("filter %+v yielded %+v, want %s", tc.filter, catalog, tc.key)
+		}
+	}
+	t.Log("extension manager matched its own category and query across inbox and extension settings")
 }
 
 // set is held to the schema before any card, shows each changed field before → after (with the sentence a switch
@@ -187,10 +221,12 @@ func TestSelfSettingsExtensionChangedMeanwhile(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	th := hubOf(h)
+	userHours := 12
 	th.mu.Lock()
 	th.answer = func(proto.Interaction) proto.Resolution {
 		// The phone's settings page saved hours while the card was open.
-		if err := h.extensions.reg.SetConfig(ctx, "example-chat", json.RawMessage(`{"hours":12,"allow":["产品群"]}`), "device:phone"); err != nil {
+		cfg := fmt.Sprintf(`{"hours":%d,"allow":["产品群"]}`, userHours)
+		if err := h.extensions.reg.SetConfig(ctx, "example-chat", json.RawMessage(cfg), "device:phone"); err != nil {
 			t.Error(err)
 		}
 		yes := true
@@ -205,5 +241,77 @@ func TestSelfSettingsExtensionChangedMeanwhile(t *testing.T) {
 	_ = json.Unmarshal(h.extensions.reg.SavedConfig(h.extensions.reg.Get("example-chat")), &c)
 	if c["hours"] != float64(12) {
 		t.Fatalf("overwritten: %v", c)
+	}
+	userHours = 18
+	_, err = h.toolPersonaSettings(ctx, "server", "s1", json.RawMessage(`{"action":"set","key":"extension.example-chat","value":{"reply_mode":"thread"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = json.Unmarshal(h.extensions.reg.SavedConfig(h.extensions.reg.Get("example-chat")), &c)
+	if c["hours"] != float64(18) || c["reply_mode"] != "thread" {
+		t.Fatalf("disjoint edits were not both kept: %v", c)
+	}
+}
+
+func TestSelfSettingsExtensionChecksRevisionAtCommit(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	const id = "example-config"
+	const path = "/api/v1/extensions/" + id + "/-/"
+	reg := h.extensions.reg
+	if err := reg.AddBuiltin(&extension.Manifest{ID: id, Name: "Example Config", Version: "1.0.0", SettingsCheck: true,
+		Configuration: json.RawMessage(`{"type":"object","properties":{"first":{"type":"string"},"second":{"type":"string"}}}`)}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	change, err := h.setExtensionSettings(id, "Example Config", json.RawMessage(`{"first":"assistant draft"}`))
+	if err != nil || change == nil || change.apply == nil {
+		t.Fatalf("prepare approval: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	checking, resume := make(chan struct{}), make(chan struct{})
+	reg.SettingsCheck = func(_ context.Context, _ *extension.Extension, cfg json.RawMessage, _ map[string]string) error {
+		if !strings.Contains(string(cfg), "assistant draft") {
+			return nil
+		}
+		close(checking)
+		select {
+		case <-resume:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	pending := make(chan error, 1)
+	go func() {
+		_, err := change.apply(ctx, nil)
+		pending <- err
+	}()
+	select {
+	case <-checking:
+	case <-ctx.Done():
+		t.Fatal("the approved edit did not reach its settings check")
+	}
+	mux := h.routes()
+	token := deviceToken("settings-device", roleFull)
+	_, base := call(t, mux, http.MethodGet, path, token, "")
+	save := func(config string, revision any) map[string]any {
+		t.Helper()
+		body := fmt.Sprintf(`{"config":%s,"expected_revision":%q}`, config, revision)
+		code, out := call(t, mux, http.MethodPut, path+"config", token, body)
+		if code != http.StatusOK || out["revision"] == revision {
+			t.Fatalf("user save: %d %v", code, out)
+		}
+		return out
+	}
+	changed := save(`{"second":"user edit"}`, base["revision"])
+	restored := save(`{}`, changed["revision"])
+	// The saved fields match the original snapshot again, but two user commits have advanced the revision.
+	close(resume)
+	if err := <-pending; !errors.Is(err, extension.ErrSettingsMoved) {
+		t.Fatalf("assistant apply after the user edits: %v", err)
+	}
+	code, out := call(t, mux, http.MethodGet, path, token, "")
+	if code != http.StatusOK || out["revision"] != restored["revision"] || len(out["config"].(map[string]any)) != 0 {
+		t.Fatalf("assistant changed the user's configuration: %d %v", code, out)
 	}
 }

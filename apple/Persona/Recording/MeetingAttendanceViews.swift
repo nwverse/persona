@@ -56,7 +56,7 @@ struct MeetingAttendeePicker: View {
             } header: {
                 Text("Agents")
             } footer: {
-                Text("An Agent also answers about the project it works on. Sessions on a work computer, and ones that never ask before they act, can't attend.")
+                Text("An Agent also answers about the project it works on. Sessions that never ask before they act can't attend.")
             }
         }
         .listStyle(.insetGrouped)
@@ -105,7 +105,7 @@ struct MeetingAttendeePicker: View {
     static func text(_ entry: RecordingEntry, live: MeetingLive, sync: RecordingSync) -> String? {
         let attendance = entry.attendance ?? RecordingAttendance(role: .off)
         if attendance.stopped == .unsupported { return String(localized: "This hub can't follow meetings, so Persona stopped attending this one.") }
-        guard attendance.sentRole.attends else { return nil }
+        guard attendance.sentRole.answers else { return nil }
         if attendance.stopped == .liveFull { return String(localized: "The hub takes no more of this meeting's lines. Questions still work.") }
         if sync.attendanceProblem[entry.id] != nil { return String(localized: "The hub didn't take Persona's part in this meeting. Choose the role again.") }
         switch live.state(entry.id).problem {

@@ -46,7 +46,7 @@ describe("which suggestions are drawn", () => {
 
 describe("what Always stores, in words", () => {
   it("a remembered kind of task, with the directory and the computer", () => {
-    expect(ruleCreates(ruleSuggestion(plan)!)).toEqual(["Always remembers this kind of task: tasks that change files in /code/example on Example node start without asking."]);
+    expect(ruleCreates(ruleSuggestion(plan)!)).toEqual(["Always remembers this kind of task: tasks that change files in /code/example and its subfolders on Example node start without asking."]);
   });
 
   it("a standing authorization with its action, its conditions and the words kept as the owner's", () => {
@@ -75,7 +75,7 @@ describe("what Always stores, in words", () => {
 
   it("in Simplified Chinese and Japanese too", async () => {
     await initI18n("zh-Hans");
-    expect(ruleJoin(ruleCreates(ruleSuggestion(standing)!))).toBe("点「总是」会为 Example node 的 /code/example 新增一条长期授权：合入改动。仅在满足这些条件时：所有检查通过、无合并冲突。记为你的原话：「Merge the PR now? → Yes」。");
+    expect(ruleJoin(ruleCreates(ruleSuggestion(standing)!))).toBe("选择「总是」将为 Example node 的 /code/example 新增一条长期授权：合入改动。仅在满足以下条件时生效：所有检查通过、无合并冲突。已按你的原话记录：「Merge the PR now? → Yes」。");
     await initI18n("ja");
     expect(ruleCreates(ruleSuggestion(plan)!)[0]).toContain("この種類のタスクを記憶します");
     expect(ruleCreates(ruleSuggestion(delegate)!)[0]).not.toMatch(/agents\.delegate|manager\.json/);
@@ -88,12 +88,12 @@ describe("what is said after Always", () => {
   it("the rule made, and where it is listed and removed", () => {
     expect(ruleResult(ruleSuggestion(plan)!, { ok: true, kind: "plan_start", creates: "tasks.trust", key: "k" })).toEqual({
       text: "Remembered: tasks like this now start without asking.",
-      where: "Listed and removed in Settings › Assistant profile › Remembered auto-start rules.",
+      where: "Listed and removed in Settings › Assistant preferences › Remembered auto-start rules.",
       page: "/settings?tab=persona",
     });
     expect(ruleResult(ruleSuggestion(standing)!, { ok: true, kind: "standing_authorization", creates: "standing_authorization", authorization: { directory: "/code/example" } })).toEqual({
       text: "Standing authorization added.",
-      where: "Listed and removed in Settings › Assistant profile › Standing authorizations.",
+      where: "Listed and removed in Settings › Assistant preferences › Standing authorizations.",
       page: "/settings?tab=persona",
     });
   });

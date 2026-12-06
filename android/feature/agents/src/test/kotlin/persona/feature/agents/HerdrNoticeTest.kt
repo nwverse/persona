@@ -11,7 +11,6 @@ import org.junit.Assert.*
 import org.junit.Test
 import persona.core.contracts.*
 import persona.core.contracts.api.*
-import persona.core.designsystem.UiText
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HerdrNoticeTest {
@@ -25,8 +24,54 @@ class HerdrNoticeTest {
         assertFalse(stopped.herdrStopped(off.copy(known = false)))
         assertFalse(stopped.herdrStopped(null))
         assertFalse(stopped.herdrStopped(off.copy(running = true)))
-        for (engine in listOf("herdr-core", "orca", "tern", "paseo", "cindy", "future"))
+        for (engine in listOf("herdr-core", "orca", "tern", "rex", "paseo", "cindy", "t3code", "future"))
             assertFalse(engine, stopped.copy(engine = engine).herdrStopped(off))
+    }
+
+    /** The empty host set keeps `engine` herdr; the choice is "No terminal engine", so no stopped-herdr notice and no start button. */
+    @Test fun aMachineWithNoTerminalEngineNeverOffersToStartHerdr() {
+        val none = stopped.copy(engine = "herdr", engineHosts = emptyList())
+        assertFalse(none.usesHerdr)
+        assertFalse(none.herdrStopped(off))
+        assertFalse(none.copy(engine = "herdr-both").herdrStopped(off))
+        // A hub with no host sets (an older one) and a set that has an engine are read as before.
+        assertTrue(stopped.copy(engine = "herdr", engineHosts = null).herdrStopped(off))
+        assertTrue(stopped.copy(engine = "herdr", engineHosts = listOf("herdr")).herdrStopped(off))
+        assertTrue(stopped.copy(engine = "herdr", engineHosts = listOf("herdr", "orca")).herdrStopped(off))
+    }
+
+    /** The notice follows the engine set, not its default: herdr enabled beside an Orca default still offers Start (#17037). */
+    @Test fun herdrInTheSetCountsWhateverTheDefault() {
+        assertTrue(stopped.copy(engine = "orca", engineHosts = listOf("herdr", "orca"), engineDefault = "orca").herdrStopped(off))
+        assertFalse(stopped.copy(engine = "orca", engineHosts = listOf("herdr-core", "orca"), engineDefault = "orca").herdrStopped(off))
+    }
+
+    @Test fun choosingNoEngineHidesTheNoticeAndPickingHerdrBringsItBack() = runTest {
+        val api = Api()
+        val repository = Repository(stopped.copy(engine = "herdr", engineHosts = listOf("herdr")))
+        val starter = HerdrStarter(api, repository, Connection(), HubGroups.None, backgroundScope) { fail(it.toString()) }
+        starter.refresh()
+        val machine = { repository.machines.value.single() }
+        assertTrue(machine().herdrStopped(starter.states.value["desk"]))
+        // No terminal engine: herdr's last answer is still kept, but it no longer shows and cannot be started.
+        repository.machines.value = listOf(machine().copy(engineHosts = emptyList()))
+        assertFalse(machine().herdrStopped(starter.states.value["desk"]))
+        starter.start("desk"); runCurrent()
+        assertTrue(api.calls.isEmpty())
+        assertTrue(starter.starting.value.isEmpty())
+        // Back to the engine it had: the notice is there again.
+        repository.machines.value = listOf(machine().copy(engineHosts = listOf("herdr")))
+        starter.refresh()
+        assertTrue(machine().herdrStopped(starter.states.value["desk"]))
+    }
+
+    @Test fun herdrIsNotReadForAMachineWithNoTerminalEngine() = runTest {
+        val api = Api()
+        val repository = Repository(stopped.copy(engine = "herdr", engineHosts = emptyList()))
+        val starter = HerdrStarter(api, repository, Connection(), HubGroups.None, backgroundScope) { fail(it.toString()) }
+        starter.refresh()
+        assertTrue(starter.states.value.isEmpty())
+        assertTrue(api.reads.isEmpty())
     }
 
     private class Repository(machine: Machine) : SessionsRepository {
@@ -95,8 +140,8 @@ class HerdrNoticeTest {
         assertTrue(stopped.herdrStopped(starter.states.value["desk"]))
         assertTrue(starter.starting.value.isEmpty())
         assertEquals(1, api.calls.size)
-        assertEquals(R.string.agents_herdr_failed, notices.single().id)
-        assertEquals(UiText.Plain("engine_missing"), notices.single().args.single())
+        assertEquals(listOf(AgentText(R.string.agents_herdr_failed)), notices)
+        assertEquals("engine_missing", starter.failures.value.getValue("desk").detail)
     }
 
     @Test fun disconnectedUnknownAndGoneMachinesCannotStart() = runTest {
@@ -204,7 +249,7 @@ class HerdrNoticeTest {
         starter.start("desk"); runCurrent()
         api.answer.completeExceptionally(IllegalStateException("engine_missing")); runCurrent()
         val failure = starter.failures.value.getValue("desk")
-        assertEquals(AgentText(R.string.agents_text_raw, UiText.Plain("engine_missing")), failure.text)
+        assertEquals(AgentText(R.string.agents_herdr_why_command), failure.text)
         assertEquals("engine_missing", failure.detail)
         api.status = { HerdrState(false, true, true) }
         starter.refresh()
@@ -221,21 +266,23 @@ class HerdrNoticeTest {
     }
 
     @Test fun theNodesKnownFailuresAreSaidInWords() {
-        assertEquals(AgentText(R.string.agents_herdr_why_exited_code, "2"),
+        assertEquals(AgentText(R.string.agents_herdr_why_exited),
             HerdrFailure.says("herdr server stopped right after starting: exit status 2"))
-        assertEquals(AgentText(R.string.agents_herdr_why_killed, "killed"),
+        assertEquals(AgentText(R.string.agents_herdr_why_exited),
             HerdrFailure.says("herdr server stopped right after starting: signal: killed"))
         assertEquals(AgentText(R.string.agents_herdr_why_not_installed), HerdrFailure.says("herdr is not installed"))
-        assertEquals(AgentText(R.string.agents_herdr_why_silent_for, "15"), HerdrFailure.says("herdr did not answer on sock within 15s"))
+        assertEquals(AgentText(R.string.agents_herdr_why_silent), HerdrFailure.says("herdr did not answer on sock within 15s"))
         assertEquals(AgentText(R.string.agents_herdr_why_old_node), HerdrFailure.says("unknown method herdr.server.start"))
         assertEquals(AgentText(R.string.agents_herdr_why_timeout), HerdrFailure.says("context deadline exceeded"))
         assertEquals(AgentText(R.string.agents_herdr_why_timeout), HerdrFailure.says("Request Timed Out"))
-        assertEquals(AgentText.raw("something else"), HerdrFailure.says(" something else "))
+        assertEquals(AgentText(R.string.agents_herdr_why_command), HerdrFailure.says(" something else "))
     }
 
     @Test fun theNodesOwnWordsAreReadUnderALocalizedSummary() {
         fun failure(original: String) = persona.core.hub.HubFailure(persona.core.hub.HubError.Server, "示例摘要", 502, "internal", original = original)
         assertEquals(AgentText(R.string.agents_herdr_why_old_node), HerdrFailure.of(failure("unknown method herdr.server.start")).text)
-        assertEquals("words it does not know stay the hub's", AgentText.raw("示例摘要"), HerdrFailure.of(failure("something else")).text)
+        val unknown = HerdrFailure.of(failure("something else"))
+        assertEquals(AgentText(R.string.agents_herdr_why_command), unknown.text)
+        assertEquals("HTTP 502\ninternal", unknown.detail)
     }
 }

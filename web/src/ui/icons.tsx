@@ -1,5 +1,8 @@
 // Stroke icons in Beautiful UI's grammar: 24-unit viewBox, round caps, currentColor.
 
+/** A telephone handset (lucide `phone`, ISC): hangUp lays it down, call holds it upright. */
+const HANDSET = "M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z";
+
 const P: Record<string, React.ReactNode> = {
   spark: <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z" fill="currentColor" stroke="none" />,
   // the running status bar's (Lucide's sparkles, as cindy's)
@@ -34,6 +37,8 @@ const P: Record<string, React.ReactNode> = {
   web: <g><circle cx="12" cy="12" r="10" /><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" /></g>,
   agent: <g><rect x="4" y="8" width="16" height="12" rx="3" /><path d="M12 8V4M9 14h.01M15 14h.01" /></g>,
   todo: <g><path d="M9 11l3 3L22 4" /><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" /></g>,
+  // Personal To-dos (#19908; Lucide's list-checks): distinct from To-dos' checkbox and All chats' list, outside extension icons
+  checklist: <path d="m3 17 2 2 4-4M3 7l2 2 4-4M13 6h8M13 12h8M13 18h8" />,
   hand: <g><path d="M5 12.5l3.5 3.5L19 5.5" /><path d="M4 19h16" /></g>,
   // a raised hand (Lucide's hand, as cindy's Default permissions): the composer picker's default mode (#5324)
   palm: <g><path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2" /><path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2" /><path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8" /><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" /></g>,
@@ -78,6 +83,8 @@ const P: Record<string, React.ReactNode> = {
   arrowUp: <path d="M12 19V5M5 12l7-7 7 7" />,
   image: <g><rect x="3" y="3" width="18" height="18" rx="3" /><circle cx="9" cy="9" r="2" /><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" /></g>,
   external: <path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />,
+  // the graph canvas's Fit (UI version 10): four corner brackets, everything inside them
+  fit: <path d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4" />,
   download: <path d="M12 3v12M7 10l5 5 5-5M5 21h14" />,
   retry: <path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" />,
   undo: <path d="M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />,
@@ -127,6 +134,7 @@ const P: Record<string, React.ReactNode> = {
   // the terminal's key bar and options
   keyboard: <g><rect x="2" y="5" width="20" height="14" rx="2.5" /><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12.5h.01M18 12.5h.01M8 15.5h8" /></g>,
   bolt: <path d="M13 2 4 14h7l-1 8 9-12h-7z" />,
+  "bolt-double": <g><path d="M8 2 2.5 13.5h4L6 21l5.5-11.5h-4z" /><path d="M17.5 3 12 14.5h4l-.5 7.5L21 10.5h-4z" /></g>,
   paste: <g><rect x="8" y="2" width="8" height="4" rx="1" /><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" /></g>,
   enter: <path d="M9 10l-5 5 5 5M20 4v7a4 4 0 0 1-4 4H4" />,
   wrap: <g><path d="M3 6h18M3 12h15a3 3 0 1 1 0 6h-4M3 18h7" /><path d="m16 16-2 2 2 2" /></g>,
@@ -146,6 +154,9 @@ const P: Record<string, React.ReactNode> = {
   person: <g><circle cx="12" cy="8" r="4" /><path d="M4.5 21a7.5 7.5 0 0 1 15 0" /></g>,
   // a lead's Team (#5180; Lucide's users-round, as cindy's Team tab)
   users: <g><path d="M18 21a8 8 0 0 0-16 0" /><circle cx="10" cy="8" r="5" /><path d="M22 20c0-3.37-2-6.5-4-8a5 5 0 0 0-.45-8.3" /></g>,
+  // a session's side sessions (#7944; Lucide's gallery-vertical-end, the web's SF Symbol rectangle.stack): one token,
+  // `sideSessions`, on every platform
+  sideSessions: <g><path d="M7 2h10M5 6h14" /><rect x="3" y="10" width="18" height="12" rx="2" /></g>,
   star: <path d="M12 2.8l2.84 5.76 6.36.92-4.6 4.49 1.09 6.33L12 17.31l-5.69 2.99 1.09-6.33-4.6-4.49 6.36-.92z" />,
   // the model panel (#5032, after Cindy's): its rail's Recent and All (Lucide's history and layout-grid), a row's
   // Customize (Lucide's sliders-horizontal)
@@ -169,7 +180,9 @@ const P: Record<string, React.ReactNode> = {
   voice: <path d="M3 10v4M7.5 6v12M12 3v18M16.5 7v10M21 10v4" />,
   micOff: <g><path d="M15 9.34V5.5a3 3 0 0 0-5.68-1.33M9 9v2.5a3 3 0 0 0 5.12 2.12" /><path d="M19 11a7 7 0 0 1-1.07 3.73M5 11a7 7 0 0 0 11.37 5.47M12 18v3.5M2 2l20 20" /></g>,
   // hang up: Lucide's phone handset turned to lie flat, as call apps draw it
-  hangUp: <path transform="translate(12 12.6) rotate(135) scale(0.86) translate(-12 -12)" d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />,
+  hangUp: <path transform="translate(12 12.6) rotate(135) scale(0.86) translate(-12 -12)" d={HANDSET} />,
+  // a call (the composer's call button, a call that goes on: #20622): the same handset upright
+  call: <path d={HANDSET} />,
   // Settings › Extensions
   extension: <path d="M19.44 7.85c-.05.32.06.65.29.88l1.57 1.57a2.4 2.4 0 0 1 0 3.41l-1.61 1.61a.98.98 0 0 1-.84.28c-.47-.07-.8-.48-.97-.93a2.5 2.5 0 1 0-3.21 3.21c.45.17.86.5.93.97a.98.98 0 0 1-.28.84l-1.61 1.61a2.4 2.4 0 0 1-3.41 0l-1.57-1.57a1.03 1.03 0 0 0-.88-.29c-.49.07-.84.5-1.02.97a2.5 2.5 0 1 1-3.24-3.24c.46-.18.89-.53.97-1.02a1.03 1.03 0 0 0-.29-.88l-1.57-1.57a2.4 2.4 0 0 1 0-3.41L4.23 8.77c.24-.24.58-.35.92-.3.52.08.88.53 1.07 1.01a2.5 2.5 0 1 0 3.26-3.26c-.48-.2-.93-.56-1.01-1.07-.05-.34.06-.68.3-.92l1.53-1.53a2.4 2.4 0 0 1 3.41 0l1.57 1.57c.23.23.56.34.88.29.49-.07.84-.5 1.02-.97a2.5 2.5 0 1 1 3.24 3.24c-.46.18-.89.53-.97 1.02z" />,
   // extensions' declarative UI version 6 (the home's and the markets' meanings; lib/extension-ui.ts NEW_ICONS_6)
@@ -197,6 +210,7 @@ const P: Record<string, React.ReactNode> = {
   leaf: <g><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10z" /><path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" /></g>,
   car: <g><path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2" /><circle cx="7" cy="17" r="2" /><path d="M9 17h6" /><circle cx="17" cy="17" r="2" /></g>,
   location: <g><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0z" /><circle cx="12" cy="10" r="3" /></g>,
+  map: <path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3V6zm6-3v15m6-12v15" />,
   robot: <g><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="3" /><path d="M7 7.5h.01M3.5 12h2" /></g>,
   wifi: <path d="M12 20h.01M2 8.82a15 15 0 0 1 20 0M5 12.86a10 10 0 0 1 14 0M8.5 16.43a5 5 0 0 1 7 0" />,
   trendUp: <path d="M22 7 13.5 15.5l-5-5L2 17M16 7h6v6" />,

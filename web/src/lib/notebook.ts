@@ -1,6 +1,9 @@
 // Jupyter notebooks for the web's file viewer (docs/web/web.md "Jupyter", #1407; iOS / Mac: #1296): nbformat 4 (and 3's
 // worksheets) into cells, each output reduced to the one representation the viewer shows. Pure; notebook.test.ts.
 import { t } from "../i18n";
+import { stripAnsi } from "./ansi";
+
+export { stripAnsi };
 
 export type Output =
   | { kind: "stream"; name: "stdout" | "stderr"; text: string }
@@ -31,13 +34,8 @@ export interface Notebook {
 export const MAX_OUTPUT_LINES = 2000;
 
 type Json = Record<string, unknown>;
+const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
 const str = (v: unknown): string => (Array.isArray(v) ? v.map((x) => (typeof x === "string" ? x : "")).join("") : typeof v === "string" ? v : "");
-
-/** Removes terminal color codes (tracebacks are full of them). */
-export function stripAnsi(s: string): string {
-  // eslint-disable-next-line no-control-regex
-  return s.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\u001b\][^\u0007]*\u0007/g, "");
-}
 
 /** Text cut to MAX_OUTPUT_LINES, saying how many lines were left out. */
 export function capLines(s: string, max = MAX_OUTPUT_LINES): string {
@@ -46,6 +44,7 @@ export function capLines(s: string, max = MAX_OUTPUT_LINES): string {
     i = s.indexOf("\n", i + 1);
     if (i < 0) return s;
   }
+  if (i + 1 >= s.length) return s;
   const rest = s.slice(i + 1).replace(/\n$/, "").split("\n").length;
   return s.slice(0, i + 1) + t("lib-notebook.lines_hidden", { count: rest });
 }
@@ -56,29 +55,30 @@ const IMAGE = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+
 function richOutput(data: Json): Output | null {
   for (const mime of IMAGE) {
     const v = data[mime];
-    if (v === undefined) continue;
+    if (v == null) continue;
     const body = str(v);
+    if (!body.trim()) continue;
     if (mime === "image/svg+xml") return { kind: "image", mime, src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(body)}` };
     return { kind: "image", mime, src: `data:${mime};base64,${body.replace(/\s+/g, "")}` };
   }
-  if (data["text/html"] !== undefined) return { kind: "html", html: str(data["text/html"]) };
-  if (data["text/markdown"] !== undefined) return { kind: "markdown", text: str(data["text/markdown"]) };
-  if (data["text/latex"] !== undefined) {
+  if (data["text/html"] != null) return { kind: "html", html: str(data["text/html"]) };
+  if (data["text/markdown"] != null) return { kind: "markdown", text: str(data["text/markdown"]) };
+  if (data["text/latex"] != null) {
     const tex = str(data["text/latex"]).trim();
-    return { kind: "markdown", text: tex.startsWith("$") ? tex : `$$\n${tex}\n$$` };
+    if (tex) return { kind: "markdown", text: tex.startsWith("$") ? tex : `$$\n${tex}\n$$` };
   }
   if (data["application/json"] !== undefined) return { kind: "json", text: JSON.stringify(data["application/json"], null, 2) };
-  if (data["text/plain"] !== undefined) return { kind: "text", text: capLines(stripAnsi(str(data["text/plain"]))) };
+  if (data["text/plain"] != null) return { kind: "text", text: capLines(stripAnsi(str(data["text/plain"]))) };
   return null;
 }
 
 function readOutput(o: Json): Output | null {
   switch (o.output_type) {
     case "stream":
-      return { kind: "stream", name: o.name === "stderr" ? "stderr" : "stdout", text: capLines(stripAnsi(str(o.text))) };
+      return { kind: "stream", name: o.name === "stderr" ? "stderr" : "stdout", text: str(o.text) };
     case "execute_result":
     case "display_data":
-      return richOutput((o.data as Json) ?? {});
+      return isObj(o.data) ? richOutput(o.data) : null;
     case "pyout": // nbformat 3
     case "display_data_v3":
       return richOutput(o as Json);
@@ -89,7 +89,7 @@ function readOutput(o: Json): Output | null {
         name: str(o.ename),
         value: str(o.evalue),
         // whole: a traceback cut short loses the line that failed
-        traceback: stripAnsi(Array.isArray(o.traceback) ? (o.traceback as string[]).join("\n") : str(o.traceback)),
+        traceback: stripAnsi(Array.isArray(o.traceback) ? o.traceback.filter((x): x is string => typeof x === "string").join("\n") : str(o.traceback)),
       };
   }
   return null;
@@ -103,7 +103,7 @@ function mergeStreams(out: Output[]): Output[] {
     if (o.kind === "stream" && last?.kind === "stream" && last.name === o.name) merged[merged.length - 1] = { ...last, text: last.text + o.text };
     else merged.push(o);
   }
-  return merged;
+  return merged.map((o) => (o.kind === "stream" ? { ...o, text: capLines(stripAnsi(o.text)) } : o));
 }
 
 /** A notebook's JSON into cells; throws with a readable reason for what is not one. */
@@ -114,37 +114,94 @@ export function parseNotebook(text: string): Notebook {
   } catch (e) {
     throw new Error(t("lib-notebook.invalid_json", { reason: e instanceof Error ? e.message : String(e) }));
   }
-  if (!nb || typeof nb !== "object") throw new Error(t("lib-notebook.invalid"));
-  const meta = (nb.metadata as Json) ?? {};
-  const kernelspec = (meta.kernelspec as Json) ?? {};
-  const langInfo = (meta.language_info as Json) ?? {};
-  const language = String(kernelspec.language ?? langInfo.name ?? meta.language ?? "python").toLowerCase();
-  const raw: Json[] = Array.isArray(nb.cells)
-    ? (nb.cells as Json[])
-    : Array.isArray(nb.worksheets) // nbformat 3
-      ? ((nb.worksheets as Json[])[0]?.cells as Json[]) ?? []
-      : [];
+  if (!isObj(nb)) throw new Error(t("lib-notebook.invalid"));
+  const meta = isObj(nb.metadata) ? nb.metadata : {};
+  const kernelspec = isObj(meta.kernelspec) ? meta.kernelspec : {};
+  const langInfo = isObj(meta.language_info) ? meta.language_info : {};
+  const language = (
+    [kernelspec.language, langInfo.name, meta.language]
+      .map((v) => (v == null ? "" : String(v).trim()))
+      .find((v) => v.length > 0) ?? "python"
+  ).toLowerCase();
   if (!Array.isArray(nb.cells) && !Array.isArray(nb.worksheets)) throw new Error(t("lib-notebook.no_cells"));
+  const raw: Json[] = Array.isArray(nb.cells)
+    ? nb.cells.filter(isObj)
+    : (nb.worksheets as unknown[]).flatMap((ws) => (isObj(ws) && Array.isArray(ws.cells) ? ws.cells.filter(isObj) : []));
   const cells: Cell[] = raw.map((c) => {
     const type = c.cell_type === "code" ? "code" : c.cell_type === "markdown" || c.cell_type === "heading" ? "markdown" : "raw";
     let source = str(c.source ?? c.input);
-    if (c.cell_type === "heading") source = `${"#".repeat(Number(c.level) || 1)} ${source}`;
-    const attachments: Record<string, string> = {};
-    for (const [name, bundle] of Object.entries((c.attachments as Json) ?? {})) {
-      const out = richOutput((bundle as Json) ?? {});
-      if (out?.kind === "image") attachments[name] = out.src;
+    if (c.cell_type === "heading") {
+      const rawLevel = Number(c.level);
+      const level = Number.isFinite(rawLevel) ? Math.min(6, Math.max(1, Math.trunc(rawLevel))) : 1;
+      source = `${"#".repeat(level)} ${source}`;
     }
-    const outputs = type === "code" ? mergeStreams(((c.outputs as Json[]) ?? []).map(readOutput).filter((o): o is Output => !!o)) : [];
+    const attachments: Record<string, string> = {};
+    if (isObj(c.attachments)) {
+      for (const [name, bundle] of Object.entries(c.attachments)) {
+        if (!isObj(bundle)) continue;
+        const out = richOutput(bundle);
+        if (out?.kind === "image") attachments[name] = out.src;
+      }
+    }
+    const outputs = type === "code" && Array.isArray(c.outputs) ? mergeStreams(c.outputs.filter(isObj).map(readOutput).filter((o): o is Output => !!o)) : [];
     const count = (c.execution_count ?? c.prompt_number) as number | null | undefined;
     return { type, source, count: typeof count === "number" ? count : null, outputs, attachments };
   });
   return { cells, language, kernel: typeof kernelspec.display_name === "string" ? kernelspec.display_name : undefined, format: `${nb.nbformat ?? "?"}.${nb.nbformat_minor ?? 0}` };
 }
 
+const encodeAttachment = (name: string): string =>
+  encodeURIComponent(name).replace(/[()]/g, (c) => (c === "(" ? "%28" : "%29"));
+
 /** Markdown with `attachment:name` images pointing at a fragment the viewer swaps for the picture (data: URLs are not
  * allowed through react-markdown's URL filter). */
 export function withAttachmentRefs(source: string): string {
-  return source.replace(/\(attachment:([^)\s]+)/g, (_, name: string) => `(#nb-attachment=${encodeURIComponent(name)}`);
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const open = source.indexOf("(", i);
+    if (open < 0) {
+      out += source.slice(i);
+      break;
+    }
+    let j = open + 1;
+    while (j < source.length && (source[j] === " " || source[j] === "\t")) j++;
+    if (source.startsWith("<attachment:", j)) {
+      const start = j + "<attachment:".length;
+      const close = source.indexOf(">", start);
+      if (close > start && !/[\r\n]/.test(source.slice(start, close))) {
+        out += `${source.slice(i, j)}#nb-attachment=${encodeAttachment(source.slice(start, close))}`;
+        i = close + 1;
+        continue;
+      }
+    } else if (source.startsWith("attachment:", j)) {
+      const start = j + "attachment:".length;
+      let end = start;
+      let depth = 0;
+      let usedParens = false;
+      while (end < source.length) {
+        const ch = source[end];
+        if (/\s/.test(ch)) break;
+        if (ch === "(") {
+          depth++;
+          usedParens = true;
+        } else if (ch === ")") {
+          if (depth === 0) break;
+          depth--;
+        }
+        end++;
+      }
+      const followedByDelim = end < source.length && (source[end] === ")" || /\s/.test(source[end]));
+      if (end > start && depth === 0 && (!usedParens || followedByDelim)) {
+        out += `${source.slice(i, j)}#nb-attachment=${encodeAttachment(source.slice(start, end))}`;
+        i = end;
+        continue;
+      }
+    }
+    out += source.slice(i, open + 1);
+    i = open + 1;
+  }
+  return out;
 }
 
 /** The file name the code colorer goes by for a kernel language. */

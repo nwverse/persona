@@ -12,6 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -85,10 +89,12 @@ func TestCallErrorDelivery(t *testing.T) {
 		{"eof", io.EOF, 502, "node_unreachable", "", nil},
 		{"timeout", fmt.Errorf("send: %w", context.DeadlineExceeded), 502, "timeout", "", nil},
 		{"network timeout", &net.DNSError{IsTimeout: true}, 502, "timeout", "", nil},
-		{"cancelled", context.Canceled, 502, "internal", "", nil},
+		{"cancelled error with a live request stays 502", context.Canceled, 502, "internal", "", nil},
 		{"plain", errors.New("node failed"), 502, "internal", "", nil},
 		{"remote timeout", &rpc.Error{Message: context.DeadlineExceeded.Error()}, 502, "timeout", "", nil},
 		{"coded timeout", &rpc.Error{Code: "timeout", Message: "node deadline"}, 502, "timeout", "", nil},
+		// a session's history its machine has no transcript for: the client's, not the hub's (#9551)
+		{"no transcript", fmt.Errorf("session.items: %w", &rpc.Error{Code: "not_found", Message: "transcript for session 11111111-2222-3333-4444-555555555555 not found"}), 404, "not_found", "", false},
 		{"invalid optional fields", &rpc.Error{Message: "failed", Data: json.RawMessage(`{"delivered":{},"retryable":"yes"}`)}, 502, "internal", "", nil},
 		{"remote unknown", &rpc.Error{Message: "partly typed", Data: json.RawMessage(`{"delivered":"unknown"}`)}, 502, "internal", "unknown", nil},
 		{"remote yes", &rpc.Error{Message: "acknowledgement failed", Data: json.RawMessage(`{"delivered":"yes","retryable":false}`)}, 502, "internal", "yes", false},
@@ -97,7 +103,7 @@ func TestCallErrorDelivery(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			callErr(w, tt.err)
+			callErr(w, httptest.NewRequest(http.MethodGet, "/", nil), tt.err)
 			body := errorResponse(t, w)
 			if delivered, _ := body["delivered"].(string); w.Code != tt.status || body["code"] != tt.code || delivered != tt.delivered || body["retryable"] != tt.retryable {
 				t.Fatalf("%d %v", w.Code, body)
@@ -106,11 +112,52 @@ func TestCallErrorDelivery(t *testing.T) {
 	}
 }
 
+// A node's not_found for a session's history keeps its reason through the devices manager that carries the computer,
+// here played on the real bus as in send_held_test.go: the app gets the reason as the node gave it, the sentence for it
+// in the request's language and the node's words as the detail (#11388).
+func TestSessionItemsNotFoundReasonThroughItsManager(t *testing.T) {
+	h := newTestHub(t)
+	m := newMachine(h, MachineConfig{ID: "box", Name: "Studio Mac"})
+	m.managed, m.peer = true, &busNode{h: h, id: "box", done: make(chan struct{})}
+	registerMachine(h, m)
+	h.bus.idents = &memIdents{}
+	mux := http.NewServeMux()
+	h.busRoutes(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	token, err := h.createBusToken(context.Background(), assistantwire.AssistantID, "Test manager")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const words = "transcript for session s1 not found"
+	connectGuardManagerWith(t, srv.URL, assistantwire.AssistantID, token, func(method string, raw json.RawMessage) (any, error) {
+		var c devicewire.NodeCall
+		if (method != devicewire.MethodCall && method != devicewire.MethodReadCall) || json.Unmarshal(raw, &c) != nil || c.Method != "session.items" {
+			return map[string]any{}, nil
+		}
+		return nil, &rpc.Error{Code: proto.CodeNotFound, Message: words, Data: json.RawMessage(`{"reason":"no_transcript"}`)}
+	})
+	h.devices.mu.Lock()
+	h.devices.upOpen = map[string]bool{devicesOwner: true}
+	h.devices.mu.Unlock()
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/box/s1/items?turns=2", nil)
+		r.SetPathValue("sid", "s1")
+		rec := httptest.NewRecorder()
+		h.sessionItems(langRecorder{rec, lang}, r, m)
+		body := errorResponse(t, rec)
+		if rec.Code != http.StatusNotFound || body["code"] != proto.CodeNotFound || body["reason"] != proto.NotFoundNoTranscript ||
+			body["error"] != i18n.T(lang, "apierr-apierr.session_no_transcript") || body["detail"] != words {
+			t.Errorf("%s: %d %v", lang, rec.Code, body)
+		}
+	}
+}
+
 func TestCallErrorRefusalFields(t *testing.T) {
 	for _, code := range []string{"input_draft", "dialog_open", "prompt_changed", "attach_busy", "node_outdated"} {
 		t.Run(code, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			callErr(w, fmt.Errorf("send: %w", &rpc.Error{Code: code, Message: "请先处理当前输入", Data: json.RawMessage(`{"delivered":"none","draft":"示例草稿","clearable":"示例草稿","code":"ignored","error":"ignored"}`)}))
+			callErr(w, httptest.NewRequest(http.MethodGet, "/", nil), fmt.Errorf("send: %w", &rpc.Error{Code: code, Message: "请先处理当前输入", Data: json.RawMessage(`{"delivered":"none","draft":"示例草稿","clearable":"示例草稿","code":"ignored","error":"ignored"}`)}))
 			body := errorResponse(t, w)
 			if w.Code != 409 || body["code"] != code || body["error"] != "请先处理当前输入" || body["draft"] != "示例草稿" || body["clearable"] != "示例草稿" || body["delivered"] != "none" {
 				t.Fatalf("%d %v", w.Code, body)
@@ -168,7 +215,7 @@ func TestRouteErrorsJSON(t *testing.T) {
 func TestCallErrorKeepsWrappedLegacyMessage(t *testing.T) {
 	w := httptest.NewRecorder()
 	err := fmt.Errorf("send: %w", &rpc.Error{Message: "failed"})
-	callErr(w, err)
+	callErr(w, httptest.NewRequest(http.MethodGet, "/", nil), err)
 	if body := errorResponse(t, w); body["error"] != err.Error() {
 		t.Fatalf("legacy error text changed: %v", body)
 	}

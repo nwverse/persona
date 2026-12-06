@@ -4,7 +4,8 @@
 //
 // Scenarios: login (any other name) · setup / setup-local / setup-remote · app (a lone hub, older computers, a restart
 // pending) · nopeers (a hub without the mesh API) · center (the center of a group: members, computers with several
-// paths, a service computer, one to pair again, one only a member has, an old ssh one) · member / member-offline (a
+// paths, a service computer, one to pair again, one only a member has, an old ssh one, a Linux ssh one to switch to
+// Persona Link: its name containing "fail" fails and rolls back) · member / member-offline (a
 // member hub, its center reachable or not; member-stale: the page still thinks the center is up, the hub knows better
 // and answers set-center with confirm_required) · empty (nothing but the hub's own machine). Adding computers works in every
 // signed-in scenario: a connector link containing "fail" fails to pair. Extensions: a built-in one, two installed (one
@@ -13,7 +14,9 @@
 import { setTransport } from "./api";
 import { installMockFollower, mockLogs, mockMetrics, mockOverview } from "./mock-metrics";
 import type { CatalogItem, Market } from "../lib/extension-market";
-import type { UsageSource, UsageSources, AdminMachine, AdminExtension, AdminState, Device, DiscoveredHub, MeshView, MetricsWindow, NetworkView, Overview, Peer, PermissionLine, ExtensionPreview } from "./types";
+import type { UsageSource, UsageSources, AdminMachine, AdminExtension, AdminState, AdminSessionRow, AdminOwnerShare, Device, DeviceOwnerBinding, DiscoveredHub, MeshView, MetricsWindow, NetworkView, Overview, OwnerSubject, OwnershipInspection, Peer, PermissionLine, ExtensionPreview } from "./types";
+import { deviceIneligibleReason, isOrdinaryOwnerCredential } from "./logic";
+import { t } from "../i18n";
 
 const SELF = "0d9e8f7a-6b5c-4d3e-8f2a-1b0c9d8e7f6a";
 const OFFICE = "6f1c2a9e-0b7d-4c55-9e3a-2b8f41d07c11";
@@ -47,6 +50,25 @@ function fakeQr(n = 29): string[] {
   return grid.map((row) => row.join(""));
 }
 
+// A switch to Persona Link (#10662) walking its phases on the machine itself, as the hub's list would report them; the
+// page polls faster while one runs. A computer whose name contains "fail" fails installing and is put back on ssh.
+function switchToLink(machine: AdminMachine) {
+  const fails = /fail/i.test(machine.name);
+  const at = (phase: NonNullable<AdminMachine["link_switch"]>["phase"], extra: Partial<NonNullable<AdminMachine["link_switch"]>> = {}) => {
+    machine.link_switch = { available: false, reason: "in_progress", phase, at: new Date().toISOString(), ...extra };
+  };
+  at("checking");
+  const steps: [number, () => void][] = fails
+    ? [[2500, () => at("installing")], [5000, () => at("rolling_back", { error: "transfer_failed" })], [8000, () => (machine.link_switch = { available: true, phase: "failed", error: "transfer_failed", at: new Date().toISOString() })]]
+    : [
+        [2500, () => at("installing")],
+        [5000, () => (at("connecting"), Object.assign(machine, { kind: "link", online: false, transport: undefined }))],
+        [8000, () => (Object.assign(machine, { online: true, transport: "link", link: { version: VERSION, since: new Date().toISOString() } }), (machine.link_switch = { available: false, phase: "succeeded", at: new Date().toISOString() }))],
+      ];
+  for (const [ms, step] of steps) setTimeout(step, ms);
+  return machine.link_switch;
+}
+
 export function installMock(scenario: string) {
   const member = scenario.startsWith("member");
   const state: AdminState = {
@@ -60,14 +82,18 @@ export function installMock(scenario: string) {
   };
   let restart = { required: scenario === "app", reasons: scenario === "app" ? ["添加电脑「studio」", "TLS 监听改成 :18662"] : [] };
   const startedAt = iso(60 * 26 + 17);
-  // Usage sources (docs/server/usage-windows.md"Account-pool gateways"): one Relay that works, one generic that does not answer. Any key
-  // other than "wrong" tests fine; an address containing "dead" does not connect. The key is never given back.
+  // Usage sources (docs/server/usage-windows.md"Account-pool gateways"): one Relay that works, one relay read with an API key
+  // (#12311), one generic that does not answer. Any key other than "wrong" tests fine (a relay_key test with the key "hidden"
+  // answers that the relay shares no allowances with it); an address containing "dead" does not connect. The key is never given back.
   const usage: UsageSources = {
     enabled: true,
     poll_minutes: 5,
     limit: 8,
+    hidden_providers: [],
+    providers: ["claude", "codex", "kimi"],
     sources: [
       { id: "src-1a2b3c4d", name: "Relay", type: "relay", url: "https://gateway.example.com", has_key: true, enabled: true, status: { ok_at: iso(2), tried_at: iso(2), seen: { accounts: 12, windows: 31, listed: 14, providers: { codex: 8, claude: 4 } } } },
+      { id: "src-9c0d1e2f", name: "Shared relay", type: "relay_key", url: "https://relay.example.com/v1", has_key: true, enabled: true, status: { ok_at: iso(3), tried_at: iso(3), seen: { accounts: 7, windows: 20, listed: 9, providers: { claude: 5, codex: 1, antigravity: 1 } } } },
       { id: "src-5e6f7a8b", name: "Team pool", type: "generic", url: "https://pool.example.com/persona/usage", has_key: true, enabled: true, status: { ok_at: iso(95), tried_at: iso(1), error: "unreachable", seen: { accounts: 3, windows: 5, listed: 3, providers: { kimi: 3 } } } },
     ],
   };
@@ -103,6 +129,12 @@ export function installMock(scenario: string) {
           {
             id: "laptop", name: "旧笔记本", kind: "ssh", ssh_host: "laptop", online: true, transport: "ssh", node_version: "v1.3.9-4-gdef5678", node_mismatch: true, os: "darwin", state: "active", hub_id: SELF,
             paths: [{ via: "ssh", hub_id: SELF, id: "laptop", ok: true, rtt_ms: 15, active: true }],
+            link_switch: { available: false, reason: "unsupported_os" },
+          },
+          {
+            id: "build-box", name: "Build box", kind: "ssh", ssh_host: "build-box", online: true, transport: "ssh", node_version: VERSION, os: "linux", state: "active", hub_id: SELF,
+            paths: [{ via: "ssh", hub_id: SELF, id: "build-box", ok: true, rtt_ms: 6, active: true }],
+            link_switch: { available: true },
           },
         ]
       : member
@@ -140,12 +172,95 @@ export function installMock(scenario: string) {
             ],
           }
         : { role: "center", center: { hub_id: SELF, name: state.hub_name, online: true }, term: 1, hubs: [{ hub_id: SELF, name: state.hub_name, role: "center", online: true, self: true }] };
+  const subPrimary = "00000000-0000-4000-8000-000000000001";
+  const subSecond = "00000000-0000-4000-8000-000000000002";
+  let ownerSubjects: OwnerSubject[] =
+    scenario === "empty"
+      ? []
+      : [
+          { owner_subject: subPrimary, label: t("admin-pages-devices.sharing_default_owner_label"), revision: 1 },
+          { owner_subject: subSecond, label: "Alex", revision: 1 },
+        ];
+  const ownerBindings = new Map<string, DeviceOwnerBinding>([
+    ["dev_a1", { credential_id: "dev_a1", owner_subject: subPrimary, binding_revision: 1, revoked: false }],
+    ["dev_old", { credential_id: "dev_old", owner_subject: subPrimary, binding_revision: 2, revoked: true }],
+  ]);
   let devices: Device[] = [
     { id: "dev_a1", name: "iPhone", kind: "phone", role: "full", created_at: iso(60 * 24 * 40), last_seen: iso(3) },
     { id: "dev_b2", name: "Apple Watch", kind: "watch", role: "answer", created_at: iso(60 * 24 * 38), last_seen: iso(50) },
-    { id: "dev_c3", name: "Chrome · 网页", kind: "other", role: "full", created_at: iso(60 * 24 * 2), last_seen: iso(60 * 5) },
-    { id: "dev_d4", name: "办公室电脑 的 Persona Link", kind: "link", role: "link", machine_id: "desk", created_at: iso(60 * 24 * 9), last_seen: iso(180) },
+    { id: "dev_c3", name: "Chrome · Web", kind: "other", role: "full", created_at: iso(60 * 24 * 2), last_seen: iso(60 * 5) },
+    { id: "dev_d4", name: "Desktop · Persona Link", kind: "link", role: "link", machine_id: "desk", created_at: iso(60 * 24 * 9), last_seen: iso(180) },
+    { id: "dev_old", name: "Old iPad", kind: "phone", role: "full", created_at: iso(60 * 24 * 90), last_seen: iso(60 * 24 * 12), revoked_at: iso(60 * 24 * 10) },
   ];
+  let mockAdminSessions: AdminSessionRow[] = [
+    {
+      machine_id: "server", machine_name: local.name, session_id: "sess_legacy_1",
+      title: "Migrate SQLite cache to Postgres", agent: "claude", status: "idle", cwd: "~/workspace/service",
+      updated_at: iso(12), owner_subject: null, owner_revision: 0,
+    },
+    {
+      machine_id: "server", machine_name: local.name, session_id: "sess_delegated_2",
+      title: "Nightly benchmark triage", agent: "codex", status: "idle", cwd: "~/workspace/bench",
+      updated_at: iso(45), owner_subject: null, owner_revision: 0,
+    },
+    {
+      machine_id: "server", machine_name: local.name, session_id: "sess_owned_3",
+      title: "Release checklist review", agent: "claude", status: "idle", cwd: "~/workspace/release",
+      updated_at: iso(120), owner_subject: subPrimary, owner_label: ownerSubjects[0]?.label, owner_revision: 1, attributed_at: iso(60 * 24),
+    },
+    {
+      machine_id: "example-workstation", machine_name: "开发机", session_id: "sess_ws_1",
+      title: "Refactor auth middleware", agent: "claude", status: "idle", cwd: "~/src/api",
+      updated_at: iso(25), owner_subject: null, owner_revision: 0,
+    },
+    {
+      machine_id: "example-workstation", machine_name: "开发机", session_id: "sess_ws_2",
+      title: "API pagination audit", agent: "codex", status: "idle", cwd: "~/src/api",
+      updated_at: iso(180), owner_subject: subSecond, owner_label: "Alex", owner_revision: 1, attributed_at: iso(60 * 36),
+    },
+  ];
+  const mockAdminShares: (AdminOwnerShare & { owner_subject: string })[] = [
+    {
+      share_id: "sh_mock_1", owner_subject: subPrimary, machine_id: "server", machine_name: local.name,
+      session_id: "sess_owned_3", session_title: "Release checklist review",
+      status: "active", publication_status: "frozen", selection_count: 8, include_future: false, show_tools: false,
+      created_at: iso(60 * 6), expires_at: later(60 * 66),
+    },
+    {
+      share_id: "sh_mock_2", owner_subject: subPrimary, machine_id: "server", machine_name: local.name,
+      session_id: "sess_owned_3", session_title: "Release checklist review",
+      status: "expired", publication_status: "frozen", selection_count: 4, include_future: false, show_tools: true,
+      created_at: iso(60 * 24 * 5), expires_at: iso(60 * 24 * 2),
+    },
+  ];
+  const mockInspections = new Map<string, OwnershipInspection>();
+  const deviceWithOwner = (d: Device): Device => {
+    const binding = ownerBindings.get(d.id);
+    if (binding) {
+      return {
+        ...d,
+        sharing_owner: {
+          owner_subject: binding.owner_subject,
+          binding_revision: binding.binding_revision,
+          revoked: binding.revoked,
+          enrollable: false,
+          ...(binding.revoked ? { ineligible_reason: "revoked" } : {}),
+        },
+      };
+    }
+    const eligible = isOrdinaryOwnerCredential(d.role, d.kind);
+    return {
+      ...d,
+      sharing_owner: {
+        owner_subject: null,
+        binding_revision: 0,
+        revoked: false,
+        enrollable: eligible,
+        ...(eligible ? {} : { ineligible_reason: deviceIneligibleReason(d) }),
+      },
+    };
+  };
+  let passwordLogin = { enabled: false, configured: false, revision: "1" };
   let peers: Peer[] =
     scenario === "empty"
       ? []
@@ -227,7 +342,8 @@ export function installMock(scenario: string) {
       ? []
       : [
           { id: MA, spec: "https://extensions.example.com/persona/", name: "Example 扩展", description: "Example 官方维护的扩展", has_token: false, extensions: 4, warnings: [], fetched_at: iso(42), added_at: iso(60 * 72), official: true },
-          { id: MB, spec: "github:example/team-extensions", name: "团队扩展", has_token: true, extensions: 2, warnings: ["第 3 个扩展：没有 manifest，跳过"], fetched_at: iso(95), added_at: iso(60 * 48) },
+          { id: MB, spec: "github:example/team-extensions", name: "团队扩展", has_token: true, extensions: 2, warnings: ["第 3 个扩展：没有 manifest，跳过"], fetched_at: iso(95), added_at: iso(60 * 48),
+            signature: { state: "signed", key_id: "5d1e0c7a9b3f2468" }, trusted_keys: { "5d1e0c7a9b3f2468": "ed25519:" + "Q".repeat(43) + "=" } },
         ];
   const catalogItems = (): CatalogItem[] => {
     const raw: CatalogItem[] = [
@@ -422,6 +538,7 @@ export function installMock(scenario: string) {
       case "PUT /usage-sources":
         if (typeof body.enabled === "boolean") usage.enabled = body.enabled;
         if (typeof body.poll_minutes === "number") usage.poll_minutes = body.poll_minutes;
+        if (Array.isArray(body.hidden_providers)) usage.hidden_providers = body.hidden_providers as string[];
         return json(usage);
       case "POST /usage-sources": {
         if (usage.sources.length >= usage.limit) return fail(409, "too_many", "最多 8 个来源");
@@ -437,13 +554,81 @@ export function installMock(scenario: string) {
         const saved = body.id ? usageSource(String(body.id)) : undefined;
         const key = body.key || (saved && saved.url === url ? "saved" : "");
         if (!key || key === "wrong") return json({ ok: false, code: "unauthorized" });
+        if (body.type === "relay_key")
+          return json(key === "hidden" ? { ok: true, accounts: 0, windows: 0, listed: 0, providers: {}, quota_hidden: true } : { ok: true, accounts: 7, windows: 20, listed: 9, providers: { claude: 5, codex: 1, antigravity: 1 } });
         return json({ ok: true, accounts: 12, windows: 31, listed: 14, providers: { codex: 8, claude: 4 } });
       }
       case "GET /mesh":
         return scenario === "nopeers" ? fail(501, "not_implemented") : json(mesh);
       case "GET /devices":
         if (mesh.role === "member") return memberHub();
-        return json({ devices });
+        return json({ devices: devices.map(deviceWithOwner) });
+      case "GET /password-login":
+        if (mesh.role === "member") return memberHub();
+        return json(passwordLogin);
+      case "PUT /password-login":
+        if (mesh.role === "member") return memberHub();
+        passwordLogin = { ...passwordLogin, enabled: Boolean(body.enabled), revision: String(Number(passwordLogin.revision) + 1) };
+        return json(passwordLogin);
+      case "GET /owner-subjects":
+        if (mesh.role === "member") return memberHub();
+        return json({ subjects: ownerSubjects });
+      case "GET /owner-subjects/overview": {
+        if (mesh.role === "member") return memberHub();
+        const subjects = ownerSubjects.map((sub) => {
+          const boundDevices = [...ownerBindings.values()]
+            .filter((b) => b.owner_subject === sub.owner_subject)
+            .map((b) => {
+              const dev = devices.find((d) => d.id === b.credential_id);
+              return {
+                credential_id: b.credential_id,
+                name: dev?.name ?? b.credential_id,
+                kind: dev?.kind ?? "other",
+                role: dev?.role ?? "full",
+                status: b.revoked || dev?.revoked_at ? "revoked" : "active",
+                binding_revision: b.binding_revision,
+                last_seen: dev?.last_seen,
+                revoked_at: dev?.revoked_at,
+              };
+            });
+          const ownedSessions = mockAdminSessions
+            .filter((s) => s.owner_subject === sub.owner_subject)
+            .map((s) => ({
+              machine_id: s.machine_id,
+              machine_name: s.machine_name,
+              session_id: s.session_id,
+              title: s.title,
+              updated_at: s.updated_at,
+              owner_revision: s.owner_revision,
+              attributed_at: s.attributed_at,
+            }));
+          const shares = mockAdminShares
+            .filter((sh) => sh.owner_subject === sub.owner_subject)
+            .map(({ owner_subject: _ignored, ...rest }) => rest);
+          return {
+            owner_subject: sub.owner_subject,
+            label: sub.label,
+            revision: sub.revision,
+            devices: boundDevices,
+            sessions: ownedSessions,
+            shares,
+          };
+        });
+        return json({ subjects });
+      }
+      case "POST /owner-subjects": {
+        if (mesh.role === "member") return memberHub();
+        const label = String(body.label ?? "").trim();
+        const reason = String(body.reason ?? "").trim();
+        if (!label || label.length > 120 || !reason) return fail(409, "enrollment_conflict", "invalid owner subject");
+        const created: OwnerSubject = {
+          owner_subject: `00000000-0000-4000-8000-${String(ownerSubjects.length + 1).padStart(12, "0")}`,
+          label,
+          revision: 1,
+        };
+        ownerSubjects = [...ownerSubjects, created];
+        return json(created, 201);
+      }
       case "POST /devices/pair":
         if (mesh.role === "member") return memberHub();
         return json({ pair_url: "persona://pair?url=http%3A%2F%2Fhub.example.com%3A18660&token=jp_mock", url: network.public_url, expires_at: later(10), fp: network.tls?.fp, qr: { size: 29, rows: fakeQr() } });
@@ -522,7 +707,24 @@ export function installMock(scenario: string) {
         return json({ ok: true, name: machine.name });
       }
       if (m[2] === "/reconnect") return json({ ok: true });
+      if (m[2] === "/link-switch" && method === "POST") {
+        if (!machine.link_switch?.available) return fail(409, machine.link_switch?.reason || "unknown");
+        return json({ link_switch: switchToLink(machine) }, 202);
+      }
       if (m[2] === "/link-pair") return json({ pair_url: `persona://link?url=https%3A%2F%2Fhub.example.com%3A18662&machine=${id}&token=jp_mock`, expires_at: later(10), command: `persona-link pair 'persona://link?…&machine=${id}'` });
+    }
+    // A private market's signing keys (docs/extensions/extensions.md "Private market keys"): add one, remove one by key id.
+    const mkKeys = /^\/extensions\/-\/markets\/([^/?]+)\/keys(?:\/([^/?]+))?$/.exec(path);
+    if (mkKeys) {
+      const m = markets.find((x) => x.id === decodeURIComponent(mkKeys[1]));
+      if (!m) return fail(404, "not_found", "没有这个市场");
+      if (method === "GET") return json({ keys: m.trusted_keys ?? {} });
+      const next = { ...(m.trusted_keys ?? {}) };
+      if (method === "POST") next[Math.random().toString(16).slice(2, 10).padEnd(16, "0")] = String(body.key);
+      else delete next[decodeURIComponent(mkKeys[2] ?? "")];
+      const read: Market = { ...m, trusted_keys: next, signature: Object.keys(next).length ? m.signature : { state: "unsigned" } };
+      markets = markets.map((x) => (x.id === m.id ? read : x));
+      return json(read);
     }
     const mk = /^\/extensions\/-\/markets\/([^/?]+)(\/[a-z]+)?$/.exec(path);
     if (mk) {
@@ -571,9 +773,122 @@ export function installMock(scenario: string) {
         return put(np);
       }
     }
+    const ownerSubMatch = /^\/owner-subjects\/([^/]+)$/.exec(path);
+    if (ownerSubMatch && method === "PUT") {
+      if (mesh.role === "member") return memberHub();
+      const subId = decodeURIComponent(ownerSubMatch[1]);
+      const idx = ownerSubjects.findIndex((s) => s.owner_subject === subId);
+      if (idx < 0) return fail(404, "not_found");
+      const label = String(body.label ?? "").trim();
+      const reason = String(body.reason ?? "").trim();
+      const expected = Number(body.expected_revision ?? -1);
+      if (!label || label.length > 120 || !reason) return fail(400, "invalid_request");
+      if (ownerSubjects[idx].revision !== expected) return fail(409, "enrollment_conflict");
+      const updated: OwnerSubject = { ...ownerSubjects[idx], label, revision: ownerSubjects[idx].revision + 1 };
+      ownerSubjects = ownerSubjects.map((s, i) => (i === idx ? updated : s));
+      mockAdminSessions = mockAdminSessions.map((s) => (s.owner_subject === subId ? { ...s, owner_label: label } : s));
+      return json(updated);
+    }
+    if (path.split("?")[0] === "/sessions" && method === "GET") {
+      if (mesh.role === "member") return memberHub();
+      const query = new URLSearchParams(path.split("?")[1] ?? "");
+      const mid = query.get("machine_id") ?? "";
+      const q = (query.get("q") ?? "").trim().toLowerCase();
+      const m = machines.find((x) => x.id === mid);
+      if (mid && !m) return fail(404, "not_found");
+      const rows = mockAdminSessions
+        .filter((s) => (!mid || s.machine_id === mid))
+        .filter((s) => !q || s.title.toLowerCase().includes(q) || (s.owner_label ?? "").toLowerCase().includes(q) || (s.agent ?? "").toLowerCase().includes(q));
+      return json({
+        machine: m ? { id: m.id, name: m.name, online: m.online } : undefined,
+        sessions: rows,
+        total: rows.length,
+      });
+    }
+    const inspectMatch = /^\/sessions\/([^/]+)\/([^/]+)\/ownership-inspection$/.exec(path);
+    if (inspectMatch && method === "GET") {
+      if (mesh.role === "member") return memberHub();
+      const mid = decodeURIComponent(inspectMatch[1]);
+      const sid = decodeURIComponent(inspectMatch[2]);
+      const sess = mockAdminSessions.find((s) => s.machine_id === mid && s.session_id === sid);
+      if (!sess) return fail(404, "not_found");
+      const inspection: OwnershipInspection = {
+        verification_id: `ver_${Date.now()}`,
+        verification_version: `v_${Date.now()}`,
+        incarnation: `inc_${sid}`,
+        owner_subject: sess.owner_subject,
+        owner_revision: sess.owner_revision,
+        source_kind: sess.agent || "claude",
+        complete: true,
+        message_count: 6,
+        preview: [
+          { message_id: "pm-1", role: "user", text: "Can you walk through the migration plan and check whether any table locks remain?" },
+          { message_id: "pm-2", role: "assistant", text: "I reviewed the schema diff and verified every step runs inside a short transaction without rewriting existing rows." },
+        ],
+        expires_at: later(5),
+      };
+      mockInspections.set(`${mid}/${sid}`, inspection);
+      return json(inspection);
+    }
+    const claimMatch = /^\/sessions\/([^/]+)\/([^/]+)\/owner$/.exec(path);
+    if (claimMatch && method === "POST") {
+      if (mesh.role === "member") return memberHub();
+      const mid = decodeURIComponent(claimMatch[1]);
+      const sid = decodeURIComponent(claimMatch[2]);
+      const sess = mockAdminSessions.find((s) => s.machine_id === mid && s.session_id === sid);
+      if (!sess) return fail(404, "not_found");
+      if (sess.owner_subject) return fail(409, "ownership_conflict");
+      const last = mockInspections.get(`${mid}/${sid}`);
+      if (!last || body.verification_id !== last.verification_id || body.verification_version !== last.verification_version) {
+        return fail(409, "inspection_changed");
+      }
+      const sub = ownerSubjects.find((s) => s.owner_subject === body.owner_subject);
+      if (!sub || !body.confirmed || body.expected_owner_revision !== 0 || !String(body.reason ?? "").trim()) {
+        return fail(400, "invalid_request");
+      }
+      mockAdminSessions = mockAdminSessions.map((s) =>
+        s.machine_id === mid && s.session_id === sid
+          ? { ...s, owner_subject: sub.owner_subject, owner_label: sub.label, owner_revision: 1, attributed_at: new Date().toISOString() }
+          : s,
+      );
+      return json({ owner_subject: sub.owner_subject, owner_revision: 1, incarnation: last.incarnation, audit_id: "aud_mock_1" });
+    }
+    const devOwner = /^\/devices\/([^/]+)\/owner$/.exec(path);
+    if (devOwner) {
+      if (mesh.role === "member") return memberHub();
+      const id = decodeURIComponent(devOwner[1]);
+      const dev = devices.find((x) => x.id === id);
+      if (!dev) return fail(404, "not_found");
+      const current = ownerBindings.get(id) ?? { credential_id: id, owner_subject: null, binding_revision: 0, revoked: false };
+      if (method === "GET") return json(current);
+      if (method === "PUT") {
+        const sub = String(body.owner_subject ?? "");
+        const expected = Number(body.expected_revision ?? -1);
+        const reason = String(body.reason ?? "").trim();
+        if (!isOrdinaryOwnerCredential(dev.role, dev.kind) || !ownerSubjects.some((s) => s.owner_subject === sub) || current.binding_revision !== expected || current.revoked || !reason) {
+          return fail(409, "enrollment_conflict");
+        }
+        const next: DeviceOwnerBinding = { credential_id: id, owner_subject: sub, binding_revision: current.owner_subject ? current.binding_revision : 1, revoked: false };
+        ownerBindings.set(id, next);
+        return json(next);
+      }
+      if (method === "DELETE") {
+        const expected = Number(body.expected_revision ?? -1);
+        const reason = String(body.reason ?? "").trim();
+        if (!current.owner_subject || current.binding_revision !== expected || current.revoked || !reason) {
+          return fail(409, "enrollment_conflict");
+        }
+        const retired: DeviceOwnerBinding = { ...current, binding_revision: current.binding_revision + 1, revoked: true };
+        ownerBindings.set(id, retired);
+        devices = devices.filter((x) => x.id !== id);
+        return json(retired);
+      }
+    }
     const d = /^\/devices\/([^/]+)$/.exec(path);
     if (d && method === "DELETE") {
-      devices = devices.filter((x) => x.id !== decodeURIComponent(d[1]));
+      const id = decodeURIComponent(d[1]);
+      devices = devices.filter((x) => x.id !== id);
+      ownerBindings.delete(id);
       return json({ ok: true });
     }
     const p = /^\/peers\/([^/]+)$/.exec(path);

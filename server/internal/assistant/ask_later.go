@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -58,6 +59,7 @@ type askLaterBook struct {
 // askLaterStart puts ix up without waiting for its answer: its record first (a card whose answer could reach nobody
 // after a restart is not raised), then the card. It returns what the tool says.
 func (s *Service) askLaterStart(ctx context.Context, ix proto.Interaction) (string, error) {
+	// Decision rights live in ToolInput; publication and restart use the same source classifier.
 	ix.Resumable = true // it outlives a manager restart and its node's connection: no call waits on it
 	ix = s.ownCard(ctx, ix)
 	s.loadAskLater(ctx) // the ones a manager before this one left go back first: this read must not stand in for theirs
@@ -196,6 +198,11 @@ func (s *Service) askLaterEnded(ctx context.Context, q *question, r proto.Resolu
 		s.questions.mu.Lock()
 		q.telling = false
 		if told {
+			status := endStatus(r)
+			if s.askLaterExpired(ix, r) {
+				status = "expired"
+			}
+			s.questions.recordTerminalLocked(ix, status, "")
 			delete(s.questions.m, ix.ID)
 		}
 		s.questions.mu.Unlock()
@@ -204,6 +211,9 @@ func (s *Service) askLaterEnded(ctx context.Context, q *question, r proto.Resolu
 		}
 	}()
 	ctx = context.WithoutCancel(ctx)
+	if err := s.recordParkWatchPermission(ctx, ix, r); err != nil {
+		return err
+	}
 	text, ok := s.askLaterMessage(ctx, ix, r)
 	if !ok {
 		return errors.New("the question's record can't be read or written")
@@ -212,8 +222,12 @@ func (s *Service) askLaterEnded(ctx context.Context, q *question, r proto.Resolu
 	title := "提问「" + clip(oneLine(questionLine(ix)), 40) + "」" // i18n-ignore: a label of the relay queue, as a task notice's
 	// The owner's answer goes in though they are talking in the conversation (relayMsg.Owner); a card that closed or
 	// ran out is the system's to tell and waits for them as any late answer does (relay_presence.go).
-	answered := !r.Cancel && !r.Dismiss && len(r.Answers) > 0
-	if err := s.relayToAsker(ctx, a, title, text, answered); err != nil {
+	answered := r.AnsweredBy == "" && !r.Cancel && !r.Dismiss && len(r.Answers) > 0
+	msg := relayMsg{From: a.TodoID, FromTitle: title, Tool: askAnswerTool, Text: text, At: time.Now().UTC(), Owner: answered}
+	if answered {
+		msg.CardQuestion, msg.CardAnswer = askAnswerSummary(ix, r)
+	}
+	if err := s.relayToAskerMsg(ctx, a, msg); err != nil {
 		if time.Since(ix.ExpiresAt) < askLaterKeep {
 			return err
 		}
@@ -265,7 +279,27 @@ func (s *Service) askLaterMessage(ctx context.Context, ix proto.Interaction, r p
 
 // renderAskLater writes the message for r, the end of ix's card.
 func (s *Service) renderAskLater(ctx context.Context, ix proto.Interaction, r proto.Resolution) string {
-	m := prompts.AskLater{When: ix.CreatedAt.In(s.location(ctx)).Format("01-02 15:04")}
+	m := prompts.AskLater{Internal: questionOwnerSource(ix) == "", When: ix.CreatedAt.In(s.location(ctx)).Format("01-02 15:04")}
+	if ix.ToolName == "park_watch" && ix.Kind == proto.IxPermission {
+		m.Questions = []string{ix.Summary}
+		switch {
+		case r.UserAllowed() || r.UserDenied():
+			m.Internal = false // the owner decided it, whoever saw it first
+			m.Answers = []prompts.AskTodoChoice{{Question: ix.Summary, Choice: r.Outcome()}}
+		case r.AnsweredBy == proto.AnsweredByAssistant && r.Allow != nil && !r.Late && !r.Dismiss && !r.Cancel:
+			// The internal reviewer's own decision (park_watch_route.go), never the owner's.
+			choice := proto.OutcomeDeclined
+			if *r.Allow {
+				choice = proto.OutcomeAllowed
+			}
+			if why := clip(oneLine(cmp.Or(r.Message, r.Reason)), 200); why != "" {
+				choice += " — " + why
+			}
+			m.Internal = true
+			m.Answers = []prompts.AskTodoChoice{{Question: ix.Summary, Choice: choice}}
+		}
+		return prompts.RenderAskLater(m)
+	}
 	for _, q := range ix.Questions {
 		m.Questions = append(m.Questions, contextText(q.Question))
 	}
@@ -278,6 +312,8 @@ func (s *Service) renderAskLater(ctx context.Context, ix proto.Interaction, r pr
 			}
 		}
 		m.Missing = len(m.Answers) < len(ix.Questions)
+	case s.askLaterExpired(ix, r) && questionOwnerSource(ix) == "":
+		// An internal timeout cannot manufacture an owner decision or take a default.
 	case s.askLaterExpired(ix, r) && s.askLaterSpokeOf(ix.ID):
 		// The owner wrote in the conversation while the card was up, which may have been their answer (a waiting
 		// question is taken back at that point): no to-do, and no default taken at a deadline.

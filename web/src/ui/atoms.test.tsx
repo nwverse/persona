@@ -3,7 +3,7 @@ import { useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { stateColor } from "../lib/format";
 import type { AgentState } from "../lib/types";
-import { Button, Collapse, copyText, Dialog, IconButton, Loading, Menu, StatePill, useMenu } from "./atoms";
+import { Button, Collapse, copyText, Dialog, IconButton, Loading, Menu, StatePill, useMenu, type MenuItem } from "./atoms";
 import { markOf } from "./StatusMark";
 import { STATE_LABEL } from "../lib/state-labels";
 
@@ -40,8 +40,29 @@ describe("state pill semantic fills", () => {
     expect(pending).toContain("bg-field text-green");
     expect(pending).not.toContain("bg-green-tint");
     const needs = renderToStaticMarkup(<StatePill state="needs_you" />);
-    expect(needs).toContain("bg-field text-attention");
+    expect(needs).toContain("bg-field text-status-needs-ink");
     expect(needs).not.toMatch(/bg-(red|orange|green)-tint/);
+  });
+});
+
+describe("menu count badges", () => {
+  const badgeClass = (item: MenuItem) => {
+    vi.stubGlobal("document", { body: {} });
+    const html = renderToStaticMarkup(<Menu anchor={null} onClose={() => {}} items={[item]} />);
+    return html.match(/<span data-menu-badge[^>]*class="([^"]*)"/)?.[1] ?? "";
+  };
+
+  it("draws waiting counts in the Needs-you blue, not the follow-up amber", () => {
+    const cls = badgeClass({ key: "home", label: "Overview", badge: 3, badgeLabel: "3 need you", onSelect: () => {} });
+    expect(cls).toContain("text-status-needs-ink");
+    expect(cls).not.toContain("text-attention");
+  });
+
+  it("keeps a plain count neutral instead of borrowing the Needs-you color", () => {
+    const cls = badgeClass({ key: "starred", label: "Starred", badge: 5, badgeTone: "neutral", badgeLabel: "5 starred", onSelect: () => {} });
+    expect(cls).toContain("text-ink-2");
+    expect(cls).not.toContain("text-status-needs-ink");
+    expect(cls).not.toContain("text-attention");
   });
 });
 
@@ -126,6 +147,8 @@ describe("dialog", () => {
     const html = renderDialog(<button type="button">启动</button>);
     expect(html).toContain('class="min-h-0 flex-1 overflow-y-auto overscroll-contain');
     expect(html).toMatch(/flex shrink-0 [^"]* max-sm:pb-\[calc\(10px\+env\(safe-area-inset-bottom\)\)\]">.*启动/);
+    // marked for the toasts on a phone, which keep clear of it
+    expect(html).toMatch(/<div data-dialog-footer="true" class="flex shrink-0 [^"]*">.*启动/);
     // without a footer the body keeps the safe area
     expect(renderDialog()).toContain("max-sm:pb-[calc(16px+env(safe-area-inset-bottom))]");
   });
@@ -192,11 +215,11 @@ describe("menu with the new row kinds", () => {
     expect(html).not.toContain("menuitem");
     expect(html.match(/data-menu-note/g)).toHaveLength(2);
     expect(html).toContain("78K / 200K tokens");
-    expect(render([{ key: "a", label: "拷贝目录", onSelect: () => {} }])).toContain('role="menu"');
+    expect(render([{ key: "a", label: "复制目录", onSelect: () => {} }])).toContain('role="menu"');
   });
 
   it("is the same markup as before for a plain row", () => {
-    const html = render([{ key: "a", label: "拷贝目录", icon: "folder", onSelect: () => {} }]);
+    const html = render([{ key: "a", label: "复制目录", icon: "folder", onSelect: () => {} }]);
     expect(html).not.toContain("aria-haspopup");
     expect(html).not.toContain("aria-keyshortcuts");
     expect(html).not.toContain("bg-red-tint");
@@ -211,7 +234,7 @@ describe("menu with the new row kinds", () => {
     expect(html).toMatch(/class="block break-words">Plan only</);
     expect(html).not.toContain("truncate");
     // a row without a detail keeps its one truncating line and no description
-    const plain = render([{ key: "a", label: "拷贝目录", hint: "⌘C", checked: false, onSelect: () => {} }]);
+    const plain = render([{ key: "a", label: "复制目录", hint: "⌘C", checked: false, onSelect: () => {} }]);
     expect(plain).toContain("truncate");
     expect(plain).not.toContain("aria-describedby");
   });

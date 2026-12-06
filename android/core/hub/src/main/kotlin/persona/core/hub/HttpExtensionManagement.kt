@@ -31,7 +31,9 @@ import persona.core.contracts.api.ExtensionView
 import persona.core.contracts.api.ExtensionQuickPrompt
 import persona.core.contracts.api.ExtensionTheme
 import persona.core.contracts.api.ExtensionTriageTemplate
+import persona.core.contracts.generated.ExtensionAlertCategories
 import kotlinx.serialization.KSerializer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -62,7 +64,7 @@ import okhttp3.Response
  * (`plugins`, `plugin`, `plugin_name`): [legacy] is that hub (its hello has no `extensions` feature). The types read both.
  */
 class HttpExtensionManagement internal constructor(
-    private val request: suspend (String, String, RequestBody?) -> Response,
+    private val request: suspend (String, String, RequestBody?, Long?) -> Response,
     override val available: Flow<Boolean> = flowOf(true),
     /** The app's side of every view's context: time zone, language, platform, UI version (read on each call). */
     private val device: () -> ExtensionUiContext = { deviceContext() },
@@ -71,11 +73,20 @@ class HttpExtensionManagement internal constructor(
     private val streamConnection: OkHttpHubConnection? = null,
     private val iconBase: () -> String? = { streamConnection?.route?.value?.endpoint?.url },
 ) : ExtensionManagement {
+    internal constructor(
+        request: suspend (String, String, RequestBody?) -> Response,
+        available: Flow<Boolean> = flowOf(true),
+        device: () -> ExtensionUiContext = { deviceContext() },
+        legacy: Boolean = false,
+        streamConnection: OkHttpHubConnection? = null,
+        iconBase: () -> String? = { streamConnection?.route?.value?.endpoint?.url },
+    ) : this({ path, method, body, _ -> request(path, method, body) }, available, device, legacy, streamConnection, iconBase)
+
     override val nativeStream = streamConnection?.let { connection ->
         extensionStreamBindings(connection) { "paired" to "primary" }
     } ?: flowOf(null)
-    constructor(connection: OkHttpHubConnection, available: Flow<Boolean>, legacy: Boolean = false) : this({ path, method, body ->
-        connection.request(path, method, body, buffered = !persona.core.contracts.api.ExtensionIconPath.matches(path))
+    constructor(connection: OkHttpHubConnection, available: Flow<Boolean>, legacy: Boolean = false) : this({ path, method, body, timeout ->
+        connection.request(path, method, body, buffered = !persona.core.contracts.api.ExtensionIconPath.matches(path), readTimeoutSeconds = timeout)
     }, available, legacy = legacy, streamConnection = connection)
 
     private val base = if (legacy) "api/v1/plugins" else "api/v1/extensions"
@@ -90,7 +101,7 @@ class HttpExtensionManagement internal constructor(
         return ExtensionListing(extensions, canInstall = flag("can_install"), markets = flag("markets"))
     }
 
-    override suspend fun extension(id: String) = detail(call(path(id, "-", ""), "GET"))
+    override suspend fun extension(id: String) = detail(call(withEntryLists(path(id, "-", "")), "GET"))
 
     override fun adminNetworkUrl(id: String): String? = iconBase()?.toHttpUrlOrNull()?.newBuilder()
         ?.addPathSegments("admin/extensions")
@@ -100,10 +111,10 @@ class HttpExtensionManagement internal constructor(
         ?.build()?.toString()
 
     override suspend fun setEnabled(id: String, enabled: Boolean, cascade: Boolean) =
-        detail(call(path(id, "-", "enabled"), "PUT", buildJsonObject { put("enabled", enabled); if (cascade) put("cascade", true) }))
+        detail(call(withEntryLists(path(id, "-", "enabled")), "PUT", buildJsonObject { put("enabled", enabled); if (cascade) put("cascade", true) }))
 
     override suspend fun setContribution(id: String, point: String, contribution: String, enabled: Boolean) =
-        detail(call(path(id, "-", "contributions", point.also { require(it.matches(ContributionPoint)) }, id(contribution)),
+        detail(call(withEntryLists(path(id, "-", "contributions", point.also { require(it.matches(ContributionPoint)) }, id(contribution))),
             "PUT", buildJsonObject { put("enabled", enabled) }))
 
     override suspend fun quickPrompts() = declared("prompts", "prompts", ExtensionQuickPrompt.serializer())
@@ -119,13 +130,22 @@ class HttpExtensionManagement internal constructor(
     }
 
     override suspend fun setConfig(id: String, config: JsonObject) =
-        detail(call(path(id, "-", "config"), "PUT", buildJsonObject { put("config", config) }))
+        detail(call(withEntryLists(path(id, "-", "config")), "PUT", buildJsonObject { put("config", config) }))
+
+    override suspend fun setConfigPreservingEntries(id: String, config: JsonObject) =
+        detail(call("${withEntryLists(path(id, "-", "config"))}&preserve_entries=1", "PUT", buildJsonObject { put("config", config) }))
 
     override suspend fun setSecret(id: String, name: String, value: String) =
-        detail(call(path(id, "-", "secrets", secret(name)), "PUT", buildJsonObject { put("value", value) }))
+        detail(call(withEntryLists(path(id, "-", "secrets", secret(name))), "PUT", buildJsonObject { put("value", value) }))
+
+    override suspend fun setSecretReference(id: String, name: String, reference: String) =
+        detail(call(withEntryLists(path(id, "-", "secrets", secret(name))), "PUT", buildJsonObject { put("reference", reference) }))
 
     override suspend fun clearSecret(id: String, name: String) =
-        detail(call(path(id, "-", "secrets", secret(name)), "DELETE"))
+        detail(call(withEntryLists(path(id, "-", "secrets", secret(name))), "DELETE"))
+
+    override suspend fun removeHandoffRule(id: String, rule: String) =
+        detail(call(withEntryLists(path(id, "-", "handoff-rules", this@HttpExtensionManagement.id(rule))), "DELETE"))
 
     // ---- declarative UI (docs/extensions/extensions.md "Declarative UI")
 
@@ -172,7 +192,7 @@ class HttpExtensionManagement internal constructor(
     /** Catalog icons have their own allowlist; the signed ui.image route stays unchanged. */
     override suspend fun icon(path: String): ByteArray = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         require(persona.core.contracts.api.ExtensionIconPath.matches(path)) { "Invalid extension icon path" }
-        request(path, "GET", null).use { response ->
+        request(path, "GET", null, null).use { response ->
             if (!response.isSuccessful) throw HubFailure.from(response)
             val type = response.header("Content-Type").orEmpty().substringBefore(';').trim().lowercase()
             if (type != "image/png") throw HubFailure(HubError.Protocol)
@@ -194,7 +214,7 @@ class HttpExtensionManagement internal constructor(
     override suspend fun uiImage(path: String): ByteArray {
         require(isImagePath(path)) { "Invalid image path" }
         return try {
-            request(path, "GET", null).use { response ->
+            request(path, "GET", null, null).use { response ->
                 if (!response.isSuccessful) throw HubFailure.from(response)
                 val type = response.header("Content-Type").orEmpty().substringBefore(';').trim().lowercase()
                 if (type !in ImageTypes) throw HubFailure(HubError.Protocol)
@@ -203,7 +223,7 @@ class HttpExtensionManagement internal constructor(
                 val bytes = body.source().use { source ->
                     // read at most one byte past the limit, so a body without a length cannot run away
                     source.request(MaxImageBytes + 1L)
-                    source.buffer.size.takeIf { it <= MaxImageBytes } ?: throw HubFailure(HubError.Protocol)
+                    if (source.buffer.size > MaxImageBytes) throw HubFailure(HubError.Protocol)
                     source.buffer.readByteArray()
                 }
                 bytes.takeIf { it.isNotEmpty() } ?: throw HubFailure(HubError.Protocol)
@@ -230,6 +250,11 @@ class HttpExtensionManagement internal constructor(
             (context?.locale ?: app.locale)?.takeIf { it.isNotEmpty() }?.let { put("locale", it) }
             (context?.platform ?: app.platform)?.takeIf { it.isNotEmpty() }?.let { put("platform", it) }
             (context?.uiVersion ?: app.uiVersion)?.let { put("ui_version", it) }
+            val unsupported = (app.unsupported.orEmpty() + context?.unsupported.orEmpty()).distinct()
+            if (unsupported.isNotEmpty()) put("unsupported", JsonArray(unsupported.map { JsonPrimitive(it) }))
+            // Inbox Sources (#5278, #5661): the key itself, even "", says this app opens Set Up with ….
+            // Only those pages set it. Empty is not dropped: without the key the pages leave the row out.
+            context?.assistant?.let { put("assistant", it) }
         }
         state?.takeIf { it.isNotEmpty() }?.let { put("state", it) }
         action?.let { put("action", it) }
@@ -243,7 +268,8 @@ class HttpExtensionManagement internal constructor(
      */
     private suspend fun uiCall(extension: String, ui: String, body: JsonObject): String = try {
         // the source subscription pages (#2041) are the manager's own, drawn and pressed as an extension's page
-        call(if (extension == SUBSCRIPTIONS_UI) "/api/v1/subscriptions/-/ui" else path(extension, "-", "ui", id(ui)), "POST", body)
+        call(if (extension == SUBSCRIPTIONS_UI) "/api/v1/subscriptions/-/ui" else path(extension, "-", "ui", id(ui)), "POST", body,
+            readTimeoutSeconds = UI_READ_TIMEOUT_SECONDS)
     } catch (failure: HubFailure) {
         if (failure.status == 404 && failure.code == "unsupported") throw ExtensionUiUnsupported()
         if (failure.status == 404 && failure.code == "not_found") throw ExtensionUiNotFound(failure.message)
@@ -308,9 +334,13 @@ class HttpExtensionManagement internal constructor(
     override suspend fun auth(id: String): ExtensionAuth = read(call(path(id, "-", "auth"), "GET"), ExtensionAuth.serializer())
 
     override suspend fun authStep(id: String, step: String, values: Map<String, String>): BindPrompt =
+        authStep(id, step, values, null)
+
+    override suspend fun authStep(id: String, step: String, values: Map<String, String>, callbackUrl: String?): BindPrompt =
         read(call(path(id, "-", "auth", "step"), "POST", buildJsonObject {
             put("step", step)
             put("values", buildJsonObject { values.forEach { (k, v) -> put(k, v) } })
+            callbackUrl?.takeIf { it.isNotBlank() }?.let { put("callback_url", it) }
         }), BindPrompt.serializer())
 
     override suspend fun authLogout(id: String): ExtensionAuth =
@@ -353,7 +383,7 @@ class HttpExtensionManagement internal constructor(
     // ---- auto-upgrades (docs/extensions/extensions.md "Auto-upgrade")
 
     override suspend fun setAutoUpgrade(id: String, auto: Boolean) =
-        detail(call(path(id, "-", "auto-upgrade"), "PUT", buildJsonObject { put("auto", auto) }))
+        detail(call(withEntryLists(path(id, "-", "auto-upgrade")), "PUT", buildJsonObject { put("auto", auto) }))
 
     /** A hub without auto-upgrades has no route (404): null, and the switch is not shown. */
     override suspend fun autoUpgrades(): Boolean? = try {
@@ -396,8 +426,69 @@ class HttpExtensionManagement internal constructor(
         return lines.mapNotNull { runCatching { JsonCodec.decodeFromJsonElement(SubscriptionSummaryLine.serializer(), it) }.getOrNull() }
     }
 
-    private suspend fun call(path: String, method: String, body: JsonObject? = null): String = try {
-        request(path, method, body?.toString()?.toRequestBody(json)).use { response ->
+    /**
+     * The extension alert category list (#13402) at the hub-wide `-` route. The route is new, so an older hub or
+     * manager answers 404; a transport failure or a malformed body is likewise "no list". Returning null lets the
+     * channel sync skip reconciliation entirely: it must never delete channels from a failed or untrustworthy answer.
+     *
+     * The body is validated on the raw JSON tree before the lenient [JsonCodec] decodes it: that codec sets
+     * `coerceInputValues` and every generated row field has a default, so `{}`, `{"categories":null}` and
+     * `{"categories":[{}]}` would otherwise decode into an authoritative empty/default list and reconciliation would
+     * delete every existing `ext.*` channel. [parseNotificationCategories] rejects any shape that is not a complete,
+     * schema-typed list with non-blank channel-safe ids, and the caller maps every failure to null.
+     */
+    override suspend fun notificationCategories(): ExtensionAlertCategories? =
+        try {
+            parseNotificationCategories(call(hubPath("notification-categories"), "GET"))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+
+    /**
+     * Strictly parses the category list, returning null for any malformed successful body. The root must be an object
+     * with a `categories` array, and every row must carry all schema-required fields with their JSON types and
+     * non-blank ids that form a safe `ext.<extension>.<category>` channel segment (the same rule Notifier applies
+     * before routing an alert). One bad row rejects the whole answer: reconciling a partial list could delete the
+     * channels of the rows that were dropped. Unknown priority strings are still accepted (the generated serializer
+     * keeps them as [ExtensionAlertPriority.Unknown], matching the closed-enum forward-compat contract).
+     */
+    internal fun parseNotificationCategories(body: String): ExtensionAlertCategories? {
+        val root = runCatching { JsonCodec.parseToJsonElement(body) }.getOrNull() as? JsonObject ?: return null
+        val categories = root["categories"] as? JsonArray ?: return null
+        if (categories.any { !validNotificationCategoryRow(it) }) return null
+        return runCatching {
+            JsonCodec.decodeFromJsonElement(ExtensionAlertCategories.serializer(), root)
+        }.getOrNull()
+    }
+
+    private fun validNotificationCategoryRow(element: JsonElement): Boolean {
+        val row = element as? JsonObject ?: return false
+        // Non-blank ids must be channel-safe segments (the server's manifest slug is a stricter lowercase subset).
+        if (row.stringField("extension")?.let { ExtensionId.matches(it) } != true) return false
+        if (row.stringField("id")?.let { ExtensionId.matches(it) } != true) return false
+        // Required localized text: present JSON strings (the plan falls back to the id only for a blank title).
+        if (row.stringField("extension_name") == null || row.stringField("title") == null) return false
+        // Priority is a string; P0/P1/P2 and a newer unknown value all decode safely.
+        if (row.stringField("priority") == null) return false
+        // Booleans must be real JSON booleans. kotlinx-serialization 1.12's JsonPrimitive.booleanOrNull parses
+        // the *strings* "true"/"false" too (its content check does not reject isString), so a quoted boolean would
+        // pass here and decode as a Boolean through the lenient codec; reject string primitives explicitly.
+        if ((row["enabled"] as? JsonPrimitive)?.strictBooleanOrNull() == null) return false
+        if ((row["can_disable"] as? JsonPrimitive)?.strictBooleanOrNull() == null) return false
+        return true
+    }
+
+    /** A real JSON boolean only: unlike [JsonPrimitive.booleanOrNull], the quoted strings `"true"`/`"false"` fail. */
+    private fun JsonPrimitive.strictBooleanOrNull(): Boolean? = if (isString) null else booleanOrNull
+
+    /** A required JSON string field: missing, non-string or JSON-null all yield null (never the lenient default). */
+    private fun JsonObject.stringField(key: String): String? =
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
+    private suspend fun call(path: String, method: String, body: JsonObject? = null, readTimeoutSeconds: Long? = null): String = try {
+        request(path, method, body?.toString()?.toRequestBody(json), readTimeoutSeconds).use { response ->
             if (!response.isSuccessful) throw HubFailure.from(response)
             response.body?.string().orEmpty()
         }
@@ -428,6 +519,9 @@ class HttpExtensionManagement internal constructor(
         }
         else -> null
     }
+
+    /** Every detail-returning settings request opts into entry lists so responses never hide the entry editor. */
+    private fun withEntryLists(path: String): String = "$path${if ('?' in path) '&' else '?'}entry_lists=1"
 
     /** `/api/v1/extensions[/id/…]` (or `/api/v1/plugins`); an empty last segment keeps the trailing slash the detail route has. */
     private fun path(id: String? = null, vararg rest: String): String {
@@ -460,9 +554,15 @@ class HttpExtensionManagement internal constructor(
          * code hosting components (header, breadcrumb, file tree, code, diff, comments, composer), tabs, split views and
          * an action's values; 5 code review (a diff's hidden lines, viewed marks, drafts and the review's bar, #3136); 6
          * pictures, controls in rows, candlesticks / areas / donuts / pies and sparks, a row's actions, grids and carousels,
-         * date / time / multichoice / multiline fields, title styles, named colours and more icons (#5464).
+         * date / time / multichoice / multiline fields, title styles, named colours and more icons (#5464); 7 a section's
+         * key, which only the native stream reads; 8 the columns layout of a dashboard page and a section's span, icon,
+         * link and rows side by side (#9158); 9 gauge rings on grid and carousel tiles (#9337); 10 native graph canvases
+         * (#9727); 11 native scenes (#12544); 12 interactive maps; 13 code go-to-definition; 14 reactive DataModel,
+         * $expr bindings, Action.set, cell_strip, matrix_grid, diagram, formula, control_bar, and stream protocol 2.
          */
-        const val UI_VERSION = 6
+        const val UI_VERSION = 14
+        /** Exceeds the hub's 20 s uiTimeout (server/internal/extmgr/extension_ui.go) and matches iOS APIClient / ExtensionUIStreamController (30 s). */
+        internal const val UI_READ_TIMEOUT_SECONDS = 30L
 
         /** The hub's own picture route (UI version 6), the one path a view's picture is fetched from with credentials. */
         private val ImagePath = Regex("/api/v1/extensions/[A-Za-z0-9_-]{1,64}/-/image/[A-Za-z0-9_.-]{1,1900}")

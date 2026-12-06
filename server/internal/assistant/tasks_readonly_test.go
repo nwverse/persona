@@ -1,64 +1,25 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-func readonlyTaskArgs(t *testing.T, tasks ...PlanTask) json.RawMessage {
-	t.Helper()
-	type input struct {
-		PlanTask
-		TodoID string `json:"todo_id,omitempty"`
-	}
-	inputs := make([]input, 0, len(tasks))
-	for _, task := range tasks {
-		inputs = append(inputs, input{PlanTask: task, TodoID: task.ReuseTodo})
-	}
-	raw, err := json.Marshal(map[string]any{"tasks": inputs})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
-}
-
-func readonlyTestTask(permission string) PlanTask {
-	return PlanTask{Title: "Inspect source", Prompt: "Read the source and explain the login flow.", Machine: "box",
-		Cwd: "/code/app", Readonly: true, Permission: permission}
-}
-
-// Avoid a real model server in a synctest bubble: these tests inspect dispatch, not generated tab names.
-func readonlyTaskService(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub()
-	f.sessions["box"] = nil
-	f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude"}}
-	f.ownModels = true
-	return newStorelessService(t, f), f
-}
-
-func readonlyFeedPlan(t *testing.T, s *Service, conversation string) *TaskPlan {
-	t.Helper()
-	_, plans, err := s.feed(context.Background(), conversation, time.Time{})
-	if err != nil || len(plans) != 1 {
-		t.Fatalf("feed plans = %v, error = %v", plans, err)
-	}
-	for _, p := range plans {
-		return p
-	}
-	return nil
-}
 
 func TestReadonlyTaskPlanLaunchPermissions(t *testing.T) {
 	for _, permission := range []string{"", "default", "plan", "acceptEdits", "bypassPermissions"} {
@@ -232,14 +193,14 @@ func TestReadonlyTaskDispatchBoundary(t *testing.T) {
 
 func TestReadonlyTaskResolveStartFailureDoesNotSavePlan(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newDatabase(t), db.ManagerSet)
+	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
 	s, f := newTaskServiceOn(t, database)
 	f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude"}}
-	if err := s.putSetting(ctx, launchersManagedKey, []storedLauncher{{ManagedLauncher: proto.ManagedLauncher{
+	if err := s.models().PutSetting(ctx, models.LaunchersManagedKey, []models.StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{
 		Name: "direct", Kind: "api", API: "responses", BaseURL: "https://api.example.com", Model: "m",
 	}}}); err != nil {
 		t.Fatal(err)
@@ -295,7 +256,7 @@ func TestReadonlyTaskUnsupportedLauncherReportsFailure(t *testing.T) {
 				if len(f.starts) != 1 || f.agents != 0 || len(f.checked) != 0 {
 					t.Fatalf("refusal retried or probed the launcher: starts=%v agents=%d checks=%v", f.starts, f.agents, f.checked)
 				}
-				if health, ok := s.launcherHealth(ctx, "box", "claude"); ok {
+				if health, ok := s.models().LauncherHealth(ctx, "box", "claude"); ok {
 					t.Fatalf("unsupported mode poisoned launcher health: %+v", health)
 				}
 			})
@@ -305,7 +266,7 @@ func TestReadonlyTaskUnsupportedLauncherReportsFailure(t *testing.T) {
 
 func TestReadonlyTaskPlanPersistsAcrossRestart(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newDatabase(t), db.ManagerSet)
+	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +370,7 @@ func TestReadonlyPlanExitDoesNotSuppressOtherApprovals(t *testing.T) {
 					t.Fatalf("task not dispatched: %+v", todo)
 				}
 				ix := proto.Interaction{ID: "approval", MachineID: tc.machine, SessionID: todo.Agents[0].SessionID,
-					Kind: tc.kind, ToolName: tc.tool}
+					Kind: tc.kind, OutwardWrite: tc.kind == proto.IxPermission, ToolName: tc.tool}
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				done := make(chan proto.Resolution, 1)
@@ -427,10 +388,19 @@ func TestReadonlyPlanExitDoesNotSuppressOtherApprovals(t *testing.T) {
 					t.Fatal("ordinary approval card was not registered")
 				}
 				approve := true
-				if err := s.resolve(ix.ID, proto.Resolution{Approve: &approve}); err != nil {
+				answer := proto.Resolution{Approve: &approve}
+				if tc.kind == proto.IxPermission {
+					answer = proto.Resolution{Allow: &approve}
+				}
+				if err := s.resolve(ix.ID, answer); err != nil {
 					t.Fatal(err)
 				}
-				if r := <-done; r.Approve == nil || !*r.Approve {
+				r := <-done
+				decision := r.Approve
+				if tc.kind == proto.IxPermission {
+					decision = r.Allow
+				}
+				if decision == nil || !*decision {
 					t.Fatalf("user approval lost: %+v", r)
 				}
 			})
@@ -440,7 +410,7 @@ func TestReadonlyPlanExitDoesNotSuppressOtherApprovals(t *testing.T) {
 
 func TestReadonlyTaskExitPlanModeAfterRestart(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newDatabase(t), db.ManagerSet)
+	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -566,6 +536,9 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 				}
 				if backend == "restart" {
 					s, _ = newTaskServiceOn(t, store)
+					// newTaskServiceOn installs fresh fixture settings; restore the
+					// reviewer that was configured before this simulated restart.
+					setSettings(t, s, func(v *Settings) { v.Main = "reuse-chat" })
 				}
 				callCtx, cancel := context.WithCancel(ctx)
 				defer cancel()
@@ -626,6 +599,9 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 				})
 				if backend == "restart" {
 					s, _ = newTaskServiceOn(t, store)
+					// newTaskServiceOn installs fresh fixture settings; restore the
+					// reviewer that was configured before this simulated restart.
+					setSettings(t, s, func(v *Settings) { v.Main = "reuse-chat" })
 				}
 				denyCtx, stop := context.WithTimeout(ctx, time.Second)
 				defer stop()
@@ -645,4 +621,375 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 			})
 		}
 	}
+}
+
+// A read-only task for pi, cursor or agy is refused when it is planned, naming the launchers on that computer that take
+// a read-only task: nothing is saved or started, and no other launcher is put in its place (#8316).
+func TestReadonlyTaskPlanRefusesLaunchersWithoutReadonly(t *testing.T) {
+	for _, launcher := range []string{"pi", "cursor", "agy"} {
+		t.Run(launcher, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, f := readonlyTaskService(t)
+				f.hello.Locale = string(i18n.En)
+				f.launcherList = readonlyEngineLaunchers()
+				ctx := context.Background()
+				task := readonlyTestTask("")
+				task.Launcher = launcher
+				_, err := s.toolTaskPlan(ctx, "readonly-chat", readonlyTaskArgs(t, task))
+				var re *rpc.Error
+				if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
+					t.Fatalf("read-only %s plan: error = %v, want readonly_unsupported", launcher, err)
+				}
+				if !strings.HasPrefix(err.Error(), "task 1: "+launcher+" on box ") || !strings.Contains(err.Error(), "readonly false") ||
+					!strings.HasSuffix(err.Error(), "launchers: claude, codex") {
+					t.Fatalf("refusal does not name the launcher, the way out and the read-only launchers: %v", err)
+				}
+				var data map[string]string
+				if json.Unmarshal(re.Data, &data) != nil || data["launcher"] != launcher || data["launchers"] != "claude, codex" ||
+					data["delivered"] != "none" {
+					t.Fatalf("refusal data = %s", re.Data)
+				}
+				synctest.Wait()
+				if _, plans, err := s.feed(ctx, "readonly-chat", time.Time{}); err != nil || len(plans) != 0 {
+					t.Fatalf("a refused plan was saved: %v, error = %v", plans, err)
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if len(f.starts) != 0 {
+					t.Fatalf("a refused read-only task started: %v", f.starts)
+				}
+			})
+		})
+	}
+}
+
+// Claude Code's and Codex's launchers still take a read-only task beside those three: Claude with Allow all and the
+// constraint in its first message, Codex in its plan sandbox.
+func TestReadonlyTaskPlanStartsClaudeAndCodex(t *testing.T) {
+	for _, tc := range []struct{ launcher, mode string }{{"claude", "bypassPermissions"}, {"codex", "plan"}} {
+		t.Run(tc.launcher, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, f := readonlyTaskService(t)
+				f.launcherList = readonlyEngineLaunchers()
+				task := readonlyTestTask("")
+				task.Launcher = tc.launcher
+				if _, err := s.toolTaskPlan(context.Background(), "readonly-chat", readonlyTaskArgs(t, task)); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				p := readonlyFeedPlan(t, s, "readonly-chat")
+				if got := p.Tasks[0]; p.State != planStarted || got.Launcher != tc.launcher || got.Permission != tc.mode || got.Error != "" {
+					t.Fatalf("read-only %s plan = %+v", tc.launcher, p)
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if len(f.starts) != 1 || f.starts[0]["launcher"] != tc.launcher || f.starts[0]["permission_mode"] != tc.mode {
+					t.Fatalf("read-only %s start = %v", tc.launcher, f.starts)
+				}
+			})
+		})
+	}
+}
+
+// A writable task starts on every engine as before, pi, cursor and agy included.
+func TestWritableTaskPlanStartsEveryEngine(t *testing.T) {
+	for _, launcher := range []string{"claude", "codex", "pi", "cursor", "agy"} {
+		t.Run(launcher, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, f := readonlyTaskService(t)
+				f.launcherList = readonlyEngineLaunchers()
+				ctx := context.Background()
+				task := readonlyTestTask("")
+				task.Launcher, task.Readonly = launcher, false
+				if _, err := s.toolTaskPlan(ctx, "writable-chat", readonlyTaskArgs(t, task)); err != nil {
+					t.Fatal(err)
+				}
+				p := readonlyFeedPlan(t, s, "writable-chat")
+				if p.State != planOpen || p.Tasks[0].Launcher != launcher {
+					t.Fatalf("writable %s plan = %+v", launcher, p)
+				}
+				if _, err := s.startPlan(ctx, p.ID, nil, false); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if p = readonlyFeedPlan(t, s, "writable-chat"); p.Tasks[0].Error != "" || p.Tasks[0].ErrorCode != "" {
+					t.Fatalf("writable %s task did not start: %+v", launcher, p.Tasks[0])
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if len(f.starts) != 1 || f.starts[0]["launcher"] != launcher {
+					t.Fatalf("writable %s start = %v", launcher, f.starts)
+				}
+			})
+		})
+	}
+}
+
+// A read-only task that reaches its start on one of them (a plan saved before #8316, a card edited to one) is refused
+// the same way before the node is asked: the task fails with readonly_unsupported and the node gets no start.
+func TestReadonlyTaskStartRefusesLaunchersWithoutReadonly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, f := readonlyTaskService(t)
+		f.hello.Locale = string(i18n.En)
+		f.launcherList = readonlyEngineLaunchers()
+		ctx := context.Background()
+		p := &TaskPlan{ID: "plan_card_pi", Conversation: "readonly-chat", State: planOpen, Tasks: []PlanTask{readonlyTestTask("plan")}}
+		if err := s.savePlan(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.startPlan(ctx, p.ID, []PlanTask{{Launcher: "pi"}}, false); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		saved, err := s.loadPlan(ctx, p.ID)
+		if err != nil || saved.Tasks[0].ErrorCode != "readonly_unsupported" || !strings.HasSuffix(saved.Tasks[0].Error, "launchers: claude, codex") {
+			t.Fatalf("read-only pi start = %+v, error = %v", saved, err)
+		}
+		if todo := onlyTodo(s); todo.DoneAt == nil || todo.StartError != i18n.T(i18n.En, "rpc-errors.readonly_unsupported") {
+			t.Fatalf("refused start did not fail its task: %+v", todo)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.starts) != 0 {
+			t.Fatalf("the node was asked to start a read-only pi: %v", f.starts)
+		}
+	})
+}
+
+// A launcher whose agent the computer's list does not say is not refused on a guess: the start goes to the node, whose
+// readonly_unsupported stays the last guard (TestReadonlyTaskUnsupportedLauncherReportsFailure).
+func TestReadonlyTaskPlanUnknownLauncherGoesToNode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, f := readonlyTaskService(t)
+		f.launcherList = nil // the list can't be read
+		task := readonlyTestTask("")
+		task.Launcher = "pi"
+		if _, err := s.toolTaskPlan(context.Background(), "readonly-chat", readonlyTaskArgs(t, task)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.starts) != 1 || f.starts[0]["launcher"] != "pi" || f.starts[0]["permission_mode"] != "plan" {
+			t.Fatalf("start = %v, want the node asked for a read-only pi", f.starts)
+		}
+	})
+}
+
+// A start an engine runtime runs is the runtime's to refuse (Paseo holds a read-only start to its Claude Code providers,
+// caps.readonly): a read-only task on its pi provider is not refused when it is planned, and goes to the engine.
+func TestReadonlyTaskPlanOnEngineRuntimeGoesToEngine(t *testing.T) {
+	s, f := paseoFitHub(t)
+	f.hostLaunchers["pbox"] = append(f.hostLaunchers["pbox"], proto.Launcher{Name: "pi-paseo", Source: "paseo", Agent: "pi"})
+	task := readonlyTestTask("")
+	task.Machine, task.Cwd, task.Launcher = "pbox", "~/code/app", "pi-paseo"
+	if _, err := s.toolTaskPlan(context.Background(), "readonly-chat", readonlyTaskArgs(t, task)); err != nil {
+		t.Fatalf("a read-only task on an engine's provider was refused before the engine: %v", err)
+	}
+	waitFor(t, "read-only start on Paseo", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.starts) == 1 && f.starts[0]["launcher"] == "pi-paseo"
+	})
+}
+
+// readonlyCompanionService is readonlyTaskService with settings kept, so a tier can resolve to agy.
+func readonlyCompanionService(t *testing.T) (*Service, *fakeHub) {
+	t.Helper()
+	f := newFakeHub()
+	f.sessions["box"] = nil
+	f.ownModels = true
+	s := newServiceOn(t, f, &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}})
+	saveTiers(t, s, map[string]models.ModelTier{
+		"simple":   {Launcher: "agy"},
+		"agy-auto": {Launcher: "agy", PermissionMode: "auto"},
+	})
+	return s, f
+}
+
+// A read-only agy task the computer's Antigravity companion runs starts there at once, pinned to it (host agy), with
+// bypassPermissions and the first-message read-only constraint (matching Claude Code) under both sandbox and prompt
+// modes, whether it names the agy launcher or a tier resolving to it. Without the companion, or with a terminal host
+// named, it is refused when planned; a companion that went away fails the start instead of opening a pane.
+func TestReadonlyAgyTaskStartsOnCompanion(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		task      func(*PlanTask)
+		launchers []proto.Launcher
+		prompt    bool // assistant.readonly_mode prompt
+		away      bool // the node answers a start naming agy with agy_companion_offline
+		refused   bool // readonly_unsupported when planned
+		mode      string
+	}{
+		{name: "agy launcher sandbox", task: func(p *PlanTask) { p.Launcher = "agy" }, launchers: companionLaunchers(), mode: "bypassPermissions"},
+		{name: "simple tier sandbox", task: func(p *PlanTask) { p.Tier = "simple" }, launchers: companionLaunchers(), mode: "bypassPermissions"},
+		{name: "prompt mode", task: func(p *PlanTask) { p.Launcher = "agy" }, launchers: companionLaunchers(), prompt: true,
+			mode: "bypassPermissions"},
+		{name: "no companion", task: func(p *PlanTask) { p.Launcher = "agy" }, launchers: paneLaunchers(), refused: true},
+		{name: "shell wrapper with companion", task: func(p *PlanTask) { p.Launcher = "agy-wrapper" }, launchers: agyWrapperLaunchers("path"), refused: true},
+		{name: "herdr named", task: func(p *PlanTask) { p.Launcher, p.Host = "agy", proto.EngineHerdr }, launchers: companionLaunchers(),
+			refused: true},
+		{name: "companion went away", task: func(p *PlanTask) { p.Launcher = "agy" }, launchers: companionLaunchers(), away: true,
+			mode: "bypassPermissions"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, f := readonlyCompanionService(t)
+				f.launcherList = tc.launchers
+				if tc.prompt {
+					setSettings(t, s, func(v *Settings) { v.ReadonlyMode = readonlyPrompt })
+				}
+				if tc.away {
+					f.refuseHost = map[string]error{proto.HostAgy: companionAwayErr}
+				}
+				task := readonlyTestTask("")
+				tc.task(&task)
+				_, err := s.toolTaskPlan(context.Background(), "readonly-chat", readonlyTaskArgs(t, task))
+				synctest.Wait()
+				if tc.refused {
+					var re *rpc.Error
+					if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
+						t.Fatalf("read-only agy plan: %v, want readonly_unsupported", err)
+					}
+					if hosts := startHosts(f); len(hosts) != 0 {
+						t.Fatalf("a refused read-only agy task started: %q", hosts)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.mu.Lock()
+				starts := append([]map[string]any(nil), f.starts...)
+				f.mu.Unlock()
+				if len(starts) != 1 || starts[0]["launcher"] != "agy" || starts[0]["host"] != proto.HostAgy ||
+					starts[0]["permission_mode"] != tc.mode {
+					t.Fatalf("read-only agy start = %v, want one on the companion in %s", starts, tc.mode)
+				}
+				prompt, _ := starts[0]["prompt"].(string)
+				if strings.Count(prompt, prompts.RenderReadonlyTaskConstraint("")) != 1 {
+					t.Fatalf("read-only agy prompt missing single read-only constraint: %q", prompt)
+				}
+				// A companion that went away fails the task (no pane in its place); otherwise it runs.
+				if todo := onlyTodo(s); tc.away != (todo.StartError != "" && todo.DoneAt != nil) {
+					t.Fatalf("to-do = %+v (companion away: %v)", todo, tc.away)
+				}
+			})
+		})
+	}
+}
+
+// Aligning read-only companion agy tasks with Claude must keep Codex read-only tasks in plan (hard sandbox under
+// sandbox mode, default under prompt mode), leave writable agy tasks unchanged, and let retryOn target companion agy.
+func TestReadonlyAgyKeepsCodexSandboxAndWritableRegression(t *testing.T) {
+	t.Run("codex readonly keeps sandbox", func(t *testing.T) {
+		for _, tc := range []struct {
+			readonlyMode string
+			wantPerm     string
+		}{
+			{readonlySandbox, "plan"},
+			{readonlyPrompt, "default"},
+		} {
+			t.Run(tc.readonlyMode, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s, f := readonlyCompanionService(t)
+					f.launcherList = append(companionLaunchers(), proto.Launcher{Name: "codex", Agent: "codex"})
+					setSettings(t, s, func(v *Settings) { v.ReadonlyMode = tc.readonlyMode })
+					task := readonlyTestTask("")
+					task.Launcher = "codex"
+					if _, err := s.toolTaskPlan(context.Background(), "readonly-chat", readonlyTaskArgs(t, task)); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+					f.mu.Lock()
+					starts := append([]map[string]any(nil), f.starts...)
+					f.mu.Unlock()
+					if len(starts) != 1 || starts[0]["launcher"] != "codex" || starts[0]["permission_mode"] != tc.wantPerm {
+						t.Fatalf("codex readonly (%s) start = %v, want permission_mode=%s", tc.readonlyMode, starts, tc.wantPerm)
+					}
+					prompt, _ := starts[0]["prompt"].(string)
+					if strings.Count(prompt, prompts.RenderReadonlyTaskConstraint("")) != 1 {
+						t.Fatalf("codex readonly prompt missing single read-only constraint: %q", prompt)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("writable agy keeps configured permission without readonly constraint", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFakeHub()
+			f.sessions["box"] = nil
+			f.ownModels = true
+			f.launcherList = companionLaunchers()
+			st := &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}
+			s := newServiceOn(t, f, st)
+			saveTiers(t, s, map[string]models.ModelTier{"agy-auto": {Launcher: "agy", PermissionMode: "auto"}})
+			task := readonlyTestTask("")
+			task.Readonly, task.Tier = false, "agy-auto"
+			ctx := context.Background()
+			if _, err := s.toolTaskPlan(ctx, "writable-chat", readonlyTaskArgs(t, task)); err != nil {
+				t.Fatal(err)
+			}
+			var planID string
+			st.planMu.Lock()
+			for id := range st.plans {
+				planID = id
+			}
+			st.planMu.Unlock()
+			if planID == "" {
+				t.Fatal("writable agy plan was not saved")
+			}
+			if _, err := s.startPlan(ctx, planID, nil, false); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			f.mu.Lock()
+			starts := append([]map[string]any(nil), f.starts...)
+			f.mu.Unlock()
+			if len(starts) != 1 || starts[0]["launcher"] != "agy" || starts[0]["host"] != proto.HostAgy ||
+				starts[0]["permission_mode"] != "auto" {
+				t.Fatalf("writable agy start = %v, want companion auto", starts)
+			}
+			prompt, _ := starts[0]["prompt"].(string)
+			if strings.Contains(prompt, prompts.RenderReadonlyTaskConstraint("")) {
+				t.Fatalf("writable agy task unexpectedly received read-only constraint: %q", prompt)
+			}
+		})
+	})
+
+	t.Run("retryOn readonly task onto companion agy", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			host      string
+			launchers []proto.Launcher
+			refused   bool
+		}{
+			{name: "companion connected", launchers: companionLaunchers()},
+			{name: "no companion", launchers: paneLaunchers(), refused: true},
+			{name: "explicit herdr", host: proto.EngineHerdr, launchers: companionLaunchers(), refused: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, f := readonlyCompanionService(t)
+				f.launcherList = tc.launchers
+				m := Device{ID: "box", Name: "Box"}
+				task := readonlyTestTask("plan")
+				task.Launcher, task.Host = "claude", tc.host
+				err := s.retryOn(context.Background(), &task, m, retryWith{launcher: "agy"})
+				if tc.refused {
+					var re *rpc.Error
+					if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
+						t.Fatalf("retryOn = %v, want readonly_unsupported", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("retryOn companion agy failed: %v", err)
+				}
+				if task.Launcher != "agy" || task.Permission != "bypassPermissions" {
+					t.Fatalf("retried task = %+v, want launcher=agy permission=bypassPermissions", task)
+				}
+			})
+		}
+	})
 }

@@ -1,5 +1,6 @@
 package persona.feature.chat
 
+import persona.core.moduleapi.asMenuActions
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -14,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -23,42 +25,78 @@ import androidx.compose.ui.res.stringResource
 import persona.core.contracts.Session
 import persona.core.contracts.api.DeliveryState
 import persona.core.contracts.api.RewindRestore
+import persona.core.domain.rewind.EditActionLabel
 import persona.core.domain.rewind.Rewind
+import persona.core.domain.rewind.RewindEligibility
 import persona.core.domain.sort.canSend
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.JAction
 import persona.core.designsystem.JActionSheet
 import persona.core.designsystem.JDialog
+import persona.core.designsystem.LocalLargeWindowInput
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.swipeToReply
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.core.designsystem.onLongPress
-import persona.core.designsystem.onSecondaryClick
+import persona.core.designsystem.onSecondaryClickAt
 import persona.core.designsystem.rememberCopy
 import persona.core.designsystem.stableAlpha
 
 /**
- * A message the long-press menu is open for: [text] is what it says ("Copy" / "Select" / "Quote" / "Share" / "Hand to Persona" / "Use as context"
+ * A message the long-press menu is open for: [text] is what it says ("Copy" / "Select" / "Quote" / "Share" / "Use as context"
  * take it), [editText] what "Edit" puts back in the composer (its photos as attachments again), [user] for your own. [pending]: a
  * message only in the outbox (its id the client message id), in that delivery state. [time]: when it was said (the item's
- * `ts`), which its picture shows.
+ * `ts`), which its picture shows. "Forward" takes [raw] (the transcript's text, its quotes and tags included), [from] (who wrote
+ * it when that is not the chat's Agent or Persona) and [cut] (the item the hub cut for the page, read whole when it goes).
  */
 @Immutable
-internal data class MessageTarget(val id: String, val text: String, val user: Boolean, val editText: String = text,
-    val pending: DeliveryState? = null, val time: String? = null)
+internal data class MessageTarget(
+    val id: String, val text: String, val user: Boolean, val editText: String = text,
+    val pending: DeliveryState? = null, val time: String? = null,
+    val raw: String = text, val from: String? = null, val cut: String? = null,
+    val starItem: persona.core.contracts.Item? = null,
+    val hasImages: Boolean = false,
+    val imageOnly: Boolean = false,
+    val canonicalId: String = id,
+)
 
 /** Which message the long-press menu is open for (iOS `MessageMenu`); the page shows the menu, rows open it. */
 @Stable
 internal class MessageMenuState {
+    val forwardPick = ForwardPick()
     var target by mutableStateOf<MessageTarget?>(null)
         private set
 
-    /** What a swipe to the left quotes with (iOS #1058); null where messages cannot be quoted (read-only). */
+    /** The secondary press in window coordinates; touch and accessibility openings leave it null. */
+    var pointerAnchor by mutableStateOf<Offset?>(null)
+        private set
+
+    /** What a swipe to the left or the quick action bar quotes with (iOS #1058); null where messages cannot be quoted (read-only). */
     var quote by mutableStateOf<((MessageTarget) -> Unit)?>(null)
 
     /** What "Quote" does with the words picked in a selected message (iOS Select Text › Quote): the message and the words; null where messages cannot be quoted. */
     var quoteWords by mutableStateOf<((MessageTarget, String) -> Unit)?>(null)
+
+    /** What the user-bubble quick action bar edits with; null in read-only conversations. */
+    var edit by mutableStateOf<((String) -> Unit)?>(null)
+
+    /** Per-target edit dispatcher (in-place edit vs Edit as new, #18238); falls back to [edit]. */
+    var editTarget by mutableStateOf<((MessageTarget) -> Unit)?>(null)
+
+    /** Per-message rewind/edit eligibility evaluator (#18238); null preserves legacy action bar behavior. */
+    var editEligibility by mutableStateOf<((MessageTarget) -> RewindEligibility?)?>(null)
+
+    /** What the reply quick action bar branches to a new chat with; null when the session cannot fork. */
+    var fork by mutableStateOf<((String) -> Unit)?>(null)
+
+    /** The historical sent user bubble whose compact action bar is currently expanded; at most one at a time. */
+    var expandedUserBubbleId by mutableStateOf<String?>(null)
+        private set
+
+    fun toggleUserBubbleActions(id: String) {
+        expandedUserBubbleId = if (expandedUserBubbleId == id) null else id
+    }
 
     /**
      * The message whose words are selected where it is ("Select", iOS `LiftSelection.swift`, [SelectableWords]); at most one.
@@ -72,15 +110,23 @@ internal class MessageMenuState {
 
     fun open(target: MessageTarget) {
         this.target = target
+        pointerAnchor = null
+    }
+
+    fun openAt(target: MessageTarget, anchor: Offset) {
+        this.target = target
+        pointerAnchor = anchor
     }
 
     fun close() {
         target = null
+        pointerAnchor = null
     }
 
     /** "Select": the menu goes and the message's words are selected where they are. */
     fun select(target: MessageTarget) {
         this.target = null
+        pointerAnchor = null
         selecting = target
     }
 
@@ -99,18 +145,30 @@ internal class MessageMenuState {
 @Composable
 internal fun Modifier.messageMenu(target: MessageTarget?): Modifier {
     val menu = LocalChatRowActions.current?.menu
-    if (menu == null || target == null || target.text.isBlank() || rememberSelecting(menu, target.id)) return this
+    if (menu == null || target == null || (target.text.isBlank() && !target.imageOnly) || rememberSelecting(menu, target.id)) return this
     val haptics = LocalHapticFeedback.current
-    val open = remember(menu, target) {
+    val largeWindow = LocalLargeWindowInput.current
+    val linkMenu = LocalChatLinkMenu.current
+    val open = remember(menu, target, linkMenu) {
         {
-            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-            menu.open(target)
+            if (linkMenu?.isPressingLink != true && linkMenu?.target == null) {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                menu.open(target)
+            }
+        }
+    }
+    val openSecondary = remember(menu, target, largeWindow, linkMenu) {
+        { anchor: Offset ->
+            if (linkMenu?.isPressingLink != true && linkMenu?.target == null) {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                if (largeWindow) menu.openAt(target, anchor) else menu.open(target)
+            }
         }
     }
     val quote = menu.quote
     val label = stringResource(R.string.chat_menu_quote)
     return this.stableAlpha(if (menu.target?.id == target.id) 0.6f else 1f)
-        .onSecondaryClick(open)
+        .onSecondaryClickAt(openSecondary)
         .onLongPress(open, stringResource(R.string.chat_chrome_more), open)
         // Drag it left to quote it (iOS #1058); accessibility services get "Quote" as an action of the message.
         .then(if (quote != null && target.pending == null) Modifier.swipeToReply(label) { menu.close(); quote(target) } else Modifier)
@@ -122,13 +180,17 @@ internal fun Modifier.messageMenu(target: MessageTarget?): Modifier {
  * [run] asks the node to go back to before the message.
  */
 @Immutable
-internal data class RewindMenu(val block: String?, val code: Boolean = true, val run: (MessageTarget, RewindRestore) -> Unit)
+internal data class RewindMenu(
+    val block: String?,
+    val code: Boolean = true,
+    val assistant: Boolean = false,
+    val run: (MessageTarget, RewindRestore) -> Unit,
+)
 
 /**
- * The long-press menu as an action sheet (docs/android/android-design.md 2.3 rule 7): "Copy", "Select" (the message's words
- * selected where it is, [SelectableWords]), "Quote", "Share", "Hand to Persona", "Use as context", and "Edit" on your own messages. [writes] false (a read-only
- * conversation) leaves out what would change the composer: "Quote", "Use as context", "Edit". A message not sent yet has "Copy",
- * "Select", "Share" and, with [onDelete], "Delete" ("Cancel send" while it waits) last (#4645, as iOS and the web in #4626).
+ * The message actions: a long-press action sheet, or a pointer menu at the secondary press in a large window. "Copy",
+ * "Select" (the message's words selected where it is, [SelectableWords]), "Quote", "Forward" (#3901: to Persona or any Agent,
+ * [onForward]), "Share", "Hand to Persona", "Use as context", and "Edit" / "Edit as new" on your own messages.
  */
 @Composable
 internal fun MessageMenuSheet(
@@ -138,7 +200,8 @@ internal fun MessageMenuSheet(
     onQuote: (MessageTarget) -> Unit,
     onEdit: (String) -> Unit,
     onContext: (String) -> Unit,
-    onHandToPersona: ((String) -> Unit)?,
+    /** "Forward": the message to Forward to; null where messages are not forwarded. */
+    onForward: ((MessageTarget) -> Unit)?,
     onNotice: (String) -> Unit,
     onFork: ((String) -> Unit)? = null,
     rewind: RewindMenu? = null,
@@ -146,6 +209,16 @@ internal fun MessageMenuSheet(
     onDelete: ((MessageTarget) -> Unit)? = null,
     /** Who answers here and where: on Glass "Share" opens the message's picture (iOS `MessageShareSheet`); without, it shares the text. */
     share: ShareCardSource? = null,
+    /** Star state for the currently opened message: null = unavailable, false = offer Star, true = offer Unstar. */
+    star: Boolean? = null,
+    /** Toggle star on [MessageTarget]; second argument is true when currently starred (unstar), false when unstarring -> star. */
+    onStar: ((MessageTarget, Boolean) -> Unit)? = null,
+    /** Per-target edit dispatcher (in-place edit vs Edit as new, #18238); null falls back to [onEdit]. */
+    onEditTarget: ((MessageTarget) -> Unit)? = null,
+    /** Per-message eligibility evaluator (#18238); null preserves legacy action behavior. */
+    eligibilityOf: ((MessageTarget) -> RewindEligibility?)? = null,
+    /** True while viewing a read-only historical branch (#18238). */
+    viewingHistory: Boolean = false,
 ) {
     var sharing by remember { mutableStateOf<MessagePicture?>(null) }
     val pictures = share?.takeIf { PersonaTheme.style == AppStyle.Glass }
@@ -155,33 +228,66 @@ internal fun MessageMenuSheet(
     val copy = rememberCopy()
     val target = menu.target
     val resources = LocalResources.current
-    val extras = MessageExtras(fork = onFork != null, rewind = rewind != null, rewindBlock = rewind?.block, delete = onDelete != null,
-        dontSend = PersonaTheme.style == AppStyle.Glass)
-    if (target != null) JActionSheet(messageMenuActions(target, writes, onHandToPersona != null, resources, extras) { action ->
-        when (action) {
-            MessageAction.Copy -> { copy(target.text, null) }
-            MessageAction.Select -> menu.select(target)
-            MessageAction.Quote -> onQuote(target)
-            MessageAction.Share -> {
-                if (pictures != null) { sharing = messagePicture(target, pictures) }
-                else if (!shareText(context, target.text)) { onNotice(resources.getString(R.string.chat_menu_no_share)) }
+    val eligibility = target?.let { eligibilityOf?.invoke(it) }
+    val extras = MessageExtras(
+        fork = onFork != null,
+        rewind = rewind != null,
+        rewindBlock = rewind?.block,
+        delete = onDelete != null,
+        dontSend = PersonaTheme.style == AppStyle.Glass,
+        star = if (onStar != null) star else null,
+        eligibility = eligibility,
+        viewingHistory = viewingHistory,
+    )
+    // The modules' message actions (#13847), last, while a message's menu is open.
+    val moduleActions = if (target == null || target.text.isBlank()) emptyList() else persona.core.moduleapi.LocalModuleActions.current.actions(
+        persona.core.moduleapi.MenuSlot.MessageActions, persona.core.moduleapi.ModuleActionTarget(messageId = target.canonicalId, text = target.text))
+    val resolvedActions = if (target != null) {
+        messageMenuActions(target, writes, onForward != null, resources, extras) { action ->
+            when (action) {
+                MessageAction.Copy -> { copy(target.text, null) }
+                MessageAction.Select -> menu.select(target)
+                MessageAction.Quote -> onQuote(target)
+                MessageAction.Share -> {
+                    if (pictures != null) { sharing = messagePicture(target, pictures) }
+                    else if (!shareText(context, target.text)) { onNotice(resources.getString(R.string.chat_menu_no_share)) }
+                }
+                MessageAction.Star -> onStar?.invoke(target, false)
+                MessageAction.Unstar -> onStar?.invoke(target, true)
+                MessageAction.Forward -> onForward?.invoke(target)
+                MessageAction.Context -> onContext(target.text)
+                MessageAction.Edit -> onEditTarget?.invoke(target) ?: onEdit(target.editText)
+                MessageAction.EditAsNew -> onEdit(target.editText)
+                MessageAction.Fork -> onFork?.invoke(target.canonicalId)
+                MessageAction.Rewind -> rewinding = target
+                MessageAction.Delete -> onDelete?.invoke(target)
             }
-            MessageAction.HandToPersona -> onHandToPersona?.invoke(target.text)
-            MessageAction.Context -> onContext(target.text)
-            MessageAction.Edit -> onEdit(target.editText)
-            MessageAction.Fork -> onFork?.invoke(target.id)
-            MessageAction.Rewind -> rewinding = target
-            MessageAction.Delete -> onDelete?.invoke(target)
-        }
-    }, onDismiss = menu::close)
-    // "Rewind chat only" / "Rewind code and chat" (web's submenu); the second asks again: it puts files back too. Where the
-    // node says it puts no files back (`rewind_code` false: a runtime's session, a Codex thread) only the first.
+        } + moduleActions.asMenuActions(menu::close)
+    } else emptyList()
+    if (target != null && resolvedActions.isNotEmpty()) MessageMenuOverlay(menu.pointerAnchor, resolvedActions, onDismiss = menu::close)
+    // Rewind confirmation: Agents supporting code rewind show the 2-option sheet; Assistant and conversation-only
+    // Agents show a direct plain-language confirmation dialog (Track A, #18238).
     rewinding?.let { at ->
-        JActionSheet(listOfNotNull(
-            JAction(stringResource(R.string.chat_rewind_conversation), PhIcons.ArrowUUpLeft) { rewind?.run?.invoke(at, RewindRestore.Conversation) },
-            JAction(stringResource(R.string.chat_rewind_code_and_conversation), PhIcons.ArrowUUpLeft, destructive = true) { confirmCode = at }
-                .takeIf { rewind?.code != false },
-        ), onDismiss = { rewinding = null }, title = stringResource(R.string.chat_rewind_title))
+        val canCode = eligibilityOf?.invoke(at)?.canRewindCode ?: (rewind?.code != false)
+        if (canCode) {
+            JActionSheet(listOf(
+                JAction(stringResource(R.string.chat_rewind_conversation), PhIcons.ArrowUUpLeft) { rewind?.run?.invoke(at, RewindRestore.Conversation) },
+                JAction(stringResource(R.string.chat_rewind_code_and_conversation), PhIcons.ArrowUUpLeft, destructive = true) { confirmCode = at },
+            ), onDismiss = { rewinding = null }, title = stringResource(R.string.chat_rewind_title))
+        } else {
+            JDialog(
+                onDismiss = { rewinding = null },
+                title = stringResource(R.string.chat_rewind_title),
+                text = stringResource(
+                    if (rewind?.assistant == true) R.string.chat_rewind_confirm_assistant_note
+                    else R.string.chat_rewind_confirm_agent_note,
+                ),
+                confirm = stringResource(R.string.chat_rewind_conversation) to {
+                    rewinding = null
+                    rewind?.run?.invoke(at, RewindRestore.Conversation)
+                },
+            )
+        }
     }
     confirmCode?.let { at ->
         JDialog(onDismiss = { confirmCode = null }, title = stringResource(R.string.chat_rewind_confirm_code),
@@ -200,64 +306,113 @@ internal fun messagePicture(target: MessageTarget, source: ShareCardSource): Mes
 
 /** What the menu offers, in order. */
 internal enum class MessageAction(@StringRes val label: Int) {
-    Copy(R.string.chat_menu_copy), Select(R.string.chat_menu_select), Quote(R.string.chat_menu_quote), Share(R.string.chat_menu_share),
-    HandToPersona(R.string.chat_menu_hand_to_persona), Context(R.string.chat_menu_context), Edit(R.string.chat_menu_edit),
+    Copy(R.string.chat_menu_copy), Select(R.string.chat_menu_select), Quote(R.string.chat_menu_quote), Forward(R.string.chat_menu_forward),
+    Share(R.string.chat_menu_share), Star(R.string.chat_menu_star), Unstar(R.string.chat_menu_unstar),
+    Context(R.string.chat_menu_context), Edit(R.string.chat_menu_edit), EditAsNew(R.string.chat_menu_edit_as_new),
     Fork(R.string.chat_menu_fork), Rewind(R.string.chat_menu_rewind), Delete(R.string.chat_delivery_delete),
 }
 
 /**
  * The menu's session-wide extras (web MessageActions' ⋯): [fork] when the session can branch, [rewind] when "Rewind to here"
- * is offered (blocked for [rewindBlock] while it cannot).
+ * is offered (blocked for [rewindBlock] while it cannot), and optional per-message [eligibility] (#18238).
  */
-internal data class MessageExtras(val fork: Boolean = false, val rewind: Boolean = false, val rewindBlock: String? = null,
+internal data class MessageExtras(
+    val fork: Boolean = false,
+    val rewind: Boolean = false,
+    val rewindBlock: String? = null,
     val delete: Boolean = false,
     /** Deleting one still waiting reads "Don't send", the word of its mark's menu on Glass ([OutboxBubble], iOS); else "Cancel send". */
-    val dontSend: Boolean = false)
+    val dontSend: Boolean = false,
+    /** Starred messages state: null = unavailable, false = offer Star, true = offer Unstar. */
+    val star: Boolean? = null,
+    /** Per-message rewind/edit eligibility (#18238); null preserves legacy rules. */
+    val eligibility: RewindEligibility? = null,
+    /** True while viewing a read-only historical branch (#18238). */
+    val viewingHistory: Boolean = false,
+)
 
-/** The menu's actions for [target]: [writes] for the composer ones, [handOff] when "Hand to Persona" is offered. */
-internal fun messageActions(target: MessageTarget, writes: Boolean, handOff: Boolean,
+/** The menu's actions for [target]: [writes] for the composer ones, [forward] when "Forward" is offered. */
+internal fun messageActions(target: MessageTarget, writes: Boolean, forward: Boolean,
     extras: MessageExtras = MessageExtras()): List<MessageAction> = buildList {
     target.pending?.let { state ->
         addAll(listOf(MessageAction.Copy, MessageAction.Select, MessageAction.Share))
         if (writes && extras.delete && (state.allows(DeliveryAction.Cancel) || state.allows(DeliveryAction.Delete))) add(MessageAction.Delete)
         return@buildList
     }
-    add(MessageAction.Copy)
-    add(MessageAction.Select)
-    if (writes) add(MessageAction.Quote)
-    add(MessageAction.Share)
-    if (handOff) add(MessageAction.HandToPersona)
-    if (writes) add(MessageAction.Context)
-    if (writes && target.user) add(MessageAction.Edit)
-    // "Branch to new chat" on a reply that is a transcript line of its own; "Rewind to here" on your messages.
-    if (extras.fork && !target.user && Rewind.forkable(target.id)) add(MessageAction.Fork)
-    if (extras.rewind && writes && target.user) add(MessageAction.Rewind)
+    if (target.text.isNotBlank()) {
+        add(MessageAction.Copy)
+        add(MessageAction.Select)
+        if (writes) add(MessageAction.Quote)
+        if (forward) add(MessageAction.Forward)
+        add(MessageAction.Share)
+        if (!extras.viewingHistory) {
+            extras.star?.let { starred -> add(if (starred) MessageAction.Unstar else MessageAction.Star) }
+            if (writes) add(MessageAction.Context)
+        }
+    }
+    val eligibility = extras.eligibility
+    if (!extras.viewingHistory) {
+        if (eligibility != null) {
+            if (target.user && eligibility.showEditAction) {
+                when (eligibility.actionLabel) {
+                    EditActionLabel.Edit -> add(MessageAction.Edit)
+                    EditActionLabel.EditAsNew -> add(MessageAction.EditAsNew)
+                    EditActionLabel.None -> Unit
+                }
+            }
+            if (extras.fork && !target.user && Rewind.forkable(target.canonicalId)) add(MessageAction.Fork)
+            if (extras.rewind && target.user && (eligibility.canRewind || (eligibility.isTransientBlock && !target.imageOnly))) {
+                add(MessageAction.Rewind)
+            }
+        } else {
+            if (writes && target.user && target.text.isNotBlank()) add(MessageAction.Edit)
+            // "Branch to new chat" on a reply that is a transcript line of its own; "Rewind to here" on your messages.
+            if (extras.fork && !target.user && Rewind.forkable(target.canonicalId)) add(MessageAction.Fork)
+            if (extras.rewind && writes && target.user) add(MessageAction.Rewind)
+        }
+    }
 }
 
-internal fun messageMenuActions(target: MessageTarget, writes: Boolean, handOff: Boolean, resources: Resources,
-    extras: MessageExtras, run: (MessageAction) -> Unit): List<JAction> =
-    messageActions(target, writes, handOff, extras).mapIndexed { index, action ->
-        val label = if (action == MessageAction.Rewind && extras.rewindBlock != null)
-            resources.getString(R.string.chat_menu_rewind_blocked, extras.rewindBlock)
-        // Still waiting to go: the words of its own action in the status panel.
-        else if (action == MessageAction.Delete && target.pending?.allows(DeliveryAction.Cancel) == true)
-            resources.getString(if (extras.dontSend) R.string.chat_outbox_dont_send else R.string.chat_delivery_cancel)
-        else resources.getString(action.label)
+internal fun messageMenuActions(target: MessageTarget, writes: Boolean, forward: Boolean, resources: Resources,
+    extras: MessageExtras, run: (MessageAction) -> Unit): List<JAction> {
+    val eligibility = extras.eligibility
+    val editBlockText = eligibility?.takeIf { it.isEditDisabled }?.blockReason?.let { editBlockLabel(it, resources) }
+    val rewindBlockText = if (eligibility != null) {
+        eligibility.takeIf { !it.canRewind }?.blockReason?.let { editBlockLabel(it, resources) }
+    } else extras.rewindBlock
+    return messageActions(target, writes, forward, extras).mapIndexed { index, action ->
+        val label = when {
+            action == MessageAction.Edit && editBlockText != null ->
+                resources.getString(R.string.chat_menu_edit_blocked, editBlockText)
+            action == MessageAction.Rewind && rewindBlockText != null ->
+                resources.getString(R.string.chat_menu_rewind_blocked, rewindBlockText)
+            // Still waiting to go: the words of its own action in the status panel.
+            action == MessageAction.Delete && target.pending?.allows(DeliveryAction.Cancel) == true ->
+                resources.getString(if (extras.dontSend) R.string.chat_outbox_dont_send else R.string.chat_delivery_cancel)
+            else -> resources.getString(action.label)
+        }
+        val enabled = when (action) {
+            MessageAction.Edit -> editBlockText == null
+            MessageAction.Rewind -> rewindBlockText == null
+            else -> true
+        }
         JAction(label, when (action) {
             MessageAction.Copy -> PhIcons.Copy
             MessageAction.Select -> PhIcons.CursorText
             MessageAction.Quote -> PhIcons.Quotes
+            MessageAction.Forward -> PhIcons.ArrowBendUpRight
             MessageAction.Share -> PhIcons.ShareNetwork
-            MessageAction.HandToPersona -> PhIcons.Sparkle
+            MessageAction.Star, MessageAction.Unstar -> PersonaIcons.pluginStar
             MessageAction.Context -> PhIcons.Paperclip
-            MessageAction.Edit -> PhIcons.PencilSimple
+            MessageAction.Edit, MessageAction.EditAsNew -> PhIcons.PencilSimple
             MessageAction.Fork -> PhIcons.GitBranch
             MessageAction.Rewind -> PhIcons.ArrowUUpLeft
             MessageAction.Delete -> PersonaIcons.delete
-        }, destructive = action == MessageAction.Delete, enabled = action != MessageAction.Rewind || extras.rewindBlock == null,
+        }, destructive = action == MessageAction.Delete, enabled = enabled,
             // The session-wide ones under a rule, as web's ⋯ items after the message's own.
             separatorBefore = index > 0 && action in setOf(MessageAction.Fork, MessageAction.Rewind)) { run(action) }
     }
+}
 
 /**
  * Whether the menu may touch this conversation's composer ("Quote" / "Use as context" / "Edit"): not in read-only ones (a sub-agent,
@@ -271,10 +426,6 @@ internal fun ChatComposerState.edit(message: String) {
     restoreMessage(message)
     focusRequest++
 }
-
-/** What "Hand to Persona" sends to the main conversation: the message as context from [title], then the ask. */
-internal fun handoffMessage(title: String, text: String, resources: Resources): String =
-    linkMessage(resources.getString(R.string.chat_menu_handoff_ask), listOf(messageContext(title, text, resources)), resources)
 
 /** The context "Use as context" adds to the composer: the message, titled by its conversation. */
 internal fun messageContext(title: String, text: String, resources: Resources): ChatLinkContext =

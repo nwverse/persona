@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -51,6 +52,59 @@ func (r *Registry) prune(id string, keep ...string) {
 	r.pruneTools(id, keep...)
 }
 
+// hasYielded: a built-in of id is put aside for the installed plugin that took its place.
+func (r *Registry) hasYielded(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.yielded[id] != nil
+}
+
+// RollbackTargetFor is the server-computed rollback affordance for a detail response: it reports
+// whether Rollback would accept the request for the snapshot p and which version it restores. It
+// returns the restored version, builtin=true when that target is the build's compiled-in built-in
+// predecessor (the anchored and anchor-less hand-off paths, #16263) and builtin=false for the
+// previous package, and ok=false when Rollback would refuse. Clients gate their Roll back control
+// on this instead of inferring it from PreviousVersion, which is empty in the anchor-less state
+// even though Rollback succeeds (#21926).
+//
+// The branch decision is a line-for-line mirror of Registry.Rollback's routing and
+// rollbackBuiltin's acceptance. An anchored built-in-predecessor row (PreviousOrigin names the
+// compiled-in built-in) routes exclusively to rollbackBuiltin even though PreviousVersion holds
+// that built-in's version; when this build does not yield the built-in, or the predecessor is not
+// verified, Rollback returns ErrIdentity and the affordance must say unavailable instead of
+// falling through to the PreviousVersion proxy (#21937). Like the action itself, the answer is
+// advisory and re-checked under the operation lock.
+func (r *Registry) RollbackTargetFor(p *Extension) (version string, builtin bool, ok bool) {
+	if p == nil || p.Record.Source != SourceInstalled || errors.Is(p.problemErr, ErrIdentity) || p.Record.AttachedPackage() {
+		return "", false, false
+	}
+	id := p.Record.ID
+	anchored := p.Record.PreviousOrigin == builtinOrigin(id)
+	anchorlessWithYield := p.Record.PreviousVersion == "" && r.hasYielded(id)
+	if p.Record.BuiltinPredecessor && (anchored || anchorlessWithYield) {
+		// Exactly Registry.Rollback's built-in branch: rollbackBuiltin accepts only a verified
+		// predecessor with a yielded snapshot of this build; otherwise it returns ErrIdentity.
+		if p.Record.VerifiedBuiltinPredecessor() {
+			if back := r.yieldedSnapshot(id); back != nil {
+				return back.Record.Version, true, true
+			}
+		}
+		return "", false, false
+	}
+	prev := p.Record.PreviousVersion
+	if prev == "" || p.Record.Remote != nil {
+		return "", false, false
+	}
+	return prev, false, true
+}
+
+// yieldedSnapshot returns a stable copy of the built-in put aside for id, or nil.
+func (r *Registry) yieldedSnapshot(id string) *Extension {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return snapshotExtension(r.yielded[id])
+}
+
 // Rollback goes back to the version installed before the last upgrade.
 func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, error) {
 	unlock, err := r.beginOperation()
@@ -63,8 +117,16 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 		return nil, fmt.Errorf("没有装过扩展 %s", id)
 	}
 	id = old.Record.ID
+	if errors.Is(old.problemErr, ErrIdentity) {
+		return nil, ErrIdentity
+	}
 	if old.Record.AttachedPackage() {
 		return nil, i18n.Err("extension-status.attached_detach_first", i18n.Args{"id": id})
+	}
+	if old.Record.BuiltinPredecessor && (old.Record.PreviousOrigin == builtinOrigin(id) || old.Record.PreviousVersion == "" && r.hasYielded(id)) {
+		// The second case: a build without the built-in rolled the package back to its first version, which dropped
+		// the anchor (no built-in to name); a build with it put the built-in aside again at Load (#16263).
+		return r.rollbackBuiltin(ctx, old, actor, unlock)
 	}
 	prev := old.Record.PreviousVersion
 	if prev == "" || old.Record.Remote != nil {
@@ -85,7 +147,18 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 	if m.ID != previousID || m.Version != prev {
 		return nil, ErrIdentity
 	}
+	sealed, err := verifyWebPackage(ctx, m, r.installedDir(old.Record.StorageKey(), prev), r.platform)
+	if err != nil {
+		return nil, err
+	}
 	var p *Extension
+	mutation := r.settingsWrite(id)
+	defer mutation.finish()
+	var previousMutation *settingsMutation
+	if previousID != id {
+		previousMutation = r.settingsWrite(previousID)
+		defer previousMutation.finish()
+	}
 	err = func() error {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -111,6 +184,10 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 			return err
 		}
 		row := snapshotExtension(cur).Record
+		row.Config, err = rollbackFixedSlots(cur.Full, m, row.Config)
+		if err != nil {
+			return err
+		}
 		row.ExpectedID, row.ExpectedVersion = cur.Record.ID, cur.Record.Version
 		row.ID, row.PreviousID = previousID, ""
 		if previousID != id && !slices.Contains(row.Aliases, id) {
@@ -124,8 +201,20 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 			row.Origin, row.MarketKey = row.PreviousOrigin, row.PreviousMarketKey
 		}
 		row.PreviousOrigin, row.PreviousMarketKey = "", ""
+		if row.BuiltinPredecessor {
+			if !row.VerifiedBuiltinPredecessor() {
+				return ErrIdentity
+			}
+			if err := r.guardHandoff(ctx, old, &row); err != nil {
+				return err
+			}
+			if back := r.yielded[id]; back != nil {
+				row.PreviousVersion, row.PreviousOrigin = back.Record.Version, builtinOrigin(id)
+			}
+		}
 		row.Manifest, _ = json.Marshal(m)
 		row.Granted, row.GrantedDigest = m.Permissions, Digest(m)
+		row.WebBundleLineage = nextWebBundleLineage(old, row.MarketKey, sealed)
 		if err := r.store.PutExtension(ctx, row); err != nil {
 			var unknown *CommitUnknownError
 			if errors.As(err, &unknown) {
@@ -134,6 +223,7 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 			return err
 		}
 		p = r.fromRow(row)
+		p.webBundles = sealed
 		delete(r.extensions, id)
 		r.extensions[row.ID] = p
 		r.prune(row.StorageKey(), prev)
@@ -144,7 +234,8 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 	}
 	unlock()
 	r.audit(ctx, id, "rollback", actor, map[string]any{"from": old.Record.Version, "to": prev})
-	r.changed(Change{ID: p.Record.ID, Kind: "rolled_back", Old: old})
+	previousMutation.finish()
+	mutation.changed(Change{ID: p.Record.ID, Kind: "rolled_back", Old: old})
 	return p, nil
 }
 
@@ -170,6 +261,11 @@ func (r *Registry) Uninstall(ctx context.Context, id string, keepData bool, acto
 		return i18n.Err("extension-status.config_disable_only", i18n.Args{"id": id})
 	}
 	id = old.Record.ID
+	if keepData && errors.Is(old.problemErr, ErrIdentity) {
+		return ErrIdentity
+	}
+	mutation := r.settingsWrite(id)
+	defer mutation.finish()
 	var trash string
 	err = func() error {
 		r.mu.Lock()
@@ -182,7 +278,7 @@ func (r *Registry) Uninstall(ctx context.Context, id string, keepData bool, acto
 		slot := old.Record.StorageKey()
 		dirs := []string{filepath.Join("installed", slot), filepath.Join("tools", slot)}
 		if !keepData {
-			dirs = append(dirs, filepath.Join("data", slot))
+			dirs = append(dirs, filepath.Join("data", slot), filepath.Join("backups", slot)) // its snapshots are its data too
 		}
 		// Its directories move aside before the row goes: one that cannot move fails the uninstall with nothing
 		// changed, rather than leaving data behind an uninstall that said it worked. Load finishes or undoes a move
@@ -218,6 +314,13 @@ func (r *Registry) Uninstall(ctx context.Context, id string, keepData bool, acto
 		delete(r.extensions, id)
 		back := r.yielded[id]
 		if back != nil {
+			if r.handoffs[id] {
+				back = snapshotExtension(back)
+				back.Record.Enabled, back.Record.Config = back.builtinDefaultEnabled, nil
+				back.Record.DisabledContributions, back.Record.PackOff = nil, nil
+				back.Record.InstalledAt, back.Record.UpdatedAt = time.Time{}, time.Time{}
+				back.Manifest = back.Full
+			}
 			delete(r.yielded, id)
 			r.extensions[id] = back
 		}
@@ -235,7 +338,7 @@ func (r *Registry) Uninstall(ctx context.Context, id string, keepData bool, acto
 	}
 	unlock()
 	r.audit(ctx, id, "uninstall", actor, map[string]any{"version": old.Record.Version, "keep_data": keepData})
-	r.changed(Change{ID: id, Kind: "removed", Old: old})
+	mutation.changed(Change{ID: id, Kind: "removed", Old: old})
 	return left
 }
 
@@ -362,12 +465,13 @@ func (r *Registry) moveBack(aside string) error {
 	return os.RemoveAll(aside)
 }
 
-// ownDir says whether rel is one of the directories an uninstall of id moves: installed/<id>, data/<id>, tools/<id>.
+// ownDir says whether rel is one of the directories an uninstall of id moves: installed/<id>, data/<id>, tools/<id>,
+// backups/<id>.
 func ownDir(id, rel string) bool {
 	if id == "" || id != filepath.Base(id) || id == "." || id == ".." {
 		return false
 	}
-	for _, d := range []string{"installed", "data", "tools"} {
+	for _, d := range []string{"installed", "data", "tools", "backups"} {
 		if filepath.Clean(rel) == filepath.Join(d, id) {
 			return true
 		}

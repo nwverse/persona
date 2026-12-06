@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/node/engineport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -119,16 +122,26 @@ func writePID(t *testing.T, home string, pid int, id string) {
 }
 
 // engineHostsFor registers the set's terminal hosts in canonical order; Paseo and the empty set register none.
+// Optional engines-extra hosts (Tern, Rex) are registered only when the module is built in and enabled.
 func TestEngineHostsForSets(t *testing.T) {
+	_, hasExtra := engineport.Get(moduleswitch.Set{})
+	wantTern := []string{host.Herdr}
+	var wantTernRex []string
+	if hasExtra {
+		wantTern = []string{host.Herdr, host.Tern}
+		wantTernRex = []string{host.Tern, host.Rex}
+	}
 	for _, c := range []struct {
 		hosts []string
 		kinds []string
 	}{
 		{[]string{"orca", "herdr"}, []string{host.Herdr, host.Orca}},
-		{[]string{"herdr", "herdr-core", "orca", "paseo", "cindy"}, []string{host.Herdr, host.HerdrCore, host.Orca}},
-		{[]string{"tern", "paseo", "herdr"}, []string{host.Herdr, host.Tern}},
+		{[]string{"herdr", "herdr-core", "orca", "paseo", "cindy", "t3code"}, []string{host.Herdr, host.HerdrCore, host.Orca}},
+		{[]string{"tern", "paseo", "herdr"}, wantTern},
+		{[]string{"rex", "tern", "paseo"}, wantTernRex},
 		{[]string{"paseo"}, nil},
 		{[]string{"cindy"}, nil},
+		{[]string{"t3code"}, nil},
 		{[]string{}, nil},
 	} {
 		ch, err := proto.NormalizeEngineChoice(c.hosts, "")
@@ -142,6 +155,34 @@ func TestEngineHostsForSets(t *testing.T) {
 		if !slices.Equal(kinds, c.kinds) {
 			t.Errorf("%v: hosts %v, want %v", c.hosts, kinds, c.kinds)
 		}
+	}
+}
+
+// The package's tests reach no herdr or herdr-core of the user's: the default hosts a node builds talk to the sockets
+// TestMain points nowhere, and look for no other herdr sessions of the account, whatever shell ran the tests.
+func TestDefaultHostsReachNoServerOfTheUsers(t *testing.T) {
+	ch, err := proto.NormalizeEngineChoice([]string{"herdr", "herdr-core"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, h := range engineHostsFor(ch, nil) {
+		switch h := h.(type) {
+		case *herdrHost:
+			seen++
+			if h.c.Socket != noHerdrSocket || h.c.Session != "" || h.named != nil {
+				t.Errorf("herdr host: socket %q, session %q, named sessions %v", h.c.Socket, h.c.Session, h.named != nil)
+			}
+		case *herdrCoreHost:
+			seen++
+			// On Windows herdr-core is a named pipe: HC_SOCKET counts only as one (socket_windows.go).
+			if runtime.GOOS != "windows" && h.c.Socket != noHerdrCoreSocket {
+				t.Errorf("herdr-core host: socket %q", h.c.Socket)
+			}
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("%d of the two hosts", seen)
 	}
 }
 

@@ -6,6 +6,10 @@ import SwiftUI
 /// while the hub says it needs the user and no card was read (a prompt only its terminal shows); its cards sit under its
 /// name, oldest first. A card that belongs to no session (`personad ask` outside herdr) is a row of its own. Rows go
 /// oldest first: by their oldest card or, with none, by when the session started waiting.
+/// A card its task's supervisor holds (`Interaction.supervisorHeld`) is the supervisor's, not the user's: it is in no
+/// row, and a session whose pending cards here are all held (one at least) is no row either, though its state says
+/// needs_you (the terminal dialog behind a held screen card is what makes it so); with one card that is not held it is a
+/// row with that card alone (D11 of docs/plans/plan-derived-counts.md, confirmed 2026-11-23).
 nonisolated extension AgentsNeedsYou {
     struct Row: Identifiable, Equatable {
         /// The session that waits; a sessionless card's own key.
@@ -29,17 +33,30 @@ nonisolated extension AgentsNeedsYou {
     static func rows(cards: [Interaction], waiting: [Session]) -> [Row] {
         var rows: [Row] = []
         var at: [SessionKey: Int] = [:]
+        let waitingKeys = Set(waiting.map(\.key))
+        // The sessions a card its task's supervisor holds sits under: no row of their own unless a card not held is.
+        var held: Set<SessionKey> = []
         for ix in cards {
+            // A folded child's card counts under its parent (same-machine or cross-machine), once, and only when that
+            // parent is a row here. Orphan subagent cards stay visible in Needs You under their own key.
+            let home = ix.requestHomeKey
+            let key = home != ix.sessionKey && waitingKeys.contains(home) ? home : ix.sessionKey
+            if ix.supervisorHeld {
+                if !ix.isSessionless { held.insert(key) }
+                continue
+            }
             if ix.isSessionless {
                 rows.append(Row(key: ix.sessionKey, cards: [ix], since: ix.createdAt))
-            } else if let i = at[ix.sessionKey] {
+                continue
+            }
+            if let i = at[key] {
                 rows[i].cards.append(ix)
             } else {
-                at[ix.sessionKey] = rows.count
-                rows.append(Row(key: ix.sessionKey, cards: [ix], since: ix.createdAt))
+                at[key] = rows.count
+                rows.append(Row(key: key, cards: [ix], since: ix.createdAt))
             }
         }
-        for s in waiting where at[s.key] == nil {
+        for s in waiting where at[s.key] == nil && !held.contains(s.key) {
             at[s.key] = rows.count
             rows.append(Row(key: s.key, cards: [], since: s.stateSince ?? s.updatedAt))
         }
@@ -55,13 +72,46 @@ nonisolated extension AgentsNeedsYou {
     /// The sessions that wait for the user whether or not a card was read, as the Needs You filter matches them;
     /// never the Persona tab's own conversations.
     static func waiting(_ sessions: [Session]) -> [Session] {
-        sessions.filter { !$0.assistant && $0.countedState == .needsYou }
+        ChildSessions.fold(sessions.filter { $0.hiddenByDirectory != true }).filter { !$0.assistant && $0.countedState == .needsYou }
     }
 
-    /// The Agents tab's badge: its rows less the ones that are not the tab's to announce (`TabBadges.place`): the
-    /// muted agents and spaces, and a quiet task's agents, which the main conversation tells about.
-    static func badge(_ rows: [Row], place: (SessionKey) -> TabBadges.Place) -> Int {
-        rows.count { place($0.key) == .agents }
+    /// The Agents tab's badge: its rows less the ones that are not the tab's to announce (`counts`).
+    static func badge(_ rows: [Row], session: (SessionKey) -> Session? = { _ in nil },
+                      place: (SessionKey) -> TabBadges.Place) -> Int {
+        rows.count { counts($0, session: session, place: place) }
+    }
+
+    /// Whether a row counts in the Agents tab's Needs you: a session the hub sent a view for counts exactly when its view
+    /// says so (`AgentView.counted`, fleetcount's decision, never recomputed); for a sessionless card and a hub without
+    /// `agent_view`, the rows that are the tab's to announce (`TabBadges.place`): no muted agents and spaces, and no
+    /// quiet task's agents, which the main conversation tells about.
+    static func counts(_ row: Row, session: (SessionKey) -> Session?, place: (SessionKey) -> TabBadges.Place) -> Bool {
+        if let view = session(row.key)?.view { return view.counted == true }
+        return place(row.key) == .agents
+    }
+
+    /// The row each session of `sessions` is in, as the hub's fleetcount decides it, for a hub that sends no view
+    /// (`AgentViewFallback.Row`): `rows` (all of them, `rows(cards:waiting:)`) and its `counted` subset, and the pending
+    /// `cards` (supervisor-held ones included). Replayed against spec/fixtures/agent-view.
+    static func fallbackRows(_ sessions: [Session], rows: [Row], counted: [Row], cards: [Interaction]) -> [SessionKey: AgentViewFallback.Row] {
+        let countedKeys = Set(counted.map(\.key))
+        var out: [SessionKey: AgentViewFallback.Row] = [:]
+        for r in rows {
+            if r.cards.first?.isSessionless == true { continue }
+            let owners = r.cards.contains { $0.delegating != true }
+            // A row none of whose cards is the owner's yet (all questions the assistant still decides on) counts nowhere
+            // on the hub (D11), though this app's badge still counts it for a hub without views (the needs-you
+            // fixture's known difference).
+            out[r.key] = r.cards.isEmpty ? .dialog(counted: countedKeys.contains(r.key))
+                : .cards(n: r.cards.count, held: !owners, counted: owners && countedKeys.contains(r.key))
+        }
+        for s in sessions where out[s.key] == nil {
+            let own = cards.filter { !$0.isSessionless && $0.sessionKey == s.key }
+            if own.isEmpty { out[s.key] = AgentViewFallback.Row.noRow; continue }
+            if own.allSatisfy(\.supervisorHeld) { out[s.key] = .supervised; continue }
+            out[s.key] = .elsewhere(n: own.count, held: !own.contains { $0.delegating != true })
+        }
+        return out
     }
 }
 
@@ -74,6 +124,7 @@ struct NeedsYouWaitingCard: View {
     var machine: String?
     /// The list's cell is the card: no chrome of its own (as `InteractionPreviewCard`'s `inCell`).
     var inCell = true
+    var preferHerdrTabName = false
     var open: () -> Void
 
     var body: some View {
@@ -84,17 +135,15 @@ struct NeedsYouWaitingCard: View {
                     .scaledFrame(width: Theme.Size.icon) // the cards' icon column
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                     Text(Self.title(session)).font(Theme.Font.heading).lineLimit(1)
-                    Text(NeedsYouWaitingCard.place(session, machine: machine))
+                    Text(NeedsYouWaitingCard.place(session, machine: machine, preferHerdrTabName: preferHerdrTabName))
                         .font(Theme.Font.label)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 Spacer()
-                #if !os(macOS)
                 if !Self.onComputer(session) {
                     ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
                 }
-                #endif
             }
             if let line = Self.line(session) {
                 Text(line)
@@ -132,21 +181,14 @@ struct NeedsYouWaitingCard: View {
     }
 
     /// The session's name and its computer, as a card's place line reads.
-    static func place(_ session: Session?, machine: String?) -> String {
-        [session?.displayTitle, machine].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    static func place(_ session: Session?, machine: String?, preferHerdrTabName: Bool = false) -> String {
+        [session?.displayTitle(preferTab: preferHerdrTabName), machine].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     /// The Mac: under the title, after the icon's column, as the cards' lines sit (`InteractionPreviewCard`).
     private struct UnderTitle: ViewModifier {
         func body(content: Content) -> some View {
-            #if os(macOS)
-            HStack(spacing: Theme.Space.s) {
-                Spacer(minLength: 0).scaledFrame(width: Theme.Size.icon)
-                content
-            }
-            #else
             content
-            #endif
         }
     }
 
@@ -163,6 +205,7 @@ struct CompactWaitingRow: View {
     var session: Session?
     var machine: String?
     var since: Date?
+    var preferHerdrTabName = false
 
     var body: some View {
         HStack(spacing: CompactList.gap) {
@@ -172,7 +215,7 @@ struct CompactWaitingRow: View {
                 .scaledFrame(width: CompactList.mark)
             HStack(alignment: .firstTextBaseline, spacing: CompactList.gap) {
                 Text(NeedsYouWaitingCard.title(session)).font(CompactList.titleUnread).lineLimit(1).fixedSize()
-                Text(NeedsYouWaitingCard.place(session, machine: machine))
+                Text(NeedsYouWaitingCard.place(session, machine: machine, preferHerdrTabName: preferHerdrTabName))
                     .font(CompactList.meta).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: Theme.Space.xs)

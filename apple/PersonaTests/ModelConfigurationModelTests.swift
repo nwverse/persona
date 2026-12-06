@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 @MainActor
 struct ModelConfigurationModelTests {
@@ -165,6 +166,54 @@ struct ModelConfigurationModelTests {
         #expect(hub.sent("PATCH", "/api/v1/model-config/purposes/inbox.agent").count == 2)
         #expect(hub.sent("PATCH", "/api/v1/model-config/purposes/agent.new").isEmpty)
         #expect(hub.sent("PATCH", "/api/v1/model-config/purposes/lark.agent").isEmpty)
+    }
+
+    /// The AI twin's own permission is part of the same Model Configuration record. Saving another field must not drop it,
+    /// and restoring the inherited model settings clears it explicitly so the hub applies the Inbox's safe default.
+    @Test func inboxPermissionOverrideSurvivesSavingAndResetWritesExplicitNull() async throws {
+        let twin = Self.twin
+            .replacingOccurrences(of: #""override":{}"#, with: #""override":{"permission_mode":"bypassPermissions"}"#)
+            .replacingOccurrences(of: #""effort":"medium"}"#, with: #""effort":"medium","permission_mode":"bypassPermissions"}"#)
+            .replacingOccurrences(of: #"["provider","model","effort"]"#, with: #"["provider","model","effort","permission_mode"]"#)
+        let detail = #"{"purpose":\#(twin),"providers":\#(Self.providers)}"#
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/model-config/purposes/inbox.agent", json: detail)
+        var bodies: [[String: Any]] = []
+        hub.on("PATCH", "/api/v1/model-config/purposes/inbox.agent") { req in
+            bodies.append(try JSONSerialization.jsonObject(with: req.body ?? Data()) as! [String: Any])
+            return Data(detail.utf8)
+        }
+        let page = make(hub)
+        await page.load(purposeID: "inbox.agent")
+        #expect(!page.draft.isEmpty, "the saved permission override must survive decoding")
+        page.draft.model = "twin-model"
+        #expect(await page.save())
+        page.restoreInheritance()
+        #expect(await page.save())
+        #expect(bodies.count == 2)
+        #expect(bodies.first?["permission_mode"] as? String == "bypassPermissions")
+        #expect(bodies.last?["permission_mode"] is NSNull, "reset must write permission_mode: null, not omit it")
+        #expect(hub.sent("PATCH", "/api/v1/model-config/purposes/agent.new").isEmpty)
+    }
+
+    @Test func inboxUnsetPermissionDoesNotInheritAgentsAndPlanIsNotOffered() async throws {
+        let hub = FakeHub()
+        let twin = Self.twin
+            .replacingOccurrences(of: #""effort":"medium"}"#, with: #""effort":"medium","permission_mode":"bypassPermissions"}"#)
+            .replacingOccurrences(of: #"["provider","model","effort"]"#, with: #"["provider","model","effort","permission_mode"]"#)
+        hub.on("GET", "/api/v1/model-config/purposes/inbox.agent", json: #"{"purpose":\#(twin),"providers":\#(Self.providers)}"#)
+        let page = make(hub)
+        await page.load(purposeID: "inbox.agent")
+        #expect(page.permissionModeInEffect == "default")
+        #expect(page.draft.permissionMode == nil && !page.dirty)
+        #expect(page.permissionModes.map(\.id) == ["default", "acceptEdits", "auto", "bypassPermissions"])
+        #expect(page.permissionModeDefaultLabel == String(localized: "Default Permissions"))
+
+        let legacyPlan = twin.replacingOccurrences(of: #""override":{}"#, with: #""override":{"permission_mode":"plan"}"#)
+        hub.on("GET", "/api/v1/model-config/purposes/inbox.agent", json: #"{"purpose":\#(legacyPlan),"providers":\#(Self.providers)}"#)
+        await page.load(purposeID: "inbox.agent")
+        #expect(page.permissionModeInEffect == "default")
+        #expect(page.draft.permissionMode == nil && !page.dirty)
     }
 
     /// A hub from before #4232 keeps the twin a read-only use: it is not listed apart and opens Agents.
@@ -346,5 +395,145 @@ struct ModelConfigurationModelTests {
         let body = try JSONSerialization.jsonObject(with: JSON.encoder.encode(task)) as! [String: Any]
         #expect(body["launcher"] == nil && body["effort"] == nil)
         #expect(body["title"] as? String == "早报")
+    }
+
+    @Test func claudeSettingDecodesIgnoredValueForInvalidCodexConfigModel() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/machines/m1/codex-settings", json: #"{"settings":[{"key":"model","title":"Default model","detail":"config.toml sets \"GPT-6.2 Sol\", which isn't a valid model ID.","type":"enum","options":["gpt-6.2-sol","codex-mini-latest"],"ignored_value":"GPT-6.2 Sol"}]}"#)
+        let settings = try await hub.client.codexSettings(machine: "m1")
+        let model = try #require(settings.first)
+        #expect(model.type == "enum")
+        #expect(model.options == ["gpt-6.2-sol", "codex-mini-latest"])
+        #expect(model.ignoredValue == "GPT-6.2 Sol")
+    }
+
+    @Test func discoverSavedProviderModelsMapsModelsAndSurfacesErrors() async throws {
+        let hub = FakeHub()
+        hub.on("POST", "/api/v1/launchers/discover") { req in
+            let body = try JSONSerialization.jsonObject(with: req.body ?? Data()) as? [String: Any]
+            let name = body?["name"] as? String
+            if name == "broken" {
+                return Data(#"{"models":[],"error":"bad api key"}"#.utf8)
+            }
+            #expect(name == "custom")
+            return Data(#"{"models":[{"id":"gpt-6.2-sol","title":"GPT-6.2 Sol","efforts":["low","high"],"default_effort":"high"}]}"#.utf8)
+        }
+        let ok = try await hub.client.discoverSavedProviderModels(name: "custom")
+        #expect(ok.agent == "api")
+        #expect(ok.models.map(\.id) == ["gpt-6.2-sol"])
+        #expect(ok.models.first?.displayName == "GPT-6.2 Sol")
+        #expect(ok.models.first?.efforts == ["low", "high"])
+        #expect(ok.models.first?.defaultEffort == "high")
+
+        await #expect(throws: APIError.self) {
+            _ = try await hub.client.discoverSavedProviderModels(name: "broken")
+        }
+    }
+
+    @Test func resolvedBindingsAndLocalDefaultDecodeAndFilterEffortsBySelectedModel() throws {
+        let json = #"""
+        {
+          "purpose": {
+            "id": "assistant",
+            "name": "Main Chat",
+            "group": "Default",
+            "kind": "launcher",
+            "override": {},
+            "effective": {"provider": "launcher.codex"},
+            "effective_resolved": {
+              "provider": "launcher.codex",
+              "provider_name": "Codex",
+              "model": "gpt-6.2-sol",
+              "model_name": "GPT-6.2 Sol",
+              "effort": "high",
+              "origin_kind": "local_cli",
+              "origin_label": "Codex local config (~/.codex/config.toml)",
+              "jump_target": "agent:codex",
+              "warning": "Ignored invalid local model",
+              "warning_target": "agent:codex",
+              "model_efforts": ["low", "high"]
+            },
+            "revision": 2,
+            "fields": ["provider", "model", "effort"]
+          },
+          "providers": [{"id": "launcher.codex", "name": "Codex", "kind": "launcher"}]
+        }
+        """#
+        let detail = try JSON.decoder.decode(ModelPurposeDetail.self, from: Data(json.utf8))
+        #expect(detail.purpose.effectiveResolved?.model == "gpt-6.2-sol")
+        #expect(ModelConfigurationModel.parseOriginJumpTarget(detail.purpose.effectiveResolved?.jumpTarget) == .agent(.codex))
+        #expect(ModelConfigurationModel.parseOriginJumpTarget("purpose:assistant") == .purpose("assistant"))
+        #expect(ModelConfigurationModel.parseOriginJumpTarget("providers") == .providers)
+        #expect(ModelConfigurationModel.parseOriginJumpTarget("agent:omp") == nil)
+
+        let listJSON = #"""
+        {
+          "agent": "codex",
+          "models": [
+            {"id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "efforts": ["low", "high"], "default_effort": "low", "default": true},
+            {"id": "mini", "name": "Mini", "resolved": "gpt-mini", "efforts": ["minimal", "low"]}
+          ],
+          "local_default": {
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "origin_file": "~/.codex/config.toml",
+            "settings_target": "codex"
+          }
+        }
+        """#
+        let list = try JSON.decoder.decode(LauncherModels.self, from: Data(listJSON.utf8))
+        #expect(list.localDefault?.originFile == "~/.codex/config.toml")
+        #expect(ModelConfigurationModel.filteredEffortLevels(for: "gpt-6.2-sol", in: list, resolved: detail.purpose.effectiveResolved, currentEffort: nil) == ["low", "high"])
+        #expect(ModelConfigurationModel.filteredEffortLevels(for: "gpt-mini", in: list, resolved: nil, currentEffort: "max", allowOff: true) == ["off", "minimal", "low", "max"])
+        #expect(ModelConfigurationModel.resolvedDefaultEffort(for: "gpt-6.2-sol", in: list, resolved: detail.purpose.effectiveResolved) == "low")
+
+        let page = ModelConfigurationModel(deps: .init(api: { nil }))
+        let summary = page.modelSummary(detail.purpose)
+        #expect(summary.contains("GPT-6.2 Sol (gpt-6.2-sol)"))
+    }
+
+    @Test func childOverrideDetectionOverviewAndResetPreserveRuntime() async throws {
+        let runtimeOnlyChild = #"{"id":"assistant.main","category_id":"assistant","parent":"assistant","name":"Main Chat","group":"Default","kind":"launcher","override":{"runtime":"agentsdk"},"effective":{"provider":"launcher.codex","model":"gpt-6.2-sol","runtime":"agentsdk"},"revision":3,"fields":["provider","model","effort","runtime"]}"#
+        let pinnedChild = #"{"id":"lark.agent","category_id":"agent.new","parent":"agent.new","name":"飞书 /agent","group":"Agents","kind":"launcher","override":{"model":"custom-model","runtime":"agentsdk"},"effective":{"provider":"launcher.strong","model":"custom-model","effort":"medium","runtime":"agentsdk"},"revision":7,"fields":["provider","model","effort","runtime"]}"#
+        let catalogBefore = #"{"purposes":[\#(runtimeOnlyChild),\#(Self.purpose),\#(pinnedChild)],"providers":\#(Self.providers)}"#
+        let catalogAfter = #"{"purposes":[\#(runtimeOnlyChild),\#(Self.purpose),\#(Self.lark)],"providers":\#(Self.providers)}"#
+
+        let hub = FakeHub()
+        var currentCatalog = catalogBefore
+        hub.on("GET", "/api/v1/model-config") { _ in Data(currentCatalog.utf8) }
+        var sentPatch: [String: Any] = [:]
+        hub.on("PATCH", "/api/v1/model-config/purposes/lark.agent") { req in
+            sentPatch = try self.decodeJSON(try #require(req.body))
+            currentCatalog = catalogAfter
+            return Data(Self.larkDetail.utf8)
+        }
+
+        let page = make(hub)
+        await page.load()
+
+        let mainItem = try #require(page.purposes.first { $0.id == "assistant.main" })
+        let larkItem = try #require(page.purposes.first { $0.id == "lark.agent" })
+        #expect(!ModelConfigurationModel.hasChildOverride(mainItem))
+        #expect(ModelConfigurationModel.hasChildOverride(larkItem))
+        #expect(page.pinnedChildOverrides.map(\.id) == ["lark.agent"])
+        #expect(page.effectiveOverviewItems.map(\.slot) == [.mainChat, .scheduled, .newAgent, .background])
+
+        #expect(await page.resetPurposeOverride(larkItem))
+        #expect(sentPatch["provider"] is NSNull)
+        #expect(sentPatch["model"] is NSNull)
+        #expect(sentPatch["effort"] is NSNull)
+        #expect(sentPatch["runtime"] == nil)
+        #expect(page.pinnedChildOverrides.isEmpty)
+
+        // Follow target label names the concrete parent and appends active scheme when present.
+        let followLarkPlain = page.followTargetLabel(for: larkItem, activeProfileName: nil)
+        #expect(followLarkPlain.contains(ModelConfigurationModel.EffectiveOverviewEntry.Slot.newAgent.title))
+        let followMainWithScheme = page.followTargetLabel(for: mainItem, activeProfileName: "Work")
+        #expect(followMainWithScheme.contains("Work"))
+        #expect(followMainWithScheme.contains(String(localized: "New Persona chats [Model Configuration]")))
+    }
+
+    private func decodeJSON(_ data: Data) throws -> [String: Any] {
+        try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 }

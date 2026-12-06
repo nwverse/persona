@@ -1,17 +1,23 @@
 // Comparing two versions of a document in the Git panel (docs/web/web.md "Compare", #1437; iOS / Mac: #1299): each side's text
 // by page / paragraph / slide / sheet, then a line diff like code. Pure apart from the readers' parsers, which are
 // passed in or imported lazily by the caller; tested in compare.test.ts.
-import type JSZip from "jszip";
+import type { DocumentParts } from "./document-archive";
 import type { WorkBook } from "xlsx";
 import { t } from "../i18n";
+import { diffLines, type Op } from "./diff-lines";
+import { DOCUMENT_TEXT_CHARS, DocumentPreviewLimit } from "./document-preview-limits";
+import { workbookText, type WorkbookText } from "./workbook-text";
+
+// The line diff lives in diff-lines.ts so a work group's edit rows (ActionRow, on the first screen) get it without
+// this file's document readers and their lib-compare strings.
+export { diffLines };
+export type { Op };
 
 /** One page / slide / sheet: what it is called and its lines of text. */
 export interface Unit {
   label: string;
   lines: string[];
 }
-
-export type Op = { kind: "same" | "add" | "del"; text: string };
 
 /** A table row whose cells changed: each cell before and after (equal when that cell did not change). */
 export type RowChange = { kind: "row"; cells: { old: string; new: string }[] };
@@ -33,16 +39,27 @@ export function pairRows(ops: Op[]): (Op | RowChange)[] {
     while (a < ops.length && ops[a].kind === "add") a++;
     const dels = ops.slice(i, d);
     const adds = ops.slice(d, a);
-    // pair the k-th removed line with the k-th added one when both are rows of the same width
+    // pair the k-th removed line with the k-th added one when both are rows of the same width, preserving order
     const isRowPair = (k: number) => k < adds.length && dels[k].text.includes(ROW_SEP) && dels[k].text.split(ROW_SEP).length === adds[k].text.split(ROW_SEP).length;
-    const paired = new Set<number>();
-    dels.forEach((o, k) => {
-      if (!isRowPair(k)) return;
-      paired.add(k);
-      const after = adds[k].text.split(ROW_SEP);
-      out.push({ kind: "row", cells: o.text.split(ROW_SEP).map((b, j) => ({ old: b, new: after[j] })) });
-    });
-    out.push(...dels.filter((_, k) => !paired.has(k)), ...adds.filter((_, k) => !paired.has(k)));
+    let pendingDels: Op[] = [];
+    let pendingAdds: Op[] = [];
+    const flushPending = () => {
+      out.push(...pendingDels, ...pendingAdds);
+      pendingDels = [];
+      pendingAdds = [];
+    };
+    const n = Math.max(dels.length, adds.length);
+    for (let k = 0; k < n; k++) {
+      if (k < dels.length && isRowPair(k)) {
+        flushPending();
+        const after = adds[k].text.split(ROW_SEP);
+        out.push({ kind: "row", cells: dels[k].text.split(ROW_SEP).map((b, j) => ({ old: b, new: after[j] })) });
+      } else {
+        if (k < dels.length) pendingDels.push(dels[k]);
+        if (k < adds.length) pendingAdds.push(adds[k]);
+      }
+    }
+    flushPending();
     i = a;
   }
   return out;
@@ -64,53 +81,19 @@ export function flatten(units: Unit[]): string[] {
   return units.flatMap((u) => [HEADER + u.label, ...u.lines]);
 }
 
-/**
- * Myers' line diff (the one git uses). Inputs past `limit` lines in all, or with more than `maxEdits` changes, come
- * back as null: too much to show as a diff.
- */
-export function diffLines(a: string[], b: string[], limit = 60_000, maxEdits = 6_000): Op[] | null {
-  const n = a.length;
-  const m = b.length;
-  if (n + m > limit) return null;
-  const max = Math.min(n + m, maxEdits);
-  const off = max + 1;
-  const v = new Int32Array(2 * max + 3);
-  const trace: Int32Array[] = [];
-  let found = -1;
-  for (let d = 0; d <= max; d++) {
-    trace.push(v.slice());
-    for (let k = -d; k <= d; k += 2) {
-      let x = k === -d || (k !== d && v[off + k - 1] < v[off + k + 1]) ? v[off + k + 1] : v[off + k - 1] + 1;
-      let y = x - k;
-      while (x < n && y < m && a[x] === b[y]) {
-        x++;
-        y++;
-      }
-      v[off + k] = x;
-      if (x >= n && y >= m) {
-        found = d;
-        break;
-      }
+export function compareDocumentLines(before: Unit[], after: Unit[], maxEdits = 768): Op[] | null {
+  let lines = 0;
+  let chars = 0;
+  for (const side of [before, after]) {
+    for (const unit of side) {
+      lines += 1 + unit.lines.length;
+      if (lines > 12_000) return null;
+      chars += unit.label.length;
+      for (const line of unit.lines) chars += line.length;
+      if (chars > DOCUMENT_TEXT_CHARS) return null;
     }
-    if (found >= 0) break;
   }
-  if (found < 0) return null;
-  // walk back through the saved frontiers
-  const ops: Op[] = [];
-  let x = n;
-  let y = m;
-  for (let d = found; d > 0; d--) {
-    const pv = trace[d];
-    const k = x - y;
-    const prevK = k === -d || (k !== d && pv[off + k - 1] < pv[off + k + 1]) ? k + 1 : k - 1;
-    const prevX = pv[off + prevK];
-    const prevY = prevX - prevK;
-    while (x > prevX && y > prevY) ops.push({ kind: "same", text: a[--x] }), y--;
-    if (x === prevX) ops.push({ kind: "add", text: b[--y] });
-    else ops.push({ kind: "del", text: a[--x] });
-  }
-  while (x > 0 && y > 0) ops.push({ kind: "same", text: a[--x] }), y--;
-  return ops.reverse();
+  return diffLines(flatten(before), flatten(after), 12_000, maxEdits);
 }
 
 /** The changed stretches with `context` unchanged lines around each, labeled by the unit they start in. */
@@ -122,6 +105,8 @@ export function hunks(ops: Op[], context = 2): Hunk[] {
     if (o.text.startsWith(HEADER)) unit = o.text.slice(HEADER.length);
     unitAt.push(unit);
   }
+  const isHeader = (o: Op) => o.text.startsWith(HEADER);
+  const isSameHeader = (o: Op) => o.kind === "same" && isHeader(o);
   const changed = ops.map((o) => o.kind !== "same");
   let i = 0;
   let last = 0;
@@ -130,21 +115,28 @@ export function hunks(ops: Op[], context = 2): Hunk[] {
       i++;
       continue;
     }
-    const start = Math.max(last, i - context);
+    let start = i;
+    while (start > last && i - start < context && !isSameHeader(ops[start - 1])) start--;
     let end = i;
     while (end < ops.length) {
       if (changed[end]) {
         end++;
         continue;
       }
+      if (isSameHeader(ops[end])) break;
       let j = end;
-      while (j < ops.length && !changed[j] && j - end < context * 2) j++;
-      if (j < ops.length && changed[j] && j - end < context * 2) end = j;
+      while (j < ops.length && !changed[j] && !isSameHeader(ops[j]) && j - end <= context * 2) j++;
+      if (j < ops.length && changed[j] && !isSameHeader(ops[j]) && j - end <= context * 2) end = j;
       else break;
     }
-    const stop = Math.min(ops.length, end + context);
-    const slice = ops.slice(start, stop).filter((o) => !(o.text.startsWith(HEADER) && o.kind === "same"));
-    out.push({ unit: unitAt[start] || unitAt[i], ops: slice, skippedBefore: start - last });
+    let stop = end;
+    while (stop < ops.length && stop - end < context && !isSameHeader(ops[stop])) stop++;
+    const slice = ops.slice(start, stop).filter((o) => !isSameHeader(o));
+    let skippedBefore = 0;
+    for (let k = last; k < start; k++) {
+      if (!isHeader(ops[k])) skippedBefore++;
+    }
+    out.push({ unit: unitAt[start] || unitAt[i], ops: slice, skippedBefore });
     last = stop;
     i = stop;
   }
@@ -166,11 +158,45 @@ const linesOf = (s: string) =>
 
 type ParseXML = (s: string) => Document;
 
+function childElements(el: Element, localName: string): Element[] {
+  const out: Element[] = [];
+  for (let c = el.firstChild; c; c = c.nextSibling) {
+    if (c.nodeType === 1 && (c as Element).localName === localName) out.push(c as Element);
+  }
+  return out;
+}
+
+function cellText(tc: Element): string {
+  const parts: string[] = [];
+  const collectRuns = (node: Element, buf: string[]) => {
+    for (let k = node.firstChild; k; k = k.nextSibling) {
+      if (k.nodeType !== 1) continue;
+      const ke = k as Element;
+      if (ke.localName === "t") buf.push(ke.textContent ?? "");
+      else if (ke.localName === "tab") buf.push("\t");
+      else if (ke.localName === "br") buf.push(" ");
+      else if (ke.localName !== "del" && ke.localName !== "instrText") collectRuns(ke, buf);
+    }
+  };
+  for (let k = tc.firstChild; k; k = k.nextSibling) {
+    if (k.nodeType !== 1) continue;
+    const ke = k as Element;
+    if (ke.localName === "del" || ke.localName === "instrText") continue;
+    const buf: string[] = [];
+    collectRuns(ke, buf);
+    const piece = buf.join("").trim();
+    if (piece) parts.push(piece);
+  }
+  return parts.join(" ");
+}
+
 /** A Word document's paragraphs (tables' cells one per line), split into pages where the document breaks them. */
-export async function docxUnits(zip: JSZip, parse: ParseXML): Promise<Unit[]> {
+export async function docxUnits(zip: DocumentParts, parse: ParseXML): Promise<Unit[]> {
   const f = zip.file("word/document.xml");
   if (!f) throw new Error(t("lib-compare.invalid_docx"));
   const doc = parse(await f.async("string"));
+  const root = doc.documentElement;
+  if (!root) throw new Error(t("lib-compare.invalid_docx"));
   const units: Unit[] = [{ label: t("lib-compare.page", { n: 1 }), lines: [] }];
   const walk = (el: Element) => {
     for (let c = el.firstChild; c; c = c.nextSibling) {
@@ -178,46 +204,56 @@ export async function docxUnits(zip: JSZip, parse: ParseXML): Promise<Unit[]> {
       const e = c as Element;
       if (e.localName === "tbl") {
         // a table row reads as one line, its cells joined with " | ", so a change shows the row it is in
-        for (const tr of [...e.getElementsByTagName("w:tr")].filter((r) => r.parentNode === e)) {
-          const cells = [...tr.getElementsByTagName("w:tc")]
-            .filter((tc) => tc.parentNode === tr)
-            .map((tc) =>
-              [...tc.getElementsByTagName("w:t")]
-                .map((w) => w.textContent ?? "")
-                .join("")
-                .trim(),
-            );
+        for (const tr of childElements(e, "tr")) {
+          const cells = childElements(tr, "tc").map(cellText);
           if (cells.some(Boolean)) units[units.length - 1].lines.push(cells.join(ROW_SEP));
         }
       } else if (e.localName === "p") {
         let text = "";
-        let pageBreak = false;
+        let brokeEmpty = false;
+        const flush = () => {
+          units[units.length - 1].lines.push(...linesOf(text));
+          text = "";
+        };
+        const breakPage = () => {
+          if (brokeEmpty && !text.trim()) return;
+          flush();
+          units.push({ label: t("lib-compare.page", { n: units.length + 1 }), lines: [] });
+          brokeEmpty = true;
+        };
         const collect = (n: Element) => {
           for (let k = n.firstChild; k; k = k.nextSibling) {
             if (k.nodeType !== 1) continue;
             const ke = k as Element;
-            if (ke.localName === "t") text += ke.textContent ?? "";
-            else if (ke.localName === "tab") text += "\t";
-            else if (ke.localName === "br" && ke.getAttribute("w:type") === "page") pageBreak = true;
-            else if (ke.localName === "lastRenderedPageBreak") pageBreak = true;
+            if (ke.localName === "t") {
+              const run = ke.textContent ?? "";
+              if (run.trim()) brokeEmpty = false;
+              text += run;
+            } else if (ke.localName === "tab") text += "\t";
+            else if (ke.localName === "br") {
+              const brType = ke.getAttribute("w:type") ?? ke.getAttribute("type");
+              if (brType === "page") breakPage();
+              else text += "\n";
+            } else if (ke.localName === "lastRenderedPageBreak") breakPage();
             else if (ke.localName !== "del" && ke.localName !== "instrText") collect(ke);
           }
         };
         collect(e);
-        if (pageBreak) units.push({ label: t("lib-compare.page", { n: units.length + 1 }), lines: [] });
-        if (text.trim()) units[units.length - 1].lines.push(text.replace(/\s+$/, ""));
+        flush();
       } else walk(e);
     }
   };
-  const body = doc.getElementsByTagName("w:body")[0] ?? doc.documentElement;
+  const body = childElements(root, "body")[0] ?? root;
   walk(body);
-  return units.filter((u, i) => u.lines.length || i === 0);
+  return units
+    .filter((u, i) => u.lines.length || i === 0)
+    .map((u, i) => ({ ...u, label: t("lib-compare.page", { n: i + 1 }) }));
 }
 
 /** A deck's text, slide by slide (notes after a marker). */
-export async function pptxUnits(zip: JSZip, parse: ParseXML): Promise<Unit[]> {
+export async function pptxUnits(zip: DocumentParts, parse: ParseXML, signal?: AbortSignal): Promise<Unit[]> {
   const { readPptx } = await import("./pptx"); // with Office previews' own chunk, not the Git panel's
-  const deck = await readPptx(zip, parse);
+  const deck = await readPptx(zip, parse, { images: false, signal });
   return deck.slides.map((s, i) => {
     const lines: string[] = [];
     for (const sh of s.shapes) {
@@ -233,26 +269,46 @@ export async function pptxUnits(zip: JSZip, parse: ParseXML): Promise<Unit[]> {
   });
 }
 
-/** A workbook's sheets as rows of tab-separated cells. */
-export function workbookUnits(XLSX: typeof import("xlsx"), wb: WorkBook): Unit[] {
-  return wb.SheetNames.map((name) => ({ label: t("lib-compare.sheet", { name }), lines: linesOf(XLSX.utils.sheet_to_csv(wb.Sheets[name], { FS: "\t", blankrows: false })) }));
+export function workbookTextUnits(sheets: WorkbookText[]): Unit[] {
+  return sheets.map(({ name, text }) => ({ label: t("lib-compare.sheet", { name }), lines: linesOf(text) }));
+}
+
+export function workbookUnits(XLSX: typeof import("xlsx"), wb: WorkBook, maxCells?: number): Unit[] {
+  return workbookTextUnits(workbookText(XLSX, wb, maxCells));
 }
 
 /** A PDF's text page by page, lines as pdf.js sees them end. */
-export async function pdfUnits(data: ArrayBuffer): Promise<Unit[]> {
+export async function pdfUnits(data: ArrayBuffer, signal?: AbortSignal, maxPages = 500): Promise<Unit[]> {
   const pdfjs = await import("pdfjs-dist");
   const { default: worker } = await import("pdfjs-dist/build/pdf.worker.min.mjs?url");
   pdfjs.GlobalWorkerOptions.workerSrc = worker;
+  signal?.throwIfAborted();
   const task = pdfjs.getDocument({ data: new Uint8Array(data) });
-  const doc = await task.promise;
-  const units: Unit[] = [];
-  for (let i = 1; i <= Math.min(doc.numPages, 500); i++) {
-    const page = await doc.getPage(i);
-    const content = await page.getTextContent();
-    let text = "";
-    for (const it of content.items) if ("str" in it) text += it.str + (it.hasEOL ? "\n" : "");
-    units.push({ label: t("lib-compare.page", { n: i }), lines: linesOf(text) });
+  let destroying: Promise<void> | undefined;
+  const destroy = () => destroying ??= task.destroy();
+  const abort = () => { void destroy().catch(() => {}); };
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    const doc = await task.promise;
+    if (doc.numPages > maxPages) throw new DocumentPreviewLimit();
+    const units: Unit[] = [];
+    let chars = 0;
+    for (let i = 1; i <= doc.numPages; i++) {
+      signal?.throwIfAborted();
+      const page = await doc.getPage(i);
+      const content = await page.getTextContent();
+      let text = "";
+      for (const it of content.items) if ("str" in it) {
+        chars += it.str.length + 1;
+        if (chars > DOCUMENT_TEXT_CHARS) throw new DocumentPreviewLimit();
+        text += it.str + (it.hasEOL ? "\n" : "");
+      }
+      units.push({ label: t("lib-compare.page", { n: i }), lines: linesOf(text) });
+      page.cleanup();
+    }
+    return units;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    await destroy();
   }
-  await task.destroy();
-  return units;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../../../spec/fixtures/inbox/handoff_memory.json";
-import { forgetHandOffs, handOffEntries, handOffSourceKey, HANDOFF_MEMORY_LIMIT, recallHandOff, rememberHandOff, resolveHandOff } from "./handoff-memory";
+import { conversationTarget, forgetHandOffs, handOffEntries, handOffSourceKey, HANDOFF_MEMORY_LIMIT, recallHandOff, rememberHandOff, resolveHandOff } from "./handoff-memory";
 
 /** A scratch Storage. */
 function memoryStore(): Storage {
@@ -36,6 +36,31 @@ describe("Hand to AI memory per source (#2121, spec/fixtures/inbox/handoff_memor
     });
   }
 
+  it("recalls a conversation by both machine and session, only among conversation offers", () => {
+    const target = conversationTarget("studio", "planning");
+    expect(target).toBe("conversation:studio/planning");
+    expect(resolveHandOff(target, () => false, (path) => path === "studio/planning")).toEqual({ target, lastTime: true, gone: false });
+    const gone = { target: "main", lastTime: false, gone: true };
+    expect(resolveHandOff(target, () => true, (path) => path === "laptop/planning")).toEqual(gone);
+    expect(resolveHandOff(target, () => true)).toEqual(gone);
+  });
+
+  it.each(["conversation:", "conversation:studio", "conversation:/planning", "conversation:studio/"])("ignores an incomplete reference %s", (target) => {
+    expect(resolveHandOff(target, () => true, () => true)).toBeNull();
+  });
+
+  it("keeps conversation memory independent for the same source on different managers", () => {
+    const store = memoryStore();
+    const mutes = [{ tag: "repo", value: "example/weather", name: "Weather" }];
+    const primary = handOffSourceKey("github", mutes)!;
+    const secondary = handOffSourceKey("github", mutes, "manager-two")!;
+    const target = conversationTarget("studio", "planning");
+    rememberHandOff(primary, "new", store);
+    rememberHandOff(secondary, target, store);
+    expect(recallHandOff(primary, store)).toBe("new");
+    expect(recallHandOff(secondary, store)).toBe(target);
+  });
+
   it("keeps one entry per source, latest first", () => {
     const store = memoryStore();
     for (const [key, target] of fixture.recency.remember) rememberHandOff(key, target, store);
@@ -50,5 +75,35 @@ describe("Hand to AI memory per source (#2121, spec/fixtures/inbox/handoff_memor
     expect(recallHandOff("github|repo:a/0", store)).toBeNull();
     forgetHandOffs(store);
     expect(handOffEntries(store)).toEqual([]);
+  });
+
+  it("does not throw when storage operations or localStorage access are blocked", () => {
+    const blocked: Storage = {
+      get length(): number { throw new DOMException("blocked", "SecurityError"); },
+      clear() { throw new DOMException("blocked", "SecurityError"); },
+      getItem() { throw new DOMException("blocked", "SecurityError"); },
+      key() { throw new DOMException("blocked", "SecurityError"); },
+      removeItem() { throw new DOMException("blocked", "SecurityError"); },
+      setItem() { throw new DOMException("blocked", "SecurityError"); },
+    };
+    expect(handOffEntries(blocked)).toEqual([]);
+    expect(recallHandOff("github|repo:a/b", blocked)).toBeNull();
+    expect(() => rememberHandOff("github|repo:a/b", "main", blocked)).not.toThrow();
+    expect(() => forgetHandOffs(blocked)).not.toThrow();
+
+    const prevDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() { throw new DOMException("Storage disabled", "SecurityError"); },
+    });
+    try {
+      expect(handOffEntries()).toEqual([]);
+      expect(recallHandOff("github|repo:a/b")).toBeNull();
+      expect(() => rememberHandOff("github|repo:a/b", "main")).not.toThrow();
+      expect(() => forgetHandOffs()).not.toThrow();
+    } finally {
+      if (prevDesc) Object.defineProperty(globalThis, "localStorage", prevDesc);
+      else delete (globalThis as Record<string, unknown>).localStorage;
+    }
   });
 });

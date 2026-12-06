@@ -1,0 +1,27 @@
+// Package noderunner hosts a headless process independently of the node control plane. A node process adopts the
+// runners an earlier one handed over (adopt.go); the node announces node_runner_v1 only with runner hosting on.
+//
+//persona:layer application
+package noderunner
+
+import (
+	"errors"
+	"path/filepath"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
+)
+
+const MaxLogBytes int64 = 64 << 20
+
+// A 16 MiB Claude stream-json line expands by 4/3 when encoded as event data.
+const maxFrame = 24 << 20
+
+var validID = lazyre.New(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+func paths(dir, conv string) (string, string, error) {
+	if !validID.MatchString(conv) {
+		return "", "", errors.New("invalid runner conversation id")
+	}
+	root := filepath.Join(dir, "run", "runners")
+	return filepath.Join(root, conv+".sock"), filepath.Join(root, conv+".json"), nil
+}

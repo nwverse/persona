@@ -18,11 +18,11 @@ export function acceptLanguage(header) {
     let valid = true;
     let sawQuality = false;
     for (const parameter of parameters) {
-      const match = /^\s*q\s*=\s*([^\s]+)\s*$/.exec(parameter);
+      const match = /^\s*q\s*(?:=\s*(.*?)\s*)?$/.exec(parameter);
       if (!match) continue;
       if (sawQuality) valid = false;
       sawQuality = true;
-      if (!/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(match[1])) valid = false;
+      if (!/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(match[1] ?? "")) valid = false;
       else quality = Number(match[1]);
     }
     if (!valid || quality === 0) continue;
@@ -145,8 +145,18 @@ export async function serveSite(request, env) {
 
   // Cloudflare's 404-page handling is Chinese by default. Replace only that body, keeping the missing URL and status.
   const language = info.english ? "en" : rememberedLanguage(request) || acceptLanguage(request.headers.get("accept-language"));
-  const notFound = await errorAsset(request, env, localizedPath("/404.html", language));
-  if (notFound.status !== 200) return responseWith(response, { headers: vary(response) });
+  let notFound;
+  try {
+    notFound = await errorAsset(request, env, localizedPath("/404.html", language));
+  } catch (err) {
+    await response.body?.cancel?.().catch(() => {});
+    throw err;
+  }
+  if (notFound.status !== 200) {
+    await notFound.body?.cancel?.().catch(() => {});
+    return responseWith(response, { headers: vary(response) });
+  }
+  await response.body?.cancel?.().catch(() => {});
   const headers = vary(notFound);
   return responseWith(notFound, { status: 404, headers });
 }

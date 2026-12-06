@@ -9,6 +9,7 @@ vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
 });
 import { emptyTaskIndex } from "../../lib/tasks";
+import { closePanel, getPanel, ReadOnlyFileContext } from "../../lib/panel";
 import type { Item, Subagent, TaskNote } from "../../lib/types";
 import type { AgentStatus, ToolStep } from "../../lib/work-groups";
 import { ChatContext, type ChatContextValue } from "./chat-context";
@@ -45,12 +46,13 @@ describe("SubagentCard: the two lines", () => {
     const h = html(call(input), "running");
     expect(h).toContain('data-subagent-card="running"');
     expect(h).toContain(">子 Agent<");
-    expect(h).toContain(">Checkout regression<");
+    expect(h).toContain(">正在协调任务<");
+    expect(h).not.toContain("Checkout regression");
     expect(h).toContain('data-task-status="running"');
-    expect(h).toContain("运行中");
+    expect(h).toContain("进行中");
     expect(h).toContain(">Claude Code<");
     expect(h).toMatch(/data-task-model[^>]*>Haiku 4\.5</);
-    expect(h).toContain(">23.5k tokens<");
+    expect(h).toContain(">23.5K tokens<");
     expect(h).toContain(">12 次工具调用<");
     expect(h).toContain("已运行 ");
     expect(h).toContain('aria-expanded="false"');
@@ -62,7 +64,7 @@ describe("SubagentCard: the two lines", () => {
   it("finished: Completed and how long it took, no live clock", () => {
     const h = html(call(input, { text: "All 120 cases passed." }), "completed", { subagents: [{ ...meta, running: false }] });
     expect(h).toContain("已完成");
-    expect(h).toContain(">1m 5s<");
+    expect(h).toContain(">1 分 5 秒<");
     expect(h).not.toContain("已运行");
   });
 
@@ -83,17 +85,24 @@ describe("SubagentCard: the two lines", () => {
     expect(html(call(input), "running", { lineStyle: "assistant" })).not.toContain("Claude Code");
   });
 
-  it("titles from the description, else the subagent's, else the prompt, else Subagent task; at most 96 characters", () => {
-    expect(html(call({ prompt: "x".repeat(200) }), "running", { subagents: [] })).toContain(`>${"x".repeat(95)}…<`);
-    expect(html(call({}), "running", { subagents: [] })).toContain(">子 Agent 任务<");
+  it("keeps the compact title fallbacks for completed calls", () => {
+    expect(html(call({ prompt: "x".repeat(200) }), "completed", { subagents: [] })).toContain(`>${"x".repeat(95)}…<`);
+    expect(html(call({}), "completed", { subagents: [] })).toContain(">子 Agent 任务<");
     expect(compactText("  a\n\n b  ", 10)).toBe("a b");
     // never half of a character
     expect(compactText("😀😀😀", 2)).toBe("😀…");
   });
 
   it("subagentMeta: the pieces in cindy's order, each only when known", () => {
-    expect(subagentMeta({ ...meta, tokens: 999 }, "6 秒", true)).toEqual({ harness: "Claude Code", model: "Haiku 4.5", tokens: "999 tokens", uses: "12 次工具调用", took: "6 秒" });
-    expect(subagentMeta(undefined, "", false)).toEqual({ model: "" });
+    expect(subagentMeta({ ...meta, tokens: 999 }, "6 秒", "Claude Code")).toEqual({ harness: "Claude Code", model: "Haiku 4.5", tokens: "999 tokens", uses: "12 次工具调用", took: "6 秒" });
+    expect(subagentMeta(undefined, "", undefined)).toEqual({ model: "" });
+  });
+
+  it("names what runs the chat's subagents by the chat's own agent, Claude Code when the chat says none (#8142)", () => {
+    expect(html(call(input), "running", { harness: "Grok" })).toContain(">Grok<");
+    expect(html(call(input), "running", { harness: "Grok" })).not.toContain(">Claude Code<");
+    expect(html(call(input), "running")).toContain(">Claude Code<");
+    expect(html(call(input), "running", { harness: "Grok", lineStyle: "assistant" })).not.toContain(">Grok<");
   });
 
 });
@@ -140,5 +149,30 @@ describe("SubagentCard: opened in place", () => {
     draw(call(input, { text: "Done." }), "completed");
     expect(head().getAttribute("aria-expanded")).toBe("true");
     expect(subagentCardKey("t:", "c-a1")).toBe("t:task:c-a1");
+  });
+
+  it("shows View full when expanded and opens the subagent detail panel", () => {
+    draw(call(input), "running");
+    expect(host.querySelector("[data-subagent-view-full]")).toBeNull();
+    act(() => head().click());
+    const btn = host.querySelector<HTMLButtonElement>("[data-subagent-view-full]");
+    expect(btn?.textContent).toBe("查看完整内容");
+    act(() => btn!.click());
+    expect(getPanel()).toEqual({ kind: "subagent", mid: "m", sid: "s@sa1", parentMid: "m", parentSid: "s", call: "c-a1", from: "card" });
+    closePanel();
+  });
+
+  it("hides View full in the read-only archive, where no writer chat panel exists", () => {
+    act(() =>
+      root.render(
+        <ReadOnlyFileContext.Provider value={true}>
+          <ChatContext.Provider value={ctx()}>
+            <SubagentCard step={call(input)} status="running" mid="m" sid="s" scope="t:" />
+          </ChatContext.Provider>
+        </ReadOnlyFileContext.Provider>,
+      ),
+    );
+    act(() => head().click());
+    expect(host.querySelector("[data-subagent-view-full]")).toBeNull();
   });
 });

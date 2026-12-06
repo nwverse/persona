@@ -1,4 +1,5 @@
 import SwiftUI
+import PersonaWire
 
 // MARK: - Goal
 
@@ -9,12 +10,12 @@ extension GoalInfo {
         return isComplete ? Theme.positive : Theme.caution
     }
 
-    /// What it has spent so far, in words ("12.3k tokens · 42 min"), nil when nothing is known.
+    /// What it has spent so far, in words ("12.3K tokens · 42 min"), nil when nothing is known.
     var usage: String? {
         var parts: [String] = []
         if let t = tokensUsed, t > 0 {
-            let used = t.formatted(.number.notation(.compactName))
-            parts.append(tokenBudget.map { $0 > 0 ? "\(used) / \($0.formatted(.number.notation(.compactName))) tokens" : "\(used) tokens" }
+            let used = TokenFormat.count(t)
+            parts.append(tokenBudget.map { $0 > 0 ? "\(used) / \(TokenFormat.count($0)) tokens" : "\(used) tokens" }
                          ?? "\(used) tokens")
         }
         if let s = seconds, s > 0 {
@@ -104,7 +105,7 @@ struct GoalSheet: View {
             .background(Theme.pageBackground)
             .navigationTitle("Goal")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done [Extension System Presentation c0b3fb]") { dismiss() } } }
+            .toolbar { SheetClose { dismiss() } }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_repo_pr
+
 package assistant
 
 import (
@@ -18,7 +20,10 @@ func TestRepositoryToolsSearchPaginationAndIsolation(t *testing.T) {
 			t.Fatal(w.Body)
 		}
 	}
-	var first, second repositoryPage
+	var first, second struct {
+		Repositories []RepositoryBinding
+		NextCursor   string `json:"next_cursor"`
+	}
 	out, err := s.toolRepositories(context.Background(), "repositories_list", json.RawMessage(`{"query":"service","limit":2}`))
 	if err != nil || json.Unmarshal([]byte(out), &first) != nil || len(first.Repositories) != 2 || first.NextCursor == "" {
 		t.Fatalf("%s %v", out, err)
@@ -73,7 +78,7 @@ func TestRepositoryRetrievalGuidanceContract(t *testing.T) {
 	}{
 		{"ambiguous repository", list.Description, []string{"resolve repository identity", "repository_get"}},
 		{"explicit URL or path", plan.Description, []string{"explicit repository URL or path", "takes precedence"}},
-		{"non-repository task", plan.Description, []string{"Non-repository tasks", "do not need"}},
+		{"non-repository task", plan.Description, []string{"Non-repository tasks need no lookup", "not a mandatory dispatch preflight"}},
 		{"reference not permission", get.Description, []string{"not authorization", "never infer", "machine", "checkout"}},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {

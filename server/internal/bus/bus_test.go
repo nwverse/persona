@@ -1,15 +1,18 @@
 package bus
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -46,9 +49,7 @@ func TestConnCarriesRPC(t *testing.T) {
 		t.Fatalf("a wrong token: %v", err)
 	}
 	ws, err := Dial(ctx, srv.URL, "good", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, err)
 	conn := NewConn(ctx, ws)
 	defer conn.Close()
 	p := rpc.New("n", conn)
@@ -58,9 +59,7 @@ func TestConnCarriesRPC(t *testing.T) {
 		var out struct {
 			Echo, Method string
 		}
-		if err := p.Call(ctx, "echo", map[string]any{"text": text}, &out); err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, p.Call(ctx, "echo", map[string]any{"text": text}, &out))
 		if out.Echo != text || out.Method != "echo" {
 			t.Fatalf("echo %d bytes: got %d bytes", len(text), len(out.Echo))
 		}
@@ -75,26 +74,107 @@ func TestConnCarriesRPC(t *testing.T) {
 
 // Keepalive gives up on a peer that does not read (so never answers a ping).
 func TestKeepaliveDropsADeafPeer(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ws, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		<-r.Context().Done() // never reads
-		_ = ws.CloseNow()
-	}))
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ws, _ := wsPair(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	ws, err := Dial(ctx, srv.URL, "t", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ws.CloseNow()
 	go func() { _, _, _ = ws.Read(ctx) }() // our side reads, so only the server's silence counts
 	if err := Keepalive(ctx, ws, 30*time.Millisecond, 100*time.Millisecond); err == nil || ctx.Err() != nil {
 		t.Fatalf("keepalive ended with %v", err)
 	}
+}
+
+func TestKeepaliveDropsOnlyAfterConsecutiveMissedPongs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		pings := 0
+		client := &http.Client{Transport: busPipeTransport(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+				OnPingReceived: func(context.Context, []byte) bool {
+					pings++
+					return pings == 2
+				},
+			})
+			if err != nil {
+				return
+			}
+			defer ws.CloseNow()
+			_, _, _ = ws.Read(ctx)
+		})}
+		ws, err := Dial(ctx, "http://hub.example.com", "test-token", client)
+		requireNoError(t, err)
+		defer ws.CloseNow()
+		ws.CloseRead(ctx)
+		start := time.Now()
+		if err := Keepalive(ctx, ws, time.Second, 250*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			t.Fatalf("keepalive returned %v (parent %v), want a pong timeout", err, ctx.Err())
+		}
+		synctest.Wait()
+		if pings != 4 {
+			t.Fatalf("keepalive ended after %d pings, want 4 (one success between misses)", pings)
+		}
+		if elapsed := time.Since(start); elapsed > 2500*time.Millisecond {
+			t.Fatalf("two consecutive misses took %s, want at most 2.5s with an immediate re-probe", elapsed)
+		}
+	})
+}
+
+// busPipeTransport runs a WebSocket upgrade over an in-memory pipe so synctest can advance both ends' timers.
+type busPipeTransport http.HandlerFunc
+
+func (h busPipeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	client, server := net.Pipe()
+	return h.roundTripPipe(r, client, server)
+}
+
+func (h busPipeTransport) roundTripPipe(r *http.Request, client, server net.Conn) (*http.Response, error) {
+	w := &busPipeWriter{ResponseRecorder: httptest.NewRecorder(), conn: server, ready: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer server.Close()
+		h(w, r)
+	}()
+	select {
+	case <-w.ready:
+		return &http.Response{StatusCode: w.Code, Header: w.Header().Clone(), Body: client}, nil
+	case <-done:
+		_ = client.Close()
+		return w.Result(), nil
+	}
+}
+
+type busPipeWriter struct {
+	*httptest.ResponseRecorder
+	conn  net.Conn
+	ready chan struct{}
+}
+
+func (w *busPipeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	close(w.ready)
+	return w.conn, bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn)), nil
+}
+
+type stalledBusUpgrade struct{}
+
+func (stalledBusUpgrade) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+func TestDialBoundsAStalledUpgrade(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := Dial(ctx, "https://hub.example.com", "test-token", &http.Client{Transport: stalledBusUpgrade{}})
+			done <- err
+		}()
+		if err := receiveWithin(t, done, 15*time.Second, "Dial is still waiting for an upgrade response"); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			t.Fatalf("Dial returned %v (parent %v), want an upgrade deadline", err, ctx.Err())
+		}
+	})
 }
 
 func TestEndpoint(t *testing.T) {
@@ -118,6 +198,9 @@ type fakeHub struct {
 	refuse atomic.Bool
 	plain  atomic.Bool // refuse with a 401 that says nothing about the token (not CodeTokenRevoked)
 	dials  atomic.Int32
+	// sick answers /api/v1/health with a 503; healths counts the health requests of a Go client (a probe).
+	sick    atomic.Bool
+	healths atomic.Int32
 	// compress accepts as the hub does (internal/hub/bus.go: permessage-deflate when the client offers it).
 	compress bool
 	mu       sync.Mutex
@@ -126,8 +209,19 @@ type fakeHub struct {
 }
 
 func (f *fakeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Only the client's dials count: other programs on this machine probe local ports too (a node's port scan in
-	// another package's tests, user agent persona-ports), and one could land on this server's.
+	if r.URL.Path == healthPath { // as the hub's: no credential, {"ok": true}
+		if strings.HasPrefix(r.UserAgent(), "Go-http-client/") { // the client's probe, not another program's port scan
+			f.healths.Add(1)
+		}
+		if f.sick.Load() {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"hub_id":"h"}`))
+		return
+	}
+	// Only count authenticated bus dials so external port probes do not affect the test.
 	if r.URL.Path != Path || r.Header.Get("Authorization") == "" {
 		http.NotFound(w, r)
 		return
@@ -175,8 +269,7 @@ func (f *fakeHub) closeAll(code websocket.StatusCode) {
 	f.conns = nil
 }
 
-// The client says its handshake, is reachable for calls, and dials again when the connection drops; a token the hub
-// refuses (401, or closed as revoked) waits the longest backoff each time.
+// Reconnect after a drop and observe the longest backoff after a refusal.
 func TestClientReconnectsAndBacksOffOnRejection(t *testing.T) {
 	f := &fakeHub{}
 	srv := httptest.NewServer(f)
@@ -198,9 +291,7 @@ func TestClientReconnectsAndBacksOffOnRejection(t *testing.T) {
 	defer cancel()
 	ran := make(chan error, 1)
 	go func() { ran <- c.Run(ctx) }()
-	if err := c.Wait(ctx); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, c.Wait(ctx))
 	var out struct{ Method string }
 	if err := c.Call(ctx, "ping", nil, &out); err != nil || out.Method != "ping" {
 		t.Fatalf("ping: %+v %v", out, err)
@@ -233,8 +324,7 @@ func TestClientReconnectsAndBacksOffOnRejection(t *testing.T) {
 	}
 }
 
-// An Uncompressed client (the hub's own manager) offers no permessage-deflate, so a hub that compresses when offered
-// does not; any other client still offers it.
+// The hub negotiates permessage-deflate only when offered.
 func TestClientUncompressed(t *testing.T) {
 	for uncompressed, want := range map[bool]string{false: "permessage-deflate", true: ""} {
 		f := &fakeHub{compress: true}
@@ -244,9 +334,7 @@ func TestClientUncompressed(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		ran := make(chan error, 1)
 		go func() { ran <- c.Run(ctx) }()
-		if err := c.Wait(ctx); err != nil {
-			t.Fatal(err)
-		}
+		requireNoError(t, c.Wait(ctx))
 		var out struct{ Method string }
 		if err := c.Call(ctx, "ping", nil, &out); err != nil || out.Method != "ping" {
 			t.Fatalf("ping: %+v %v", out, err)
@@ -274,8 +362,7 @@ func TestCloseReason(t *testing.T) {
 	}
 }
 
-// With StopWhenRevoked a client whose token the hub revokes (closed 4002, then 401) returns ErrRevoked from Run
-// and dials no more; a refused handshake (4003) is not a revoked token.
+// Older hubs return plain 401s, while newer hubs can explicitly revoke a token.
 func TestClientStopsWhenRevoked(t *testing.T) {
 	f := &fakeHub{}
 	srv := httptest.NewServer(f)
@@ -286,17 +373,10 @@ func TestClientStopsWhenRevoked(t *testing.T) {
 	defer cancel()
 	ran := make(chan error, 1)
 	go func() { ran <- c.Run(ctx) }()
-	if err := c.Wait(ctx); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, c.Wait(ctx))
 	f.closeAll(CloseRevoked)
-	select {
-	case err := <-ran:
-		if !errors.Is(err, ErrRevoked) || !errors.Is(err, ErrRejected) {
-			t.Fatalf("Run returned %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run went on after the token was revoked")
+	if err := receiveWithin(t, ran, 5*time.Second, "Run went on after the token was revoked"); !errors.Is(err, ErrRevoked) || !errors.Is(err, ErrRejected) {
+		t.Fatalf("Run returned %v", err)
 	}
 	dials := f.dials.Load()
 	time.Sleep(200 * time.Millisecond)
@@ -331,5 +411,24 @@ func TestClientStopsWhenRevoked(t *testing.T) {
 		Backoff: 10 * time.Millisecond}
 	if err := c4.Run(ctx); !errors.Is(err, ErrRevoked) {
 		t.Fatalf("plain 401 with StopWhenRejected: %v", err)
+	}
+}
+
+func requireNoError(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func receiveWithin[T any](t *testing.T, ch <-chan T, timeout time.Duration, failure string) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(timeout):
+		t.Fatal(failure)
+		var zero T
+		return zero
 	}
 }

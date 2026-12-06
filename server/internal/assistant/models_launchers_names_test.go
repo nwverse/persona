@@ -1,44 +1,27 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The startup ID the hub gives a provider added without a preset, and the display name the pickers carry (#5029,
 // docs/integrations/launchers.md "Display names").
 
-func TestLauncherSlug(t *testing.T) {
-	for in, want := range map[string]string{
-		"Team Relay":     "team-relay",
-		"我的中转 站":         "",
-		"智谱 GLM":         "glm",
-		"gw.example.com": "gw-example-com",
-		"1min relay":     "p-1min-relay",
-		"  My -- Relay!": "my-relay",
-		"My_Gateway":     "my_gateway",
-		// Cut to 40 bytes, and the - the cut leaves at the end goes too.
-		"abcdefghij abcdefghij abcdefghij abcdef xyz": "abcdefghij-abcdefghij-abcdefghij-abcdef",
-	} {
-		got := launcherSlug(in)
-		if got != want {
-			t.Errorf("%q: %q, want %q", in, got, want)
-		}
-		if got != "" && (!managedLauncherName.MatchString(got) || len(got) > 42) {
-			t.Errorf("%q: %q breaks the name rule", in, got)
-		}
-	}
-}
-
 // addCustom is POST /api/v1/launchers without a preset, with a model so the rest of the checks pass.
-func addCustom(t *testing.T, s *Service, fields string) (int, LauncherView) {
+func addCustom(t *testing.T, s *Service, fields string) (int, models.LauncherView) {
 	t.Helper()
 	code, out := postLauncher(t, s, "en", `{`+fields+`,"model":"m"}`)
-	var v LauncherView
+	var v models.LauncherView
 	if code == 200 {
 		if err := json.Unmarshal(out["launcher"], &v); err != nil {
 			t.Fatal(err)
@@ -97,10 +80,10 @@ func TestAddWithoutAPresetGetsAName(t *testing.T) {
 	}
 }
 
-func managedView(t *testing.T, s *Service, name string) LauncherView {
+func managedView(t *testing.T, s *Service, name string) models.LauncherView {
 	t.Helper()
 	var out struct {
-		Launcher LauncherView `json:"launcher"`
+		Launcher models.LauncherView `json:"launcher"`
 	}
 	if err := json.Unmarshal(getJSON(t, s, "/api/v1/launchers/"+name), &out); err != nil {
 		t.Fatal(err)
@@ -169,5 +152,26 @@ func TestMachineLaunchersCarryDisplayNames(t *testing.T) {
 	}
 	if got := shown("/api/v1/machines/mac/launchers"); len(got) != 4 || got["box"] != nil || got["gw-example-com"] != "团队中转" {
 		t.Fatalf("mac, where box is its rc file's: %v", got)
+	}
+}
+
+// A runtime's provider keeps the name the runtime gives it and the permission modes a start on it takes, as the node
+// lists them (#8261): the manager names only its own providers.
+func TestMachineLaunchersCarryARuntimesNameAndModes(t *testing.T) {
+	s, f := scopeService(t)
+	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "grok", Source: "paseo", Agent: "paseo", DisplayName: "Grok",
+		PermissionModes: proto.PermissionModeSetOf("default", "bypassPermissions")}}
+	var out struct {
+		Launchers []map[string]any `json:"launchers"`
+	}
+	if err := json.Unmarshal(getJSON(t, s, "/api/v1/machines/server/launchers"), &out); err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(out.Launchers, func(l map[string]any) bool { return l["name"] == "grok" })
+	if i < 0 {
+		t.Fatalf("launchers %v", out.Launchers)
+	}
+	if l := out.Launchers[i]; l["display_name"] != "Grok" || fmt.Sprint(l["permission_modes"]) != "[default bypassPermissions]" {
+		t.Fatalf("grok %v", l)
 	}
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_launcher
+
 package assistant
 
 import (
@@ -5,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -19,6 +22,9 @@ func kindFixture(t *testing.T) (*Service, *fakeHub) {
 	f.launcherList = []proto.Launcher{{Name: "wrap"}, {Name: "cx", Agent: "codex"}}
 	f.agentModels = map[string][]proto.AgentModel{"claude": {{ID: "claude-opus-5-5"}}}
 	s := newTestService(t, f)
+	// The last successful shell discovery establishes the missing wrapper's kind. Tests for a cold cache clear this.
+	s.models().ModelsConfigState().Zshrc = map[string][]proto.Launcher{"server": {{Name: "wrap", Source: "zshrc"}}}
+	s.models().ModelsConfigState().ZshrcSync = map[string]models.LauncherSync{}
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.wrap", Model: "claude-opus-5-5"})
 	setSettings(t, s, func(v *Settings) { v.Main = "main" })
 	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true})
@@ -39,31 +45,34 @@ func TestMainChatFallbackKeepsTheAgentKind(t *testing.T) {
 	s, f := kindFixture(t)
 
 	// Hidden in Settings › Model providers: only out of the pickers.
-	if err := s.putSetting(ctx, launchersHiddenKey, []string{"wrap"}); err != nil {
+	if err := s.models().PutSetting(ctx, models.LaunchersHiddenKey, []string{"wrap"}); err != nil {
 		t.Fatal(err)
 	}
 	if p, err := sendMain(t, s); err != nil || p["launcher"] != "wrap" || p["model"] != "claude-opus-5-5" {
 		t.Fatalf("hidden: %v %v", p, err)
 	}
 
-	// Gone from the computer: plain claude, same kind, same model; the note says so.
+	// Gone from the computer: the explicitly approved plain claude is the same kind and keeps the model; the note says so.
+	fastLauncherRecovery(t)
+	f.hello.Models.LauncherRecovery = map[string]LauncherRecovery{"server": {WaitSeconds: 1, Fallbacks: map[string][]string{"wrap": {"claude"}}}}
 	f.launcherList = []proto.Launcher{{Name: "cx", Agent: "codex"}}
+	s.models().InvalidateLauncherListCache("server")
 	if p, err := sendMain(t, s); err != nil || p["launcher"] != "claude" || p["model"] != "claude-opus-5-5" {
 		t.Fatalf("gone: %v %v", p, err)
 	}
 	params := map[string]any{"launcher": "wrap", "model": "claude-opus-5-5"}
-	note, err := s.finishMainChatModel(ctx, "server", "assistant", params, false)
+	note, err := s.models().FinishMainChatModel(ctx, "server", "assistant", params, false)
 	if want := i18n.T(s.lang(ctx), "assistant-start.launcher_swapped", i18n.Args{"launcher": "wrap", "machine": "box", "to": "claude"}); err != nil || note != want {
 		t.Fatalf("note %q %v, want %q", note, err, want)
 	}
 	// assistant.send_params carries it for the app (bus.go): left where the caller asked for it.
-	noted, slot := withLauncherNote(ctx)
+	noted, slot := models.WithLauncherNote(ctx)
 	if _, err := s.SendParams(noted, SendParams{MachineID: "server", SessionID: "main", Params: map[string]any{"text": "hi"}}); err != nil || *slot != note {
 		t.Fatalf("send_params note %q %v, want %q", *slot, err, note)
 	}
 
 	// Claude Code signed out there (its latest check failed): no Claude-kind launcher is left, and Codex is no substitute.
-	s.recordHealth(ctx, "server", "claude", healthResult{err: "Not logged in · Please run /login", source: healthSourceCheck})
+	s.models().RecordHealth(ctx, "server", "claude", models.HealthResult{NotLoggedIn: true, Err: "Not logged in · Please run /login", Source: models.HealthSourceCheck})
 	_, err = sendMain(t, s)
 	if err == nil || !strings.Contains(err.Error(), "wrap") || !strings.Contains(err.Error(), "Main chat") {
 		t.Fatalf("nothing of its kind left: %v", err)
@@ -75,12 +84,14 @@ func TestMainChatFallbackKeepsTheAgentKind(t *testing.T) {
 func TestMainChatFallbackToAManagedLauncherDropsAModelItLacks(t *testing.T) {
 	ctx := context.Background()
 	s, f := kindFixture(t)
+	fastLauncherRecovery(t)
+	f.hello.Models.LauncherRecovery = map[string]LauncherRecovery{"server": {WaitSeconds: 1, Fallbacks: map[string][]string{"wrap": {"gw"}}}}
 	f.devices[0].ClaudeVersion = ""
 	f.launcherList = []proto.Launcher{{Name: "cx", Agent: "codex"}}
-	putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1"}})
+	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1"}})
 	f.agentModels["gw"] = []proto.AgentModel{{ID: "m1"}} // its list is known, without the model
 	params := map[string]any{"launcher": "wrap", "model": "claude-opus-5-5"}
-	note, err := s.finishMainChatModel(ctx, "server", "assistant", params, false)
+	note, err := s.models().FinishMainChatModel(ctx, "server", "assistant", params, false)
 	if err != nil || params["launcher"] != "gw" || params["model"] == "claude-opus-5-5" ||
 		note != i18n.T(s.lang(ctx), "assistant-start.launcher_swapped_model", i18n.Args{"launcher": "wrap", "machine": "box", "to": "gw", "model": "claude-opus-5-5"}) {
 		t.Fatalf("%v %q %v", params, note, err)
@@ -91,11 +102,11 @@ func TestMainChatFallbackToAManagedLauncherDropsAModelItLacks(t *testing.T) {
 func TestAgentStartKeepsAHiddenDefault(t *testing.T) {
 	ctx := context.Background()
 	s, _ := launcherFitHub(t)
-	if err := s.putSetting(ctx, launchersHiddenKey, []string{"gateway"}); err != nil {
+	if err := s.models().PutSetting(ctx, models.LaunchersHiddenKey, []string{"gateway"}); err != nil {
 		t.Fatal(err)
 	}
 	params := map[string]any{"launcher": "gateway"}
-	note, _, err := s.fitLauncher(ctx, Device{ID: "box", Name: "box", ClaudeVersion: "2.1.0"}, startPick{}, params)
+	note, _, err := s.models().FitLauncher(ctx, Device{ID: "box", Name: "box", ClaudeVersion: "2.1.0"}, models.StartPick{}, params)
 	if err != nil || note != "" || params["launcher"] != "gateway" {
 		t.Fatalf("hidden default: %v %q %v", params, note, err)
 	}

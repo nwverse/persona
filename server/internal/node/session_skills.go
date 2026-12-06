@@ -17,10 +17,10 @@ func (n *Node) sessionSkillCatalog(ctx context.Context, owner, id string) (assis
 	unavailable := func() (assistantskills.Catalog, error) {
 		return assistantskills.Catalog{}, skillSelectionError(assistantskills.ErrReference)
 	}
-	if owner == "" || id == "" || n.isAssistantSession(id) || n.runtimeAssistant(id) || n.guestOf(id) != nil {
+	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); owner == "" || id == "" || n.isAssistantSession(id) || n.runtimeAssistant(id) || isGuest {
 		return unavailable()
 	}
-	if c, t, err := n.codexOwner(id); err == nil {
+	if c, t, err := n.codexOwnerCtx(ctx, id); err == nil {
 		if !filepath.IsAbs(t.cwd) {
 			return unavailable()
 		}

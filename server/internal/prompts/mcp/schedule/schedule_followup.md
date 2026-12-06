@@ -1,60 +1,83 @@
-Wake yourself up later: at the given time Persona sends `prompt` into this conversation (or a new one) as if the user wrote it, you do the work, and the user gets a push with your answer (with `push: "asked"`, only what you send with notify_user). Use for "remind me…", "check again in an hour", meeting prep 10 minutes before a meeting, watching something until it changes. `at` is RFC 3339 (2026-10-27T09:50:00+08:00) or relative ("30m", "2h", "1d"). For something to do again and again (a patrol every 30 minutes) pass `every` ("30m", "2h", at least 5m) once: Persona repeats it by itself and the user sees, edits and stops it in the app; never schedule the next run from inside a run. For times an interval can't say (every 30 minutes from 9:00 to 18:30 on weekdays, 10:00 on the 1st of each month) pass `cron` instead of `at` / `every`: a standard 5-field cron expression `minute hour day-of-month month day-of-week` read in the user's time zone (`*/30 9-18 * * 1-5`, `0 10 1 * *`, or @hourly / @daily / @weekly / @monthly / @yearly; day of week 0 and 7 are Sunday; when both day fields are restricted, a day matching either runs; runs at least 5 minutes apart). It first runs at its next match and repeats by itself like `every`; a bad expression is refused with what is wrong, and the reply lists the next runs to check. An `every` task can take `until`, an instant after which the task stops (RFC 3339 or 30m / 2h / 1d, the same forms as `at`, not a bare clock time and not a condition to watch for): after that instant Persona turns it off and records a skipped run instead of running. A one-off ignores `until`. Omit it to keep an existing task's end time; null clears it. The task runs on Main chat's launcher, model and thinking effort unless you give it its own with `launcher`, `model` and `effort`; the permission mode stays the user's choice in the app. A follow-up that continues this conversation (`new_conversation` false) runs on that conversation's launcher, so giving it its own needs `new_conversation: true`; the call is refused otherwise. `inbox` is the user's setting "when done, put it in the Inbox": pass it only when they asked for the result to reach their Inbox.
+Wake yourself later with `prompt`; `new_conversation: true` uses its own chat. Wakes reset message hops <=1/10m. `at`: RFC3339 or 30m/2h/1d. For repeats set `every` (5m-7d) once (never chain) or 5-field `cron` in user's zone (>=5m; @hourly/@daily/@weekly/@monthly/@yearly; 0/7=Sun, day OR; check next runs). `until` cannot be a bare clock time.
+
+Inherits Main launcher/model/effort; overrides need own chat; permission mode stays user's. `fresh_each_run: true` starts a new chat each run with state note.
+
+For recurring work on a supervised to-do, pass `todo_id` (don't guess; omit keeps, "" clears; one-shots refuse). From run 2, progress is new Agent answers/tool calls (not waits/repeats), criterion changes or reports; long stalls ask Change approach / Keep waiting even with `push: asked`. Recurring paths (`every`, `cron`, promoting a one-off, or editing a repeating task) run directly only when owner explicitly asked this turn (`user_requested: true`, server-verified); inferred, unattended, or cross-turn calls show a phone confirmation card (75s wait, card stays pending). One-offs need no card.{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
   "required": ["prompt"],
   "properties": {
+    "todo_id": { "type": "string" },
+    "fresh_each_run": { "type": "boolean" },
+    "user_requested": {
+      "type": "boolean",
+      "description": "true only when owner explicitly asked this turn; server-verified"
+    },
     "at": {
       "type": "string",
-      "description": "when (the first run, with every); default with every: one interval from now"
+      "description": "when; with every, first run (default: one interval)"
     },
     "every": {
       "type": "string",
-      "description": "repeat this often, e.g. 30m"
+      "description": "repeat interval, e.g. 30m"
     },
     "cron": {
       "type": "string",
-      "description": "repeat on a cron expression instead of at / every: minute hour day-of-month month day-of-week in the user's time zone, e.g. */30 9-18 * * 1-5"
+      "description": "5-field cron, e.g. */30 9-18 * * 1-5"
     },
     "prompt": {
       "type": "string",
-      "description": "what to do then, self-contained"
+      "description": "self-contained instructions"
     },
     "title": {
       "type": "string",
-      "description": "short label shown in the app"
+      "description": "short app label"
     },
-    "new_conversation": {
-      "type": "boolean",
-      "description": "start a fresh conversation instead of continuing this one"
+    "new_conversation": { "type": "boolean" },
+    "wake_on": {
+      "type": "object",
+      "description": "one-off only: wake on reply in chat, else at `at`",
+      "required": ["source", "chat"],
+      "properties": {
+        "source": { "type": "string", "enum": ["larkx", "larkcli"] },
+        "chat": { "type": "string" },
+        "thread": { "type": "string", "description": "larkcli topic id" },
+        "from": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "user ids/names; required in groups"
+        }
+      }
     },
     "push": {
       "type": "string",
       "enum": ["every", "asked"],
-      "description": "every (default for a new task): each run's answer is pushed to the user; asked: only what a run sends with notify_user, for a task that watches something or a standing loop (a patrol, a daily round). Continuing this conversation, a run's answer is then not pushed or sent to channels; from Main chat it runs in its own conversation instead. Omit to keep an existing task's"
+      "description": "asked (default for new recurring tasks): notify_user only (watches); every (default for new one-shots): push every run (pass explicitly for briefings). Omit keeps"
     },
     "inbox": {
       "type": "string",
       "enum": ["off", "worthy", "every"],
-      "description": "what of a run goes into the user's Inbox, independent of push: off (default for a new task), worthy (a run puts a row there with inbox_post only when it finds something worth a look), every (every run ends with a row made by Persona). Set it only when the user asked for it. Omit to keep an existing task's"
+      "description": "Inbox rows if asked: off (default), worthy (inbox_post), every. Omit keeps"
     },
     "until": {
       "type": ["string", "null"],
-      "description": "optional end time (RFC 3339 or 30m / 2h / 1d). After it, Persona turns the task off and records a skipped run instead of running. Omit to keep an existing task's end time; null clears it. Ignored for a one-off."
+      "description": "end time (RFC3339 or 30m/2h/1d); null clears, omit keeps; one-off ignores"
     },
+    "tier": { "type": "string", "description": "own chat profile tier; replaces launcher/model/effort" },
     "launcher": {
       "type": "string",
-      "description": "this task's own launcher, instead of Main chat's (a name on the computer where its runs start). Needs new_conversation: true: a follow-up that continues this conversation runs on that conversation's launcher. Empty clears the override and follows Main chat again. Omit to keep an existing task's"
+      "description": "own launcher; empty=Main, omit keeps"
     },
     "model": {
       "type": "string",
-      "description": "model id for the launcher above; without a launcher it pins the launcher the task runs on now. Empty uses the launcher's default. Omit to keep an existing task's"
+      "description": "model id; empty=default, omit keeps"
     },
     "effort": {
       "type": "string",
       "enum": ["low", "medium", "high", "xhigh", "max"],
-      "description": "thinking effort for Claude launchers; without a launcher it pins the launcher the task runs on now. Omit to keep an existing task's; empty clears it"
+      "description": "thinking effort; empty clears, omit keeps"
     }
   }
 }

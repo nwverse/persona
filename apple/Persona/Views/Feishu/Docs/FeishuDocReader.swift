@@ -1,6 +1,7 @@
 import MarkdownUI
 import PersonaKit
 import SwiftUI
+import PersonaWire
 
 // The native document reader: Markdown export first (fast, faithful tables and lists); when the owner forbids export,
 // the JSON node tree rendered natively. Around the text: title, where it lives, who edited it, read count, the cached
@@ -124,7 +125,7 @@ struct FeishuDocReader: View {
                                     .padding(.vertical, Theme.Space.xs)
                                     .id(chunk.id)
                             } else {
-                                Markdown(Links.markdown(chunk.text))
+                                Markdown(SingleTildeEscape.apply(Links.markdown(chunk.text)))
                                     // Inside the theme: an environment set closer to the view wins, and the theme replaces
                                     // the whole of it, paragraph style and all.
                                     .modifier(FeishuDocsMarkdownComments(comment: comment, copyable: copyAllowed))
@@ -196,23 +197,14 @@ struct FeishuDocReader: View {
                 jump = rowID(for: item)
             }
             .presentationDetents([.medium, .large])
-            #if os(macOS)
-            .macSheet()
-            #endif
         }
         .sheet(isPresented: $showComments) {
             NavigationStack { FeishuDocsCommentsView(url: url, title: docTitle, manager: manager) }
                 .presentationDetents([.large])
-                #if os(macOS)
-                .macSheet()
-                #endif
         }
         .sheet(item: $passage) { p in
             NavigationStack { FeishuDocsCommentsView(url: url, title: docTitle, passage: .passage(quote: p.quote, blockID: p.blockID), manager: manager) }
                 .presentationDetents([.large])
-                #if os(macOS)
-                .macSheet()
-                #endif
         }
         .fullScreenCover(item: $gallery) { g in ImageViewer(urls: g.urls.map(media), index: g.index) }
     }
@@ -247,7 +239,8 @@ struct FeishuDocReader: View {
                         if let id = owner.id { open?(.profile(LarkPersonRef(id: id, name: owner.name, avatar: owner.avatarUrl), manager: manager)) }
                     } label: {
                         HStack(spacing: Theme.Space.sm) {
-                            LarkAvatarImage(name: owner.name, url: owner.avatarUrl.map(media), size: 22)
+                            LarkAvatarImage(name: owner.name, url: owner.avatarUrl, size: 22)
+                                .environment(\.larkManager, manager)
                             Text(owner.name).font(Theme.Font.captionMedium).foregroundStyle(.primary).lineLimit(1)
                         }
                     }
@@ -302,7 +295,7 @@ struct FeishuDocReader: View {
                     Button(summaryExpanded ? String(localized: "Collapse") : String(localized: "Expand")) { withAnimation(Theme.Motion.standard) { summaryExpanded.toggle() } }
                         .font(Theme.Font.caption).lineLimit(1)
                 }
-                Markdown(Links.markdown(s.summary))
+                Markdown(SingleTildeEscape.apply(Links.markdown(s.summary)))
                     .markdownTheme(.feishuDocsSmall)
                     .frame(maxHeight: summaryExpanded ? nil : 96, alignment: .top)
                     .clipped()
@@ -413,11 +406,7 @@ struct FeishuDocReader: View {
             open(.doc(url: link.absoluteString, title: nil, manager: manager))
             return .handled
         }
-        #if os(macOS)
-        return LinkPolicy.system(link) // NSWorkspace would run any scheme it names
-        #else
         return .systemAction
-        #endif
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
@@ -643,7 +632,7 @@ struct FeishuDocsOutlineSheet: View {
             .listStyle(.plain)
             .navigationTitle("Folder [Task Views 52daa7]")
             .navigationBarTitleDisplayMode(.inline)
-            .macSheetDone { dismiss() }
+            .sheetDone { dismiss() }
         }
     }
 }

@@ -1,16 +1,25 @@
 // Reader-controlled expansion survives live remounts and history paging; a run's completion collapses its summary.
-import { useCallback, useEffect, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
+
+export const MAX_EXPANDED_ENTRIES = 500;
 
 const opened = new Map<string, boolean>();
 /** The drawn groups, told when something outside them opened theirs (`openExpanded`). */
 const openListeners = new Set<(keys: ReadonlySet<string>) => void>();
+/** Readers that need to update their layout on both local toggles and external reveals. */
+const changeListeners = new Map<string, Set<() => void>>();
+
+function notifyChanged(key: string) {
+  changeListeners.get(key)?.forEach((listen) => listen());
+}
 
 /** Opens these keys from outside their groups ("Jump to the step that started it"): the ones on screen redraw open. */
 export function openExpanded(keys: string[]) {
   if (!keys.length) return;
-  for (const k of keys) opened.set(k, true);
+  for (const k of keys) setCapped(opened, k, true);
   const set = new Set(keys);
   openListeners.forEach((l) => l(set));
+  set.forEach(notifyChanged);
 }
 
 /** Listens for keys something outside opened (`openExpanded`), told in the same update as the groups' own redraw; returns
@@ -30,8 +39,19 @@ export function forgetExpanded() {
   foldRanges.clear();
 }
 
+function setCapped<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_EXPANDED_ENTRIES) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 export function openFoldRange(scope: string, from: number, through: number) {
-  foldRanges.set(scope, [...(foldRanges.get(scope) ?? []), [from, through]]);
+  const prev = foldRanges.get(scope) ?? [];
+  setCapped(foldRanges, scope, [...prev, [from, through]]);
 }
 
 export function inOpenedFold(scope: string, seq?: number): boolean {
@@ -49,8 +69,9 @@ export function useExpanded(key: string, initial = false): [boolean, (next: bool
   const set = useCallback(
     (next: boolean | ((v: boolean) => boolean)) => {
       const v = typeof next === "function" ? next(opened.get(key) ?? initial) : next;
-      opened.set(key, v);
+      setCapped(opened, key, v);
       bump((n) => n + 1);
+      notifyChanged(key);
     },
     [key, initial],
   );
@@ -60,17 +81,33 @@ export function useExpanded(key: string, initial = false): [boolean, (next: bool
 /** Manual run overrides for every conversation style: dropped at completion, retained across live remounts. */
 const liveOverrides = new Map<string, boolean>();
 
+/** Observe the same expansion memory as the header, without owning the live lifecycle. */
+export function useWorkGroupExpansion(key: string | undefined, live: boolean): boolean | undefined {
+  const subscribe = useCallback((listen: () => void) => {
+    if (key === undefined) return () => {};
+    const listeners = changeListeners.get(key) ?? new Set<() => void>();
+    changeListeners.set(key, listeners);
+    listeners.add(listen);
+    return () => {
+      listeners.delete(listen);
+      if (!listeners.size) changeListeners.delete(key);
+    };
+  }, [key]);
+  const snapshot = () => key === undefined ? undefined : live ? liveOverrides.get(key) ?? false : opened.get(key);
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
+}
+
 /** A run's manual override (initially collapsed), retained across remounts and dropped on completion. */
 export function useLiveOverride(key: string, running: boolean): [boolean | undefined, (next: boolean) => void] {
   const [, bump] = useState(0);
   useLayoutEffect(() => {
     if (running) {
       // Mark even an untouched run: a previously opened historical summary must fold again when this run ends.
-      if (!liveOverrides.has(key)) liveOverrides.set(key, false);
+      if (!liveOverrides.has(key)) setCapped(liveOverrides, key, false);
       // Jump-to-call and search reveal use openExpanded, not the header's own toggle.
       const listen = (keys: ReadonlySet<string>) => {
         if (!keys.has(key)) return;
-        liveOverrides.set(key, true);
+        setCapped(liveOverrides, key, true);
         bump((n) => n + 1);
       };
       openListeners.add(listen);
@@ -79,14 +116,16 @@ export function useLiveOverride(key: string, running: boolean): [boolean | undef
     if (!liveOverrides.has(key)) return;
     liveOverrides.delete(key);
     // An external reveal may also have saved `opened`: completion still collapses the run before paint.
-    opened.set(key, false);
+    setCapped(opened, key, false);
     const keys = new Set([key]);
     openListeners.forEach((l) => l(keys));
+    notifyChanged(key);
   }, [key, running]);
   const set = useCallback(
     (next: boolean) => {
-      liveOverrides.set(key, next);
+      setCapped(liveOverrides, key, next);
       bump((n) => n + 1);
+      notifyChanged(key);
     },
     [key],
   );

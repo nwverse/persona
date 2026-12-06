@@ -1,3 +1,5 @@
+import PersonaWire
+
 #if os(iOS)
 import AVFoundation
 import Foundation
@@ -25,6 +27,9 @@ import UIKit
 ///   (`liveRead`); what the page shows of them (`shown`).
 /// - **The gaps after the meeting**: `PUT …/audio?at=` decoded from the phone's segments until the hub has no gap left or
 ///   its final pass has started, under the same Wi-Fi rule, the recording read again before every piece.
+/// - **The hub's stop and reminders** (#22604, MeetingHubStop.swift): `stop` and the fatal `recording_stopped` end the
+///   recording as the page's End does (`Deps.endMeeting`; after `recording_stopped` no socket opens again), and a
+///   `reminder` stands on the page (`reminders`) until Keep Recording (`keep`) or the meeting's end.
 @MainActor @Observable
 final class MeetingTranscription {
     static let shared = MeetingTranscription(deps: .live)
@@ -106,6 +111,9 @@ final class MeetingTranscription {
         /// Where the recording `id` is now on its clock, while this phone records it (`RecordingCapture.timeline`); nil
         /// otherwise: where a rollback ends its hub-mode time.
         var position: (UUID) -> Double? = { _ in nil }
+        /// The hub stopped the meeting this phone records (`stop`, `recording_stopped`): it ends as after the page's End
+        /// (`MeetingRecorder.stopFromHub`).
+        var endMeeting: (UUID) -> Void = { _ in }
         /// The live log gained positions (a `line` frame, a `?from=` read): the room's topics are read behind the app,
         /// as after an accepted `POST …/live` (`MeetingConversation.liveAccepted`), so the Lock Screen's "Now:" follows.
         var linesAdded: (UUID) -> Void = { _ in }
@@ -129,6 +137,9 @@ final class MeetingTranscription {
     /// The meetings in hub mode (`Meeting.hubMode`), kept apart so a view that only asks whether the hub transcribes
     /// (the page's subtitle and Talk line, `MeetingLive`) doesn't redraw with every caption (P5).
     private(set) var hubMeetings: Set<UUID> = []
+    /// The hub's reminder standing for a meeting this phone records (#22603), kept apart from `meetings` so the page's
+    /// banner doesn't redraw with every caption (P5).
+    private(set) var reminders: [UUID: MeetingGuardReminder] = [:]
     /// The speech service a hub-mode meeting's audio goes to, by name, when the owner chose another extension's (the
     /// privacy texts name it): what the start or Settings › Meetings last read (`noteService`); nil for the built-in one.
     private(set) var service: String?
@@ -450,11 +461,27 @@ final class MeetingTranscription {
         case .problem(let code):
             m.problem = code
             if code != nil, code != "no_interim" { m.interim = nil }
+        case .stop:
+            // The owner ended it on another device or tab (#22551): it ends here as after the page's End, whose `end`
+            // goes on this socket after the last audio.
+            log.notice("transcription: the hub asked to stop the meeting")
+            reminders[id] = nil
+            deps.endMeeting(id)
+            return
+        case .reminder(let reminder):
+            reminders[id] = reminder
+            return
         case .error(let code):
             log.notice("transcription: the hub ended the audio socket: \(code, privacy: .public)")
             switch MeetingTranscriptionRule.reaction(toError: code) {
             case .stop:
                 stopHub(id, code: code.isEmpty ? "unknown" : code, meeting: &m)
+                return
+            case .ended:
+                // The hub ended the meeting itself: no other socket opens for it, and the recording ends here too.
+                stopHub(id, code: code, meeting: &m)
+                reminders[id] = nil
+                deps.endMeeting(id)
                 return
             case .yield:
                 // Another socket has the meeting: none from here while this run lasts, and hub-mode time goes on.
@@ -535,7 +562,7 @@ final class MeetingTranscription {
             return
         }
         switch MeetingTranscriptionRule.reaction(toClose: status) {
-        case .stop, .yield:
+        case .stop, .yield, .ended: // a close's status is never `ended` (that is the `recording_stopped` frame's)
             stopHub(id, code: "http_\(status ?? 0)", meeting: &m)
         case .retry, .uploadFirst:
             m.socket = .down
@@ -579,6 +606,7 @@ final class MeetingTranscription {
     /// now (what the hub lacks goes up as gaps).
     func ended(_ id: UUID, at: Double? = nil) {
         speakingOpen[id] = nil
+        reminders[id] = nil
         if let at, library.entry(id)?.attendance?.hubTime.last.map({ $0.end == nil }) == true {
             library.change(id) { $0.attendance?.closeHubTime(at: at) }
         }
@@ -608,6 +636,16 @@ final class MeetingTranscription {
 
     /// How long the phone waits after `end` for the hub's last lines and its close (the hub's 15 seconds, and some).
     static let endWait: Duration = .seconds(20)
+
+    // MARK: Keep Recording
+
+    /// Keep Recording on the hub's reminder for `id` (#22603): the reminder goes at once, and the hub silences that reason
+    /// for an hour (`POST /api/v1/recordings/{id}/keep {"reason"}`; a failure leaves it to remind again).
+    func keep(_ id: UUID) {
+        guard let reminder = reminders.removeValue(forKey: id), let api = deps.api() else { return }
+        let path = MeetingAudioEndpoint.path(id, "keep"), reason = reminder.reason.rawValue
+        Task { _ = try? await api.request("POST", path, body: ["reason": reason]) }
+    }
 
     // MARK: A Note
 
@@ -792,15 +830,16 @@ final class MeetingTranscription {
     }
 
     /// Whether `entry` may still need gap uploads (pure, for the tests): a room meeting recorded here that asked for hub
-    /// mode and has hub-mode time (`RecordingAttendance.hubTime`; never one an older manager rolled back), ended, its last
-    /// revision (the `complete: true` one) stored, within the hub's retention (the phone keeps its audio at least that
-    /// long, and never longer), not known to be done or transcribed on the phone.
+    /// mode and has hub-mode time (`RecordingAttendance.hubTime`; never one an older manager rolled back), ended, its latest
+    /// revision stored, within the hub's retention (the phone keeps its audio at least that long, and never longer), not
+    /// known to be done or transcribed on the phone. The phone's own text isn't waited for (#9491): the gaps are audio the
+    /// hub transcribes itself, and a phone that can't transcribe the meeting held them back for good.
     nonisolated static func needsGaps(_ entry: RecordingEntry, meeting: Meeting?, expired: Bool, synced: Bool, done: Bool) -> Bool {
         guard !entry.active, entry.roomMeeting, let attendance = entry.attendance, attendance.transcription == .hub,
               !attendance.hubRolledBack, !attendance.hubTime.isEmpty, !expired, !done else { return false }
         if let mode = meeting?.mode, mode != .hub { return false }
         if meeting?.hub?.settled == true { return false }
-        return entry.transcribedAll && synced
+        return synced
     }
 
     /// The stretches of `entry`'s audio a gap upload may send (pure, for the tests): its hub-mode time, an open stretch
@@ -929,6 +968,9 @@ final class MeetingTranscription {
         set(id, m)
     }
 
+    /// A replayed meeting's state (`MeetingReplay`, #9417, #10589), as its socket would have left it.
+    func replace(_ id: UUID, _ m: Meeting) { set(id, m) }
+
     private func set(_ id: UUID, _ m: Meeting) {
         var m = m
         followAway(id, &m)
@@ -1038,6 +1080,7 @@ extension MeetingTranscription.Deps {
              expired: { RecordingSync.shared.isExpired($0) },
              synced: { RecordingSync.shared.status($0) == .synced },
              position: { id in RecordingCapture.shared.recordingID == id ? RecordingCapture.shared.timeline : nil },
+             endMeeting: { MeetingRecorder.shared.stopFromHub($0) },
              linesAdded: { MeetingConversation.shared.liveAccepted($0) },
              background: { name, expired in
                  let grant = MeetingBackgroundTask()

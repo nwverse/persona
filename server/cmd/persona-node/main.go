@@ -12,8 +12,10 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/nodecmd"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/selfprofile"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -25,14 +27,19 @@ var (
 	build   = ""
 )
 
-const usage = `usage:
+var usage = `usage:
 ` + nodecmd.LaunchUsage + `
 ` + nodecmd.NodeUsage + `
-` + nodecmd.Usage + `
+` + nodecmd.Usage() + `
 ` + nodecmd.SysmonUsage + `
   personad version [-v]     the version; -v adds the channel and build number`
 
+func isHelpArg(a string) bool {
+	return nodecmd.IsHelpArg(a) || a == "-help" || a == "help"
+}
+
 func main() {
+	modelhttp.SetVersion(version)
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, nodecmd.Named(usage))
 		os.Exit(2)
@@ -43,16 +50,28 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	selfprofile.Start(os.Args[1]) // only with PERSONA_PROFILE_DIR (docs/operations/profiling.md)
 	switch os.Args[1] {
 	case "version", "--version", "-v":
-		fmt.Println(version)
-		if len(os.Args) > 2 && os.Args[2] == "-v" {
+		versionUsage := nodecmd.Named("usage: personad version [-v]")
+		if os.Args[1] == "version" && len(os.Args) == 3 && isHelpArg(os.Args[2]) {
+			fmt.Println(versionUsage)
+			return
+		}
+		if len(os.Args) == 2 {
+			fmt.Println(version)
+			return
+		}
+		if os.Args[1] == "version" && len(os.Args) == 3 && os.Args[2] == "-v" {
+			fmt.Println(version)
 			b := update.Make(version, channel, build, "")
 			fmt.Printf("channel %s, build %d\n", b.Channel, b.Number)
+			return
 		}
-		return
+		fmt.Fprintln(os.Stderr, versionUsage)
+		os.Exit(2)
 	}
-	handled, err := nodecmd.Run(ctx, stop, os.Args[1:], nodecmd.Build{Version: version, Program: nodeproto.ProgramPersonaNode})
+	handled, err := nodecmd.Run(ctx, stop, os.Args[1:], nodecmd.Build{Version: version, Program: nodeproto.ProgramPersonaNode, Edition: update.ThisEdition})
 	if !handled {
 		fmt.Fprintln(os.Stderr, nodecmd.Named(usage))
 		// Say where the commands it leaves out are rather than only listing its own.

@@ -1,24 +1,32 @@
 // What the main conversation still needs, above its composer (docs/assistant/onboarding.md 4.4): the first missing step as a card
 // (a title, one line why, one button), the "chat only" note, a refused start or send as a card with the original text under
-// "Error details" (4.6), and the help those buttons and the local example questions open in place. "Add computer" and "Confirm computer" open the
+// "Error details" (4.6), and the help those buttons and the local example questions open in place (ReadinessHelp.tsx, a chunk of
+// its own). "Add computer" and "Confirm computer" open the
 // machines page's own flow (views/machines/AddComputer.tsx) in place where the hub has it (machines_add, machine_trust).
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState, type ComponentProps } from "react";
+import { lazyPage } from "../../lib/lazy-page";
 import { canAddComputer, canConfirmComputer, pendingToConfirm } from "../../lib/add-computer";
+import { mainConversationMachine } from "../../lib/feed-cache";
+import { requestModelPicker } from "../../lib/model-switch";
 import {
-  actionLabel, ADMIN_MACHINES, blockingStep, knownAction, readinessChanged, refreshReadiness, retryWhileBlocked, runAction, sendLabel, useReadiness, type CodedFailure, type HelpTopic,
-  type Readiness, type ReadinessStep,
+  blockingStep, readinessChanged, refreshReadiness, retryWhileBlocked, runAction, sendLabel, stepActions, useReadiness,
+  type HelpTopic, type Readiness, type ReadinessStep,
 } from "../../lib/readiness";
 import { navigate } from "../../lib/router";
-import { getState, useStore } from "../../lib/store";
+import { getSession, getState, useStore } from "../../lib/store";
+import { assistantPickerKey } from "../chat/ModelPill";
 import type { PendingComputer } from "../machines/AddComputer";
-import { lazyDialog } from "../LazyOverlay";
-import { Button, copyText, cx, Dialog, IconButton } from "../../ui/atoms";
-import { ErrorDetailsText, ErrorNotice } from "../../ui/ErrorNotice";
-import { Icon, type IconName } from "../../ui/icons";
-import { t } from "../../i18n";
+import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 
 // the machines page's dialog loads on its first open, not with the main conversation
 const AddComputer = lazyDialog(() => import("../machines/AddComputer").then((m) => m.AddComputer));
+
+/** The help a card's button or a local example question opens (ReadinessHelp.tsx): its chunk loads once something that
+ *  opens it is on screen (useReadinessGate, FailureCard), so the tap draws it at once; elsewhere on the first open. */
+export const HelpDialog = lazyOverlay(() => import("./ReadinessHelp").then((m) => m.HelpDialog));
+/** A blocking step's title (ReadinessCards.tsx): a size with no named twin, declared here where the card was (#20767). */
+export const STEP_TITLE = "text-[13.5px] font-semibold text-ink";
+export const preloadHelp = () => void HelpDialog.preload().catch(() => {});
 
 // ── the gate ────────────────────────────────────────────
 
@@ -38,6 +46,10 @@ export interface ReadinessGate {
   probing: boolean;
   /** The last "Try it" got no answer: why ("" none). It stands in for the try's result. */
   probeError: string;
+  /** Another model was picked for the main chat since its model step said it can't run that one: "Try it" leads (stepActions). */
+  picked?: boolean;
+  /** "Choose another model": opens the main chat's own model panel; false when it has none (runAction then opens Settings › Models). */
+  onPickModel?: () => boolean;
   /** The help dialog and the add / confirm computer flow, to render once beside the card. */
   dialog: React.ReactNode;
 }
@@ -63,16 +75,32 @@ export function useReadinessGate(on = true): ReadinessGate {
     if (m) setComputer({ confirm: { id: m.id, name: m.name } });
     else navigate("/machines");
   };
-  const act = (id: string) => runAction(id, { launcher: step?.launcher, onHelp: help, onConfirm: confirm });
+  // the main chat's own model panel, its pill's (read on the click, as the machine list is)
+  const onPickModel = () => {
+    const a = getState().assistant;
+    return Boolean(a?.main) && requestModelPicker(assistantPickerKey(mainConversationMachine(a)!, a!.main!));
+  };
+  const act = (id: string) => runAction(id, { launcher: step?.launcher, onHelp: help, onConfirm: confirm, onPickModel });
+  // A model the main chat can't run: a pick of another one (here, in its model error's Fix it, in its pill) is what "Try it"
+  // checks next. The pick it had when the step came up, or when its last try ended, is the one already tried.
+  const route = step?.code === "model_route";
+  const pick = useStore((s) => (route && s.assistant?.main ? JSON.stringify(getSession(mainConversationMachine(s.assistant)!, s.assistant.main)?.model_pick) : ""));
+  const [[wasRoute, wasProbing, tried], setTried] = useState([route, probing, pick] as const);
+  if (wasRoute !== route || wasProbing !== probing) setTried([route, probing, probing && wasRoute === route ? tried : pick]);
+  const picked = route && pick !== tried;
+  const [main] = step ? stepActions(step, picked) : [];
   // a step can be done without this page hearing of it: ask again while it holds the button, and at once when the user tries
   const isBlocked = Boolean(step);
   useEffect(() => (isBlocked ? retryWhileBlocked() : undefined), [isBlocked]);
+  // something that opens the help is on screen: a step's card, the chat-only note, a local example question
+  const helpNear = isBlocked || r?.mode === "chat_only" || Boolean(r?.suggestions?.some((x) => x.local));
+  useEffect(() => (helpNear ? preloadHelp() : undefined), [helpNear]);
   const blocked = step
     ? {
-        label: sendLabel(step),
+        label: sendLabel(step, main),
         onClick: () => {
           void refreshReadiness({ force: true });
-          if (step.action && knownAction(step.action.id)) act(step.action.id);
+          if (main) act(main);
         },
         onNudge: () => {
           void refreshReadiness({ force: true });
@@ -89,6 +117,8 @@ export function useReadinessGate(on = true): ReadinessGate {
     confirm,
     probing: on && probing,
     probeError: on ? probeError : "",
+    picked,
+    onPickModel,
     dialog: (
       <>
         {topic && <HelpDialog topic={topic} machine={machine} step={step} onClose={() => setTopic(null)} onAction={act} />}
@@ -109,243 +139,21 @@ export function useReadinessGate(on = true): ReadinessGate {
 
 // ── the card ────────────────────────────────────────────
 
-function stepIcon(step: ReadinessStep): IconName {
-  if (step.id === "computer") return "machine";
-  if (step.id === "claude") return "terminal";
-  return "key";
-}
+// ── the cards (ReadinessCards.tsx, loaded when one has something to say) ──
 
-/** The first missing step: its title and line from the hub, its button and the other ways (alt_actions). */
+const ReadinessCardLazy = lazyPage(() => import("./ReadinessCards").then((m) => m.ReadinessCard));
+const ChatOnlyNoteLazy = lazyPage(() => import("./ReadinessCards").then((m) => m.ChatOnlyNote));
+const FailureCardLazy = lazyPage(() => import("./ReadinessCards").then((m) => m.FailureCard));
+
+/** The step that blocks the main chat, if any. */
 export function ReadinessCard({ gate }: { gate: ReadinessGate }) {
-  const step = gate.step;
-  if (!step) return null;
-  const act = (id: string) => runAction(id, { launcher: step.launcher, onHelp: gate.help, onConfirm: gate.confirm });
-  const main = step.action && knownAction(step.action.id) ? step.action.id : undefined;
-  const alts = (step.alt_actions ?? []).map((a) => a.id).filter((id) => knownAction(id) && id !== main);
-  const problem = step.state === "problem";
-  const probe = gate.readiness?.probe;
-  return (
-    <div
-      // a new key replays the nudge: Enter while blocked lights the card up (and gives it a small shake)
-      key={gate.nudged}
-      role="status"
-      data-testid="readiness-card"
-      data-step={step.id}
-      data-code={step.code}
-      data-nudged={gate.nudged || undefined}
-      className="flex items-start gap-3 rounded-card bg-surface px-3.5 py-3 shadow-card"
-      style={{ animation: gate.nudged ? "ready-nudge 700ms ease-out both" : "fade-up 220ms ease-out both" }}
-    >
-      <span className={cx("flex size-8 shrink-0 items-center justify-center rounded-control", problem ? "bg-orange-tint text-orange" : "bg-accent-tint text-accent-ink")}>
-        <Icon name={stepIcon(step)} size={15} stroke={2} />
-      </span>
-      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="text-[13.5px] font-semibold text-ink">{step.title || t("assistant-readiness.one_more_step")}</span>
-        {step.detail && <span className="text-[12.5px] leading-relaxed text-ink-2">{step.detail}</span>}
-        {gate.probeError && !gate.probing ? (
-          <span data-testid="readiness-probe" data-failed="" className="text-[12.5px] leading-relaxed text-red">
-            {t("assistant-readiness.probe_failed", { error: gate.probeError })}
-          </span>
-        ) : (
-          probe &&
-          !gate.probing && (
-            <span data-testid="readiness-probe" className={cx("text-[12.5px] leading-relaxed", probe.ok ? "text-ink-2" : "text-red")}>
-              {probe.ok ? t("assistant-readiness.probe_ok", { answer: probe.answer ?? "" }) : t("assistant-readiness.probe_failed", { error: probe.error ?? "" })}
-            </span>
-          )
-        )}
-        {(main || alts.length > 0) && (
-          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            {main && (
-              <Button tone="primary" busy={main === "test_assistant" && gate.probing} onClick={() => act(main)}>
-                {actionLabel(main)}
-              </Button>
-            )}
-            {alts.map((id) => (
-              <Button key={id} tone="quiet" busy={id === "test_assistant" && gate.probing} onClick={() => act(id)}>
-                {actionLabel(id)}
-              </Button>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
+  return gate.step ? <Suspense fallback={null}><ReadinessCardLazy gate={gate} /></Suspense> : null;
 }
-
-/** "Chat only" (P1, 4.4): the hub answers by itself without a computer; sending stays as it is. */
+/** The note that the assistant can only chat here (no computer). */
 export function ChatOnlyNote({ gate }: { gate: ReadinessGate }) {
-  if (gate.readiness?.mode !== "chat_only") return null;
-  return (
-    <div role="status" className="flex min-h-9 items-center gap-2 rounded-[12px] bg-accent-tint px-3 py-1.5 text-[12.5px] text-ink-2">
-      <Icon name="chat" size={13} className="shrink-0 text-accent-ink" />
-      <span className="min-w-0 flex-1">{t("assistant-readiness.chat_only")}</span>
-      <Button tone="quiet" onClick={() => gate.help("add_computer")}>
-        {actionLabel("add_computer")}
-      </Button>
-    </div>
-  );
+  return gate.readiness?.mode === "chat_only" ? <Suspense fallback={null}><ChatOnlyNoteLazy gate={gate} /></Suspense> : null;
 }
-
-// ── a refused start or send ─────────────────────────────
-
-/** A start or a send that did not go: the hub's words, a button for its code, the original under "Error details" (4.6).
- *  A send's own Retry is its failed bubble's, in the chat above: the card has none, so there is one way to send again. */
-export function FailureCard({ failure, onClose, onHelp, onConfirm }: { failure: CodedFailure; onClose: () => void; onHelp: (topic: HelpTopic) => void; onConfirm?: () => void }) {
-  const action = failure.action && knownAction(failure.action) ? failure.action : undefined;
-  const raw = [failure.detail, failure.requestId && t("assistant-readiness.request_id", { id: failure.requestId })].filter(Boolean).join("\n");
-  // the same error notice as a model error over the composer (#5313): the hub's sentence, its buttons, the original
-  // folded under Error details, and ✕
-  return (
-    <ErrorNotice
-      role="alert"
-      data-testid="readiness-failure"
-      data-code={failure.code}
-      message={failure.error}
-      onDismiss={onClose}
-      actions={
-        action && (
-          <Button tone="primary" size="sm" className="touch-hit" onClick={() => runAction(action, { launcher: failure.launcher, onHelp, onConfirm })}>
-            {actionLabel(action)}
-          </Button>
-        )
-      }
-      details={
-        raw ? (
-          <div className="flex flex-col gap-1.5">
-            <ErrorDetailsText text={raw} />
-            <button type="button" onClick={() => void copyText(raw)} className="touch-hit flex w-fit items-center gap-1 text-[12px] font-medium whitespace-nowrap text-accent-ink hover:underline">
-              <Icon name="copy" size={12} />
-              {t("assistant-readiness.copy_details")}
-            </button>
-          </div>
-        ) : undefined
-      }
-    />
-  );
-}
-
-// ── help ────────────────────────────────────────────────
-
-/** A command to copy in the help (what to type on that computer). */
-function Command({ text }: { text: string }) {
-  return (
-    <div className="mt-2 flex items-center gap-2 rounded-[8px] bg-inset px-2.5 py-1.5 shadow-hairline">
-      <code className="min-w-0 flex-1 font-mono text-[12px] break-all text-ink">{text}</code>
-      <IconButton icon="copy" label={t("assistant-readiness.copy")} onClick={() => void copyText(text)} size={24} iconSize={12} />
-    </div>
-  );
-}
-
-function P({ children }: { children: React.ReactNode }) {
-  return <p className="text-[13px] leading-relaxed text-ink-2">{children}</p>;
-}
-
-/** How to install Claude Code on that computer: the line to paste in its terminal (the help dialog, the provider wizard). */
-export function InstallClaudeHelp({ machine }: { machine: string }) {
-  return (
-    <div>
-      <P>{t("assistant-readiness.help_install_body", { machine: machine || t("assistant-readiness.that_computer") })}</P>
-      {/* i18n-ignore: Claude Code's own installer, typed as it is */}
-      <Command text="curl -fsSL https://claude.ai/install.sh | bash" />
-      <p className="mt-2 text-[12px] leading-relaxed text-ink-3">{t("assistant-readiness.help_install_after")}</p>
-    </div>
-  );
-}
-
-/** The help a card's button or a local example question opens (wake, install, sign in, add a computer, what Persona
- *  does, how to connect a model): local words, nothing sent to the model. */
-/** Without `onAction` the help is only words (no "Use an API key instead"). */
-export function HelpDialog({ topic, machine, step, onClose, onAction }: { topic: HelpTopic; machine: string; step: ReadinessStep | null; onClose: () => void; onAction?: (id: string) => void }) {
-  const where = machine || t("assistant-readiness.that_computer");
-  const then = (id: string) => {
-    onClose();
-    onAction?.(id);
-  };
-  const useKey = onAction ? <Button tone="secondary" onClick={() => then("connect_model")}>{t("assistant-readiness.use_api_key")}</Button> : undefined;
-  const footer = (main?: React.ReactNode) => (
-    <>
-      <Button tone="quiet" onClick={onClose}>
-        {t("assistant-readiness.got_it")}
-      </Button>
-      {main}
-    </>
-  );
-  switch (topic) {
-    case "add_computer":
-      return (
-        <Dialog open onClose={onClose} title={t("assistant-readiness.help_add_title")} footer={footer(<Button tone="primary" href={ADMIN_MACHINES} icon="external">{t("assistant-readiness.open_admin_machines")}</Button>)}>
-          <div className="flex flex-col gap-2">
-            <P>{t("assistant-readiness.help_add_why")}</P>
-            <P>{t("assistant-readiness.help_add_how")}</P>
-            <p className="text-[12px] leading-relaxed text-ink-3">{t("assistant-readiness.help_add_note")}</p>
-          </div>
-        </Dialog>
-      );
-    case "wake_computer":
-      return (
-        <Dialog open onClose={onClose} title={t("assistant-readiness.help_wake_title", { machine: where })} footer={footer()}>
-          <div className="flex flex-col gap-2">
-            <P>{t("assistant-readiness.help_wake_body", { machine: where })}</P>
-            <P>{t("assistant-readiness.help_wake_after")}</P>
-          </div>
-        </Dialog>
-      );
-    case "install_claude":
-      return (
-        <Dialog open onClose={onClose} title={t("assistant-readiness.help_install_title")} footer={footer(useKey)}>
-          <InstallClaudeHelp machine={machine} />
-        </Dialog>
-      );
-    case "login_claude":
-      return (
-        <Dialog open onClose={onClose} title={t("assistant-readiness.help_login_title")} footer={footer(useKey)}>
-          <P>{t("assistant-readiness.help_login_body", { machine: where })}</P>
-          <Command text="claude" />
-          <p className="mt-2 text-[12px] leading-relaxed text-ink-3">{t("assistant-readiness.help_login_after")}</p>
-        </Dialog>
-      );
-    case "what_can_you_do":
-      return (
-        <Dialog open onClose={onClose} title={t("assistant-readiness.help_what_title")} footer={footer(step?.action && knownAction(step.action.id) ? <Button tone="primary" onClick={() => then(step.action!.id)}>{actionLabel(step.action.id)}</Button> : undefined)}>
-          <div className="flex flex-col gap-2">
-            <P>{t("assistant-readiness.help_what_body")}</P>
-            <ul className="flex list-disc flex-col gap-1 pl-5 text-[13px] leading-relaxed text-ink-2">
-              <li>{t("assistant-readiness.help_what_computer")}</li>
-              <li>{t("assistant-readiness.help_what_data")}</li>
-              <li>{t("assistant-readiness.help_what_memory")}</li>
-            </ul>
-            {step && <p className="text-[12px] leading-relaxed text-ink-3">{t("assistant-readiness.help_what_missing", { step: step.title || sendLabel(step) })}</p>}
-          </div>
-        </Dialog>
-      );
-    case "how_to_connect_model": {
-      // an API key alone does not make the main conversation work: it still runs on a computer (#4480), so with none
-      // the first thing to do is add one
-      // only "add a computer" when there is none: an offline, unconfirmed or outdated one is the same step with its own
-      // action (wake / confirm / update), and adding a second computer would not help
-      const computerStep = step?.id === "computer" ? step : undefined;
-      const computerAction = computerStep?.action && knownAction(computerStep.action.id) ? computerStep.action.id : undefined;
-      const noComputer = computerStep !== undefined && (computerAction === "add_computer" || (!computerAction && computerStep.code === "no_machine"));
-      const main = noComputer ? "add_computer" : computerAction ?? "connect_model";
-      return (
-        <Dialog open onClose={onClose} title={t("assistant-readiness.help_model_title")} footer={footer(<Button tone="primary" onClick={() => then(main)}>{actionLabel(main)}</Button>)}>
-          <div className="flex flex-col gap-2">
-            <P>{t("assistant-readiness.help_model_body")}</P>
-            <ol className="flex list-decimal flex-col gap-1 pl-5 text-[13px] leading-relaxed text-ink-2">
-              <li>{t("assistant-readiness.help_model_key")}</li>
-              <li>{t("assistant-readiness.help_model_claude")}</li>
-            </ol>
-            <div data-testid="help-model-computer" className="flex flex-col gap-1 text-[12.5px] leading-relaxed">
-              <p className="text-ink-2">{t("assistant-readiness.help_model_computer")}</p>
-              {noComputer && <p className="font-medium text-ink">{t("assistant-readiness.help_model_no_computer")}</p>}
-              {computerStep && !noComputer && (
-                <p className="font-medium text-ink">{t("assistant-readiness.help_model_computer_not_ready", { step: computerStep.title || sendLabel(computerStep) })}</p>
-              )}
-            </div>
-          </div>
-        </Dialog>
-      );
-    }
-  }
+/** A failed start or send, with what to do about it. */
+export function FailureCard(props: ComponentProps<typeof FailureCardLazy>) {
+  return <Suspense fallback={null}><FailureCardLazy {...props} /></Suspense>;
 }

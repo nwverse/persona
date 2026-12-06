@@ -1,5 +1,6 @@
 package persona.core.contracts.api
 
+import persona.core.contracts.countsAsNeedsYou
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,8 +33,21 @@ interface HubManagers {
     /** `PATCH /api/v1/managers/{id} {default: true}`. */
     suspend fun makeDefault(id: String): HubManager
 
+    /**
+     * `PATCH /api/v1/managers/{id} {hide}`: keep the hub's own assistant out of the switcher while it is not used, or
+     * show it there again. Only the built-in manager takes it; hiding is refused (409 `builtin_in_use`) while it is the
+     * default or owns a computer.
+     */
+    suspend fun setHide(id: String, hide: Boolean)
+
     /** `DELETE /api/v1/managers/{id}`: its token stops working at once (an installing one's code is void). */
     suspend fun delete(id: String)
+}
+
+/** A manager name the hub accepts: 1 to 40 characters once trimmed. */
+const val MANAGER_NAME_MAX = 40
+fun validManagerName(name: String): Boolean = name.trim().let {
+    it.isNotEmpty() && it.codePointCount(0, it.length) <= MANAGER_NAME_MAX
 }
 
 /** The hub has no `/api/v1/managers` (404): it predates the roster. */
@@ -51,6 +65,13 @@ data class ManagerRoster(
 
     /** More than one installed manager: another one's computers, conversations and offline state are told apart. */
     val isMulti: Boolean get() = installed.size > 1
+
+    /**
+     * The switcher's rows: the installed managers (the default first), then the ones still installing, leaving out a
+     * [HubManager.hidden] one (the hub's own assistant, kept out while it is not used). [installed] and [isMulti] still
+     * count it: what is its keeps its place, and the badges and the Default tag read as before.
+     */
+    val switcherRows: List<HubManager> get() = (installed + managers.filter { it.isInstalling }).filterNot { it.hidden }
 
     /** The default manager's id: the roster's `default`, else the one marked default, else the hub's own assistant. */
     val defaultManagerId: String get() = defaultId.ifBlank { managers.firstOrNull { it.isDefault }?.id ?: ASSISTANT_MANAGER }
@@ -207,6 +228,15 @@ data class HubManager(
      * installing, an older hub), which counts as none.
      */
     @SerialName("inbox_needs_you") val inboxNeedsYou: Int? = null,
+    /**
+     * The user's choice to keep it out of the switcher while it is not used (the hub's own assistant only): what
+     * Settings' Show in the switcher shows, turned around. Absent (false) from an older hub.
+     */
+    val hide: Boolean = false,
+    /** That choice in effect now (the hub's word: [hide], not the default, owns no computer): the switcher leaves it out. */
+    val hidden: Boolean = false,
+    /** This connected assistant publishes a canonical counts view (`counts` WS messages); absent while offline or on older builds. */
+    @SerialName("counts_view") val countsView: Boolean? = null,
 ) {
     val isInstalling: Boolean get() = !installing.isNullOrBlank()
 }
@@ -232,18 +262,21 @@ fun ManagerRoster.waiting(
     val tally = HashMap<String, Int>()
     // Each waiting agent once, under its manager: (manager, session).
     val agents = HashSet<Pair<String, persona.core.contracts.SessionKey>>()
+    // A session with the manager's view (#15397) counts once when the view counts it, its cards with it. Only an older
+    // manager's row without one (and a card on no listed session) still counts by its cards, as the web's managerBadges.
     requests.distinctBy { it.id to it.sessionKey }.filter { here(it.machineId) }.forEach { card ->
         val session = bySession[card.sessionKey]
         when {
             session == null -> if (counts(card)) tally.merge(shownUnder(card.manager), 1, Int::plus)
+            session.view != null -> Unit
             sessionCounts(session) && counts(card) -> agents += shownUnder(card.manager ?: session.manager) to session.key
         }
     }
-    // A session in Needs you with no card here (stuck on the computer's own prompt); one with a card is its cards'.
     val asked = requests.mapTo(HashSet()) { it.sessionKey }
     sessions.forEach { session ->
-        if (session.agentState == persona.core.contracts.AgentState.NeedsYou && session.key !in asked && here(session.machineId) &&
-            sessionCounts(session)) agents += shownUnder(session.manager) to session.key
+        val waits = if (session.view != null) session.countsAsNeedsYou
+            else session.agentState == persona.core.contracts.AgentState.NeedsYou && session.key !in asked
+        if (waits && here(session.machineId) && sessionCounts(session)) agents += shownUnder(session.manager) to session.key
     }
     agents.forEach { (manager, _) -> tally.merge(manager, 1, Int::plus) }
     managers.forEach { manager -> manager.inboxNeedsYou?.takeIf { it > 0 }?.let { tally.merge(manager.id, it, Int::plus) } }

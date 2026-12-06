@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -169,10 +170,15 @@ func TestConversationReadTool(t *testing.T) {
 	if !isErr || !strings.Contains(out, "no conversation") {
 		t.Fatalf("a prefix needs 8 characters: %s", out)
 	}
+	// Tool calls are a count by default (#24576); include_tools shows each one.
 	out, isErr = tool(t, h, n, "main-0001", "conversation_read", `{"id":"trip-0002","turns":1}`)
 	if isErr || !strings.HasPrefix(out, "「1030 | 探索 | 周末出游」 trip-0002") || !strings.Contains(out, "User: 订周六的酒店") ||
-		!strings.Contains(out, "→ Bash ls") || !strings.Contains(out, "Agent: 订好了酒店") {
+		!strings.Contains(out, "[1 tool call]") || strings.Contains(out, "→ Bash") || !strings.Contains(out, "Agent: 订好了酒店") {
 		t.Fatalf("%s", out)
+	}
+	out, isErr = tool(t, h, n, "main-0001", "conversation_read", `{"id":"trip-0002","turns":1,"include_tools":true}`)
+	if isErr || !strings.Contains(out, "→ Bash ls") || strings.Contains(out, "tool call]") || !strings.Contains(out, "Agent: 订好了酒店") {
+		t.Fatalf("include_tools: %s", out)
 	}
 	if _, isErr = tool(t, h, n, "main-0001", "conversation_read", `{"id":"agent-0005"}`); !isErr {
 		t.Fatal("a coding agent is not a conversation")
@@ -323,11 +329,12 @@ func TestConversationNewAndSend(t *testing.T) {
 	if _, isErr = tool(t, h, n, "trip-0002", "conversation_send", `{"id":"main-0001","text":"d"}`); isErr {
 		t.Fatal("after the user spoke")
 	}
-	// trip → main twice so far in ten minutes; a third is fine, a fourth is not.
+	// trip → main twice so far in ten minutes; a third and a fourth go too: one-way messages only meet a loose cost
+	// cap, past which they queue (#10400).
 	if _, isErr = tool(t, h, n, "trip-0002", "conversation_send", `{"id":"main-0001","text":"e"}`); isErr {
 		t.Fatal("the third")
 	}
-	if out, isErr = tool(t, h, n, "trip-0002", "conversation_send", `{"id":"main-0001","text":"f"}`); !isErr || !strings.Contains(out, "Wait for its answer") {
+	if out, isErr = tool(t, h, n, "trip-0002", "conversation_send", `{"id":"main-0001","text":"f"}`); isErr || strings.Contains(out, "Queued for") {
 		t.Fatalf("the fourth to one conversation: %s", out)
 	}
 }
@@ -353,8 +360,17 @@ func TestConversationSendAnswerKeepsHop(t *testing.T) {
 			t.Fatalf("message %d: %s works at hop %d, want %d", i+1, to, got, want)
 		}
 	}
-	if out, isErr := tool(t, h, n, "main-0001", "conversation_send", `{"id":"trip-0002","text":"第 7 条"}`); !isErr || !strings.Contains(out, "hop 4") {
-		t.Fatalf("the fourth request: %s", out)
+	// main-0001 is the main conversation: its fourth request is not refused for the hop (#10099) and goes at the
+	// last hop; seven messages are far from the round-trip cut (#10400). The other side may answer it, and is cut at
+	// the last hop as before.
+	for i, st := range []struct{ from, to string }{{"main-0001", "trip-0002"}, {"trip-0002", "main-0001"}} {
+		out, isErr := tool(t, h, n, st.from, "conversation_send", fmt.Sprintf(`{"id":%q,"text":"第 %d 条"}`, st.to, i+7))
+		if isErr || !strings.Contains(out, "Sent to") || !strings.Contains(n.lastSend(t)["text"].(string), "第 3 跳") {
+			t.Fatalf("message %d, %s → %s: %s", i+7, st.from, st.to, out)
+		}
+	}
+	if out, isErr := tool(t, h, n, "trip-0002", "conversation_send", `{"id":"main-0001","text":"第 9 条"}`); !isErr || !strings.Contains(out, "hop 4") {
+		t.Fatalf("the other side's fourth request: %s", out)
 	}
 }
 
@@ -365,5 +381,55 @@ func TestConversationSendUnarchives(t *testing.T) {
 	out, isErr := tool(t, h, n, "main-0001", "conversation_send", `{"id":"trip-0002","text":"还在吗"}`)
 	if isErr || !strings.Contains(out, "back in the list") || shown(h, "trip-0002").Archived {
 		t.Fatalf("%s", out)
+	}
+}
+
+func TestCrossMachineAssistantConversationsDeduped(t *testing.T) {
+	h, n := conversationsHub(t)
+	remote := newMachine(h, MachineConfig{ID: "remote-old", Name: "OldBox", Kind: "link"})
+	remote.info.Home = "/home/me"
+	h.fleet.mu.Lock()
+	h.machines = append(h.machines, remote)
+	h.byID["remote-old"] = remote
+	h.fleet.mu.Unlock()
+	// The former host is an older node: its assistant lives under the former state directory.
+	legacyDir := "/home/me/" + compat.StateDir + "/assistant"
+	now := time.Now().UTC()
+	editSessions(remote, func([]proto.Session) []proto.Session {
+		return []proto.Session{
+			{SessionID: "main-0001", Cwd: legacyDir, Assistant: true, Title: "stale main", UpdatedAt: now.Add(time.Minute)},
+			{SessionID: "trip-0002", Cwd: legacyDir, Assistant: true, Title: "stale trip", UpdatedAt: now.Add(time.Minute)},
+			{SessionID: "remote-only-0009", Cwd: legacyDir, Assistant: true, Title: "only on remote", UpdatedAt: now.Add(-time.Hour)},
+		}
+	})
+	mux := http.NewServeMux()
+	h.assistantRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	res, err := http.Get(srv.URL + "/api/v1/assistant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var v assistantView
+	if err := json.NewDecoder(res.Body).Decode(&v); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]string{}
+	for _, c := range v.Conversations {
+		if prev, dup := seen[c.SessionID]; dup {
+			t.Fatalf("duplicate session_id %s across machines %q and %q", c.SessionID, prev, c.MachineID)
+		}
+		seen[c.SessionID] = c.MachineID
+	}
+	if seen["main-0001"] != "server" || seen["trip-0002"] != "server" {
+		t.Fatalf("expected primary host server to win duplicates, got %+v", seen)
+	}
+	if seen["remote-only-0009"] != "remote-old" {
+		t.Fatalf("expected single-machine remote conversation to stay listed, got %+v", seen)
+	}
+	out, isErr := tool(t, h, n, "trip-0002", "conversations_list", `{}`)
+	if isErr || strings.Count(out, "main-0001") != 1 || strings.Count(out, "trip-0002") != 1 || !strings.Contains(out, "remote-only-0009") {
+		t.Fatalf("conversations_list did not dedupe cleanly:\n%s", out)
 	}
 }

@@ -1,25 +1,30 @@
-// Package relayproto is what a hub and the push relay (internal/relay, docs/operations/push-relay.md) say to each other, so the
-// hub does not link the relay's server.
+// Package relayproto defines the HTTP contract shared by hubs and the standalone push relay.
 package relayproto
 
 // PushRequest is what a hub posts to /relay/v1/push.
 type PushRequest struct {
-	Type       string         `json:"type"` // alert | background | liveactivity
+	Type       string         `json:"type"` // alert | background | liveactivity | voip
 	Priority   string         `json:"priority,omitempty"`
 	CollapseID string         `json:"collapse_id,omitempty"`
-	Sealed     string         `json:"sealed,omitempty"` // alert / background: base64 HPKE payload (pushcrypto)
+	Sealed     string         `json:"sealed,omitempty"` // alert / background / voip: base64 HPKE payload (pushcrypto)
 	Token      string         `json:"token,omitempty"`  // liveactivity: the activity's or the push-to-start token
 	APS        map[string]any `json:"aps,omitempty"`    // liveactivity
+	TTL        int            `json:"ttl,omitempty"`    // VoIP expiry in seconds, 0 for DefaultVoIPTTL, capped at MaxVoIPTTL
 }
 
-// MaxSealed is the longest base64 sealed payload the relay takes: with its envelope (about 130 bytes) the push stays
-// under APNs' 4 KB. The hub shortens a push's texts until it fits (hub/push_transport.go sealFor).
-const MaxSealed = 3800
+const (
+	VoIPTopicSuffix = ".voip" // PushKit tokens register under <bundle id>.voip.
+	DefaultVoIPTTL  = 30
+	MaxVoIPTTL      = 60
+	MaxSealed       = 3800 // base64 characters, leaving room for the envelope within APNs' 4 KB
+)
 
-// RegisterRequest is what /relay/v1/register takes (the phone at first, the hub again when a grant stops working);
-// the answer is {"grant": "..."}.
+// PushTypes is the capability list returned by /relay/v1/health.
+var PushTypes = []string{"alert", "background", "liveactivity", "voip"}
+
+// RegisterRequest is exchanged for a grant at /relay/v1/register.
 type RegisterRequest struct {
 	APNSToken string `json:"apns_token"`
 	Env       string `json:"env"`
-	Topic     string `json:"topic"`
+	Topic     string `json:"topic"` // the bundle id, or "<bundle id>.voip" for a PushKit token
 }

@@ -1,43 +1,63 @@
-// Start an agent on one of your computers: machine, folder (recent ones first), the first message, and at the right of its
+// Start an agent on one of your computers: machine, folder (browse-first breadcrumb path picker with secondary Recent view,
+// #14595), the first message, and at the right of its
 // box the model pill (#5104, as Cindy's new task: the user picks a model in the unified model panel, the launcher and its
 // engine come with it; views/NewAgentModel.tsx), where the profile's presets (#2225), the thinking effort and Claude Code's
 // ultracode switch (#3428: off each time, never remembered) also are. On top, the recent setups (#2134): a tap fills every
 // field with one that started an agent before, and never starts.
-import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { hubLabel } from "../lib/mesh";
 import { api, ApiError, credentialOwner, enc, errorText, getToken, isAbort, subscribeCredentialOwner } from "../lib/api";
-import { defaultManager, useKnownDefault } from "../lib/manager-choice";
-import { pickAttachment, releaseAttachments, type LocalAttachment } from "../lib/attachments";
-import type { DraftImage } from "../lib/drafts";
+import { defaultManager, otherManager, useKnownDefault } from "../lib/manager-choice";
+import { base64File, pickAttachment, releaseAttachments, type LocalAttachment } from "../lib/attachments";
+import { MAX_PICTURE_SOURCE } from "../lib/image-limits";
+import { safeDraftRemove, safeDraftWrite, type DraftImage } from "../lib/drafts";
 import { withContexts } from "../lib/context-xml";
 import type { ContextRef } from "../lib/links";
 import { ForwardBar } from "./chat/ForwardBar";
 import { lazyPage } from "../lib/lazy-page";
 import { browserStartKeys, launchAgent, presetPrompt, type NewAgentPreset } from "../lib/new-agent";
+import {
+  firstStartBlocker, isResolvingTildeFolder, recentDirFolder, recentSessionFolder, validAbsoluteFolder,
+  type AdvancedBlockerField,
+} from "../lib/new-agent-start";
 import { whenStarted } from "../lib/new-agent-started";
+import { startCompare } from "../lib/compare-runner";
+import { MAX_RUNS } from "../lib/compare-runs";
 import type { WorkspaceTarget } from "../lib/workspace-target";
 import { useWorkspaceCatalog, workspaceTarget, type HostWorkspace } from "../lib/workspace-catalog";
+import { directoryKey } from "../lib/workspace-directory";
 import { startChoices, startGroups } from "../lib/workspace-start";
 import { WorkspaceChoices } from "./NewAgentWorkspaces";
 import { AttachmentTray } from "../ui/AttachmentTray";
+import { agentId, providerAgent } from "../lib/agent-kind";
 import { modelPurpose, modelSummary, type ModelBinding } from "../lib/model-config";
+import { formatFollowDetail, resolveFollowBinding, resolvedStartModel } from "../lib/new-agent-follow";
 import {
-  effortChoices, fitEffort, followedBinding, inlineTextStart, launcherAgent, machineLaunchers, pickerLauncher, startPicks, takesEffort, tierLeftOut, type LauncherDefault, type PickerTier,
+  defaultModel, effortChoices, effortRule, fitEffort, followedBinding, inlineTextStart, launcherAgent, listedModel, listedModes, machineLaunchers, nativeOmpStart, pickerLauncher, startCatalogHost, startPicks, tierLeftOut, type OrchestratorConfig, type PickerTier,
+  type MachineLaunchers, type UnavailableLauncher,
 } from "../lib/launcher-models";
-import { choiceCarries, modelTitle, type ModelChoice } from "../lib/new-agent-panel";
+import { OrchestratorPickers } from "./settings/OrchestratorPickers";
+import { isOrchestratorModelId, normalizeOrchestratorConfig, resolveOrchestratorRoleDefaults, validateRoleModelInput } from "../lib/orchestrator-models";
+import { choiceCarries, type ModelChoice } from "../lib/new-agent-panel";
+import { hostListChoice, hostListKey, listedHost } from "../lib/new-agent-host";
 import { readModels } from "../lib/session-models";
-import { BYPASS_MODE, BYPASS_WARNING, effortTitle, modeTitle, PERMISSION_MODES } from "../lib/session-actions";
+import { startSpeedOptions, startSpeedTier } from "../lib/session-speed";
+import { BYPASS_MODE, BYPASS_WARNING, effortTitle, listedModeOption, modeTitle, PERMISSION_MODES } from "../lib/session-actions";
 import {
   clearRecentSetups, forgetSetup, formHolds, loadRecentSetups, machineModel, recentCards, rememberSetup, setupKey, setupTime, type RecentCard, type RecentSetup,
 } from "../lib/recent-setups";
 import { baseName, shortPath } from "../lib/format";
+import { isWindowsDriveRoot, normalizeWindowsFolder, orderRecentFolders, pathBreadcrumbs } from "../lib/folder-picker";
+import { startingWith, typedFolder } from "../lib/typed-folder";
 import { addAgentWorktree, agentBranch, agentNameHint, suggestedPath, worktreeStatus, type WorktreeStatus } from "../lib/worktree";
 import { getState, useStore } from "../lib/store";
 import type { Launcher, Machine } from "../lib/types";
 import { Button, cx, Dialog, IconButton, Menu, Spinner, Switch, toast, useMenu } from "../ui/atoms";
+import { onSegmentKey, SegmentedTrack } from "../ui/Segmented";
 import { Pill } from "./settings/SettingsParts";
 import { startBlocked, ultracodeStartOffered } from "../lib/ultracode";
-import { UltracodeStartRow } from "./chat/Ultracode";
+import { UltracodeStartRow } from "./chat/UltracodeControls";
+import { DisclosureBody, DisclosureHeader } from "../ui/DisclosureSection";
 import { Icon } from "../ui/icons";
 import { ProviderName } from "../ui/ProviderName";
 import { t } from "../i18n";
@@ -46,12 +66,24 @@ import { useScopedMachines } from "../lib/current-assistant";
 import { currentHosts, engineName, startHosts } from "../lib/engines";
 import { CODEX_APP_SOURCE, projectsFolder, startsInDesktopApp } from "../lib/desktop-start";
 import { initialLauncher, launcherBlock } from "../lib/launcher-health";
+import { opensAsOrcaChat, type DefaultOpens } from "../lib/orca-chat";
 import { navigate } from "../lib/router";
-import { settingsHref } from "./settings/nav";
+import { providersPath } from "../lib/readiness";
+import { settingsHref } from "../lib/settings-href";
 import { LauncherBlockedHelp } from "./LauncherBlockedHelp";
 import { launcherTitle, namedLauncher, namesFromProviders, providerIdNote, providerLabel, providerTitle, type Named } from "../lib/provider-names";
 import { WorkSessionForm } from "./WorkSessionForm";
 import { NewAgentModel, useModelList } from "./NewAgentModel";
+import { ExecutionCheck } from "./execution/ExecutionCheck";
+import { useNewAgentSlots } from "../core/NewAgentSlots";
+import { ProjectDocumentContext, ProjectDocumentSource, projectDocumentText, type ProjectDocumentSnapshot } from "./NewAgentProjectDocument";
+
+/** The folder list's two views, picked in a radio group (#24539: not a tab bar). */
+const FOLDER_VIEWS = ["browse", "recent"] as const;
+
+// The terminal engines a document's start goes to as its first message, as any first message does: Orca's terminals too
+// (#17053), which open in the chosen folder since #17036. Paseo and the other runtimes are not terminals.
+const PROJECT_DOCUMENT_HOSTS = new Set(["herdr", "herdr-core", "orca", "tern", "rex"]);
 
 // several forwarded at once (#3838): their bar, from the group's chunk, which Forward to has loaded by then
 const ForwardGroupBar = lazyPage(() => import("./chat/ForwardGroup").then((m) => m.ForwardGroupBar));
@@ -62,11 +94,15 @@ const NewFolderButton = lazyPage(() => import("./NewAgentDesktop").then((m) => m
 const NewFolderNaming = lazyPage(() => import("./NewAgentDesktop").then((m) => m.NewFolderNaming));
 
 /** A forwarded picture (lib/drafts.ts DraftImage, base64) as a file for the first message's tray. */
-function draftImageFile(img: DraftImage): File {
-  const bin = atob(img.data);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new File([bytes], img.name, { type: img.mime });
+const draftImageFile = (img: DraftImage) => base64File(img.name, img.mime, img.data);
+
+/** Classifies a launcher's permission-mode controls so preset picks and rendering share one rule (#8261, #17239). */
+function launcherPermissionKinds(agent: string, entry: Launcher | undefined, nativeOmp = false) {
+  const listed = listedModes(entry);
+  const agyModes = agent === "agy" ? listed : undefined;
+  const claudeModes = effortRule(agent) === "any" && (Boolean(agyModes) || !listed);
+  const providerModes = claudeModes || nativeOmp ? undefined : listed;
+  return { agyModes, claudeModes, providerModes };
 }
 
 interface Dirs {
@@ -75,6 +111,8 @@ interface Dirs {
   entries: { name: string; path: string; is_git?: boolean }[];
   recent?: { path: string; name: string; last_used?: string }[];
 }
+
+interface DriveRoot { path: string; label: string }
 
 type NewAgentProps = { open: boolean; onClose: () => void; preset?: NewAgentPreset | null };
 
@@ -85,20 +123,39 @@ export function NewAgent(props: NewAgentProps) {
 
 function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // with several assistants, the current one's computers: the agent started here shows in its list (docs/assistant/managers.md "Clients")
-  const machines = useScopedMachines();
+  const scopedMachines = useScopedMachines();
+  // A conversation opened by link can belong to another assistant. Its computer is still a valid explicit destination.
+  const sourceMachine = useStore((s) => preset?.continuation && s.machines.find((m) => m.id === preset.machineId));
+  const machines = useMemo(() => sourceMachine && !scopedMachines.some((m) => m.id === sourceMachine.id)
+    ? [...scopedMachines, sourceMachine] : scopedMachines, [scopedMachines, sourceMachine]);
   const online = useMemo(() => machines.filter((m) => m.online), [machines]);
   // no computer at all (docs/assistant/onboarding.md 4.5): the "Computer" field says why it is empty and adds one, nothing else to fill in
   const loaded = useStore((s) => s.loaded);
   const none = loaded && machines.length === 0;
   const adding = useAddComputer();
   const [mid, setMid] = useState(() => localStorage.getItem("new.machine") ?? "");
+  const picked = online.find((m) => m.id === mid);
+  const windowsMachine = picked?.os?.toLowerCase() === "windows";
   const [cwd, setCwd] = useState("");
+  const [cwdFor, setCwdFor] = useState("");
+  const [dirsSettledFor, setDirsSettledFor] = useState("");
+  const [resolvedFolder, setResolvedFolder] = useState<{ key: string; path: string } | null>(null);
   // The folder was picked in this opening (typed, a row, a card, a page's own), not filled in from the last start: a start
   // in a desktop app with none is a temporary session (lib/desktop-start.ts, #5480), as on iOS.
   const [cwdPicked, setCwdPicked] = useState(false);
+  // Tracks whether `cwd` for the current machine is still an automatic fallback (eligible to upgrade to a node-verified
+  // recent project dir or home dir once `/dirs` resolves) versus an explicit choice/remembered value/manual clear (#21299).
+  type CwdAutoStage = "manual" | "empty" | "home" | "session" | "recent";
+  const [cwdAutoStage, setCwdAutoStage] = useState<CwdAutoStage>("manual");
+  const cwdAutoRef = useRef<{ mid: string; stage: CwdAutoStage }>({ mid: "", stage: "manual" });
+  const setCwdAuto = (machineId: string, stage: CwdAutoStage) => {
+    cwdAutoRef.current = { mid: machineId, stage };
+    setCwdAutoStage(stage);
+  };
   const pickCwd = (dir: string) => {
     setCwd(dir);
     setCwdPicked(true);
+    setCwdAuto(mid, "manual");
   };
   // a new folder is being named for a desktop-app start, in the folder browsed (NewAgentDesktop.tsx)
   const [naming, setNaming] = useState(false);
@@ -108,40 +165,138 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const [workspacePicked, setWorkspacePicked] = useState(false);
   const [launcher, setLauncher] = useState("");
   const [launchers, setLaunchers] = useState<Launcher[]>([]);
+  // the providers left out on this computer, with why (#8109): listed off in the model panel, "How to fix" opens one
+  const [skipped, setSkipped] = useState<UnavailableLauncher[]>([]);
   // the model configuration's providers' names (#5029): titles for a launcher ID this computer's list doesn't have (a
   // preset's, a recent setup's, the default's)
   const [providerNames, setProviderNames] = useState<Named[]>([]);
   const [unified, setUnified] = useState(true);
   const [modelDefault, setModelDefault] = useState("");
-  // the hub's "Default: …" for "New agent" (#2455); undefined from an older hub
-  const [hubDefault, setHubDefault] = useState<LauncherDefault | null | undefined>(undefined);
   // "Models"' "New agent" as it applies now (provider, model, effort); null: the hub has no model configuration
   const [configured, setConfigured] = useState<ModelBinding | null>(null);
-  const [loadingModels, setLoadingModels] = useState(false);
+  const [readingLaunchers, setLoadingModels] = useState(false);
+  // the launchers of the host the start opens in being read (#19313): the form waits as it does for the computer's
+  const [readingHost, setReadingHost] = useState(false);
+  const loadingModels = readingLaunchers || readingHost;
   const [launchersOf, setLaunchersOf] = useState(""); // the machine `launchers` and `configured` are for
+  // the engine host `launchers` are for ("": the computer's default, lib/new-agent-host.ts), the lists read in this opening
+  // by computer and host, and the configuration read with the computer's list, which a host's default resolves against
+  const [launchersHost, setLaunchersHost] = useState("");
+  const [hostAttempt, setHostAttempt] = useState(0); // Retry of a host's list that could not be read
+  const hostLists = useRef(new Map<string, MachineLaunchers>());
+  const purposeRead = useRef<Awaited<ReturnType<typeof modelPurpose>> | null>(null);
+  // the computer whose launchers couldn't be read, and why (#10952): the pill says so and a click reads them again
+  const [unread, setUnread] = useState<{ mid: string; reason: string } | null>(null);
+  const readLaunchersAgain = useRef(() => {});
   // the grayed-out launcher whose "how to fix" is open (#1643); "": none
   const [helpFor, setHelpFor] = useState("");
   // this start's model (an id from the list; "": the default) and effort ("": the launcher's), never saved
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState("");
+  const [orchestrator, setOrchestrator] = useState<OrchestratorConfig | undefined>(undefined);
+  const [executionRoute, setExecutionRoute] = useState<{ runtime?: string; channel?: string }>({});
+  useEffect(() => setExecutionRoute({}), [mid]);
+  const explicitRoute = !launcher && Boolean(executionRoute.runtime || executionRoute.channel);
   // the presets this computer offers (tiers of the profile in use), and the one picked: it fills the launcher, model and
   // effort as picking them by hand would; a pick by hand after it unmarks it. Never saved.
   const [tiers, setTiers] = useState<PickerTier[]>([]);
   const [tier, setTier] = useState<PickerTier | null>(null);
-  // a launcher picked on the computer chosen before that this one can't run (#5104): the form went back to the default
-  const [dropped, setDropped] = useState<{ name: string; computer: string } | null>(null);
+  // the four dimensions' check of what this start runs (views/execution/ExecutionCheck.tsx): blocked disables Start
+  const [execBlocked, setExecBlocked] = useState(false);
+  // a launcher picked on the computer chosen before that this one can't run (#5104), or that the engine picked in Open in
+  // lacks (`engine`, #19313): the form went back to the default
+  const [dropped, setDropped] = useState<{ name: string; computer: string; engine?: string } | null>(null);
+  // the pick an engine picked in Open in could not keep (#19313): back on one that has its launcher, until another pick
+  const hostCarry = useRef<(ModelChoice & { tier: PickerTier | null }) | null>(null);
   // the lists read again in this opening (once each: a list read since stays as it is)
   const readThisTime = useRef(new Set<string>());
   // ultracode for this start: off whenever the sheet opens, never saved (the server's rule: no choice carries over)
   const [ultracode, setUltracode] = useState(false);
+  const [speedChoice, setSpeedChoice] = useState<{ key: string; value: string }>();
   const features = useStore((s) => s.features);
   // Claude Code's permission mode for this start ("": the launcher's), remembered per computer like iOS's mode.<machine>
   const [mode, setMode] = useState("");
+  // the mode picked for a launcher that lists its own (Paseo's other providers, #8261): its own ("") or Full access,
+  // picked on this sheet and never remembered, so a mode left from a Claude Code start never reaches such a start
+  const [providerMode, setProviderMode] = useState("");
+  // where a start that keeps the default opens, as the hub says (#17650, lib/orca-chat.ts); for the computer `launchersOf` names
+  const [defaultOpens, setDefaultOpens] = useState<DefaultOpens | undefined>();
+  // Pre-preset mode values so dropping or switching away from a preset restores them without leaking across launchers.
+  const presetModeRestore = useRef<{ mode: string; providerMode: string } | null>(null);
+  const chooseMode = (next: string) => {
+    presetModeRestore.current = null;
+    setMode(next);
+  };
+  const chooseProviderMode = (next: string) => {
+    presetModeRestore.current = null;
+    setProviderMode(next);
+  };
   const [host, setHost] = useState(""); // the engine host to open in (#2576); "": the machine's default
+  const newAgentSlots = useNewAgentSlots(open, mid);
   const [dirs, setDirs] = useState<Dirs | null>(null);
+  // the listed folder's subfolders kept: those starting with this ("": all), for a typed path naming no folder yet
+  const [dirsPrefix, setDirsPrefix] = useState("");
   const [browse, setBrowse] = useState("");
+  // Browse-first path picker (#14595): Recent folders sit behind a secondary toggle rather than crowding the browser.
+  const [folderView, setFolderView] = useState<"browse" | "recent">("browse");
+  const [driveRoots, setDriveRoots] = useState<DriveRoot[]>([]);
+  const [drivesView, setDrivesView] = useState(false);
+  const [driveRootsLoading, setDriveRootsLoading] = useState(false);
+  const [driveRootsError, setDriveRootsError] = useState("");
+  const [driveRootsRetry, setDriveRootsRetry] = useState(0);
+  const driveRequest = useRef(0);
+  const driveMachine = useRef(mid);
+  const breadcrumbRef = useRef<HTMLElement>(null);
+  // The folder the list follows (#9452, lib/typed-folder.ts): the folder field's text, filled in (the last start's, a card's, a
+  // recent row's) or typed once typing pauses. Browsing from the list takes over until the field changes again.
+  const [follow, setFollow] = useState({ text: "", typed: false });
+  const typing = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(typing.current), []);
+  const typeCwd = (text: string) => {
+    pickCwd(text);
+    setFolderView("browse");
+    clearTimeout(typing.current);
+    typing.current = setTimeout(() => {
+      setFollow({ text, typed: true });
+      setBrowse("");
+    }, 250);
+  };
+  // the list shows a folder filled in: its subfolders in Browse view
+  const followFilled = (dir: string) => {
+    clearTimeout(typing.current);
+    setFollow({ text: dir, typed: false });
+    setBrowse("");
+    setFolderView("browse");
+  };
+  // Single-state folder navigation (#14595): navigating in the picker always keeps cwd, breadcrumbs, and subfolders in lockstep.
+  const navigateFolder = (dir: string) => {
+    clearTimeout(typing.current);
+    const next = windowsMachine ? normalizeWindowsFolder(dir) : dir;
+    pickCwd(next);
+    setBrowse(next);
+    setDrivesView(false);
+    setFolderView("browse");
+  };
+  const resetDriveChoices = useCallback(() => {
+    driveRequest.current++;
+    setDriveRoots([]);
+    setDriveRootsLoading(false);
+    setDriveRootsError("");
+    setDrivesView(false);
+  }, []);
+  useLayoutEffect(() => {
+    driveMachine.current = mid;
+    resetDriveChoices();
+  }, [mid, resetDriveChoices]);
+  const clearCwd = () => {
+    setCwd("");
+    setCwdPicked(false);
+    setCwdAuto(mid, "manual");
+    followFilled("");
+  };
   const [loadingDirs, setLoadingDirs] = useState(false);
   const [prompt, setPrompt] = useState(() => localStorage.getItem("draft:new-agent") ?? "");
+  const [projectDocument, setProjectDocument] = useState<{ snapshot: ProjectDocumentSnapshot; owner: string; manager: string } | null>(null);
   const keys = useMemo(browserStartKeys, []);
   const [attachments, setAttachments] = useState<LocalAttachment[]>([]);
   // messages forwarded to a new Agent (#3899, #3838, lib/forward.ts): their card over the first message, which carries
@@ -151,10 +306,18 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const fileInput = useRef<HTMLInputElement>(null);
   const submitted = useRef(false);
   const preparation = useRef<AbortController | null>(null);
+  const documentPreparation = useRef<AbortController | null>(null);
   const promptRevision = useRef(0);
   const credential = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const knownDefault = useKnownDefault();
-  const manager = machines.find((m) => m.id === mid)?.manager || knownDefault || defaultManager();
+  const pickedMachine = machines.find((m) => m.id === mid);
+  const hosts = pickedMachine ? startHosts(pickedMachine) : [];
+  const hostDefault = pickedMachine ? currentHosts(pickedMachine).default : "";
+  const presetHost = preset?.machineId === mid && preset.host && hosts.includes(preset.host) ? preset.host : "";
+  const firstListHost = listedHost(presetHost, hostDefault);
+  const continuationTodo = preset?.continuation?.todo;
+  const manager = pickedMachine?.manager || knownDefault || defaultManager();
+  const purposeManager = otherManager(pickedMachine?.manager);
   const targetOnline = online.some((m) => m.id === mid);
   const workspaceCurrent = !workspace || (workspace.owner === credential && workspace.manager === manager
     && workspace.machineId === mid && workspace.cwd === cwd && Boolean(workspace.host.trim() && workspace.workspaceId.trim()));
@@ -168,10 +331,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const retirePreparation = () => {
     const previous = preparation.current;
     preparation.current = null;
+    documentPreparation.current = null;
     previous?.abort();
   };
   const dismiss = () => {
     retirePreparation();
+    setProjectDocument(null);
     // Keep admission closed until another opening, including events in the same React batch.
     submitted.current = true;
     onClose();
@@ -190,14 +355,31 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const shownMid = useRef("");
   const choiceNow = useRef<ModelChoice>({ launcher: "", model: "", effort: "" });
   choiceNow.current = { launcher, model, effort };
+  // the preset, list and provider names as they stand, for a host's list read after them (#19313)
+  const tierNow = useRef(tier);
+  tierNow.current = tier;
+  const namesNow = useRef<Named[]>([]);
+  namesNow.current = [...launchers, ...providerNames];
   // the choice was made by hand in this opening (a model, a preset, the follow row): only that one goes along; one a
   // computer's pick merely restored gives way to the next computer's own (#2134)
   const touched = useRef(false);
   // that choice on its way to the computer picked next, until its launchers are read (another pick before then passes it on)
   const carrying = useRef<ModelChoice | null>(null);
+  const formTop = useRef<HTMLDivElement>(null);
   const firstMessage = useRef<HTMLTextAreaElement>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const workspaceCardRef = useRef<HTMLDivElement>(null);
+  const worktreeBranchRef = useRef<HTMLInputElement>(null);
+  const autoExpandedKey = useRef("");
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const body = formTop.current?.closest<HTMLElement>("[data-dialog-body]");
+    if (body) body.scrollTop = 0;
+  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -210,14 +392,20 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     }
     submitted.current = false;
     setEffort("");
+    setOrchestrator(undefined);
+    setProviderMode("");
+    presetModeRestore.current = null;
     setTier(null);
     setDropped(null);
     setRecents(loadRecentSetups());
     setPickedSetup("");
     setUltracode(false);
+    setSpeedChoice(undefined);
     setInWorktree(false);
     setWtBranch("");
     setWtError("");
+    setRunTimes(1);
+    setFolderView("browse");
   }, [open]);
   // a worktree of its own (#6115): offered for a folder in a Git repository (what the computer says of it), off each
   // time the sheet opens
@@ -225,27 +413,38 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const [wtBranch, setWtBranch] = useState("");
   const [wtBusy, setWtBusy] = useState(false);
   const [wtError, setWtError] = useState("");
+  // Compare runs (#8916): the same start 2–4 times, each in a worktree of its own; offered only with the worktree switch
+  // on, 1 (a start as ever) each time the sheet opens
+  const [runTimes, setRunTimes] = useState(1);
   // Cleanup fences completions even when the transport ignores abort. A target change starts a new admission scope.
   useLayoutEffect(() => {
     submitted.current = false;
     setWtBusy(false);
     setWtError("");
     return retirePreparation;
-  }, [open, preset, mid, cwd, workspace, manager, credential, targetOnline]);
+  }, [open, preset, mid, cwd, cwdPicked, workspace, manager, credential, targetOnline]);
+  useLayoutEffect(() => {
+    if (!open) setProjectDocument(null);
+  }, [open]);
+  // a Paseo or Orca workspace picked from the list (#8856, #17050) can still start in a new worktree of its repository,
+  // which that engine makes: Paseo as a workspace of its own, Orca as a child of the one picked
+  const enginePicked = workspacePicked && (workspace?.host === "paseo" || workspace?.host === "orca");
+  const pickedEngine = enginePicked ? workspace?.host : undefined;
   const [repo, setRepo] = useState<WorktreeStatus | null>(null);
   useEffect(() => {
     setRepo(null);
     const dir = cwd.trim();
-    if (!open || !mid || !dir || workspace) return;
+    if (!open || !mid || !dir || (workspace && !pickedEngine)) return;
     const c = new AbortController();
-    // the engine it opens in says where its worktree goes (Paseo makes its own)
-    const timer = setTimeout(() => void worktreeStatus(mid, dir, c.signal, host || undefined).then((st) => { if (!c.signal.aborted) setRepo(st); }), 400);
+    // the engine it opens in says where its worktree goes (Paseo and Orca make their own)
+    const kind = pickedEngine ?? (host || undefined);
+    const timer = setTimeout(() => void worktreeStatus(mid, dir, c.signal, kind).then((st) => { if (!c.signal.aborted) setRepo(st); }), 400);
     return () => {
       clearTimeout(timer);
       c.abort();
     };
-  }, [open, mid, cwd, workspace, manager, credential, host]);
-  const worktreeOffered = !workspace && Boolean(repo?.path);
+  }, [open, mid, cwd, workspace, pickedEngine, manager, credential, host]);
+  const worktreeOffered = (!workspace || enginePicked) && Boolean(repo?.path);
   // Back to a folder: typed, browsed or a recent one, on the computer's default engine.
   const clearWorkspace = () => {
     retirePreparation();
@@ -298,31 +497,33 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       setInWorktree(false);
       return;
     }
-    if (preset.machineId && preset.cwd && online.some((m) => m.id === preset.machineId)) {
-      presetCwd.current = { mid: preset.machineId, cwd: preset.cwd };
+    if (preset.machineId) {
       setMid(preset.machineId);
-      pickCwd(preset.cwd);
+      if (preset.cwd !== undefined) {
+        presetCwd.current = { mid: preset.machineId, cwd: preset.cwd };
+        pickCwd(preset.cwd);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, preset]);
   useEffect(() => {
-    if (prompt) localStorage.setItem("draft:new-agent", prompt);
-    else localStorage.removeItem("draft:new-agent");
+    if (prompt) safeDraftWrite("draft:new-agent", () => localStorage.setItem("draft:new-agent", prompt));
+    else safeDraftRemove("draft:new-agent");
   }, [prompt]);
   useEffect(() => () => releaseAttachments(attachmentsRef.current), []);
 
   const addFiles = (files: FileList | File[]) => {
     const picked: LocalAttachment[] = [];
     for (const file of Array.from(files)) {
-      try { picked.push(pickAttachment(file)); }
+      try { picked.push(pickAttachment(file, MAX_PICTURE_SOURCE)); }
       catch (e) { toast(errorText(e), "error"); }
     }
     setAttachments((current) => [...current, ...picked]);
   };
 
   useEffect(() => {
-    // a preset's computer (set just above, in the same commit) is not overridden by the first one online
-    if (open && !workspace && !preset?.workspace && !presetCwd.current && (!mid || !online.some((m) => m.id === mid)) && online[0]) setMid(online[0].id);
+    // Keep an explicit target if it disconnects. Starting elsewhere requires a new computer selection.
+    if (open && !workspace && !preset?.workspace && !preset?.machineId && !presetCwd.current && !online.some(m => m.id === mid) && online[0]) setMid(online[0].id);
   }, [open, online, mid, workspace, preset]);
 
   // The launcher a computer's pick puts in once its launchers are read, and the model that goes with it (#2134): a card's own
@@ -334,8 +535,8 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     if (!card && carry && (carry.launcher || effective !== null) && choiceCarries(carry, ls)) {
       touched.current = true; // still the user's: it goes on to the computer after this one too
       setLauncher(carry.launcher);
-      setModel(carry.model);
-      setEffort(carry.effort);
+      setModel(carry.launcher ? carry.model : "");
+      setEffort(carry.launcher ? carry.effort : "");
       return;
     }
     if (!card && carry?.launcher) {
@@ -346,118 +547,349 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     const own = card && (card.launcher ? ls.some((l) => l.name === card.launcher) : effective !== null);
     const chosen = own ? card.launcher : effective !== null ? "" : initialLauncher(localStorage.getItem(`new.launcher.${machine}`), ls);
     const runs = pickerLauncher(chosen, followedBinding(chosen, effective));
-    const picked = !runs ? "" : own ? card.model : machineModel(loadRecentSetups(), machine, chosen);
+    const picked = !runs ? "" : own ? card.model : chosen ? machineModel(loadRecentSetups(), machine, chosen) : "";
     setLauncher(chosen);
     setModel(picked);
+    setOrchestrator(undefined);
   };
 
+  // each opening reads the lists again (#19313): one read for a host here, kept until the sheet closes
+  useEffect(() => { if (open) hostLists.current.clear(); }, [open]);
   useEffect(() => {
     if (!open || !mid) return;
     localStorage.setItem("new.machine", mid);
     // another computer picked while the sheet is open: the choice made on the one before goes along if this one can run it
     const before = shownMid.current;
     shownMid.current = mid;
-    const carry = before && before !== mid ? (carrying.current ?? (touched.current ? choiceNow.current : null)) : null;
+    const carry = before && before !== mid ? (carrying.current ?? (touched.current ? (hostCarry.current ?? choiceNow.current) : null)) : null;
     carrying.current = carry;
     touched.current = false;
+    hostCarry.current = null;
     setLaunchers([]);
+    setSkipped([]);
     setProviderNames([]);
     setHelpFor("");
     setDropped(null);
-    const controller = new AbortController();
+    let controller = new AbortController();
     // nothing of the computer before goes to this one unless restoreLauncher puts it back (a read that fails leaves none)
     setLauncher("");
     setModel("");
+    setOrchestrator(undefined);
     setTiers([]);
     setTier(null);
+    presetModeRestore.current = null;
     setModelDefault("");
-    setHubDefault(undefined);
     setConfigured(null);
-    setLoadingModels(true);
-    Promise.all([
-      machineLaunchers(mid, { signal: controller.signal }),
-      modelPurpose("agent.new").catch((e) => {
-        if (e instanceof ApiError && e.status === 404) return null;
-        throw e;
-      }),
-    ])
-      .then(([r, config]) => {
-        if (controller.signal.aborted) return;
-        const ls = r.launchers ?? [];
-        setLaunchers(ls);
-        setHubDefault(r.default);
-        setTiers(r.tiers ?? []);
-        setLaunchersOf(mid);
-        setUnified(config !== null);
-        if (config) {
-          setModelDefault(modelSummary(config.purpose, config.providers));
-          setConfigured(config.purpose.effective ?? {});
-          setProviderNames(namesFromProviders(config.providers));
-        }
-        const card = pendingSetup.current?.machine === mid ? pendingSetup.current : null;
-        if (card) pendingSetup.current = null;
-        carrying.current = null;
-        restoreLauncher(mid, card, ls, config ? (config.purpose.effective ?? {}) : null, carry);
-      })
-      .catch((e) => { if (!controller.signal.aborted) toast(errorText(e), "error"); })
-      .finally(() => { if (!controller.signal.aborted) setLoadingModels(false); });
+    // A read that fails settles too (#10952): the pill leaves its spinner for its failed state, the line under the box
+    // says why, and Start runs the computer's default. Retry reads again with the same card and carried choice.
+    const read = () => {
+      const { signal } = controller;
+      setUnread(null);
+      setLoadingModels(true);
+      Promise.all([
+        machineLaunchers(mid, { host: firstListHost || undefined, signal }),
+        modelPurpose("agent.new", purposeManager).catch((e) => {
+          if (e instanceof ApiError && e.status === 404) return null;
+          throw e;
+        }),
+      ])
+        .then(([r, config]) => {
+          if (signal.aborted) return;
+          const ls = r.launchers ?? [];
+          const hasUnified = config !== null || Boolean(r.default);
+          const effective = hasUnified ? resolveFollowBinding(r.default, config ? (config.purpose.effective ?? {}) : null) : null;
+          setLaunchers(ls);
+          setSkipped(r.unavailable ?? []);
+          setTiers(r.tiers ?? []);
+          setDefaultOpens(r.default_opens);
+          setLaunchersOf(mid);
+          setLaunchersHost(firstListHost);
+          hostLists.current.set(hostListKey(mid, firstListHost), r);
+          purposeRead.current = config;
+          setUnified(hasUnified);
+          setConfigured(effective);
+          if (config) {
+            setModelDefault(modelSummary(config.purpose, config.providers));
+            setProviderNames(namesFromProviders(config.providers));
+          }
+          const card = pendingSetup.current?.machine === mid ? pendingSetup.current : null;
+          if (card) pendingSetup.current = null;
+          carrying.current = null;
+          restoreLauncher(mid, card, ls, effective, carry);
+          const expectedSource = preset?.launcher === "codex-app" ? "codex_app" : preset?.launcher === "claude-desktop" ? "claude_desktop" : undefined;
+          if (!card && !carry && !touched.current && preset?.machineId === mid && preset.launcher && ls.some((l) => l.name === preset.launcher && (!expectedSource || l.source === expectedSource))) {
+            setLauncher(preset.launcher);
+            setModel("");
+            setEffort("");
+          }
+        })
+        // the computer read last only: another one picked meanwhile aborted this read
+        .catch((e) => { if (!signal.aborted) setUnread({ mid, reason: errorText(e) }); })
+        .finally(() => { if (!signal.aborted) setLoadingModels(false); });
+    };
+    read();
+    readLaunchersAgain.current = () => {
+      controller.abort();
+      controller = new AbortController();
+      read();
+    };
     const p = presetCwd.current;
     if (p?.mid === mid) presetCwd.current = null;
     const card = pendingSetup.current?.machine === mid ? pendingSetup.current : null;
-    setCwd(card ? card.cwd : p?.mid === mid ? p.cwd : (localStorage.getItem(`new.cwd.${mid}`) ?? ""));
-    // the last start's folder is not picked; a card's is (a card of a temporary session has none)
-    setCwdPicked(card ? Boolean(card.cwd) : p?.mid === mid);
+    const saved = localStorage.getItem(`new.cwd.${mid}`) ?? "";
+    if (card) {
+      setCwd(card.cwd);
+      // the last start's folder is not picked; a card's is (a card of a temporary session has none)
+      setCwdPicked(Boolean(card.cwd));
+      setCwdAuto(mid, "manual");
+      followFilled(card.cwd);
+    } else if (p?.mid === mid) {
+      setCwd(p.cwd);
+      setCwdPicked(true);
+      setCwdAuto(mid, "manual");
+      followFilled(p.cwd);
+    } else if (saved.trim()) {
+      setCwd(saved);
+      setCwdPicked(false);
+      setCwdAuto(mid, "manual");
+      followFilled(saved);
+    } else {
+      // No remembered folder for this computer (#21299): default to its most recent project directory from session
+      // history or the node-reported home directory so Start is ready without opening Advanced options; `/dirs` refines
+      // this once loaded when the user has not edited the folder.
+      const storeState = getState();
+      const machineSessions = [
+        ...(storeState.sessions?.[mid] ?? []),
+        ...(storeState.sessionSummaries ?? []).filter((s) => s.machine_id === mid),
+      ];
+      const fromSession = recentSessionFolder(machineSessions, mid);
+      const machineHome = validAbsoluteFolder(storeState.machines.find((m) => m.id === mid)?.home);
+      const initial = fromSession || machineHome;
+      setCwd(initial);
+      setCwdPicked(false);
+      setCwdAuto(mid, fromSession ? "session" : machineHome ? "home" : "empty");
+      followFilled("");
+    }
     setMode(card?.agent_type === "claude" ? card.mode : (localStorage.getItem(`new.mode.${mid}`) ?? ""));
-    setBrowse("");
+    setCwdFor(mid);
+    setDirsSettledFor("");
     setNaming(false);
     return () => {
       controller.abort();
+      readLaunchersAgain.current = () => {};
       setLaunchersOf("");
+      setCwdFor("");
+      setDirsSettledFor("");
+      setUnread(null);
     };
-  }, [open, mid]);
+  }, [open, mid, purposeManager, firstListHost]);
+  const launchersFailed = unread?.mid === mid ? unread.reason : "";
+  // Retry, from the pill or the line under the box: the line goes while it reads, so the caret goes to the message box
+  const retryLaunchers = () => {
+    // only the list of the host picked in Open in failed (#19313): that one again, the computer's and the choice kept
+    if (launchersOf === mid && launchersHost !== listHost) setHostAttempt((n) => n + 1);
+    else readLaunchersAgain.current();
+    firstMessage.current?.focus({ preventScroll: true });
+  };
 
   // The model list of the launcher that will run (the chosen one, or the model configuration's), read on each opening and
   // kept for the page's life with the chat's (lib/session-models.ts): the pill names its model, a start sends what it
   // takes. Starting never waits for it.
   const followed = followedBinding(launcher, unified ? configured : null);
   const listLauncher = launchersOf === mid ? pickerLauncher(launcher, followed) : "";
+  const listEntry = launchers.find((l) => l.name === listLauncher);
+  const desktopStart = !explicitRoute && startsInDesktopApp(listEntry);
+  const opensIn = desktopStart ? undefined : workspace?.host ?? (host || undefined);
+  const startHost = workspace?.host ?? (host || hostDefault);
+  const catalogHost = startCatalogHost(listEntry, opensIn, startHost);
+  // The list follows the engine the start opens in (#19313, lib/new-agent-host.ts): Open in, or a workspace of another
+  // engine, reads that host's launchers once per computer and host in this opening. Meanwhile the list and choice shown
+  // stay, the pill and Start waiting; then a pick the new list has stays, one it lacks gives way to that host's default
+  // (said under the box), and comes back on a host that has it until something else is picked.
+  const listHost = listedHost(startHost, hostDefault);
+  useEffect(() => {
+    if (!open || !mid || launchersOf !== mid || readingLaunchers || launchersHost === listHost) return;
+    const take = (r: MachineLaunchers) => {
+      const ls = r.launchers ?? [];
+      const config = purposeRead.current;
+      const hasUnified = config !== null || Boolean(r.default);
+      const effective = hasUnified ? resolveFollowBinding(r.default, config ? (config.purpose.effective ?? {}) : null) : null;
+      const names = namesNow.current;
+      setLaunchers(ls);
+      setSkipped(r.unavailable ?? []);
+      setTiers(r.tiers ?? []);
+      setDefaultOpens(r.default_opens);
+      setUnified(hasUnified);
+      setConfigured(effective);
+      setLaunchersHost(listHost);
+      const carried = hostCarry.current;
+      const held = carried ?? { ...choiceNow.current, tier: tierNow.current };
+      const fits = hostListChoice(held.launcher, Boolean(carried), ls);
+      if (fits === "keep") return;
+      if (fits === "restore") {
+        hostCarry.current = null;
+        setDropped(null);
+        setLauncher(held.launcher);
+        setModel(held.model);
+        setEffort(held.effort);
+        setTier(held.tier);
+        return;
+      }
+      hostCarry.current = held;
+      setDropped({ name: launcherTitle(held.launcher, names), computer: picked?.name ?? mid, engine: engineName(listHost || hostDefault, picked) });
+      setLauncher(effective !== null ? "" : initialLauncher(null, ls));
+      setModel("");
+      setEffort("");
+      setTier(null);
+      setOrchestrator(undefined);
+    };
+    const key = hostListKey(mid, listHost);
+    const known = hostLists.current.get(key);
+    setUnread(null); // a host's list that failed before is not this one
+    if (known) {
+      take(known);
+      return;
+    }
+    const controller = new AbortController();
+    setReadingHost(true);
+    machineLaunchers(mid, { host: listHost || undefined, signal: controller.signal })
+      .then((r) => {
+        if (controller.signal.aborted) return;
+        hostLists.current.set(key, r);
+        take(r);
+      })
+      // said as the computer's are (#10952): Retry reads the computer's list again, then this host's
+      .catch((e) => { if (!controller.signal.aborted) setUnread({ mid, reason: errorText(e) }); })
+      .finally(() => { if (!controller.signal.aborted) setReadingHost(false); });
+    return () => {
+      controller.abort();
+      setReadingHost(false);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- read when the host, the computer or its list changes, or on Retry
+  }, [open, mid, listHost, launchersOf, readingLaunchers, launchersHost, hostAttempt]);
   useEffect(() => {
     if (!open || !mid || !listLauncher) return;
-    const key = `${mid}/${listLauncher}`;
-    void readModels(mid, listLauncher, { again: !readThisTime.current.has(key), first: true });
+    const key = JSON.stringify([mid, listLauncher, catalogHost]);
+    void readModels(mid, listLauncher, { again: !readThisTime.current.has(key), first: true, host: catalogHost });
     readThisTime.current.add(key);
-  }, [open, mid, listLauncher]);
-  const models = useModelList(open ? mid : "", listLauncher);
+  }, [open, mid, listLauncher, catalogHost]);
+  const models = useModelList(open ? mid : "", listLauncher, catalogHost);
   // an older hub has no list (null): no model is picked
   useEffect(() => {
-    if (models.list === null) setModel("");
-  }, [models.list]);
+    if (!explicitRoute && !tier && models.list === null) setModel("");
+  }, [models.list, tier, explicitRoute]);
   // A choice made by hand (a model or the follow row picked in the panel, a preset, Try anyway): the launcher, model and
   // effort it runs on. A preset is marked until something else is picked (picking its own setup again keeps it).
   const pickModel = (c: ModelChoice, preset: PickerTier | null = null) => {
     touched.current = true;
     carrying.current = null;
+    hostCarry.current = null;
     setHelpFor("");
     setDropped(null);
-    if (preset || c.launcher !== launcher || c.model !== model || c.effort !== effort) setTier(preset);
+    const changed = c.launcher !== launcher || c.model !== model || c.effort !== effort;
+    if (preset || changed) setTier(preset);
+    if (!preset && changed && presetModeRestore.current) {
+      setMode(presetModeRestore.current.mode);
+      setProviderMode(presetModeRestore.current.providerMode);
+      presetModeRestore.current = null;
+    }
+    setExecutionRoute({ runtime: c.runtime, channel: c.channel });
     setLauncher(c.launcher);
     setModel(c.model);
-    setEffort(c.effort);
+    if (preset) {
+      setOrchestrator(normalizeOrchestratorConfig(preset.orchestrator));
+    } else if (c.launcher !== launcher || (c.model && !isOrchestratorModelId(c.model))) {
+      setOrchestrator(undefined);
+    }
+    setEffort(isOrchestratorModelId(c.model) ? "" : c.effort);
   };
-  // a preset: the launcher, model and effort it fills in (the model is checked once the list is in)
-  const pickTier = (x: PickerTier) => pickModel({ launcher: x.launcher, model: x.model ?? "", effort: x.effort ?? "" }, x);
-  const followDefault = () => pickModel({ launcher: "", model: "", effort: "" });
+  // a preset: the launcher, model, effort and optional permission mode it fills in (the model is checked once the list is in)
+  const pickTier = (x: PickerTier) => {
+    const base = presetModeRestore.current ?? { mode, providerMode };
+    pickModel({ launcher: x.launcher, model: x.model ?? "", effort: x.effort ?? "" }, x);
+    setOrchestrator(normalizeOrchestratorConfig(x.orchestrator));
+    const targetLauncher = launchers.find((l) => l.name === x.launcher);
+    const targetAgent = launcherAgent(x.launcher, launchers, undefined);
+    const { agyModes: targetAgyModes, claudeModes: targetClaudeModes, providerModes: targetProviderModes } = launcherPermissionKinds(targetAgent, targetLauncher);
+    if (targetProviderModes) {
+      setMode(base.mode);
+      setProviderMode(x.permission_mode && targetProviderModes.includes(x.permission_mode) ? x.permission_mode : "");
+      presetModeRestore.current = base;
+    } else if (targetClaudeModes) {
+      setProviderMode(base.providerMode);
+      if (x.permission_mode) {
+        setMode(!targetAgyModes || targetAgyModes.includes(x.permission_mode) ? x.permission_mode : "");
+        presetModeRestore.current = base;
+      } else {
+        setMode(base.mode);
+        presetModeRestore.current = null;
+      }
+    } else {
+      setMode(base.mode);
+      setProviderMode(base.providerMode);
+      presetModeRestore.current = null;
+    }
+  };
+  const followDefault = () => {
+    pickModel({ launcher: "", model: "", effort: "" });
+    setOrchestrator(undefined);
+  };
 
   // Where it opens, when the machine enables more than one engine (#2576).
-  const picked = online.find((m) => m.id === mid);
-  const hosts = picked ? startHosts(picked) : [];
-  const hostDefault = picked ? currentHosts(picked).default : "";
-  useEffect(() => { setHost(""); }, [open, mid]);
-  const agent = launcherAgent(listLauncher, launchers, models.list);
-  // Codex takes its first message with the start (lib/new-agent.ts); a computer that can opens it without one too
-  // (prompt_optional, docs/integrations/codex.md "Starting without a first message"), an older one needs it
+  useEffect(() => { setHost(presetHost); }, [open, mid, presetHost]);
+  const agent = explicitRoute && executionRoute.runtime ? executionRoute.runtime : launcherAgent(listLauncher, launchers, models.list);
+  const nativeOmp = nativeOmpStart(agent, listEntry, startHost);
+  const previousCatalog = useRef({ host: opensIn, nativeOmp, launcher: listLauncher, agent });
+  useLayoutEffect(() => {
+    const previous = previousCatalog.current;
+    previousCatalog.current = { host: opensIn, nativeOmp, launcher: listLauncher, agent };
+    const changedAgyHost = previous.host !== opensIn && (agent === "agy" || previous.agent === "agy");
+    const leftNativeOmp = previous.nativeOmp && !nativeOmp;
+    if (open && previous.launcher === listLauncher && (changedAgyHost || leftNativeOmp)) {
+      // A model from this host's picker may no longer be available on the next host.
+      setModel("");
+      setEffort("");
+      setTier(null);
+    }
+  }, [open, opensIn, nativeOmp, listLauncher, agent]);
+  // what a start on it takes besides the model (#8261): Claude Code's modes and efforts (or Antigravity's subset when
+  // its runtime narrows permission_modes), or the permission modes a launcher lists (Paseo's other providers) and the
+  // efforts its model lists, or Codex's reported efforts alone
+  const { agyModes, claudeModes, providerModes } = launcherPermissionKinds(agent, listEntry, nativeOmp);
+  const claudeModeOptions = agyModes ? PERMISSION_MODES.filter((m) => agyModes.includes(m.id)) : PERMISSION_MODES;
+  const effectiveClaudeMode = agyModes && mode && !agyModes.includes(mode) ? "" : mode;
+  // Codex CLI can omit the first message when prompt_optional is advertised. The App needs one to expose its new chat.
   const codex = agent === "codex";
-  const needsFirst = codex && launchers.find((l) => l.name === listLauncher)?.prompt_optional !== true;
+  const needsFirst = codex && (desktopStart || listEntry?.prompt_optional !== true);
+  const documentHost = opensIn ?? hostDefault;
+  // An explicit launcher family must agree with the catalog. Older Claude entries use launcherAgent's default.
+  const documentAgent = listEntry?.agent_type || listEntry?.agent || agent;
+  const [modelPanelOpen, setModelPanelOpen] = useState(false);
+  const documentScope = picked && listEntry && !loadingModels && !workspace && !desktopStart
+    && documentAgent === agent && (agent === "claude" || codex) && PROJECT_DOCUMENT_HOSTS.has(documentHost)
+    ? JSON.stringify([credential, manager, mid, documentHost, listLauncher, agent]) : null;
+  // Keep ProjectDocumentSource's rendered visibility steady while ModelPanel is open so switching between terminal
+  // and non-terminal launchers never shifts the modal or anchored picker vertically mid-interaction (#22232).
+  const stableDocumentScope = useRef<string | null>(documentScope);
+  if (!modelPanelOpen) stableDocumentScope.current = documentScope;
+  const displayedDocumentScope = modelPanelOpen ? stableDocumentScope.current : documentScope;
+  const documentContextCurrent = !projectDocument || (projectDocument.owner === credential && projectDocument.manager === manager);
+  useLayoutEffect(() => {
+    if (!documentPreparation.current) return;
+    retirePreparation();
+    submitted.current = false;
+    setWtBusy(false);
+    setWtError("");
+  }, [documentScope]);
+  const documentBlock = useMemo(() => projectDocument ? projectDocumentText(projectDocument.snapshot) : "", [projectDocument]);
+  const documentMessage = useMemo(() => {
+    if (!documentBlock) return "";
+    const draft = forwards.length ? withContexts(forwards, prompt, attachments.some((file) => file.mime.startsWith("image/"))) : prompt.trim();
+    return draft ? `${draft}\n\n${documentBlock}` : documentBlock;
+  }, [documentBlock, forwards, prompt, attachments]);
+  let documentBlocked: string | null = null;
+  if (projectDocument && !documentContextCurrent) documentBlocked = t("newagent.project_document_changed_connection");
+  else if (projectDocument && !documentScope) documentBlocked = t("newagent.project_document_unsupported");
   // the launcher this start runs (the chosen one, or the one Model settings' default runs) when this computer can't start
   // it now (#1643): said under the box with a way to see how to fix it; Start stays enabled
   const runs = launchersOf === mid ? listLauncher : "";
@@ -465,51 +897,232 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // A start in a desktop app (lib/desktop-start.ts, #5480 Claude's, #5726 the Codex App): no folder picked is a temporary
   // session, browsing starts in the folder holding the app's projects (worked out when the computer or the launcher
   // changes, not on every push), and a new folder may be named.
-  const desktopLauncher = runs ? launchers.find((l) => l.name === runs) : undefined;
-  const desktopStart = startsInDesktopApp(desktopLauncher);
-  const codexApp = desktopLauncher?.source === CODEX_APP_SOURCE;
-  const desktopScratch = desktopStart && !cwdPicked && !workspace;
+  const desktopSource = listEntry?.source;
+  const codexApp = desktopSource === CODEX_APP_SOURCE;
+  const desktopScratch = desktopStart && (!cwdPicked || !cwd.trim()) && !workspace;
+  const presetProject = desktopStart && preset?.machineId === mid && preset.launcher === listLauncher ? preset.desktopProjectId : undefined;
+  const projectRoots = catalog.owner === credential && catalog.manager === manager
+    ? catalog.workspaces.filter((w) => w.machine_id === mid && w.source === desktopSource && w.source_id === presetProject).map((w) => w.cwd) : [];
+  const projectForDirectory = (directory: string) => {
+    const selectedDirectory = directoryKey(directory);
+    return presetProject && selectedDirectory && (projectRoots.length ? projectRoots : [preset?.cwd ?? ""]).some((path) => {
+      const root = directoryKey(path);
+      return root !== null && (selectedDirectory === root || selectedDirectory.startsWith(root.endsWith("/") ? root : `${root}/`));
+    }) ? presetProject : undefined;
+  };
+  const desktopProjectId = projectForDirectory(desktopScratch ? "" : cwd.trim());
+  const presetSource = preset?.launcher === "codex-app" ? "codex_app" : preset?.launcher === "claude-desktop" ? "claude_desktop" : undefined;
+  const presetUnavailable = Boolean(presetSource && preset?.machineId === mid && !loadingModels && !touched.current
+    && !launchers.some((l) => l.name === preset.launcher && l.source === presetSource));
+  // A handoff or continuation starts one Agent.
+  const runsOffered = inWorktree && worktreeOffered && !desktopScratch && !preset?.onStarted && !preset?.continuation;
+  const runCount = runsOffered ? runTimes : 1;
   const desktopProjects = useMemo(
     () => (desktopStart ? projectsFolder(getState().sessions[mid] ?? [], codexApp) ?? "" : ""),
     [mid, desktopStart, codexApp],
   );
-  // the folder listed: the one browsed to, else where browsing starts (home, or the app's projects for a start in it)
-  const listing = browse || (desktopStart ? desktopProjects : "");
+  // the folder listed: the one browsed to, else the field's (none for a temporary session, whose field is empty), else
+  // where browsing starts (home, or the app's projects for a start in it)
+  const browseStart = desktopStart ? desktopProjects : "";
+  const following = browse || desktopScratch ? null : typedFolder(follow.text);
+  const listing = browse || following?.path || browseStart;
+  const folderRequestKey = JSON.stringify([mid, listing, manager, credential]);
+  // where to look when that is no folder: for a typed path, beside its last part; for one filled in (a folder since
+  // removed), where browsing starts
+  const near = following && (follow.typed ? following.near : { path: browseStart, prefix: "" });
+  const nearPath = near?.path;
+  const nearPrefix = near?.prefix ?? "";
+  useEffect(() => {
+    if (!open || !mid || !windowsMachine || workspace) {
+      if (!windowsMachine) {
+        driveRequest.current++;
+        setDriveRoots([]);
+        setDriveRootsLoading(false);
+        setDriveRootsError("");
+        setDrivesView(false);
+      }
+      return;
+    }
+    const machine = mid;
+    const request = ++driveRequest.current;
+    setDriveRoots([]);
+    setDriveRootsLoading(true);
+    setDriveRootsError("");
+    const controller = new AbortController();
+    api<{ roots?: { label?: string; path?: string; kind?: string }[] }>(`/machines/${enc(mid)}/files/roots`, { signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted || request !== driveRequest.current || driveMachine.current !== machine) return;
+        setDriveRoots((res.roots ?? []).flatMap((root) => root.kind === "drive" && root.path
+          ? [{ path: normalizeWindowsFolder(root.path), label: root.label?.trim() || root.path }]
+          : []));
+      })
+      .catch((error) => {
+        if (controller.signal.aborted || request !== driveRequest.current || driveMachine.current !== machine || isAbort(error)) return;
+        setDriveRoots([]);
+        setDriveRootsError(errorText(error));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && request === driveRequest.current && driveMachine.current === machine) setDriveRootsLoading(false);
+      });
+    return () => controller.abort();
+  }, [open, mid, windowsMachine, workspace, manager, credential, driveRootsRetry]);
+  // If `Machine.home` arrives after opening while still awaiting a default folder, fill it immediately.
   useEffect(() => {
     if (!open || !mid || workspace) return;
+    if (cwdAutoRef.current.mid !== mid || cwdAutoRef.current.stage !== "empty") return;
+    const home = validAbsoluteFolder(pickedMachine?.home);
+    if (!home) return;
+    setCwd(home);
+    setCwdPicked(false);
+    setCwdAuto(mid, "home");
+  }, [open, mid, workspace, pickedMachine?.home]);
+  useEffect(() => {
+    if (!open || !mid || workspace || drivesView) return;
     const controller = new AbortController();
+    const read = (path: string) => api<Dirs>(`/machines/${enc(mid)}/dirs?path=${enc(path)}`, { signal: controller.signal });
     setLoadingDirs(true);
-    api<Dirs>(`/machines/${enc(mid)}/dirs?path=${enc(listing)}`, { signal: controller.signal })
-      .then((dirs) => { if (!controller.signal.aborted) setDirs(dirs); })
-      .catch((error) => { if (!controller.signal.aborted && !isAbort(error)) setDirs(null); })
-      .finally(() => { if (!controller.signal.aborted) setLoadingDirs(false); });
+    read(listing)
+      .then((dirs) => ({ dirs, prefix: "" }))
+      // the field's path naming no folder (yet): beside it, or where browsing starts
+      .catch((error) => {
+        if (isAbort(error) || nearPath === undefined) throw error;
+        return read(nearPath).then((dirs) => ({ dirs, prefix: nearPrefix }));
+      })
+      .then(({ dirs, prefix }) => {
+        if (controller.signal.aborted) return;
+        setDirs(dirs);
+        setDirsPrefix(prefix);
+        setResolvedFolder(prefix ? null : { key: folderRequestKey, path: dirs.path });
+        if (cwdAutoRef.current.mid === mid && cwdAutoRef.current.stage !== "manual") {
+          const fromRecent = recentDirFolder(dirs.recent);
+          if (fromRecent) {
+            setCwd(fromRecent);
+            setCwdPicked(false);
+            setCwdAuto(mid, "recent");
+          } else if (cwdAutoRef.current.stage === "empty") {
+            const fallbackHome = validAbsoluteFolder(pickedMachine?.home) || (!listing ? validAbsoluteFolder(dirs.path) : "");
+            if (fallbackHome) {
+              setCwd(fallbackHome);
+              setCwdPicked(false);
+              setCwdAuto(mid, "home");
+            }
+          }
+        }
+      })
+      .catch((error) => {
+        if (controller.signal.aborted || isAbort(error)) return;
+        setDirs(null);
+        setDirsPrefix("");
+      })
+      .finally(() => {
+        if (controller.signal.aborted) return;
+        setLoadingDirs(false);
+        setDirsSettledFor(mid);
+      });
     return () => controller.abort();
-  }, [open, mid, listing, workspace, manager, credential]);
+  }, [open, mid, listing, nearPath, nearPrefix, workspace, manager, credential, drivesView]);
   useEffect(() => { if (!desktopStart) setNaming(false); }, [desktopStart]);
+  const recentFolders = useMemo(() => orderRecentFolders(dirs?.recent), [dirs?.recent]);
+  const showRecent = !drivesView && folderView === "recent" && recentFolders.length > 0;
+  const pathCrumbs = useMemo(() => pathBreadcrumbs(dirs?.path ?? ""), [dirs?.path]);
+  const breadcrumbs = useMemo(() => {
+    const thisPC = { label: t("newagent.this_pc"), path: "drives" };
+    if (drivesView) return [thisPC];
+    return windowsMachine ? [thisPC, ...pathCrumbs] : pathCrumbs;
+  }, [drivesView, windowsMachine, pathCrumbs]);
+  const currentDrive = (() => {
+    const match = /^([A-Za-z]):(?:[\\/]|$)/.exec(dirs?.path || cwd);
+    return match ? `${match[1].toUpperCase()}:\\` : "";
+  })();
+  const driveRoot = windowsMachine && isWindowsDriveRoot(dirs?.path ?? "");
+  const canUp = !drivesView && (Boolean(dirs?.parent && dirs.parent !== dirs.path) || (driveRoot && driveRoots.length > 0));
+  const openDrives = () => {
+    setDrivesView(true);
+    setFolderView("browse");
+    setLoadingDirs(false);
+    setNaming(false);
+  };
+  const visibleEntries = useMemo(() => startingWith(dirs?.entries, dirsPrefix), [dirs?.entries, dirsPrefix]);
+  useLayoutEffect(() => {
+    const nav = breadcrumbRef.current;
+    if (nav) nav.scrollLeft = nav.scrollWidth;
+  }, [dirs?.path, showRecent, drivesView]);
   const defaultRuns = unified && launchersOf === mid ? pickerLauncher("", followedBinding("", configured)) : "";
-  const defaultBlock = defaultRuns ? launcherBlock(launchers.find((l) => l.name === defaultRuns)) : null;
+  const defaultEntry = launchers.find((l) => l.name === defaultRuns);
+  const defaultBlock = defaultRuns ? launcherBlock(defaultEntry) : null;
   const helpLauncher = helpFor ? launchers.find((l) => l.name === helpFor) : undefined;
   const helpBlock = helpLauncher ? launcherBlock(helpLauncher) : null;
   // what a launcher ID is called (#5029): this computer's launchers first, then the model configuration's providers
   const names: Named[] = [...launchers, ...providerNames];
-  const efforts = effortChoices(models.list, model, followed);
+  const rule = effortRule(agent, listEntry);
+  const efforts = effortChoices(models.list, model, followed, rule);
   const effortsKey = efforts.join(" ");
-  useEffect(() => { setEffort((e) => fitEffort(e, effortsKey ? effortsKey.split(" ") : [])); }, [effortsKey]);
+  const effortsSettled = rule !== "listed" || models.list !== undefined || Boolean(models.error);
+  useEffect(() => {
+    if (!explicitRoute && !tier && effortsSettled) setEffort((e) => fitEffort(e, effortsKey ? effortsKey.split(" ") : []));
+  }, [effortsKey, effortsSettled, tier, explicitRoute]);
   // offered with Claude Code whose effort can be set here; grayed when this computer's Claude Code is known to be too old
-  const ultracodeShown = !loadingModels && efforts.length > 0 && ultracodeStartOffered(features, agent);
+  const ultracodeShown = !desktopStart && !loadingModels && efforts.length > 0 && ultracodeStartOffered(features, agent);
   // what of the picked preset this launcher can't take, said once its list is in
-  const tierMissed = tier && listLauncher === tier.launcher && models.list !== undefined ? tierLeftOut(tier, { agent, list: models.list, followed }) : [];
-  // the follow row's second line: what Model settings › New agent runs (the hub's default, by display names)
-  const defaultList = useModelList(open ? mid : "", defaultRuns).list;
-  const followDetail = hubDefault
-    ? [hubDefault.provider && launcherTitle(hubDefault.provider, names), hubDefault.model && modelTitle(defaultList, hubDefault.model), hubDefault.effort && effortTitle(hubDefault.effort)].filter(Boolean).join(" · ")
-    : modelDefault;
+  const startModelOptions = { agent, list: models.list, followed, launcher: listEntry, nativeOmp };
+  const picks = startPicks({ ...startModelOptions, model, effort });
+  // A preset's explicit setup is not sent until its launcher's catalog confirms it. A failed or absent catalog
+  // stays fail-closed instead of silently dropping the model or effort and starting on Model settings.
+  const presetNeedsModels = Boolean(tier && (tier.model || tier.effort || tier.orchestrator) && listLauncher === tier.launcher
+    && (models.loading || (models.list === undefined && !models.error)));
+  const presetCatalogFailed = Boolean(tier && (tier.model || tier.effort || tier.orchestrator) && listLauncher === tier.launcher
+    && !models.loading && (models.list === null || Boolean(models.error)));
+  const startModel = resolvedStartModel({ model: picks.model, followed, launcher: listEntry, list: models.list });
+  const startEffectiveModel = (startModel || model || followed.model || (models.list ? defaultModel(models.list.models)?.id : "") || "").trim();
+  const startIsOrchestrator = agent === "agy" && isOrchestratorModelId(startEffectiveModel);
+  const startOrchDefaults = startIsOrchestrator
+    ? resolveOrchestratorRoleDefaults({
+        models: models.list?.models ?? [],
+        selectedModel: startEffectiveModel,
+        inherited: !model && listLauncher === defaultRuns ? configured?.orchestrator : undefined,
+        localDefault: models.list?.local_default,
+      })
+    : undefined;
+  const startOrchestrator = startIsOrchestrator ? normalizeOrchestratorConfig(orchestrator) : undefined;
+  const startOrchProblem = startIsOrchestrator
+    ? [orchestrator?.planner, orchestrator?.executor].some(
+        (val) => Boolean(val && validateRoleModelInput(val, models.list?.models ?? []).problem !== undefined),
+      )
+    : false;
+  const speedModel = !loadingModels && !desktopStart && agent === "codex" && features.includes("session_start_service_tier") && models.list?.supports_start_service_tier
+    ? (startModel ? listedModel(models.list.models, startModel) : defaultModel(models.list.models))
+    : undefined;
+  const speedOptions = startSpeedOptions(speedModel);
+  const speedKey = speedOptions && JSON.stringify([mid, startHost, listLauncher, speedModel?.id]);
+  const speed = speedOptions?.some(({ id }) => id === speedChoice?.value) && speedChoice?.key === speedKey
+    ? speedChoice?.value
+    : "standard";
+  useEffect(() => {
+    setSpeedChoice((choice) => choice?.key === speedKey ? choice : undefined);
+  }, [speedKey]);
+  // A missing or failed catalog is a fail-closed error of its own, not a preset whose fields were merely unsupported.
+  const tierMissed = tier && listLauncher === tier.launcher && models.list !== undefined && models.list !== null ? tierLeftOut(tier, startModelOptions) : [];
+  // the follow row's second line: what Model settings › New agent runs (the unified effective binding, by display names)
+  const defaultList = useModelList(open ? mid : "", defaultRuns, startCatalogHost(defaultEntry, opensIn, startHost)).list;
+  const followDetail = formatFollowDetail(unified ? configured : null, defaultRuns, defaultList, names) || modelDefault;
   const ultracodeBlocked = ultracodeShown ? startBlocked(picked?.claude_version) : "";
+  // with the computer's switch on, a start that keeps the default opens as its Orca chat (#17650): the hub says which, the
+  // form only checks that this start still keeps the default
+  const orcaChat = launchersOf === mid && !desktopStart && !projectDocument ? opensAsOrcaChat(defaultOpens, {
+    launcher, tier: Boolean(tier), model, host: opensIn, mode: claudeModes ? effectiveClaudeMode : "",
+    ultracode: ultracodeShown && !ultracodeBlocked && ultracode, serviceTier: startSpeedTier(speedModel, speed),
+  }) : null;
 
   // The recent setups' cards (#2134): not when another page opened the sheet on a folder of its own (a space's or a
   // knowledge entry's New agent), which a card would replace.
   const cards = useMemo(() => recentCards(recents, machines), [recents, machines]);
-  const presetFolder = Boolean(preset?.machineId && preset.cwd);
+  const presetFolder = Boolean(preset?.machineId && preset.cwd !== undefined);
+  // Every opening starts at the task, including a phone-width sheet and a reopen without a remount.
+  useEffect(() => {
+    if (!open) return;
+    setAdvancedOpen(false);
+    firstMessage.current?.focus({ preventScroll: true });
+  }, [open]);
   const settled = launchersOf === mid && !loadingModels;
   const pickedCard = pickedSetup ? cards.find((c) => setupKey(c.setup) === pickedSetup) : undefined;
   const pickedShown = pickedCard && (!settled || formHolds(pickedCard.setup, { machine: mid, cwd, launcher, model, mode, effort })) ? pickedSetup : "";
@@ -518,8 +1131,10 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     if (!up || !online.some((m) => m.id === setup.machine)) return;
     setPickedSetup(setupKey(setup));
     setTier(null);
+    presetModeRestore.current = null;
     touched.current = false;
     carrying.current = null;
+    hostCarry.current = null;
     setEffort(setup.agent_type === "claude" ? setup.effort : "");
     pendingSetup.current = null;
     if (workspacePicked) clearWorkspace();
@@ -529,63 +1144,160 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     } else {
       setCwd(setup.cwd);
       setCwdPicked(Boolean(setup.cwd));
-      setBrowse("");
+      setCwdAuto(mid, "manual");
+      followFilled(setup.cwd);
       if (setup.agent_type === "claude") setMode(setup.mode);
       if (launchersOf === mid) restoreLauncher(mid, setup, launchers, unified ? configured : null);
       else pendingSetup.current = setup; // the launchers being read put it in
     }
     setDropped(null);
     setHelpFor("");
-    firstMessage.current?.focus();
+    firstMessage.current?.focus({ preventScroll: true });
   };
 
+  // A label or remembered relative string is never a launch directory. Tilde
+  // input is usable only after the matching directory request resolves it.
+  const launchDirectory = directoryKey(cwd.trim()) !== null ? cwd.trim()
+    : !loadingDirs && !dirsPrefix && following?.path === cwd.trim() && listing === cwd.trim()
+      && resolvedFolder?.key === folderRequestKey
+      && directoryKey(resolvedFolder.path) !== null ? resolvedFolder.path : "";
+  const directoryBlocked = !desktopScratch && !launchDirectory;
+  const resolvingFolder = directoryBlocked && isResolvingTildeFolder(cwd.trim(), following?.path, loadingDirs);
+  const startBlocker = firstStartBlocker({
+    hasPickedMachine: Boolean(pickedMachine),
+    targetOnline,
+    loadingModels: loadingModels || (Boolean(mid) && targetOnline && cwdFor !== mid),
+    presetUnavailable,
+    presetNeedsModels,
+    presetCatalogFailed,
+    execBlocked,
+    startOrchProblem,
+    workspaceCurrent,
+    desktopScratch,
+    cwd,
+    directoryBlocked,
+    waitingForDefaultFolder: cwdAutoStage !== "manual" && (loadingDirs || dirsSettledFor !== mid),
+    resolvingFolder,
+    documentBlocked: Boolean(documentBlocked),
+    documentContextCurrent,
+    needsFirst,
+    hasPrompt: Boolean(prompt.trim() || (preset?.continuation && forwards.length)),
+    hasProjectDocument: Boolean(projectDocument),
+  });
+  const startBlockerText = startBlocker ? t(startBlocker.key) : "";
+  const advancedBlockerField: AdvancedBlockerField | null = (!startBlocker?.transient ? startBlocker?.advancedField : undefined) ?? (wtError ? "worktree" : null);
+  const advancedBlockerTone = wtError ? "error" : startBlocker?.tone;
+  const folderHighlighted = advancedBlockerField === "folder";
+  const workspaceHighlighted = advancedBlockerField === "workspace";
+  const worktreeHighlighted = advancedBlockerField === "worktree";
+  // When Start is blocked by a field inside collapsed Advanced options, expand it automatically and bring focus to that field (#21299).
+  useEffect(() => {
+    if (!open || !advancedBlockerField) {
+      autoExpandedKey.current = "";
+      return;
+    }
+    const key = `${mid}:${startBlocker?.code ?? ""}:${wtError ? "wt" : ""}`;
+    if (autoExpandedKey.current === key) return;
+    // its fields mount when it opens: the focus moves on the next pass, once they are there
+    if (!advancedOpen) {
+      setAdvancedOpen(true);
+      return;
+    }
+    autoExpandedKey.current = key;
+    if (advancedBlockerField === "folder") {
+      if (document.activeElement !== folderInputRef.current) {
+        folderInputRef.current?.focus({ preventScroll: true });
+      }
+      folderInputRef.current?.scrollIntoView?.({ block: "nearest" });
+    } else if (advancedBlockerField === "workspace") {
+      workspaceCardRef.current?.scrollIntoView?.({ block: "nearest" });
+    } else if (advancedBlockerField === "worktree") {
+      worktreeBranchRef.current?.focus({ preventScroll: true });
+      worktreeBranchRef.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [open, mid, advancedBlockerField, startBlocker?.code, wtError, advancedOpen]);
+  const catalogFailed = catalog.owner === credential && catalog.manager === manager
+    && (catalog.failedMachines === null || catalog.failedMachines?.includes(mid));
+
   const start = () => {
-    if (!open || submitted.current || loadingModels || !workspaceCurrent || !online.some((m) => m.id === mid) || !(cwd.trim() || desktopScratch)) return;
+    if (!open || submitted.current || startBlocker || !online.some((m) => m.id === mid)) return;
+    if (documentBlocked || (projectDocument && (projectDocument.owner !== credentialOwner()
+      || projectDocument.manager !== (getState().machines.find((m) => m.id === mid)?.manager || defaultManager())))) return;
     // Read ownership at admission too: credential/store changes can precede React's next render.
     if (workspace && (workspace.owner !== credentialOwner()
       || workspace.manager !== (getState().machines.find((m) => m.id === mid)?.manager || defaultManager()))) return;
     submitted.current = true;
     const controller = new AbortController();
     preparation.current = controller;
+    documentPreparation.current = projectDocument ? controller : null;
     const owner = credentialOwner();
     const token = getToken();
     const revision = promptRevision.current;
     // who opened New agent for something of its own hears the Agent started (Inbox's "New agent…", #5933)
     const onStarted = preset?.onStarted;
-    const sent = forwards.length ? withContexts(forwards, prompt, attachments.some((a) => a.mime.startsWith("image/"))) : prompt.trim();
+    const sent = documentMessage || (forwards.length ? withContexts(forwards, prompt, attachments.some((a) => a.mime.startsWith("image/"))) : prompt.trim());
     const snapshot = { text: sent, attachments: [...attachments] };
     const current = () => preparation.current === controller && !controller.signal.aborted && owner === credentialOwner()
       && getState().machines.some((m) => m.id === mid && m.online)
       && manager === (getState().machines.find((m) => m.id === mid)?.manager || defaultManager());
     // a temporary session keeps the last folder for the next start; its folder is the computer's to pick (#5480)
-    const dir = desktopScratch ? "" : cwd.trim();
+    const dir = desktopScratch ? "" : launchDirectory;
     if (dir) localStorage.setItem(`new.cwd.${mid}`, dir);
     if (launcher && !unified) localStorage.setItem(`new.launcher.${mid}`, launcher);
-    const picks = startPicks({ agent, list: models.list, model, effort, followed });
-    // a Codex keeps its own modes; the choice stays for this computer's next Claude Code
-    const permissionMode = takesEffort(agent) ? mode : "";
-    if (takesEffort(agent)) {
+    // a Codex keeps its own modes; the choice stays for this computer's next Claude Code. A launcher that lists its own
+    // takes one of those alone, never the remembered one (its own goes as no mode).
+    const permissionMode = claudeModes ? effectiveClaudeMode
+      : providerModes ? (providerMode && providerModes.includes(providerMode) ? providerMode : "")
+      : tier && listLauncher === tier.launcher && tier.permission_mode ? tier.permission_mode : "";
+    const presetFilteredMode = Boolean(agyModes && tier && listLauncher === tier.launcher && tier.permission_mode && !agyModes.includes(tier.permission_mode) && presetModeRestore.current);
+    if (claudeModes && !presetFilteredMode && (!agyModes || !mode || agyModes.includes(mode))) {
       if (mode) localStorage.setItem(`new.mode.${mid}`, mode);
       else localStorage.removeItem(`new.mode.${mid}`);
     }
-    // a desktop app's session opens in the app, never in an engine host
-    const opensIn = workspace?.host ?? (desktopStart ? undefined : host || undefined);
     // this start as a recent setup (#2134): the folder picked (not the worktree made from it), the model and effort sent;
     // mode and effort only for Claude Code
     const claude = agent === "claude";
     const setup = { machine: mid, cwd: dir, launcher, model: picks.model ?? "", agent_type: agent, mode: claude ? permissionMode : "", effort: claude ? (picks.effort ?? "") : "" };
     // only an explicit "on" is sent: off is what a new Claude is anyway
     const ultra = ultracodeShown && !ultracodeBlocked && ultracode ? true : undefined;
-    const launch = (dir: string) => {
+    const inline = !workspace && !desktopStart && launchersOf === mid && agent === "traex"
+      ? inlineTextStart(launchers.find((l) => l.name === listLauncher), opensIn ?? hostDefault, snapshot.text, snapshot.attachments.length)
+      : undefined;
+    // what every start of this sheet goes with (each run of a comparison too)
+    const launcherDefaultEffort = agent === "agy" && !startIsOrchestrator && !!launcher && !picks.effort;
+    const serviceTier = startSpeedTier(speedModel, speed);
+    const target = {
+      ...(explicitRoute ? executionRoute : {}),
+      launcher: explicitRoute ? "" : projectDocument || desktopStart || serviceTier ? listLauncher : launcher,
+      ...picks,
+      ...(startIsOrchestrator ? { effort: undefined, orchestrator: startOrchestrator } : explicitRoute ? { model: model || undefined, effort: effort || undefined } : {}),
+      serviceTier,
+      nameHint: projectDocument ? `${projectDocument.snapshot.project}/${projectDocument.snapshot.document} r${projectDocument.snapshot.revision}` : undefined,
+      launcherDefaultEffort: launcherDefaultEffort || undefined, permissionMode: permissionMode || undefined,
+      host: projectDocument ? documentHost : opensIn, ultracode: ultra,
+      ...(codex ? { agentType: "codex", inlinePrompt: true } : inline) };
+    const launchDisplay = {
+      displayLauncher: listLauncher || undefined,
+      displayEngine: listLauncher ? agentId(providerAgent(agent, listLauncher)) : undefined,
+      displayModel: startModel,
+    };
+    const launch = (dir: string, workspaceId: string | undefined) => {
       if (!current()) return;
       // The launch owns its previews; removing or unmounting the editable draft cannot revoke them.
       const sent = snapshot.attachments.map((a) => ({ ...a, url: a.url ? URL.createObjectURL(a.file) : undefined }));
       rememberSetup({ ...setup, at: setupTime() });
-      const inline = !workspace && !desktopStart && launchersOf === mid && agent === "traex"
-        ? inlineTextStart(launchers.find((l) => l.name === listLauncher), opensIn ?? hostDefault, snapshot.text, snapshot.attachments.length)
-        : undefined;
-      const id = launchAgent({ machineId: mid, cwd: dir, workspaceId: workspace?.workspaceId, launcher, ...picks, permissionMode: permissionMode || undefined, host: opensIn, ultracode: ultra, text: snapshot.text, attachments: sent,
-        ...(codex ? { agentType: "codex", inlinePrompt: true } : inline) });
+      const id = launchAgent({
+        machineId: mid,
+        cwd: dir,
+        workspaceId: desktopStart ? undefined : workspaceId,
+        desktopProjectId: projectForDirectory(dir),
+        ...target,
+        ...newAgentSlots.patch,
+        ...launchDisplay,
+        text: snapshot.text,
+        attachments: sent,
+        todoId: continuationTodo?.id,
+      });
       if (onStarted) whenStarted(id, onStarted);
       const ids = new Set(snapshot.attachments.map((a) => a.id));
       releaseAttachments(attachmentsRef.current.filter((a) => ids.has(a.id)));
@@ -595,13 +1307,31 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       setForwards([]);
       dismiss();
     };
-    // in a worktree of its own (#6115): made first, by the engine it opens in; a failure says why here, and nothing starts
-    if (!workspace && inWorktree && worktreeOffered && !desktopScratch) {
+    // in a worktree of its own (#6115): made first, by the engine it opens in; a failure says why here, and nothing starts.
+    // From a picked Paseo or Orca workspace (#8856, #17050) the start goes into the workspace that engine made for the
+    // worktree, not the one picked.
+    if ((!workspace || enginePicked) && inWorktree && worktreeOffered && !desktopScratch) {
+      // Compare runs (#8916): the sheet closes at once on the runs' page, which shows each worktree and start as it goes
+      // (lib/compare-runner.ts); the task stays in this tab for a run's retry, so the draft goes now
+      if (runCount > 1) {
+        const hint = agentNameHint(prompt, cwd);
+        const id = startCompare({ mid, cwd: dir, nameHint: hint, branch: wtBranch.trim() || agentBranch(hint), count: runCount, spec: target,
+          intoWorkspace: enginePicked, text: snapshot.text, attachments: snapshot.attachments });
+        rememberSetup({ ...setup, at: setupTime() });
+        releaseAttachments(attachmentsRef.current);
+        attachmentsRef.current = [];
+        setAttachments([]);
+        if (promptRevision.current === revision) setPrompt("");
+        setForwards([]);
+        dismiss();
+        navigate({ name: "compare", id });
+        return;
+      }
       setWtBusy(true);
       setWtError("");
-      void addAgentWorktree(mid, cwd.trim(), agentNameHint(prompt, cwd), wtBranch, { signal: controller.signal, token, tokenOwner: owner }, opensIn)
+      void addAgentWorktree(mid, dir, agentNameHint(prompt, cwd), wtBranch, { signal: controller.signal, token, tokenOwner: owner }, opensIn)
         .then(
-          (wt) => launch(wt.path),
+          (wt) => launch(wt.path, enginePicked ? wt.workspace_id || undefined : undefined),
           (e) => {
             if (!current()) return;
             submitted.current = false;
@@ -611,11 +1341,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
         .finally(() => {
           if (!current()) return;
           preparation.current = null;
+          documentPreparation.current = null;
           setWtBusy(false);
         });
       return;
     }
-    launch(workspace ? workspace.cwd : dir);
+    launch(dir, workspace?.workspaceId);
   };
 
   if (none)
@@ -658,8 +1389,29 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       </>
     );
 
+  const advancedEffort = startIsOrchestrator ? "" : explicitRoute ? effort : picks.effort ?? "";
+  const advancedSummary = [
+    !desktopScratch && cwd.trim() ? shortPath(cwd) : "",
+    inWorktree && worktreeOffered && !desktopScratch ? wtBranch.trim() || t("newagent.worktree") : "",
+    runCount > 1 ? t("newagent.advanced_runs", { count: runCount }) : "",
+    claudeModes ? (effectiveClaudeMode ? modeTitle(effectiveClaudeMode) : "") : providerModes && providerMode ? listedModeOption(providerMode).title : "",
+    advancedEffort ? effortTitle(advancedEffort) : "",
+  ].filter(Boolean).join(" · ");
+
   return (
-    <>
+    <ProjectDocumentContext value={{
+      open, scope: displayedDocumentScope, busy: wtBusy, attached: projectDocument?.snapshot ?? null, blocked: documentBlocked,
+      onAttach: (snapshot) => {
+        if (!open || !documentScope || submitted.current || credential !== credentialOwner()) return;
+        setProjectDocument((current) => current ?? { snapshot, owner: credential, manager });
+        firstMessage.current?.focus({ preventScroll: true });
+      },
+      onRemove: () => {
+        if (submitted.current) return;
+        setProjectDocument(null);
+        firstMessage.current?.focus({ preventScroll: true });
+      },
+    }}>
       <Dialog
         open={open}
         onClose={dismiss}
@@ -667,171 +1419,45 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
         width={520}
         footer={
           <>
-            <span className="mr-auto min-w-0 truncate text-[11.5px] text-ink-3">{desktopScratch ? t("newagent.temporary_session") : cwd ? shortPath(cwd) : t("newagent.pick_folder")}</span>
+            {startBlocker ? (
+              <span
+                id="new-agent-start-reason"
+                data-testid="new-agent-start-reason"
+                data-blocker-code={startBlocker.code}
+                role={startBlocker.tone === "error" ? "alert" : "status"}
+                aria-live="polite"
+                title={startBlockerText}
+                className={cx(
+                  "mr-auto flex min-w-0 flex-1 items-start gap-1.5 text-left text-submeta leading-snug",
+                  startBlocker.tone === "error" ? "text-red" : startBlocker.tone === "muted" ? "text-ink-3" : "text-ink-2",
+                )}
+              >
+                <Icon
+                  name={startBlocker.tone === "error" ? "warning" : "info"}
+                  size={12}
+                  className={cx("mt-0.5 shrink-0", startBlocker.tone === "error" ? "text-red" : "text-ink-3")}
+                />
+                <span className="min-w-0 [overflow-wrap:anywhere]">{startBlockerText}</span>
+              </span>
+            ) : desktopScratch ? (
+              <span className="mr-auto min-w-0 truncate text-submeta text-ink-3">{t("newagent.temporary_session")}</span>
+            ) : null}
             <Button tone="quiet" onClick={dismiss}>
               {t("common.cancel")}
             </Button>
-            <Button tone="primary" busy={wtBusy} disabled={loadingModels || !workspaceCurrent || !online.some((m) => m.id === mid) || !(cwd.trim() || desktopScratch) || (needsFirst && !prompt.trim())} onClick={start}>
-              {t("newagent.start")}
+            <Button
+              tone="primary"
+              busy={wtBusy}
+              disabled={Boolean(startBlocker)}
+              aria-describedby={startBlocker ? "new-agent-start-reason" : undefined}
+              onClick={start}
+            >
+              {runCount > 1 ? t("newagent.start_runs", { count: runCount }) : t("newagent.start")}
             </Button>
           </>
         }
       >
-        <div className="flex flex-col gap-4">
-          {cards.length > 0 && !presetFolder && (
-            <RecentSetups
-              names={names}
-              cards={cards}
-              machines={machines}
-              picked={pickedShown}
-              onPick={pickSetup}
-              onForget={(setup) => setRecents(forgetSetup(setup))}
-              onClear={() => {
-                setRecents(clearRecentSetups());
-                setPickedSetup("");
-              }}
-            />
-          )}
-          <Field label={t("newagent.computer")}>
-            <div className="flex flex-wrap gap-1.5">
-              {machines.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  disabled={(Boolean(workspace) && !workspacePicked) || !m.online}
-                  onClick={() => {
-                    if (m.id === mid) return;
-                    if (workspacePicked) clearWorkspace();
-                    setMid(m.id);
-                  }}
-                  className={cx(
-                    "flex h-8 items-center gap-1.5 rounded-control px-2.5 text-[12.5px] whitespace-nowrap transition-[background-color,box-shadow,color]",
-                    workspace && !workspacePicked && mid === m.id ? "disabled:opacity-100" : "disabled:opacity-40",
-                    mid === m.id ? "bg-ink font-medium text-surface" : "bg-surface text-ink-2 shadow-btn enabled:hover:bg-hover enabled:hover:text-ink",
-                  )}
-                >
-                  <span className={cx("size-1.5 rounded-full", m.online ? "bg-green" : "bg-ink-3")} />
-                  {m.name}
-                  {hubLabel(m, machines) && <span className={mid === m.id ? "opacity-70" : "text-ink-3"}>{hubLabel(m, machines)}</span>}
-                </button>
-              ))}
-            </div>
-          </Field>
-
-          {workspace ? <Field label={t("newagent-workspace.destination")}>
-            <div data-testid="new-agent-workspace" className="flex min-w-0 flex-col gap-1.5 rounded-control bg-inset px-3 py-2.5 text-[12.5px] text-ink shadow-hairline">
-              <span className="font-medium [overflow-wrap:anywhere]">{workspace.label || baseName(workspace.cwd) || t("newagent-workspace.destination")}</span>
-              <span className="font-mono text-ink-2 [overflow-wrap:anywhere]">{workspace.cwd}</span>
-              <span className="text-ink-2 [overflow-wrap:anywhere]">{engineName(workspace.host, picked)}</span>
-              <p className="text-[11.5px] text-ink-3">{t("newagent-workspace.existing_hint")}</p>
-              {!workspaceCurrent && <p role="alert" className="text-red">{t("newagent-workspace.owner_changed")}</p>}
-              <Button tone="quiet" onClick={clearWorkspace}>{t("newagent-workspace.choose_folder")}</Button>
-            </div>
-          </Field> : <>
-          {workspaceGroups.length > 0 && <Field label={t("newagent-workspace.destination")}>
-            <WorkspaceChoices groups={workspaceGroups} onPick={pickWorkspace} />
-          </Field>}
-          <Field label={t("newagent.folder")}>
-            {desktopScratch && <Suspense fallback={null}><DesktopTemporaryRow codex={codexApp} /></Suspense>}
-            <input
-              value={desktopScratch ? "" : cwd}
-              onChange={(e) => pickCwd(e.target.value)}
-              placeholder={t("newagent.folder_placeholder")}
-              spellCheck={false}
-              className="h-9 w-full rounded-control bg-inset px-3 font-mono text-[12.5px] text-ink shadow-hairline outline-none placeholder:font-sans placeholder:text-ink-3 focus:shadow-[0_0_0_1px_var(--line-strong)]"
-            />
-            <div className="mt-1.5 max-h-52 overflow-y-auto rounded-control bg-surface p-1 shadow-hairline">
-              {!browse && (dirs?.recent?.length ?? 0) > 0 && (
-                <>
-                  <div className="px-2 pt-1 pb-0.5 text-[10.5px] font-medium tracking-[0.06em] text-ink-3 uppercase">{t("newagent.recent")}</div>
-                  {dirs!.recent!.slice(0, 6).map((d) => (
-                    <DirRow key={d.path} name={d.name || baseName(d.path)} path={d.path} sub={shortPath(d.path)} selected={!desktopScratch && cwd === d.path} onPick={() => pickCwd(d.path)} />
-                  ))}
-                </>
-              )}
-              <div className="flex items-center gap-1 px-2 pt-1.5 pb-0.5 text-[10.5px] font-medium tracking-[0.06em] text-ink-3 uppercase">
-                {listing && dirs?.parent !== undefined && (
-                  <button type="button" aria-label={t("newagent.parent_folder")} onClick={() => setBrowse(dirs!.parent!)} className="-ml-1 flex size-4.5 items-center justify-center rounded-[4px] hover:bg-hover hover:text-ink">
-                    <Icon name="chevronLeft" size={12} stroke={2.4} />
-                  </button>
-                )}
-                <span className="min-w-0 flex-1 truncate normal-case tracking-normal">{dirs?.path ? shortPath(dirs.path) : t("newagent.home_folder")}</span>
-                {loadingDirs && <Spinner size={10} />}
-                {desktopStart && dirs?.path && !naming && <Suspense fallback={null}><NewFolderButton onClick={() => setNaming(true)} /></Suspense>}
-              </div>
-              {naming && dirs?.path && (
-                <Suspense fallback={null}>
-                  <NewFolderNaming key={dirs.path} folder={dirs.path} onCancel={() => setNaming(false)} onUse={(made) => { pickCwd(made); setNaming(false); }} />
-                </Suspense>
-              )}
-              {dirs?.entries?.map((d) => (
-                <DirRow key={d.path} name={d.name} path={d.path} git={d.is_git} selected={!desktopScratch && cwd === d.path} onPick={() => pickCwd(d.path)} onOpen={() => setBrowse(d.path)} />
-              ))}
-            </div>
-            {desktopStart && <Suspense fallback={null}><DesktopFolderNote codex={codexApp} scratch={desktopScratch} onUseTemporary={() => setCwdPicked(false)} /></Suspense>}
-          </Field></>}
-          {worktreeOffered && !desktopScratch && (
-            <div data-testid="new-agent-worktree" className="-mt-2 rounded-control bg-surface px-3 py-2 shadow-hairline">
-              <div className="flex items-center gap-2">
-                <Icon name="branch" size={13} stroke={2.2} className="shrink-0 text-ink-2" />
-                <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">{t("newagent.worktree")}</span>
-                <Switch on={inWorktree} onChange={setInWorktree} label={t("newagent.worktree")} />
-              </div>
-              <p className="mt-1 pl-[21px] text-[11.5px] leading-snug text-ink-3">{t("newagent.worktree_hint")}</p>
-              {inWorktree && (
-                <label className="mt-1.5 flex items-center gap-2 pl-[21px]">
-                  <span className="shrink-0 text-[11.5px] text-ink-3">{t("newagent.worktree_branch")}</span>
-                  <input
-                    value={wtBranch}
-                    onChange={(e) => {
-                      setWtBranch(e.target.value);
-                      setWtError("");
-                    }}
-                    placeholder={agentBranch(agentNameHint(prompt, cwd))}
-                    spellCheck={false}
-                    data-worktree-branch
-                    className="h-7 min-w-0 flex-1 rounded-control bg-inset px-2 font-mono text-[12px] text-ink shadow-hairline outline-none placeholder:text-ink-3 focus:shadow-[0_0_0_1px_var(--line-strong)]"
-                  />
-                </label>
-              )}
-              {inWorktree && repo?.checkouts && (
-                <p data-worktree-path className="mt-1 truncate pl-[21px] font-mono text-[11px] text-ink-3">
-                  {t("newagent.worktree_path", { path: shortPath(suggestedPath(repo.checkouts, wtBranch.trim() || agentBranch(agentNameHint(prompt, cwd)))) })}
-                </p>
-              )}
-              {wtError && <p role="alert" className="mt-1 pl-[21px] text-[11.5px] leading-snug text-red">{t("newagent.worktree_failed", { error: wtError })}</p>}
-            </div>
-          )}
-
-          {!workspace && !desktopStart && hosts.length > 1 && (
-            <Field label={t("lib-engines.start_in")}>
-              <div role="radiogroup" aria-label={t("lib-engines.start_in")} data-testid="start-host" className="flex flex-wrap gap-1.5">
-                {hosts.map((h) => (
-                  <Choice key={h} radio selected={(host || hostDefault) === h} onClick={() => setHost(h)}>
-                    {engineName(h, picked)}
-                    {h === hostDefault ? ` · ${t("lib-engines.default")}` : ""}
-                  </Choice>
-                ))}
-              </div>
-            </Field>
-          )}
-
-          {takesEffort(agent) && (
-            <Field label={t("newagent.permission_mode")}>
-              <div role="radiogroup" aria-label={t("newagent.permission_mode")} className="flex flex-wrap gap-1.5">
-                <Choice radio selected={mode === ""} onClick={() => setMode("")}>{t("newagent.follow_launcher")}</Choice>
-                {PERMISSION_MODES.map((m) => (
-                  <Choice key={m.id} radio selected={mode === m.id} onClick={() => setMode(m.id)} title={m.detail}>
-                    {m.title}
-                  </Choice>
-                ))}
-              </div>
-              <p className={cx("mt-1.5 text-[11.5px]", mode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
-                {mode === BYPASS_MODE ? BYPASS_WARNING : PERMISSION_MODES.find((m) => m.id === mode)?.detail ?? t("newagent.permission_mode_hint")}
-              </p>
-            </Field>
-          )}
-
+        <div ref={formTop} className="flex flex-col gap-4">
           <Field label={t(needsFirst ? "newagent.first_message" : "newagent.first_message_optional")}>
             <div className={cx("flex flex-col gap-2 rounded-control bg-inset shadow-hairline focus-within:shadow-[0_0_0_1px_var(--line-strong)]", dragging && "outline-2 outline-accent")}
               onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
@@ -846,6 +1472,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
               }} /></div>}
               <textarea
                 ref={firstMessage}
+                autoFocus={typeof document === "undefined" || !document.documentElement.classList.contains("is-spatial")}
                 value={prompt}
                 onChange={(e) => { promptRevision.current++; setPrompt(e.target.value); }}
                 onPaste={(e) => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } }}
@@ -866,14 +1493,19 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 <span className="ml-auto flex min-w-0 shrink justify-end" data-testid="new-agent-model">
                   <NewAgentModel
                     mid={mid}
+                    host={opensIn}
+                    startHost={startHost}
                     launchers={launchers}
                     ready={settled}
-                    choice={{ launcher, model, effort }}
+                    onRetry={launchersFailed ? retryLaunchers : undefined}
+                    choice={{ launcher, model, effort, ...(explicitRoute ? executionRoute : {}) }}
                     runs={runs}
                     configured={unified ? configured : null}
                     tiers={tiers}
+                    unavailable={skipped}
                     follow={unified ? { label: t("newagent.follow_row"), active: launcher === "", detail: followDetail, warning: defaultBlock?.reason } : undefined}
                     fallback={modelDefault || t("chat-modelpill.default_model")}
+                    speed={speedOptions && speedKey ? { options: speedOptions, value: speed, onChange: (value) => setSpeedChoice({ key: speedKey, value }) } : undefined}
                     ultracode={ultracodeShown ? <div data-testid="new-agent-ultracode"><UltracodeStartRow on={ultracode} onChange={setUltracode} blocked={ultracodeBlocked} /></div> : undefined}
                     ultracodeOn={ultracodeShown && !ultracodeBlocked && ultracode}
                     onChoice={pickModel}
@@ -882,21 +1514,61 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                       if (x) pickTier(x);
                     }}
                     onFollow={followDefault}
-                    onHelp={setHelpFor}
+                    onHelp={(name) => {
+                      // a provider left out here: its page in Settings, where "Computers" turns its own-service rule off
+                      if (!skipped.some((u) => u.name === name)) return setHelpFor(name);
+                      dismiss();
+                      navigate(providersPath(name));
+                    }}
                     onConfigure={() => {
-                      onClose();
+                      dismiss();
                       navigate(settingsHref("models", null, false, null, "providers"));
                     }}
+                    onOpenChange={setModelPanelOpen}
                   />
                 </span>
               </div>
             </div>
+            <ProjectDocumentSource />
+            {runs && launchersOf === mid && startIsOrchestrator && (
+              <div className="mt-2" data-testid="new-agent-orchestrator">
+                <OrchestratorPickers
+                  compact
+                  models={models.list?.models ?? []}
+                  value={orchestrator}
+                  defaults={startOrchDefaults}
+                  onChange={setOrchestrator}
+                />
+              </div>
+            )}
             <ModelNotes>
+              {orcaChat && (
+                <Note data-testid="new-agent-orca-chat" icon="info">
+                  {t(orcaChat.dropped ? "newagent.opens_orca_chat_own" : "newagent.opens_orca_chat", { name: orcaChat.display_name || orcaChat.launcher })}
+                </Note>
+              )}
               {dropped && (
-                <Note data-testid="new-agent-dropped" icon="info">{t("newagent.carry_dropped", { name: dropped.name, computer: dropped.computer })}</Note>
+                <Note data-testid="new-agent-dropped" icon="info">
+                  {dropped.engine ? t("newagent.host_dropped", { name: dropped.name, engine: dropped.engine }) : t("newagent.carry_dropped", { name: dropped.name, computer: dropped.computer })}
+                </Note>
+              )}
+              {launchersFailed && (
+                // this computer's launchers couldn't be read (#10952): why, and Retry; Start still runs its default
+                <Note data-testid="new-agent-launchers-failed" icon="warning" tone="orange">
+                  {t("newagent.launchers_failed")} <span className="text-ink-3">{launchersFailed}</span>{" "}
+                  <button type="button" onClick={retryLaunchers} className="touch-hit whitespace-nowrap text-accent-ink hover:underline">
+                    {t("newagent.retry")}
+                  </button>
+                </Note>
               )}
               {runs && models.list === undefined && models.error && !models.loading && (
                 <Note data-testid="new-agent-models-failed" icon="warning" tone="orange">{t("newagent.models_failed")}</Note>
+              )}
+              {presetNeedsModels && (
+                <Note data-testid="new-agent-preset-loading" icon="info">{t("newagent.preset_loading")}</Note>
+              )}
+              {presetCatalogFailed && (
+                <Note data-testid="new-agent-preset-models-failed" icon="warning" tone="orange">{t("newagent.preset_models_failed")}</Note>
               )}
               {runsBlock && (
                 // what runs this time can't start here (#1643): one flow of words that wraps (a phone has no hover), the link a unit
@@ -923,23 +1595,414 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 </Note>
               )}
             </ModelNotes>
+            <div data-testid="new-agent-execution" className="mt-1.5 empty:hidden">
+              <ExecutionCheck
+                machine={mid}
+                launcher={runs}
+                runtime={explicitRoute ? executionRoute.runtime : undefined}
+                channel={explicitRoute ? executionRoute.channel : undefined}
+                model={model}
+                effort={startIsOrchestrator ? "" : effort}
+                onBlocked={setExecBlocked}
+                onPick={(p) => pickModel({ ...p, model: p.model ?? "", effort: p.effort ?? "" })}
+              />
+            </div>
             {helpLauncher && helpBlock && (
               <LauncherBlockedHelp
                 launcher={helpLauncher}
                 block={helpBlock}
                 onTryAnyway={() => pickModel({ launcher: helpLauncher.name, model: "", effort: "" })}
                 onAddProvider={() => {
-                  onClose();
+                  dismiss();
                   navigate("/settings?tab=models&add=1"); // the provider wizard, as readiness's connect_model
                 }}
                 onClose={() => setHelpFor("")}
               />
             )}
           </Field>
+          {continuationTodo && <p data-new-agent-continuation-todo className="flex min-w-0 items-start gap-1.5 text-meta text-ink-2">
+            <Icon name="todo" className="shrink-0" />
+            <span className="min-w-0 break-words">{t("chat-chatview.todo_label", { title: continuationTodo.title })}</span>
+          </p>}
+          {presetUnavailable && <p role="alert" className="text-xs text-red">{t("newagent.desktop_unavailable", { app: presetSource === "codex_app" ? "Codex" : "Claude" })}</p>}
+          {presetProject && !desktopProjectId && <p role="status" className="text-xs text-ink-3">{t("newagent.desktop_project_detached")}</p>}
+          {cards.length > 0 && !presetFolder && (
+            <RecentSetups
+              names={names}
+              cards={cards}
+              machines={machines}
+              picked={pickedShown}
+              onPick={pickSetup}
+              onForget={(setup) => setRecents(forgetSetup(setup))}
+              onClear={() => {
+                setRecents(clearRecentSetups());
+                setPickedSetup("");
+              }}
+            />
+          )}
+          <Field label={t("newagent.computer")}>
+            <div className="flex flex-wrap gap-1.5">
+              {machines.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  aria-pressed={mid === m.id}
+                  disabled={(Boolean(workspace) && !workspacePicked) || !m.online}
+                  onClick={() => {
+                    if (m.id === mid) return;
+                    if (workspacePicked) clearWorkspace();
+                    resetDriveChoices();
+                    setMid(m.id);
+                  }}
+                  className={cx(
+                    "flex h-8 items-center gap-1.5 rounded-control px-2.5 text-[12.5px] whitespace-nowrap transition-[background-color,box-shadow,color]",
+                    workspace && !workspacePicked && mid === m.id ? "disabled:opacity-100" : "disabled:opacity-40",
+                    mid === m.id ? "bg-ink font-medium text-surface" : "bg-surface text-ink-2 shadow-btn enabled:hover:bg-hover enabled:hover:text-ink",
+                  )}
+                >
+                  <span className={cx("size-1.5 rounded-full", m.online ? "bg-green" : "bg-ink-3")} />
+                  {m.name}
+                  {hubLabel(m, machines) && <span className={mid === m.id ? "opacity-70" : "text-ink-3"}>{hubLabel(m, machines)}</span>}
+                </button>
+              ))}
+            </div>
+          </Field>
+
+          {catalogFailed && <p role="alert" className="text-submeta text-red">{t("newagent.workspace_load_failed")}</p>}
+          <div data-testid="new-agent-advanced" className="rounded-card bg-inset shadow-hairline">
+            <DisclosureHeader open={advancedOpen} onToggle={() => setAdvancedOpen((o) => !o)} controls="new-agent-advanced-content" chevron="end" chevronClassName="text-ink-3"
+              className="flex w-full min-w-0 items-center gap-3 px-4 py-2.5 pointer-coarse:min-h-11">
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-meta text-ink">{t("newagent.advanced_options")}</span>
+                <span className="mt-0.5 block truncate text-submeta text-ink-3">{advancedSummary || t("newagent.advanced_summary")}</span>
+              </span>
+              {advancedSummary && <span className="shrink-0 text-submeta text-ink-3">{t("newagent.advanced_configured")}</span>}
+            </DisclosureHeader>
+            <DisclosureBody open={advancedOpen} id="new-agent-advanced-content" className="border-t border-line bg-inset">
+          <div className="flex flex-col gap-4 p-3">
+          {workspace ? <Field label={t("newagent-workspace.destination")}>
+            <div
+              ref={workspaceCardRef}
+              data-testid="new-agent-workspace"
+              data-start-blocker-field={workspaceHighlighted ? "workspace" : undefined}
+              className={cx(
+                "flex min-w-0 flex-col gap-1.5 rounded-control bg-inset px-3 py-2.5 text-[12.5px] text-ink",
+                workspaceHighlighted ? "shadow-[0_0_0_1px_var(--red)]" : "shadow-hairline",
+              )}
+            >
+              <span className="font-medium [overflow-wrap:anywhere]">{workspace.label || baseName(workspace.cwd) || t("newagent-workspace.destination")}</span>
+              <span className="font-mono text-ink-2 [overflow-wrap:anywhere]">{workspace.cwd}</span>
+              <span className="text-ink-2 [overflow-wrap:anywhere]">{engineName(workspace.host, picked)}</span>
+              <p className="text-[11.5px] text-ink-3">{t("newagent-workspace.existing_hint")}</p>
+              {!workspaceCurrent && <p role="alert" className="text-red">{t("newagent-workspace.owner_changed")}</p>}
+              <Button tone="quiet" onClick={clearWorkspace}>{t("newagent-workspace.choose_folder")}</Button>
+            </div>
+          </Field> : <>
+          {workspaceGroups.length > 0 && <Field label={t("newagent-workspace.destination")}>
+            <WorkspaceChoices groups={workspaceGroups} onPick={pickWorkspace} />
+          </Field>}
+          <Field label={t("newagent.folder")}>
+            {desktopScratch && <Suspense fallback={null}><DesktopTemporaryRow codex={codexApp} /></Suspense>}
+            <div className="relative">
+              <input
+                ref={folderInputRef}
+                value={desktopScratch ? "" : cwd}
+                onChange={(e) => typeCwd(e.target.value)}
+                placeholder={t(windowsMachine ? "newagent.folder_placeholder_windows" : "newagent.folder_placeholder")}
+                spellCheck={false}
+                aria-invalid={folderHighlighted || undefined}
+                data-start-blocker-field={folderHighlighted ? "folder" : undefined}
+                className={cx(
+                  "h-9 w-full rounded-control bg-inset px-3 font-mono text-[12.5px] text-ink outline-none placeholder:font-sans placeholder:text-ink-3",
+                  folderHighlighted
+                    ? (advancedBlockerTone === "error" ? "shadow-[0_0_0_1px_var(--red)]" : "shadow-[0_0_0_1.5px_var(--accent)]")
+                    : "shadow-hairline focus:shadow-[0_0_0_1px_var(--line-strong)]",
+                  !desktopScratch && cwd && "pr-8",
+                )}
+              />
+              {!desktopScratch && cwd && (
+                <button
+                  type="button"
+                  aria-label={t("newagent.clear_folder")}
+                  onClick={clearCwd}
+                  className="touch-hit absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-[4px] text-ink-3 hover:bg-hover hover:text-ink"
+                >
+                  <Icon name="x" size={12} stroke={2.2} />
+                </button>
+              )}
+            </div>
+            {directoryBlocked && cwd.trim() && !resolvingFolder && (
+              <p role="alert" className="mt-1 text-submeta text-red">{t("newagent.folder_absolute_required")}</p>
+            )}
+            <div className="mt-1.5 flex max-h-52 flex-col overflow-hidden rounded-control bg-surface shadow-hairline">
+              <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1">
+                {showRecent ? (
+                  <span className="min-w-0 flex-1 truncate text-submeta font-medium text-ink-3">{t("newagent.recent_folders")}</span>
+                ) : (
+                  <div className="flex min-w-0 flex-1 items-center gap-1">
+                    {canUp && (
+                      <button
+                        type="button"
+                        aria-label={t("newagent.parent_folder")}
+                        onClick={() => {
+                          if (dirs?.parent && dirs.parent !== dirs.path) navigateFolder(dirs.parent);
+                          else openDrives();
+                        }}
+                        className="touch-hit -ml-1 flex size-5 shrink-0 items-center justify-center rounded-[4px] text-ink-3 hover:bg-hover hover:text-ink"
+                      >
+                        <Icon name="chevronLeft" size={12} stroke={2.4} />
+                      </button>
+                    )}
+                    {breadcrumbs.length > 0 ? (
+                      <nav ref={breadcrumbRef} aria-label={t("newagent.folder_path")} className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto text-label">
+                        {breadcrumbs.map((seg, i) => {
+                          const last = i === breadcrumbs.length - 1;
+                          return (
+                            <span key={`${seg.path}:${i}`} className="flex shrink-0 items-center gap-0.5">
+                              {i > 0 && <span aria-hidden className="px-0.5 text-ink-3">{windowsMachine ? "\\" : "/"}</span>}
+                              <button
+                                type="button"
+                                data-breadcrumb-path={seg.path}
+                                aria-current={last ? "location" : undefined}
+                                title={seg.path}
+                                onClick={() => seg.path === "drives" ? openDrives() : navigateFolder(seg.path)}
+                                className={cx(
+                                  "touch-hit rounded-[4px] px-1 py-0.5 whitespace-nowrap transition-colors hover:bg-hover hover:text-ink",
+                                  last ? "font-medium text-ink" : "text-ink-2",
+                                )}
+                              >
+                                {seg.label}
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </nav>
+                    ) : (
+                      <span className="min-w-0 flex-1 truncate text-label text-ink-3">{t("newagent.home_folder")}</span>
+                    )}
+                  </div>
+                )}
+                {!showRecent && driveRoots.length > 0 && (
+                  <select
+                    value={currentDrive}
+                    onChange={(e) => e.target.value && navigateFolder(e.target.value)}
+                    aria-label={t("newagent.drive_selector")}
+                    className="h-6 max-w-24 shrink-0 rounded-[6px] bg-inset px-1 text-submeta text-ink shadow-hairline outline-none"
+                  >
+                    <option value="">{t("newagent.drives")}</option>
+                    {driveRoots.map((drive) => (
+                      <option key={drive.path} value={drive.path}>{drive.label}</option>
+                    ))}
+                  </select>
+                )}
+                {loadingDirs && <Spinner size={10} />}
+                {!showRecent && !drivesView && desktopStart && dirs?.path && !naming && <Suspense fallback={null}><NewFolderButton onClick={() => setNaming(true)} /></Suspense>}
+                {recentFolders.length > 0 && (
+                  <SegmentedTrack
+                    role="radiogroup"
+                    label={t("newagent.folder_view")}
+                    data-testid="folder-view-toggle"
+                    className="flex h-6 shrink-0 items-center rounded-[6px] p-0.5"
+                    thumbClassName="rounded-[4px]"
+                  >
+                    {FOLDER_VIEWS.map((view, i) => {
+                      const selected = (showRecent ? "recent" : "browse") === view;
+                      return (
+                        <button
+                          key={view}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          tabIndex={selected ? 0 : -1}
+                          data-selected={selected}
+                          onClick={() => { setDrivesView(false); setFolderView(view); }}
+                          onKeyDown={(e) => onSegmentKey(e, i, FOLDER_VIEWS.length, (j) => { setDrivesView(false); setFolderView(FOLDER_VIEWS[j]!); })}
+                          className={cx(
+                            "touch-hit relative z-[1] h-5 whitespace-nowrap rounded-[4px] px-1.5 text-submeta font-medium transition-colors duration-150",
+                            selected ? "text-ink" : "text-ink-3 hover:text-ink",
+                          )}
+                        >
+                          {t(view === "browse" ? "newagent.browse" : "newagent.recent")}
+                        </button>
+                      );
+                    })}
+                  </SegmentedTrack>
+                )}
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto p-1">
+                {drivesView ? (
+                  <div data-testid="new-agent-drives" className="flex flex-col">
+                    {driveRootsLoading ? (
+                      <div className="flex items-center justify-center px-2 py-4"><Spinner size={14} /></div>
+                    ) : driveRootsError ? (
+                      <div role="alert" className="flex items-center gap-2 px-2 py-2 text-label text-red">
+                        <span className="min-w-0 flex-1">{t("newagent.drives_load_failed", { error: driveRootsError })}</span>
+                        <Button tone="quiet" onClick={() => setDriveRootsRetry((n) => n + 1)}>{t("newagent.retry")}</Button>
+                      </div>
+                    ) : driveRoots.length === 0 ? (
+                      <p className="px-2 py-4 text-center text-label text-ink-3">{t("newagent.drives_empty")}</p>
+                    ) : (
+                      driveRoots.map((drive) => (
+                        <DirRow key={drive.path} name={drive.label} path={drive.path} sub={drive.path} selected={cwd === drive.path} onPick={() => navigateFolder(drive.path)} />
+                      ))
+                    )}
+                  </div>
+                ) : showRecent ? (
+                  recentFolders.map((d) => (
+                    <DirRow
+                      key={d.path}
+                      name={d.name || baseName(d.path)}
+                      path={d.path}
+                      sub={shortPath(d.path)}
+                      selected={!desktopScratch && cwd === d.path}
+                      onPick={() => navigateFolder(d.path)}
+                    />
+                  ))
+                ) : (
+                  <>
+                    {naming && dirs?.path && (
+                      <Suspense fallback={null}>
+                        <NewFolderNaming key={dirs.path} folder={dirs.path} onCancel={() => setNaming(false)} onUse={(made) => { navigateFolder(made); setNaming(false); }} />
+                      </Suspense>
+                    )}
+                    {visibleEntries.length > 0 ? (
+                      visibleEntries.map((d) => (
+                        <DirRow key={d.path} name={d.name} path={d.path} git={d.is_git} selected={!desktopScratch && cwd === d.path} drillable onPick={() => navigateFolder(d.path)} />
+                      ))
+                    ) : (
+                      !loadingDirs && dirs && !naming && (
+                        <div className="px-2 py-2 text-center text-label text-ink-3">{t("newagent.no_subfolders")}</div>
+                      )
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+            {desktopStart && <Suspense fallback={null}><DesktopFolderNote codex={codexApp} scratch={desktopScratch} onUseTemporary={() => setCwdPicked(false)} /></Suspense>}
+          </Field></>}
+          {worktreeOffered && !desktopScratch && (
+            <div
+              data-testid="new-agent-worktree"
+              data-start-blocker-field={worktreeHighlighted ? "worktree" : undefined}
+              className={cx("-mt-2 rounded-control bg-surface px-3 py-2", worktreeHighlighted ? "shadow-[0_0_0_1px_var(--red)]" : "shadow-hairline")}
+            >
+              <div className="flex items-center gap-2">
+                <Icon name="branch" size={13} stroke={2.2} className="shrink-0 text-ink-2" />
+                <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">{t("newagent.worktree")}</span>
+                <Switch on={inWorktree} onChange={setInWorktree} label={t("newagent.worktree")} />
+              </div>
+              <p className="mt-1 pl-[21px] text-[11.5px] leading-snug text-ink-3">{t("newagent.worktree_hint")}</p>
+              {inWorktree && (
+                <label className="mt-1.5 flex items-center gap-2 pl-[21px]">
+                  <span className="shrink-0 text-[11.5px] text-ink-3">{t("newagent.worktree_branch")}</span>
+                  <input
+                    ref={worktreeBranchRef}
+                    value={wtBranch}
+                    onChange={(e) => {
+                      setWtBranch(e.target.value);
+                      setWtError("");
+                    }}
+                    placeholder={agentBranch(agentNameHint(prompt, cwd))}
+                    spellCheck={false}
+                    data-worktree-branch
+                    className="h-7 min-w-0 flex-1 rounded-control bg-inset px-2 font-mono text-[12px] text-ink shadow-hairline outline-none placeholder:text-ink-3 focus:shadow-[0_0_0_1px_var(--line-strong)]"
+                  />
+                </label>
+              )}
+              {inWorktree && repo?.checkouts && (
+                <p data-worktree-path className="mt-1 truncate pl-[21px] font-mono text-[11px] text-ink-3">
+                  {t("newagent.worktree_path", { path: shortPath(suggestedPath(repo.checkouts, wtBranch.trim() || agentBranch(agentNameHint(prompt, cwd)))) })}
+                </p>
+              )}
+              {runsOffered && (
+                <div data-new-agent-runs className="mt-1.5 pl-[21px]">
+                  <div className="flex items-center gap-2">
+                    <span id="new-agent-runs" className="shrink-0 text-submeta text-ink-3">{t("newagent.runs")}</span>
+                    <div role="radiogroup" aria-labelledby="new-agent-runs" className="flex gap-1">
+                      {Array.from({ length: MAX_RUNS }, (_, i) => i + 1).map((n) => (
+                        <Choice key={n} radio selected={runTimes === n} onClick={() => setRunTimes(n)}>{n}</Choice>
+                      ))}
+                    </div>
+                  </div>
+                  {runTimes > 1 && <p className="mt-1 text-submeta leading-snug text-ink-3">{t("newagent.runs_hint", { count: runTimes })}</p>}
+                </div>
+              )}
+              {wtError && <p role="alert" className="mt-1 pl-[21px] text-[11.5px] leading-snug text-red">{t("newagent.worktree_failed", { error: wtError })}</p>}
+            </div>
+          )}
+
+          {!desktopStart && !workspace && hosts.length > 1 && (
+            <Field label={t("lib-engines.start_in")}>
+              <div role="radiogroup" aria-label={t("lib-engines.start_in")} data-testid="start-host" className="flex flex-wrap gap-1.5">
+                {hosts.map((h) => (
+                  <Choice key={h} radio selected={(host || hostDefault) === h} onClick={() => setHost(h)}>
+                    {engineName(h, picked)}
+                    {h === hostDefault ? ` · ${t("lib-engines.default")}` : ""}
+                  </Choice>
+                ))}
+              </div>
+            </Field>
+          )}
+
+          {claudeModes && (
+            <Field label={t("newagent.permission_mode")}>
+              <div role="radiogroup" aria-label={t("newagent.permission_mode")} className="flex flex-wrap gap-1.5">
+                <Choice radio selected={effectiveClaudeMode === ""} onClick={() => chooseMode("")}>{t("newagent.follow_launcher")}</Choice>
+                {claudeModeOptions.map((m) => (
+                  <Choice key={m.id} radio selected={effectiveClaudeMode === m.id} onClick={() => chooseMode(m.id)} title={m.detail}>
+                    {m.title}
+                  </Choice>
+                ))}
+              </div>
+              <p className={cx("mt-1.5 text-[11.5px]", effectiveClaudeMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
+                {effectiveClaudeMode === BYPASS_MODE ? BYPASS_WARNING : claudeModeOptions.find((m) => m.id === effectiveClaudeMode)?.detail ?? t("newagent.permission_mode_hint")}
+              </p>
+            </Field>
+          )}
+
+          {/* a launcher that lists its own modes (Paseo's other providers, #8261): its own, or what else it lists (Full
+              access), the two its conversation switches between; one with nothing more than its own shows no field */}
+          {providerModes && providerModes.some((m) => m !== "default") && (
+            <Field label={t("newagent.permission_mode")}>
+              <div role="radiogroup" aria-label={t("newagent.permission_mode")} data-testid="new-agent-provider-modes" className="flex flex-wrap gap-1.5">
+                <Choice radio selected={providerMode === "" || providerMode === "default" || !providerModes.includes(providerMode)} onClick={() => chooseProviderMode("")}>{t("newagent.follow_launcher")}</Choice>
+                {providerModes.filter((id) => id !== "default").map(listedModeOption).map((m) => (
+                  <Choice key={m.id} radio selected={providerMode === m.id} onClick={() => chooseProviderMode(m.id)} title={m.detail}>
+                    {m.title}
+                  </Choice>
+                ))}
+              </div>
+              <p className={cx("mt-1.5 text-submeta", providerMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
+                {providerMode === BYPASS_MODE ? BYPASS_WARNING : t("newagent.provider_mode_hint")}
+              </p>
+            </Field>
+          )}
+
+          {newAgentSlots.slot}
+
+          {efforts.length > 0 && (
+            <Field label={t("ui-modelpanel.effort")}>
+              <select
+                aria-label={t("ui-modelpanel.effort")}
+                data-testid="new-agent-effort"
+                value={effort}
+                onChange={(e) => pickModel({ launcher, model, effort: e.target.value, ...(explicitRoute ? executionRoute : {}) })}
+                className="h-9 w-full rounded-control bg-field px-3 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+              >
+                <option value="">{t("newagent.follow_launcher")}</option>
+                {efforts.map((value) => <option key={value} value={value}>{effortTitle(value)}</option>)}
+              </select>
+            </Field>
+          )}
+          </div>
+            </DisclosureBody>
+          </div>
+
+
         </div>
       </Dialog>
       {adding.dialog}
-    </>
+    </ProjectDocumentContext>
   );
 }
 
@@ -1050,7 +2113,7 @@ function RecentSetups({ cards, machines, names, picked, onPick, onForget, onClea
 
 /** What a preset runs on, in a line: its launcher ("Title (id)", #5029), model and effort (its name). */
 function tierRuns(x: PickerTier, names: Named[]): string {
-  return [providerLabel(namedLauncher(x.launcher, names)), x.model, x.effort && effortTitle(x.effort)].filter(Boolean).join(" · ");
+  return [providerLabel(namedLauncher(x.launcher, names)), x.model, x.effort && effortTitle(x.effort), x.permission_mode && modeTitle(x.permission_mode)].filter(Boolean).join(" · ");
 }
 
 function Choice({ selected, onClick, title, radio, children }: { selected: boolean; onClick: () => void; title?: string; /** One of a radiogroup. */ radio?: boolean; children: React.ReactNode }) {
@@ -1072,20 +2135,23 @@ function Choice({ selected, onClick, title, radio, children }: { selected: boole
   );
 }
 
-// A folder to start in: picked with a click, opened with a double click or its chevron.
-function DirRow({ name, path, sub, git, selected, onPick, onOpen }: { name: string; path: string; sub?: string; git?: boolean; selected: boolean; onPick: () => void; onOpen?: () => void }) {
+// A folder to start in: single-click navigates into it and updates cwd in lockstep (#14595).
+function DirRow({ name, path, sub, git, selected, drillable, onPick }: { name: string; path: string; sub?: string; git?: boolean; selected: boolean; drillable?: boolean; onPick: () => void }) {
   return (
-    <div className={cx("group/dir flex h-8 items-center gap-2 rounded-[6px] px-2 transition-colors pointer-coarse:min-h-11", selected ? "bg-accent-tint" : "hover:bg-hover")}>
-      <button type="button" onClick={onPick} onDoubleClick={onOpen} className="flex min-w-0 flex-1 items-center gap-2 self-stretch text-left" title={path}>
-        <Icon name={git ? "git" : "folder"} size={13} className={selected ? "text-accent-ink" : "text-ink-3"} />
-        <span className={cx("shrink-0 truncate text-[12.5px]", selected ? "font-medium text-accent-ink" : "text-ink")}>{name}</span>
-        {sub && <span className="min-w-0 truncate font-mono text-[11px] text-ink-3">{sub}</span>}
-      </button>
-      {onOpen && (
-        <button type="button" aria-label={t("newagent.open_folder", { name })} onClick={onOpen} className="touch-hit flex size-5 items-center justify-center rounded-[4px] text-ink-3 opacity-0 transition-opacity group-hover/dir:opacity-100 hover:bg-hover-2 hover:text-ink focus-visible:opacity-100 [@media(hover:none)]:opacity-100">
-          <Icon name="chevronRight" size={12} stroke={2.4} />
-        </button>
+    <button
+      type="button"
+      data-dir-row
+      onClick={onPick}
+      title={path}
+      className={cx(
+        "group/dir flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left transition-colors pointer-coarse:min-h-11",
+        selected ? "bg-accent-tint" : "hover:bg-hover",
       )}
-    </div>
+    >
+      <Icon name={git ? "git" : "folder"} size={13} className={cx("shrink-0", selected ? "text-accent-ink" : "text-ink-3")} />
+      <span className={cx("shrink-0 truncate text-[12.5px]", selected ? "font-medium text-accent-ink" : "text-ink")}>{name}</span>
+      {sub && <span className="min-w-0 truncate font-mono text-[11px] text-ink-3">{sub}</span>}
+      {drillable && <Icon name="chevronRight" size={12} stroke={2.4} className="ml-auto shrink-0 text-ink-3 transition-colors group-hover/dir:text-ink" />}
+    </button>
   );
 }

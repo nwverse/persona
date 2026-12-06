@@ -84,8 +84,8 @@ final class SentAsYouTests: XCTestCase {
         let list = any(app, "settings-list")
         XCTAssertTrue(list.waitForExistence(timeout: 15))
         XCTAssertFalse(app.buttons["settings.sent"].exists)
-        let connectors = app.buttons["settings.connectors"]
-        for _ in 0..<12 where !connectors.isHittable { list.swipeUp() }
+        XCTAssertTrue(app.openSettingsAdvancedPage(), "no Advanced settings:\n\(app.debugDescription)")
+        let connectors = app.settingsAdvancedRow("settings.connectors")
         XCTAssertTrue(connectors.isHittable, "no Connectors entry:\n\(app.debugDescription)")
         connectors.tap()
         let entry = app.buttons["connectors.sent"]
@@ -129,8 +129,8 @@ final class SentAsYouTests: XCTestCase {
         settings.tap()
         let leave = app.buttons["settings.leaveDemo"]
         XCTAssertTrue(leave.waitForExistence(timeout: 10), "Settings is not the demo's:\n\(app.debugDescription)")
-        let connectors = app.buttons["settings.connectors"]
-        reveal(app, connectors, swipes: 12)
+        XCTAssertTrue(app.openSettingsAdvancedPage(), "no Advanced settings:\n\(app.debugDescription)")
+        let connectors = app.settingsAdvancedRow("settings.connectors")
         XCTAssertTrue(connectors.isHittable)
         connectors.tap()
         XCTAssertTrue(any(app, "connectors-list").waitForExistence(timeout: 10))
@@ -180,7 +180,7 @@ final class SentAsYouTests: XCTestCase {
         let row = app.buttons["sent.row.70"]
         XCTAssertTrue(row.waitForExistence(timeout: 15), "no rows:\n\(app.debugDescription)")
         row.tap()
-        let done = app.buttons["sent.detail.done"]
+        let done = app.buttons["sent.detail.close"]
         XCTAssertTrue(done.waitForExistence(timeout: 10), "the details did not open:\n\(app.debugDescription)")
         XCTAssertTrue(text(app, containing: "mail_send").exists, "the action")
         XCTAssertTrue(text(app, containing: "ann@example.com").exists, "where it went")
@@ -213,7 +213,7 @@ final class SentAsYouTests: XCTestCase {
         for _ in 0..<4 where !(chat.exists && chat.isHittable) { app.swipeUp() }
         XCTAssertTrue(chat.exists, "no 打开对话 in the details:\n\(app.debugDescription)")
         chat.tap()
-        XCTAssertTrue(app.buttons["sent.detail.done"].waitForNonExistence(timeout: 10), "the details stayed over the chat")
+        XCTAssertTrue(app.buttons["sent.detail.close"].waitForNonExistence(timeout: 10), "the details stayed over the chat")
         XCTAssertTrue(any(app, "assistant-sidebar-button").waitForExistence(timeout: 20), "Persona's chat did not open:\n\(app.debugDescription)")
         XCTAssertFalse(app.buttons["sent.row.70"].exists, "still on the list")
     }
@@ -225,7 +225,7 @@ final class SentAsYouTests: XCTestCase {
         reveal(app, row, swipes: 4)
         XCTAssertTrue(row.exists, "no long row:\n\(app.debugDescription)")
         row.tap()
-        XCTAssertTrue(app.buttons["sent.detail.done"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["sent.detail.close"].waitForExistence(timeout: 10))
         let cut = text(app, containing: "个字处被截断")
         for _ in 0..<10 where !cut.exists { app.swipeUp() }
         XCTAssertTrue(cut.exists, "no note that the text was cut:\n\(app.debugDescription)")
@@ -260,19 +260,21 @@ final class SentAsYouTests: XCTestCase {
         XCTAssertTrue(recall.exists, "no 撤回… in the details:\n\(app.debugDescription)")
         shot(app, "sent-qa-recall")
         recall.tap()
-        let alert = app.alerts["撤回这条消息？"]
-        XCTAssertTrue(alert.waitForExistence(timeout: 5), "no confirmation:\n\(app.debugDescription)")
-        alert.buttons["撤回"].tap()
+        let question = app.staticTexts["撤回这条消息？"].firstMatch
+        let confirm = app.buttons["撤回"].firstMatch
+        XCTAssertTrue(question.waitForExistence(timeout: 5), "no confirmation:\n\(app.debugDescription)")
+        confirm.tap()
         XCTAssertTrue(any(app, "sent.detail.recalledAt").waitForExistence(timeout: 15), "the sheet does not say when it was recalled")
         XCTAssertFalse(recall.exists, "撤回… stays after the recall")
-        app.buttons["sent.detail.done"].tap()
+        app.buttons["sent.detail.close"].tap()
 
         let refused = app.buttons["sent.row.60"]
         reveal(app, refused, swipes: 6)
         refused.tap()
         for _ in 0..<8 where !(recall.exists && recall.isHittable) { app.swipeUp() }
         recall.tap()
-        app.alerts["撤回这条消息？"].buttons["撤回"].tap()
+        XCTAssertTrue(question.waitForExistence(timeout: 5), "no confirmation:\n\(app.debugDescription)")
+        confirm.tap()
         let error = any(app, "sent.detail.recall.error")
         XCTAssertTrue(error.waitForExistence(timeout: 15), "no refusal under the button:\n\(app.debugDescription)")
         XCTAssertTrue(error.label.contains("消息没有撤回"), error.label)

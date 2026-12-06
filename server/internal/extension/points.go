@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"net/url"
 	"path"
 	"regexp"
@@ -53,8 +54,11 @@ type ConnectorItem struct {
 	// connector_gate rule allow: the user confirms them on the phone whatever the rules say (a deny rule still denies).
 	// The user's own sends in the app are not gated, so not affected.
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
-	PollSeconds   int      `json:"poll_seconds,omitempty"`
-	Kinds         []string `json:"kinds,omitempty"`
+	// WritePolicies are the connector's promises about some of its write actions (connector.Manifest.WritePolicies,
+	// docs/extensions/connectors.md "Write policies"): reversible, the resource argument and a hub-guarded ledger.
+	WritePolicies []connectorwire.WritePolicy `json:"write_policies,omitempty"`
+	PollSeconds   int                         `json:"poll_seconds,omitempty"`
+	Kinds         []string                    `json:"kinds,omitempty"`
 	// KindDescriptions tell the models what each kind of its inbox things is (the "kind: ..." line in the inbox's prompts), by
 	// kind: a plugin's connector says it itself (a built-in one has prompts/inbox/kinds/<id>.md).
 	KindDescriptions map[string]string `json:"kind_descriptions,omitempty"`
@@ -84,6 +88,14 @@ type VoiceItem struct {
 // (docs/assistant/meeting-minutes.md "The `transcription` extension point"). Only the manager dials it, over the
 // extension's own socket under /transcription/<id>/ (extwire.TranscriptionProtocol); the apps' forward never reaches it.
 type TranscriptionItem struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+// SpeechItem is a contribution to speech: reading a text aloud for the apps (docs/extensions/extensions.md "Speech"), over
+// the extension's own socket under /speech/<id>/ with the voice extension's read-aloud contract (a meeting answer the
+// iPhone says aloud).
+type SpeechItem struct {
 	ID   string `json:"id"`
 	Name string `json:"name,omitempty"`
 }
@@ -141,6 +153,24 @@ type QuotaItem struct {
 	Hosts []string `json:"hosts,omitempty"`
 }
 
+// MethodUsageQuery is the RPC method an extension contributing usage answers (docs/extensions/extensions.md "Usage").
+const MethodUsageQuery = "usage.query"
+
+// UsageItem is a contribution to usage: a gateway whose accounts' subscription usage the plugin turns into the usage
+// bars' accounts and windows (docs/extensions/extensions.md "Usage").
+type UsageItem struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Hosts are the gateways' host names it reads ("*.example.com" allowed); empty: it may be pointed at any launcher's
+	// gateway and answers unsupported for one that is not its.
+	Hosts []string `json:"hosts,omitempty"`
+	// Direct is polled automatically. The extension uses its own settings and network grant.
+	Direct bool `json:"direct,omitempty"`
+	// RemoteAddress and RemoteKey name the extension setting and secret bound to that HTTPS origin.
+	RemoteAddress string `json:"remote_address,omitempty"`
+	RemoteKey     string `json:"remote_key,omitempty"`
+}
+
 // AgentSourceItem is a contribution to agent_sources: a source of personal agents' sessions in the Agents tab, next
 // to the hub's own (docs/extensions/extensions.md "Personal Agent sources"). Its id is the source part of the sessions' ids
 // (<id>:<sessionKey>).
@@ -175,9 +205,118 @@ type ProviderItem struct {
 
 // Defined in the contract package extwire (docs/server/architecture.md "Contract packages"); the old names stay.
 type (
-	APIReceipt    = extwire.APIReceipt
-	ProviderModel = extwire.ProviderModel
+	APIReceipt       = extwire.APIReceipt
+	ProviderModel    = extwire.ProviderModel
+	ModelChannelItem = wire.ModelChannelItem
 )
+
+var (
+	modelChannelIDPattern   = lazyre.New(`^[a-z][a-z0-9_-]{0,31}$`)
+	modelChannelNamePattern = lazyre.New(`^[A-Za-z_][A-Za-z0-9_-]{0,63}$`)
+)
+
+func validModelChannelURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" &&
+		u.User == nil && u.RawQuery == "" && u.Fragment == ""
+}
+
+func validateModelChannelItem(raw json.RawMessage) (string, error) {
+	var c ModelChannelItem
+	if err := strict(raw, &c); err != nil {
+		return "", err
+	}
+	id := c.ID.String()
+	if !modelChannelIDPattern.MatchString(id) {
+		return id, fmt.Errorf("model_channels id %q: a-z0-9_-", id)
+	}
+	if strings.TrimSpace(c.Name) == "" || utf8.RuneCountInString(c.Name) > 80 {
+		return id, fmt.Errorf("model_channels %s: name must be 1 to 80 characters", id)
+	}
+	if utf8.RuneCountInString(c.Description) > 300 {
+		return id, fmt.Errorf("model_channels %s: description at most 300 characters", id)
+	}
+	if c.DefaultChannelName != "" && !modelChannelNamePattern.MatchString(c.DefaultChannelName) {
+		return id, fmt.Errorf("model_channels %s: invalid default_channel_name %q", id, c.DefaultChannelName)
+	}
+	if len(c.Protocols) == 0 || len(c.Protocols) > 8 {
+		return id, fmt.Errorf("model_channels %s: protocols must list 1 to 8 protocols", id)
+	}
+	seenProto := map[string]bool{}
+	for _, p := range c.Protocols {
+		if !slices.Contains(wire.ModelChannelProtocols, p) || seenProto[p] {
+			return id, fmt.Errorf("model_channels %s: invalid or duplicate protocol %q", id, p)
+		}
+		seenProto[p] = true
+	}
+	if !c.Dynamic && c.BaseURL == "" {
+		return id, fmt.Errorf("model_channels %s: static model channel requires base_url", id)
+	}
+	if c.BaseURL != "" && !validModelChannelURL(c.BaseURL) {
+		return id, fmt.Errorf("model_channels %s: base_url must be an http(s) URL without userinfo, query or fragment", id)
+	}
+	if len(c.Endpoints) > 8 {
+		return id, fmt.Errorf("model_channels %s: at most 8 endpoints", id)
+	}
+	seenEP := map[string]bool{}
+	for _, ep := range c.Endpoints {
+		if !seenProto[ep.Protocol] || seenEP[ep.Protocol] {
+			return id, fmt.Errorf("model_channels %s: endpoint protocol %q must be declared once in protocols", id, ep.Protocol)
+		}
+		seenEP[ep.Protocol] = true
+		if ep.BaseURL != "" && !validModelChannelURL(ep.BaseURL) {
+			return id, fmt.Errorf("model_channels %s: endpoint %s base_url must be an http(s) URL without userinfo, query or fragment", id, ep.Protocol)
+		}
+		if ep.API && ep.Protocol == wire.ModelChannelProtocolGeminiNative {
+			return id, fmt.Errorf("model_channels %s: direct api is not supported on %s", id, ep.Protocol)
+		}
+	}
+	if len(c.Models) > 256 {
+		return id, fmt.Errorf("model_channels %s: at most 256 models", id)
+	}
+	seenModel := map[string]bool{}
+	for _, m := range c.Models {
+		if m.ID == "" || seenModel[m.ID] {
+			return id, fmt.Errorf("model_channels %s: a model without an id, or twice", id)
+		}
+		seenModel[m.ID] = true
+	}
+	if c.Credential != nil {
+		if !slices.Contains(wire.ModelChannelCredentialModes, c.Credential.Mode) {
+			return id, fmt.Errorf("model_channels %s: credential.mode must be hub_managed or none", id)
+		}
+		if c.Credential.Mode == wire.ModelChannelCredentialModeNone && c.Credential.Required {
+			return id, fmt.Errorf("model_channels %s: credential.required cannot be true when mode is none", id)
+		}
+		if c.Credential.Auth != "" && !slices.Contains(wire.ModelChannelAuthModes, c.Credential.Auth) {
+			return id, fmt.Errorf("model_channels %s: credential.auth must be api_key or bearer", id)
+		}
+		if utf8.RuneCountInString(c.Credential.KeyHint) > 300 {
+			return id, fmt.Errorf("model_channels %s: credential.key_hint at most 300 characters", id)
+		}
+	}
+	if len(c.ConfigKeys) > 32 {
+		return id, fmt.Errorf("model_channels %s: at most 32 config_keys", id)
+	}
+	seenKey := map[string]bool{}
+	for _, k := range c.ConfigKeys {
+		if strings.TrimSpace(k) == "" || len(k) > 64 || seenKey[k] {
+			return id, fmt.Errorf("model_channels %s: invalid or duplicate config_key %q", id, k)
+		}
+		seenKey[k] = true
+	}
+	if len(c.AdoptLaunchers) > 16 {
+		return id, fmt.Errorf("model_channels %s: at most 16 adopt_launchers", id)
+	}
+	seenAdopt := map[string]bool{}
+	for _, name := range c.AdoptLaunchers {
+		if !modelChannelNamePattern.MatchString(name) || seenAdopt[name] {
+			return id, fmt.Errorf("model_channels %s: invalid or duplicate adopt_launcher %q", id, name)
+		}
+		seenAdopt[name] = true
+	}
+	return id, nil
+}
 
 // APIItem is a contribution to api: a part of the app's API the plugin serves on its HTTP side, under /api/v1/<prefix>/
 // (docs/extensions/extensions.md "App endpoints").
@@ -195,7 +334,8 @@ type APIItem struct {
 // AssistantItem is a contribution to assistant: skills and a part of the assistant's instructions, in the package
 // (docs/extensions/extensions.md "Assistant").
 type AssistantItem struct {
-	ID string `json:"id"`
+	ID    string `json:"id"`
+	Title string `json:"title,omitempty"` // display-only, for the contribution switch
 	// Skills are directories in the package, each a skill (SKILL.md first), put in with the assistant's.
 	Skills []string `json:"skills,omitempty"`
 	// Instructions is a markdown file in the package, added to the assistant's CLAUDE.md.
@@ -212,7 +352,8 @@ type AssistantItem struct {
 // nothing is added. Installing the extension trusts it to run that command on the assistant's machine, as its
 // skills' scripts do; a shell or an interpreter, which would run whatever Args say, is refused.
 type MCPServerItem struct {
-	ID string `json:"id"` // the server's name for the assistant
+	ID    string `json:"id"`              // the server's name for the assistant
+	Title string `json:"title,omitempty"` // display-only, for the contribution switch
 	// Command is looked up on PATH, then in ~/bin; Env names a PERSONA_ variable that, when set,
 	// replaces the lookup: a path, or "" / 0 / off / false to leave the server out on that machine.
 	Command  string   `json:"command"`
@@ -254,6 +395,25 @@ type GateFile struct {
 	Tool       *proto.GateTool    `json:"tool,omitempty"`
 	// Auth is how the node's proxy puts the credentials on a request (#1317); without it ProxyAuth decides.
 	Auth *GateFileAuth `json:"auth,omitempty"`
+	// SocketEnv names the one of env holding the extension's unix socket on the manager's machine: the gate is
+	// relayed (proto.CommandGate.Relay, #12904), its calls going node → manager → socket, so that it works from an
+	// assistant on another computer too. It needs base_env (the address the script calls when it is given one) and
+	// one secret (the token, put on the request as Auth, or Authorization: Bearer, says).
+	SocketEnv string `json:"socket_env,omitempty"`
+}
+
+// RelayAuth is how the manager puts a relayed gate's credentials on a call to its socket: the declared auth, or
+// Authorization: Bearer ${<the one secret>}. Nil for a gate that is not relayed.
+func (g *GateFile) RelayAuth() *proto.GateAuth {
+	switch {
+	case g.SocketEnv == "":
+		return nil
+	case g.Auth != nil && !g.Auth.Env:
+		return &proto.GateAuth{Header: g.Auth.Header, Value: g.Auth.Value}
+	case len(g.Secret) == 1:
+		return &proto.GateAuth{Header: "Authorization", Value: "Bearer ${" + g.Secret[0] + "}"}
+	}
+	return nil
 }
 
 // GateFileAuth is a gate file's auth: the header and its value (${NAME} for one of env), or env: the script needs its
@@ -313,6 +473,20 @@ func ParseGate(raw []byte) (*GateFile, error) {
 	if g.BaseEnv != "" && !slices.Contains(g.Env, g.BaseEnv) {
 		return nil, errors.New("gate base_env is not one of env")
 	}
+	if g.SocketEnv != "" {
+		switch {
+		case !slices.Contains(g.Env, g.SocketEnv):
+			return nil, errors.New("gate socket_env is not one of env")
+		case g.BaseEnv == "" || g.SocketEnv == g.BaseEnv:
+			return nil, errors.New("gate socket_env: needs base_env, the address the script calls instead")
+		case slices.Contains(g.Secret, g.SocketEnv):
+			return nil, errors.New("gate socket_env is a secret")
+		case g.Auth != nil && g.Auth.Env:
+			return nil, errors.New("gate socket_env: the credentials go on the call, not into the environment")
+		case g.Auth == nil && (len(g.Secret) != 1 || !slices.Contains(g.Env, g.Secret[0])):
+			return nil, errors.New("gate socket_env: one secret among env, or an auth saying how they go")
+		}
+	}
 	if a := g.Auth; a != nil {
 		switch {
 		case a.Env:
@@ -333,10 +507,8 @@ func ParseGate(raw []byte) (*GateFile, error) {
 			}
 		}
 	}
-	for _, r := range g.Rules {
-		if r.Action != "allow" && r.Action != "confirm" && r.Action != "deny" || r.Path == "" || r.Method == "" {
-			return nil, fmt.Errorf("gate rule %+v", r)
-		}
+	if err := ValidateGateRules(g.Rules); err != nil {
+		return nil, err
 	}
 	for _, a := range g.Actions {
 		if _, err := regexp.Compile(a.Pattern); err != nil || a.What == "" {
@@ -347,6 +519,16 @@ func ParseGate(raw []byte) (*GateFile, error) {
 		return nil, errors.New("gate tool: a name (a-z0-9_) and a description")
 	}
 	return &g, nil
+}
+
+// ValidateGateRules holds static and dynamic gate rules to the same decisions and required matcher fields.
+func ValidateGateRules(rules []proto.LarkRule) error {
+	for _, r := range rules {
+		if r.Action != "allow" && r.Action != "confirm" && r.Action != "deny" || r.Path == "" || r.Method == "" {
+			return fmt.Errorf("gate rule %+v", r)
+		}
+	}
+	return nil
 }
 
 var namePattern = lazyre.New(`^[a-z][a-z0-9_]{0,47}$`)
@@ -390,6 +572,9 @@ var Points = map[string]Point{
 				return c.ID, fmt.Errorf("connector %s: confirm_always pattern %q is not a valid action pattern (path.Match)", c.ID, p)
 			}
 		}
+		if err := connectorwire.CheckWritePolicies(c.ID, c.WritePolicies, connectorwire.KeptVerb); err != nil {
+			return c.ID, fmt.Errorf("connector %s: %w", c.ID, err)
+		}
 		if len(c.ArchiveSources) > 4 {
 			return c.ID, errors.New("connector " + c.ID + ": more than 4 archive_sources")
 		}
@@ -432,6 +617,32 @@ var Points = map[string]Point{
 			}
 		}
 		return q.ID, nil
+	}},
+	"usage": {Name: "usage", Namespace: "usage", Version: 2, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var u UsageItem
+		if err := strict(raw, &u); err != nil {
+			return "", err
+		}
+		if !idPattern.MatchString(u.ID) {
+			return u.ID, fmt.Errorf("usage id %q: a-z0-9_-", u.ID)
+		}
+		if u.Name == "" {
+			return u.ID, errors.New("usage " + u.ID + ": no name")
+		}
+		if u.Direct && len(u.Hosts) != 0 {
+			return u.ID, errors.New("direct usage does not match launcher hosts")
+		}
+		if u.RemoteAddress != "" || u.RemoteKey != "" {
+			if !u.Direct || !idPattern.MatchString(u.RemoteAddress) || !idPattern.MatchString(u.RemoteKey) {
+				return u.ID, errors.New("remote usage address and key must name a setting and a secret of a direct source")
+			}
+		}
+		for _, h := range u.Hosts {
+			if !hostPattern.MatchString(h) {
+				return u.ID, fmt.Errorf("usage %s: %q is not a host name", u.ID, h)
+			}
+		}
+		return u.ID, nil
 	}},
 	"agent_sources": {Name: "agent_sources", Namespace: "agentsrc", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
 		var a AgentSourceItem
@@ -480,6 +691,7 @@ var Points = map[string]Point{
 		}
 		return p.ID, nil
 	}},
+	"model_channels": {Name: "model_channels", Namespace: "model_channel", Version: 1, Item: validateModelChannelItem},
 	"api": {Name: "api", Namespace: "api", Version: 1, NeedsHTTP: true, Item: func(raw json.RawMessage) (string, error) {
 		var a APIItem
 		if err := strict(raw, &a); err != nil {
@@ -512,6 +724,9 @@ var Points = map[string]Point{
 		if !idPattern.MatchString(a.ID) {
 			return a.ID, fmt.Errorf("assistant id %q: a-z0-9_-", a.ID)
 		}
+		if utf8.RuneCountInString(a.Title) > 40 {
+			return a.ID, fmt.Errorf("assistant %s: title: at most 40 characters", a.ID)
+		}
 		if a.Gate != "" {
 			if err := checkPackagePath(a.Gate); err != nil || !strings.HasSuffix(a.Gate, ".json") {
 				return a.ID, fmt.Errorf("assistant %s: gate is a .json file inside the package", a.ID)
@@ -543,6 +758,9 @@ var Points = map[string]Point{
 		}
 		if !idPattern.MatchString(m.ID) || compat.IsMCPServer(m.ID) {
 			return m.ID, fmt.Errorf("mcp_servers id %q: a-z0-9_-, not persona or persona", m.ID)
+		}
+		if utf8.RuneCountInString(m.Title) > 40 {
+			return m.ID, fmt.Errorf("mcp_servers %s: title: at most 40 characters", m.ID)
 		}
 		if !cliName.MatchString(m.Command) || slices.Contains(reservedCommands, m.Command) || slices.Contains(mcpRunners, m.Command) {
 			return m.ID, fmt.Errorf("mcp_servers %s: command %q: a lowercase command name (letters, digits, -), not one the assistant has already nor a shell or interpreter", m.ID, m.Command)
@@ -597,11 +815,20 @@ var Points = map[string]Point{
 			}
 			return u.ID, fmt.Errorf("ui %s: placement is one of %s", u.ID, strings.Join(names, ", "))
 		}
+		if u.WebBundle.Tier != "" && !FullPage(u.Placement) {
+			return u.ID, fmt.Errorf("ui %s: web_bundle requires a full-page placement", u.ID)
+		}
 		if u.Placement != "launcher_section" && len(u.Hosts) > 0 {
 			return u.ID, fmt.Errorf("ui %s: only a launcher_section has hosts", u.ID)
 		}
 		if u.Icon != "" && (u.Placement != "nav_page" || !slices.Contains(UIIcons, u.Icon)) {
 			return u.ID, fmt.Errorf("ui %s: only a nav_page has an icon, one of %s", u.ID, strings.Join(UIIcons, ", "))
+		}
+		if u.IconColor != "" && (u.Placement != "nav_page" || !slices.Contains(wire.Colors, u.IconColor)) {
+			return u.ID, fmt.Errorf("ui %s: only a nav_page has an icon_color, one of %s", u.ID, strings.Join(wire.Colors, ", "))
+		}
+		if g := u.Group; g != nil && (u.Placement != "nav_page" || !uiGroupID.MatchString(g.ID) || g.Title == "" || utf8.RuneCountInString(g.Title) > 40) {
+			return u.ID, fmt.Errorf("ui %s: only a nav_page names a group, its id a-z0-9- (at most 32) and its title 1 to 40 characters", u.ID)
 		}
 		if u.Opens != "" && u.Placement != "overview_card" && u.Placement != "capsule_card" && u.Placement != "widget" {
 			return u.ID, fmt.Errorf("ui %s: only an overview_card, capsule_card or widget opens a page", u.ID)
@@ -721,6 +948,67 @@ var Points = map[string]Point{
 		}
 		return p.ID, nil
 	}},
+	// repository_providers: a code-hosting source for the repository catalog and a to-do's repositories and links on the
+	// exact hosts it names (repo.parse / repo.check / repo.link / repo.describe, docs/extensions/repository-providers.md).
+	// disk_offload: a provider that moves items from a computer to storage elsewhere and back (DiskOffloadItem,
+	// disk_offload.go; the calls are offload.schema.json's).
+	"disk_offload": {Name: "disk_offload", Namespace: "offload", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var it DiskOffloadItem
+		if err := strict(raw, &it); err != nil {
+			return "", err
+		}
+		return it.ID, checkDiskOffload(it)
+	}},
+	// cloud_hosts: a provider of cloud instances and hosted servers that lists, starts, stops, restarts and snapshots
+	// them (CloudHostItem, cloud_hosts.go; the calls are cloud.schema.json's, docs/design/machine-cloud-ops.md).
+	"cloud_hosts": {Name: "cloud_hosts", Namespace: "cloud", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var it CloudHostItem
+		if err := strict(raw, &it); err != nil {
+			return "", err
+		}
+		return string(it.ID), checkCloudHost(it)
+	}},
+	"repository_providers": {Name: "repository_providers", Namespace: "repo", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var p RepositoryProviderItem
+		if err := strict(raw, &p); err != nil {
+			return "", err
+		}
+		return p.ID, checkRepositoryProvider(p)
+	}},
+	// text_lookup: a dictionary the apps ask for the meaning of a word the user taps (text_lookup.state / lookup / save /
+	// remove, docs/extensions/extensions.md "Looking up a word"). Only English for now.
+	"text_lookup": {Name: "text_lookup", Namespace: "text_lookup", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var a TextLookupItem
+		if err := strict(raw, &a); err != nil {
+			return "", err
+		}
+		id := a.ID.String()
+		if !textLookupID.MatchString(id) {
+			return id, fmt.Errorf("text_lookup id %q: a-z0-9_- up to 64", id)
+		}
+		if a.Name != "" && (strings.TrimSpace(a.Name) == "" || utf8.RuneCountInString(a.Name) > 80) {
+			return id, fmt.Errorf("text_lookup %s: a name of 1 to 80 characters", id)
+		}
+		// Omitted means ["en"]. An explicit list must be exactly ["en"].
+		langs := a.Languages
+		if langs == nil {
+			langs = []string{"en"}
+		}
+		if len(langs) != 1 || langs[0] != "en" {
+			return id, fmt.Errorf("text_lookup %s: languages only \"en\" for now", id)
+		}
+		return id, nil
+	}},
+	// code_intelligence: a provider the built-in file viewer asks where a name is defined, implemented and used, what it
+	// is and what a file holds (code_intel.status / definition / implementation / references / hover / symbols,
+	// code_intelligence.schema.json; docs/extensions/extensions.md "Code intelligence for the file viewer").
+	"code_intelligence": {Name: "code_intelligence", Namespace: "code_intel", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var a CodeIntelligenceItem
+		if err := strict(raw, &a); err != nil {
+			return "", err
+		}
+		return a.ID.String(), checkCodeIntelligence(a)
+	}},
 	"voice": {Name: "voice", Namespace: "voice", Version: 1, NeedsHTTP: true, Item: func(raw json.RawMessage) (string, error) {
 		var v VoiceItem
 		if err := strict(raw, &v); err != nil {
@@ -740,6 +1028,18 @@ var Points = map[string]Point{
 		}
 		if !idPattern.MatchString(v.ID) {
 			return v.ID, fmt.Errorf("transcription id %q: a-z0-9_-", v.ID)
+		}
+		return v.ID, nil
+	}},
+	// speech: a text read aloud for the apps (SpeechItem); served over the program's HTTP socket, reached through the
+	// apps' forward to the extension.
+	"speech": {Name: "speech", Namespace: "speech", Version: 1, NeedsHTTP: true, Item: func(raw json.RawMessage) (string, error) {
+		var v SpeechItem
+		if err := strict(raw, &v); err != nil {
+			return "", err
+		}
+		if !idPattern.MatchString(v.ID) {
+			return v.ID, fmt.Errorf("speech id %q: a-z0-9_-", v.ID)
 		}
 		return v.ID, nil
 	}},

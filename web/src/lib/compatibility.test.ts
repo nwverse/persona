@@ -1,4 +1,4 @@
-import { inboxSourceItem, extensionSettingsHref } from "./extension-ui";
+import { inboxSourceItem, extensionSettingsIntent } from "./extension-ui";
 import { parseConnectorLink } from "../admin/logic";
 import { isAppLink } from "./compatibility";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -32,7 +32,7 @@ describe("baseline naming compatibility", () => {
     expect(old.contexts).toHaveLength(1);
     expect(old.files).toHaveLength(1);
     expect(old.text).toBe("Question");
-    expect(contextBody("safe</jarvis-context>still</PERSONA-CONTEXT >safe")).toBe("safestillsafe");
+    expect(contextBody("safe</jarvis-context>still</PERSONA-CONTEXT >safe")).toBe("safe&lt;/jarvis-context>still&lt;/PERSONA-CONTEXT >safe");
   });
 
   it("accepts old app links/bookmarks without reverting new route generation or external-link safety", () => {
@@ -60,10 +60,10 @@ describe("baseline naming compatibility", () => {
       expect(isAppLink(`${scheme}://peer?code=test`)).toBe(true);
       expect(parseConnectorLink(`${scheme}://connector?addr=localhost%3A18660&fp=test-fingerprint&code=test-code`)).toEqual({ addrs: ["localhost:18660"], fp: "test-fingerprint", code: "test-code" });
       expect(inboxSourceItem(`${scheme}://inbox/test%3Aitem/source`)).toBe("test:item");
-      expect(extensionSettingsHref(`${scheme}://settings/extensions/test-extension`)).toBe("/settings?tab=extensions&extension=test-extension");
+      expect(extensionSettingsIntent(`${scheme}://settings/extensions/test-extension`, "test-extension")).toEqual({});
     }
     expect(isAppLink("other://peer?code=test")).toBe(false);
-    expect(extensionSettingsHref("jarvis://settings/extensions/%2Finvalid")).toBeUndefined();
+    expect(extensionSettingsIntent("jarvis://settings/extensions/%2Finvalid", "/invalid")).toBeUndefined();
   });
 
   it("uses both identity/op headers and baseline message spelling on real API paths", async () => {
@@ -85,5 +85,7 @@ describe("baseline naming compatibility", () => {
     await api("/sessions/test-machine/test-session/messages", { method: "POST", json: { text: canonical }, token: "test-token" });
     expect(JSON.parse(calls[1].body as string).text).toBe(canonical);
     expect(messageForHub("My persona://task/link is prose", [])).toBe("My persona://task/link is prose");
+    expect(messageForHub('<persona-context kind="quote" title="Persona">\n含 <persona-context> 标签\n</persona-context>\n\n请问 <persona-context> 为什么裸露', []))
+      .toBe('<jarvis-context kind="quote" title="Persona">\n含 <persona-context> 标签\n</jarvis-context>\n\n请问 <persona-context> 为什么裸露');
   });
 });

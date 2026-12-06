@@ -6,28 +6,24 @@ package node
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	"image/color"
-	"image/draw"
-	"image/jpeg"
 	_ "image/png" // cua-driver's screenshots
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -90,6 +86,8 @@ func computerStatus(ctx context.Context) proto.Computer {
 	c.ScreenSharing = screenSharing(ctx)
 	c.Displays = screenDisplays(ctx, c.ScreenSharing)
 	c.ScreenVideo = screenVideoStatus(ctx) // #3954: nil until advertiseScreenVideo
+	c.ScreenInput = screenInputStatus(ctx) // #7775: nil without Persona Input
+	c.PhoneScreen = phoneScreenStatus(ctx) // #9314: nil without a Persona Input that has it
 	c.Ready, c.Note = computerReady(c)
 	c.Backend = "cua"
 	c.Job = currentJob()
@@ -237,12 +235,18 @@ func computerCall(ctx context.Context, params json.RawMessage) (*proto.ComputerR
 		KeepAwake bool `json:"keep_awake"`
 		// The plugin's "Click sound": none, foreground or all (cua_extras.go).
 		ClickSound string `json:"click_sound"`
+		// Secrets are run_steps' fills, staged after the user approved them (computer_fill.go); a node without
+		// nodeproto.ComputerSecretFill is never sent them.
+		Secrets *proto.ComputerSecretFill `json:"secrets"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
 	if !computerTools[p.Tool] {
 		return nil, fmt.Errorf("computer.call: %q is not a tool the hub may call", p.Tool)
+	}
+	if p.Secrets != nil && (p.Tool != "run_steps" || p.Session == "") {
+		return nil, errors.New("computer.call: secrets go with run_steps under the conversation's session")
 	}
 	if p.KeepAwake {
 		awake.operated()
@@ -269,19 +273,62 @@ func computerCall(ctx context.Context, params json.RawMessage) (*proto.ComputerR
 	if _, ok := args["session"]; !ok && p.Session != "" {
 		args["session"] = p.Session
 	}
-	playClicks(p.ClickSound, p.Tool, args)
-	input, _ := json.Marshal(args)
-	if out, _ := cuaRun(ctx, bin, "status"); !cuaDaemonRunning(out) {
-		startCua(ctx, bin)
+	var res *proto.ComputerResult
+	var err error
+	if p.Secrets != nil {
+		res, err = computerFillCall(ctx, bin, p.Session, p.ClickSound, *p.Secrets, args)
+	} else {
+		playClicks(p.ClickSound, p.Tool, args)
+		if out, _ := cuaRun(ctx, bin, "status"); !cuaDaemonRunning(out) {
+			startCua(ctx, bin)
+		}
+		input, _ := json.Marshal(args)
+		res, err = cuaInvoke(ctx, bin, p.Tool, input)
+		if err != nil && nodeSessions[p.Session] && cuaEnded(err) {
+			start, _ := json.Marshal(map[string]any{"session": p.Session})
+			if _, serr := cuaInvoke(ctx, bin, "start_session", start); serr == nil {
+				res, err = cuaInvoke(ctx, bin, p.Tool, input)
+			}
+		}
 	}
-	res, err := cuaInvoke(ctx, bin, p.Tool, input)
-	if err != nil && nodeSessions[p.Session] && cuaEnded(err) {
-		start, _ := json.Marshal(map[string]any{"session": p.Session})
-		if _, serr := cuaInvoke(ctx, bin, "start_session", start); serr == nil {
-			res, err = cuaInvoke(ctx, bin, p.Tool, input)
+	if scrub := computerFillMemory.scrubber(p.Session); scrub != nil {
+		scrubComputer(scrub, res)
+		if err != nil {
+			err = errors.New(scrubText(scrub, err.Error()))
 		}
 	}
 	return res, err
+}
+
+// computerFillCall is run_steps with secrets (computer_fill.go): the values taken from their ticket, the steps checked
+// and run, a password only after its field proved to be a password field.
+func computerFillCall(ctx context.Context, bin, session, sound string, sec proto.ComputerSecretFill, args map[string]any) (*proto.ComputerResult, error) {
+	fill, err := startComputerFill(sec)
+	if err != nil {
+		return nil, err
+	}
+	defer fill.stop()
+	nonce, err := randomHex(8)
+	if err != nil {
+		return nil, err
+	}
+	fills, err := fill.steps(args, nonce, time.Now())
+	if err != nil {
+		return nil, errors.New("Nothing was filled: " + err.Error())
+	}
+	// hidden from here on, in this call's answer and the conversation's next ones, failures included, also as JSON
+	// writes them inside a string (Cua Driver's errors quote its input)
+	for _, v := range slices.Concat(fill.values, fill.used) {
+		computerFillMemory.remember(session, fillForms(v)...)
+	}
+	if out, _ := cuaRun(ctx, bin, "status"); !cuaDaemonRunning(out) {
+		startCua(ctx, bin)
+	}
+	playClicks(sound, "run_steps", args)
+	return fill.run(func(tool string, input []byte) (*proto.ComputerResult, error) {
+		return cuaInvoke(ctx, bin, tool, input)
+	},
+		args, nonce, fills)
 }
 
 // cuaEnded: Cua Driver refused a call because its session had ended.
@@ -347,26 +394,5 @@ func startCua(ctx context.Context, bin string) {
 	}
 }
 
-// screenshotImage is the screenshot cua-driver wrote, as a JPEG when that is smaller (a window's transparent corners
-// on white): a desktop's PNG runs to megabytes.
-func screenshotImage(path string) *proto.Image {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) == 0 {
-		return nil
-	}
-	img, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return &proto.Image{Mime: http.DetectContentType(data), Data: base64.StdEncoding.EncodeToString(data)}
-	}
-	b := img.Bounds()
-	// The bytes' own type: a screenshot may come as a JPEG (the iPhone bridge's), not only a PNG.
-	out := &proto.Image{Mime: http.DetectContentType(data), Data: base64.StdEncoding.EncodeToString(data), Width: b.Dx(), Height: b.Dy()}
-	flat := image.NewRGBA(b)
-	draw.Draw(flat, b, &image.Uniform{C: color.White}, image.Point{}, draw.Src)
-	draw.Draw(flat, b, img, b.Min, draw.Over)
-	var j bytes.Buffer
-	if jpeg.Encode(&j, flat, &jpeg.Options{Quality: 85}) == nil && j.Len() < len(data) {
-		out.Mime, out.Data = "image/jpeg", base64.StdEncoding.EncodeToString(j.Bytes())
-	}
-	return out
-}
+// screenshotImage lives in nodekit, shared with the subpackages.
+var screenshotImage = nodekit.ScreenshotImage

@@ -78,6 +78,9 @@ func (b *inboxBook) policyOf(it *InboxItem) *InboxPolicy {
 
 // policyTwin is what the AI twin does with it by its policy ("" as configured); under b.mu.
 func (b *inboxBook) policyTwin(it *InboxItem) string {
+	if it.Connector != nil && it.Connector.OwnerPromise != nil {
+		return TwinNever
+	}
 	if p := b.policyOf(it); p != nil {
 		return p.Twin
 	}
@@ -101,6 +104,9 @@ func (b *inboxBook) applyPolicyTier(it *InboxItem) bool {
 
 // policyTierChange is the policy that would change its tier, nil when none would; under b.mu.
 func (b *inboxBook) policyTierChange(it *InboxItem) *InboxPolicy {
+	if it.Source == "larkcli" && it.Kind == "bot_handoff" {
+		return nil // a main-chat handoff is not a request, even in an otherwise actionable chat
+	}
 	p := b.policyOf(it)
 	if p == nil || p.Tier == "" || it.Tier == p.Tier {
 		return nil
@@ -374,7 +380,7 @@ func (s *Service) inboxPolicyRoutes() {
 // policy's tier; the ones the model sorts get it when it answers. Under b.mu.
 func (b *inboxBook) applyRuledPolicies(items []*InboxItem) {
 	for _, it := range items {
-		if it.open() && it.Tier != "" && it.TriagedAt == it.Last && !it.handled() {
+		if it.open() && it.Tier != "" && it.tiered() && !it.handled() {
 			b.roundWrite(it)
 			b.applyPolicyTier(it)
 		}

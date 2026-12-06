@@ -19,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import persona.core.contracts.ImagePayload
 import persona.core.contracts.api.SessionFiles
 import persona.core.designsystem.PathChip
 import persona.core.designsystem.PhotoRow
@@ -43,14 +44,20 @@ import kotlinx.coroutines.withContext
 internal class AttachedPhotos(private val files: SessionFiles, private val machineId: String, cwd: String) {
     private val folder = cwd.ifBlank { "~" }
 
+    /** The photo as the file API returns it; throws when the machine cannot give it or it is not a picture. */
+    suspend fun payload(path: String): ImagePayload {
+        val file = files.file(machineId, folder, path)
+        val data = file.data
+        check(!file.isDir && !file.truncated && data != null && file.mime.orEmpty().startsWith("image/")) { "not a picture" }
+        return ImagePayload(mime = file.mime.orEmpty(), data = data)
+    }
+
     /** The photo's bytes; throws when the machine cannot give them or they are not a picture. */
     suspend fun bytes(path: String): ByteArray {
         val key = "$machineId:$path"
         cachedBytes[key]?.let { return it }
-        val file = files.file(machineId, folder, path)
-        val data = file.data
-        check(!file.isDir && !file.truncated && data != null && file.mime.orEmpty().startsWith("image/")) { "not a picture" }
-        val bytes = withContext(Dispatchers.Default) { Base64.getMimeDecoder().decode(data) }
+        val payload = payload(path)
+        val bytes = withContext(Dispatchers.Default) { Base64.getMimeDecoder().decode(payload.data) }
         check(bytes.isNotEmpty()) { "empty picture" }
         cachedBytes[key] = bytes
         return bytes
@@ -126,18 +133,24 @@ private fun AttachedPhoto(path: String, photos: AttachedPhotos?, single: Boolean
  * Only those there once the machine answers. Nothing when the page cannot open files (no files pane, e.g. Persona' own conversations).
  */
 @Composable
-internal fun FileChips(paths: List<String>, alignEnd: Boolean) {
+internal fun FileChips(paths: List<String>, alignEnd: Boolean, onOpenImage: ((String) -> Boolean)? = null) {
     val actions = LocalChatRowActions.current
-    val open = actions?.openPath ?: return
+    val open = actions?.openPath
+    if (open == null && onOpenImage == null) return
     if (paths.isEmpty()) return
     // Only the paths there on the machine (PathPresence): a path another machine's, or deleted, only failed to open.
-    val presence = actions.paths
+    val presence = actions?.paths
     if (presence != null) LaunchedEffect(presence, paths) { presence.ask(paths) }
-    val shown = if (presence == null) paths else paths.filter(presence::linkable)
+    val candidates = if (open != null) paths else paths.filter(LocalMarkdownPath::isImagePath)
+    val shown = if (presence == null) candidates else candidates.filter(presence::linkable)
     if (shown.isEmpty()) return
     Box(Modifier.fillMaxWidth().padding(top = Tokens.Space.xs), contentAlignment = if (alignEnd) Alignment.CenterEnd else Alignment.CenterStart) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-            shown.forEach { path -> PathChip(fileLabel(path), fileIcon(path), onClick = { open(path, null) }) }
+            shown.forEach { path ->
+                PathChip(fileLabel(path), fileIcon(path), onClick = {
+                    if (onOpenImage?.invoke(path) != true) open?.invoke(path, null)
+                })
+            }
         }
     }
 }
@@ -149,7 +162,7 @@ internal fun fileLabel(path: String): String = path.trimEnd('/').substringAfterL
 internal fun fileIcon(path: String): PhIcon {
     if (path.endsWith("/")) return PhIcons.FolderSimple
     return when (path.substringAfterLast('/').substringAfterLast('.', "").lowercase()) {
-        "png", "jpg", "jpeg", "gif", "webp", "heic", "svg" -> PhIcons.Image
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "avif", "ico", "svg" -> PhIcons.Image
         "kt", "kts", "swift", "go", "py", "js", "ts", "tsx", "jsx", "java", "rs", "c", "h", "cpp", "sh", "rb",
         "json", "yaml", "yml", "toml", "html", "css", "sql", "xml", "gradle" -> PhIcons.Code
         "md", "txt", "log", "csv", "pdf" -> PhIcons.FileText

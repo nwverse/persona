@@ -28,6 +28,7 @@ var (
 	// statusLineRE: a spinner at column 0, the verb, "…" (or "..."), and the rest. Claude's own output starts with
 	// "⏺", tool results and tips are indented, and what the user wrote starts with "❯" or ">": none of those match.
 	statusLineRE = lazyre.New(`^(\S) +([^\s….(][^….(]*?)(?:…|\.\.\.)\s*(.*)$`)
+	retryLineRE  = lazyre.New(`^(\S) +(.+) · (?i:retrying) in \d+(?:\.\d+)?s · attempt (\d+)/(\d+)\s*$`)
 	durationRE   = lazyre.New(`^(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?$`)
 	tokensRE     = lazyre.New(`^([↓↑])\s*([\d.,]+)\s*([kKmM]?)\s*tokens?$`)
 )
@@ -52,6 +53,9 @@ func parseClaudeStatus(text string) (proto.SessionLive, bool) {
 }
 
 func parseStatusLine(line string) (proto.SessionLive, bool) {
+	if live, ok := parseRetryStatusLine(line); ok {
+		return live, true
+	}
 	m := statusLineRE.FindStringSubmatch(line)
 	if m == nil {
 		return proto.SessionLive{}, false
@@ -88,6 +92,27 @@ func parseStatusLine(line string) (proto.SessionLive, bool) {
 		} // anything else ("esc to interrupt", hints) is not ours
 	}
 	return live, true
+}
+
+// parseRetryStatusLine reads the retry banner Claude draws above the same input box while the request is still
+// running: "✻ 429 … · retrying in 4s · attempt 5/10". Only facts on the screen become live state; the countdown is
+// deliberately left out, so a new attempt (not elapsed time) is what changes the value.
+func parseRetryStatusLine(line string) (proto.SessionLive, bool) {
+	m := retryLineRE.FindStringSubmatch(line)
+	if m == nil {
+		return proto.SessionLive{}, false
+	}
+	spin, _ := utf8.DecodeRuneInString(m[1])
+	if unicode.IsLetter(spin) || unicode.IsDigit(spin) || strings.ContainsRune(notSpinner, spin) {
+		return proto.SessionLive{}, false
+	}
+	attempt, attemptErr := strconv.Atoi(m[3])
+	maxAttempts, maxErr := strconv.Atoi(m[4])
+	message := strings.TrimSpace(m[2])
+	if attemptErr != nil || maxErr != nil || attempt <= 0 || maxAttempts <= 0 || message == "" {
+		return proto.SessionLive{}, false
+	}
+	return proto.SessionLive{RetryError: message, RetryAttempt: attempt, RetryMax: maxAttempts}, true
 }
 
 // parseDuration reads "2s", "1m 5s", "1h 2m 3s" (and "2m", "1h") as seconds.
@@ -150,6 +175,10 @@ func (n *Node) pumpLive(w *watch) {
 	}
 	pane := n.livePane(w.id)
 	if pane == "" {
+		if live := n.pluginCompactionLive(w.id, time.Now()); live != nil {
+			n.setLive(w, live)
+			return
+		}
 		lw.mu.Lock()
 		shown := lw.last != nil
 		lw.mu.Unlock()
@@ -171,11 +200,64 @@ func (n *Node) pumpLive(w *watch) {
 	}()
 }
 
+// pluginCompactionLive is what Persona's plugin reported a pane-less outside Claude is compacting, refreshed every
+// few seconds so clients keep the line. The pump calls it only when no readable pane exists. A report whose process
+// exited, or whose end was lost past ccPluginCompactionTTL, is no live line.
+func (n *Node) pluginCompactionLive(id string, now time.Time) *proto.SessionLive {
+	c, ok := n.ccPlugins.compaction(id)
+	if !ok {
+		return nil
+	}
+	if now.Sub(c.started) >= ccPluginCompactionTTL || !processAlive(c.pid, c.procStart) {
+		n.ccPlugins.endCompaction(id, c.pid)
+		return nil
+	}
+	elapsed := int(now.Sub(c.started) / time.Second)
+	every := max(1, ccPluginCompactionEveryS)
+	if elapsed < every {
+		elapsed = 1
+	} else {
+		elapsed -= elapsed % every
+	}
+	return &proto.SessionLive{
+		Verb:     "Compacting conversation",
+		ElapsedS: elapsed,
+		At:       now.UTC().Format(time.RFC3339),
+	}
+}
+
+// wakeCompactionLive lets a compaction report update its watched session now, rather than at the next live tick.
+func (n *Node) wakeCompactionLive(id string) {
+	n.mu.Lock()
+	w := n.watches[id]
+	n.mu.Unlock()
+	if w != nil {
+		go n.pumpLive(w)
+	}
+}
+
 // setLive pushes l as the watch's status line, unless it is the one that went out last (At aside) or the watch ended.
 func (n *Node) setLive(w *watch, l *proto.SessionLive) {
 	lw := &w.live
 	lw.mu.Lock()
 	defer lw.mu.Unlock()
+	if l != nil && l.RetryError != "" && lw.last != nil {
+		// The retry banner has no counters of its own. Keep the last ordinary metrics while it is on screen;
+		// current thinking is different state and is not carried over.
+		previous := *lw.last
+		if l.Verb == "" {
+			l.Verb = previous.Verb
+		}
+		if l.ElapsedS == 0 {
+			l.ElapsedS = previous.ElapsedS
+		}
+		if l.TokensDown == 0 {
+			l.TokensDown = previous.TokensDown
+		}
+		if l.ThoughtS == 0 {
+			l.ThoughtS = previous.ThoughtS
+		}
+	}
 	if lw.ended || sameLive(l, lw.last) {
 		return
 	}
@@ -204,7 +286,7 @@ func (n *Node) pushLive(id string, l *proto.SessionLive) {
 // liveHosts are the hosts whose screens readLive reads: each reads a pane's text (herdr-core and Orca as plain text,
 // which parseClaudeStatus takes as it is), so a Claude in the Herdr app or Orca shows its line too (#3904). botmux has
 // no screen of its own.
-var liveHosts = map[string]bool{host.Herdr: true, host.HerdrCore: true, host.Orca: true}
+var liveHosts = map[string]bool{host.Herdr: true, host.HerdrCore: true, host.Orca: true, host.Tmux: true}
 
 // livePane is the pane whose status line is read for session id: "" when it is not a working Claude on a screen
 // readLive can read (then the line is null).

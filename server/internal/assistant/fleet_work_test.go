@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -38,7 +40,7 @@ func TestInteractionLineLanguages(t *testing.T) {
 func TestWorkState(t *testing.T) {
 	done := &proto.WorkState{Phase: proto.WorkDone}
 	wake := time.Now()
-	ext := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署", WakeAt: &wake}
+	ext := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署", WakeAt: wake}
 	unwoken := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署"}
 	background := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "后台 1 个任务在跑"}
 	user := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser}
@@ -60,15 +62,6 @@ func TestWorkState(t *testing.T) {
 			t.Errorf("workState(%s, %+v) = %s, want %s", c.state, c.w, got, c.want)
 		}
 	}
-}
-
-func listed(t *testing.T, s *Service, machine, sid string) proto.Session {
-	t.Helper()
-	sess, ok := s.decoratedSession(machine, sid)
-	if !ok {
-		t.Fatalf("no session %s", sid)
-	}
-	return sess
 }
 
 func workReport(on bool, ws map[string]proto.WorkState) *WorkReport {
@@ -136,18 +129,160 @@ func TestWorkOnTheListsIsTheReport(t *testing.T) {
 	soon, late := time.Now().Add(time.Minute).UTC(), time.Now().Add(-10*time.Minute).UTC()
 	wait := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: "模型服务暂时出错，自动重试", Wait: "503", TurnAt: turnEnd}
 	soonW, lateW := wait, wait
-	soonW.WakeAt, lateW.WakeAt = &soon, &late
+	soonW.WakeAt, lateW.WakeAt = soon, late
 	ft.d.setSessions("mac", []proto.Session{stopped("s4", "API Error: 503"), stopped("s5", "API Error: 503")})
 	s.fleetTakeSnapshot(Snapshot{Work: workReport(true, map[string]proto.WorkState{"s4": soonW, "s5": lateW})})
-	if sess := listed(t, s, "mac", "s4"); sess.State != proto.StateIdle || sess.Work.WakeAt == nil {
+	if sess := listed(t, s, "mac", "s4"); sess.State != proto.StateIdle || sess.Work.WakeAt.IsZero() {
 		t.Fatalf("a wake due soon: %s %+v", sess.State, sess.Work)
 	}
-	if sess := listed(t, s, "mac", "s5"); sess.State != proto.StateUnread || sess.Work == nil || sess.Work.WakeAt != nil {
+	if sess := listed(t, s, "mac", "s5"); sess.State != proto.StateUnread || sess.Work == nil || !sess.Work.WakeAt.IsZero() {
 		t.Fatalf("a wake long overdue: %s %+v", sess.State, sess.Work)
 	}
 	s.fleetTakeSnapshot(Snapshot{Work: &WorkReport{On: false}})
 	if sess := listed(t, s, "mac", "s4"); sess.Work != nil {
 		t.Fatalf("off: %+v", sess.Work)
+	}
+}
+
+// A done turn nobody has seen is Just finished on the lists while it ended less than the window ago (#9751); not one
+// already seen, nor one past the window, nor a turn the triage did not call done, nor any with the triage off. Seeing
+// it takes it out, and so does a new turn.
+func TestJustFinished(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	s := ft.s
+	now := time.Now().UTC().Truncate(time.Second)
+	recent, old := now.Add(-time.Hour), now.Add(-4*time.Hour)
+	ended := func(id string, at time.Time) proto.Session {
+		c := stopped(id, "合好了")
+		c.UpdatedAt = at
+		return c
+	}
+	done := func(at time.Time) proto.WorkState {
+		return proto.WorkState{Phase: proto.WorkDone, Line: "已合并", TurnAt: at}
+	}
+	ft.d.setSessions("mac", []proto.Session{ended("fresh", recent), ended("old", old), ended("seen", recent), ended("asks", recent)})
+	s.markSeen(context.Background(), "mac", "seen")
+	s.fleetTakeSnapshot(Snapshot{Work: workReport(true, map[string]proto.WorkState{"fresh": done(recent), "old": done(old),
+		"seen": done(recent), "asks": {Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "选哪个", TurnAt: recent}})})
+	for _, c := range []struct {
+		sid   string
+		state string
+		just  bool
+	}{
+		{"fresh", proto.StateIdle, true},
+		{"old", proto.StateIdle, false},
+		{"seen", proto.StateIdle, false},
+		{"asks", proto.StateUnread, false},
+	} {
+		sess := listed(t, s, "mac", c.sid)
+		if sess.State != c.state || sess.Work == nil || sess.Work.JustFinished != c.just {
+			t.Errorf("%s: %s %+v, want %s just finished %v", c.sid, sess.State, sess.Work, c.state, c.just)
+		}
+	}
+	s.fleet.rep.mu.RLock()
+	report := s.fleet.rep.work[[2]string{"mac", "fresh"}]
+	s.fleet.rep.mu.RUnlock()
+	if report.JustFinished {
+		t.Error("the flag reached the report the lists are made from")
+	}
+	var told bool
+	for _, sess := range ft.lastList("mac") {
+		told = told || sess.SessionID == "fresh" && sess.Work != nil && sess.Work.JustFinished
+	}
+	if !told {
+		t.Error("the hub was not told the Just finished row")
+	}
+
+	s.markSeen(context.Background(), "mac", "fresh")
+	if sess := listed(t, s, "mac", "fresh"); sess.Work == nil || sess.Work.JustFinished {
+		t.Fatalf("seen: %+v", sess.Work)
+	}
+
+	ft.d.setSessions("mac", []proto.Session{ended("next", recent)})
+	s.fleetTakeSnapshot(Snapshot{Work: workReport(true, map[string]proto.WorkState{"next": done(recent)})})
+	if sess := listed(t, s, "mac", "next"); sess.Work == nil || !sess.Work.JustFinished {
+		t.Fatalf("before the next turn: %+v", sess.Work)
+	}
+	working := ended("next", now)
+	working.Status = proto.StatusWorking
+	ft.d.setSessions("mac", []proto.Session{working})
+	if sess := listed(t, s, "mac", "next"); sess.Work == nil || sess.Work.JustFinished {
+		t.Fatalf("a new turn: %+v", sess.Work)
+	}
+
+	ft.d.setSessions("mac", []proto.Session{ended("next", recent)})
+	s.fleetTakeSnapshot(Snapshot{Work: &WorkReport{On: false}})
+	if sess := listed(t, s, "mac", "next"); sess.Work != nil || sess.State != proto.StateUnread {
+		t.Fatalf("the triage off: %s %+v", sess.State, sess.Work)
+	}
+}
+
+// Nothing else tells a list again when only time passes: once the first Just finished row's window ends, the manager
+// tells the hub the machine's list without it, and notes the next one (#9751).
+func TestJustFinishedRunsOut(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	s := ft.s
+	now := time.Now().UTC().Truncate(time.Second)
+	first, second := now.Add(-2*time.Hour), now.Add(-30*time.Minute)
+	ended := func(id string, at time.Time) proto.Session {
+		c := stopped(id, "合好了")
+		c.UpdatedAt = at
+		return c
+	}
+	ft.d.setSessions("mac", []proto.Session{ended("a", first), ended("b", second)})
+	s.fleetTakeSnapshot(Snapshot{Work: workReport(true, map[string]proto.WorkState{
+		"a": {Phase: proto.WorkDone, TurnAt: first}, "b": {Phase: proto.WorkDone, TurnAt: second}})})
+	justFinished := func() map[string]bool {
+		out := map[string]bool{}
+		for _, sess := range ft.lastList("mac") {
+			out[sess.SessionID] = sess.Work != nil && sess.Work.JustFinished
+		}
+		return out
+	}
+	if got := justFinished(); !got["a"] || !got["b"] {
+		t.Fatalf("told before: %v", got)
+	}
+	s.fleet.shownMu.Lock()
+	due := s.fleet.finishedDue["mac"]
+	s.fleet.shownMu.Unlock()
+	if !due.Equal(first.Add(3 * time.Hour)) {
+		t.Fatalf("due %v, want the first row's end and three hours", due)
+	}
+
+	before := len(ft.toldOf(assistantwire.EventFleetSessions))
+	s.republishFinished(due.Add(-time.Second))
+	if len(ft.toldOf(assistantwire.EventFleetSessions)) != before {
+		t.Fatal("told again before the window ended")
+	}
+	// The window ends for "a" (an hour-long window stands in for three hours passing).
+	ft.f.mu.Lock()
+	ft.f.hello.Agents.Triage.JustFinishedHours = 1
+	ft.f.mu.Unlock()
+	s.republishFinished(due)
+	if got := justFinished(); got["a"] || !got["b"] {
+		t.Fatalf("told after a's window: %v", got)
+	}
+	s.fleet.shownMu.Lock()
+	next := s.fleet.finishedDue["mac"]
+	s.fleet.shownMu.Unlock()
+	if !next.Equal(second.Add(time.Hour)) {
+		t.Fatalf("next due %v, want b's end and the window", next)
+	}
+}
+
+func TestFinishedDue(t *testing.T) {
+	at := func(id string, end time.Time, just bool) proto.Session {
+		return proto.Session{SessionID: id, UpdatedAt: end.Add(time.Second), Work: &proto.WorkState{Phase: proto.WorkDone, TurnAt: end, JustFinished: just}}
+	}
+	early, late := turnEnd, turnEnd.Add(time.Hour)
+	if due := finishedDue([]proto.Session{at("a", late, true), at("b", early, false), {SessionID: "c"}}, time.Hour); !due.Equal(late.Add(time.Hour)) {
+		t.Fatalf("due %v: the Just finished row's end and the window", due)
+	}
+	if due := finishedDue([]proto.Session{at("a", late, true), at("b", early, true)}, time.Hour); !due.Equal(early.Add(time.Hour)) {
+		t.Fatalf("due %v: the first to run out", due)
+	}
+	if due := finishedDue([]proto.Session{at("b", early, false)}, time.Hour); !due.IsZero() {
+		t.Fatalf("due %v with none", due)
 	}
 }
 
@@ -196,7 +331,7 @@ func TestGoldenAssistantSnapshotWork(t *testing.T) {
 	var report []assistantwire.SessionWork
 	for sid, w := range map[string]proto.WorkState{
 		"aaaaaaaa-1": {Phase: proto.WorkDone, Line: "已合并 PR #12"},
-		"bbbbbbbb-2": {Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "等部署跑完再跑线上测试", Wait: "部署跑完", WakeAt: &wake},
+		"bbbbbbbb-2": {Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "等部署跑完再跑线上测试", Wait: "部署跑完", WakeAt: wake},
 		"cccccccc-3": {Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "等你选 D2 / D4"},
 	} {
 		w.TurnAt = at
@@ -270,7 +405,7 @@ func TestSnapshotNeedsYouIsTheState(t *testing.T) {
 	putPending(s, &pending{ix: proto.Interaction{ID: "own", MachineID: "mac", SessionID: "cccccccc-3", Kind: proto.IxQuestion,
 		Questions: []proto.Question{{Question: "删掉这个分支吗？"}}}})
 
-	needs, unread, awaiting, waiting, _, _, _, _ := s.snapshotAgents(context.Background(), ft.f.devices, "")
+	needs, unread, awaiting, waiting, _, _, _ := s.snapshotAgents(context.Background(), ft.f.devices, "")
 	if live := s.fleetSnapshot().NeedsYou; len(needs) != live || live != 1 || needs[0].Session != "cccccccc" {
 		t.Fatalf("需要你: snapshot %+v, Live Activity %d; want the one asking", needs, live)
 	}
@@ -308,7 +443,7 @@ func TestSnapshotLeavesMutedAgentsOut(t *testing.T) {
 			Questions: []proto.Question{{Question: "删掉这个分支吗？"}}}})
 	}
 
-	needs, unread, _, _, _, muted, working, _ := s.snapshotAgents(context.Background(), ft.f.devices, "")
+	needs, unread, _, _, _, muted, working := s.snapshotAgents(context.Background(), ft.f.devices, "")
 	live := s.fleetSnapshot()
 	if len(needs) != live.NeedsYou || live.NeedsYou != 1 || needs[0].Session != "aaaaaaaa" {
 		t.Fatalf("需要你: snapshot %+v, Live Activity %d; want only the agent not muted", needs, live.NeedsYou)
@@ -328,9 +463,36 @@ func TestSnapshotLeavesMutedAgentsOut(t *testing.T) {
 	}
 }
 
-// setMutes is the user's mutes as the hub told them (GET /api/v1/mutes).
-func setMutes(s *Service, p Pins) {
-	s.fleet.mutesMu.Lock()
-	s.fleet.mutes = &p
-	s.fleet.mutesMu.Unlock()
+func TestWorkProjectionRejectsStoredUnsupportedModelWait(t *testing.T) {
+	at := time.Now().UTC()
+	row := proto.Session{SessionID: "s1", Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: at,
+		AsksRead: true, ReadOnlyReason: "Read-only history"}
+	for _, tc := range []struct {
+		name      string
+		edit      func(*proto.WorkState)
+		wantReply bool
+	}{
+		{name: "only a model summary"},
+		{name: "the model's copied question", edit: func(w *proto.WorkState) {
+			w.Questions = []proto.Question{{Question: "Which file should I use?"}} // a reply's prose is no wait (#22121)
+		}},
+		{name: "authorization link", edit: func(w *proto.WorkState) {
+			w.Link = &proto.WorkLink{URL: "https://example.com/authorize"}
+		}, wantReply: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, By: "model", TurnAt: at, Line: "Waiting for approval"}
+			if tc.edit != nil {
+				tc.edit(&w)
+			}
+			c := row
+			c.Work = workOf(i18n.Default, c, &w, nil)
+			if got := awaitsReply(c); got != tc.wantReply || (c.Work != nil) != tc.wantReply {
+				t.Fatalf("awaits reply = %v, work = %+v, want reply %v", got, c.Work, tc.wantReply)
+			}
+			if w.Phase != proto.WorkBlocked {
+				t.Fatal("projection rewrote the stored work")
+			}
+		})
+	}
 }

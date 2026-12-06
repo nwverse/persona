@@ -58,6 +58,12 @@ herdr pane ──observe(pane size)──▶ node (one observe process per pane,
 - **Compatibility**: old Apps don't send the new subscription and keep polling `/screen`; old node / herdr that don't recognize `terminal.watch` (or can't start observe) make the hub return
   `unsupported`. The App falls back to screen polling (`format=ansi` snapshots retain colors, but no cursor and one refresh per second).
 
+Viewer presence follows the visible page, not the stream transport. Android and iOS send a read-only
+`terminal_subscribe` even when the first hub hello omits `terminal_stream`; screen polling continues without a grid,
+control or takeover request. An unsupported stream keeps that presence. Leaving the page sends `terminal_unsubscribe`,
+and a still-visible page registers again after reconnect. This lets automatic task retirement distinguish reading
+from inactivity without tying the owner's presence to a working stream.
+
 ## 3. iOS emulator choice
 
 | | SwiftTerm | libghostty (GhosttyKit) | Custom VT subset |
@@ -359,7 +365,8 @@ Phone rendering (`dumpsys gfxinfo`) and real-session key/wheel round trips weren
 ## 18. Web clipboard: paste images/files, copy, OSC 52
 
 Web terminal clipboard works both inward (screenshots/files, like Moshi web) and outward (selected text, program OSC 52). Both share `lib/terminal-clipboard.ts` (pure logic) and
-`session/terminal/clipboard.ts` (browser side); hints use page toasts, upload status appears at the terminal top.
+`session/terminal/clipboard.ts` (browser side); hints use page toasts, upload status appears at the terminal top. `escapePastePath` and
+`dragHasFiles` live in the import-free `lib/paste-path.ts` (re-exported by `terminal-clipboard.ts`), because a composer's file drop on the first screen uses them too.
 
 ### Pasting images / files
 
@@ -504,7 +511,7 @@ No new polling: `lookAt` (node's `session.snapshot` on each herdr change) alread
 `panes.list` reads this cache, taking a snapshot only if over 3 seconds old (or host never captured). Response grouped by host:
 `{hosts: [{kind, stream, control, new_tab, workspaces, tabs, panes}]}`; panes include `agent` / `status` (host-reported) / `title` / `cwd` / `session_id` (with Agent session) / `terminal` (address above).
 Hub: `GET /api/v1/machines/{mid}/panes`, feature `terminal_panes`.
-A pane with no Agent carries `foreground`, the program in front as the host names it (`zsh` at its prompt, `vim`, `npm`…; herdr `pane.process_info`, asked for each such pane on every list, at most 1.5 s, nothing on the screen read; #4754). A pane Persona opened for an Agent that has stopped (its `persona_tab` mark, no Agent in it now) carries `agent_session`, the stopped Agent's session (#4754): clients label it as that Agent's terminal, and **Close finished terminals** (`POST /api/v1/machines/{mid}/panes/close_finished`, `docs/protocol/protocol.md`) closes those the user confirms.
+A pane with no Agent carries `foreground`, the program in front as the host names it (`zsh` at its prompt, `vim`, `npm`…; herdr `pane.process_info`, Orca `terminal.inspectProcess` (#17039), asked for each such pane on every list, at most 1.5 s, nothing on the screen read; #4754). A pane Persona opened for a stopped Agent carries `agent_session`, the stopped Agent's session (#4754). Herdr identifies the pane by its `persona_tab` mark. On Orca the node uses its live record or, after a restart, a matching saved terminal identity. Clients label the pane as that Agent's terminal. **Close finished terminals** (`POST /api/v1/machines/{mid}/panes/close_finished`, `docs/protocol/protocol.md`) closes the confirmed panes only after rechecking them; see [Cleanup by hand](engines.md#agents-run-in-a-terminal).
 
 ### New terminal: `panes.new` (optional, explicit action)
 
@@ -513,20 +520,39 @@ named `shell` (`-2` suffix on collision), at **the space's own directory** (host
 
 **No workspace yet**: a computer whose engine opens tabs (`new_tab`) but has no workspace still gets a terminal. Where the hub has the `pane_new_space` feature, clients show "No terminals open on this computer." with **New Terminal** (and a home-folder entry in the computer's menu), which sends `{kind, cwd: "~", new_space: true}`. The node finds no workspace to put the tab in and calls the host's `CreateSpace` in that folder (the home folder for `~`), the way an Agent start does, and names its first tab `shell`; Open Terminal Here on such a computer takes the same path. A node without the `pane_new_space` capability would answer "no workspace", so the hub answers 409 `node_outdated` ("update this computer") to `new_space` instead. With no host that opens tabs, or a hub without `pane_new_space`, clients say terminals appear when an Agent starts there.
 
-**Open Terminal Here** (#5832; hub feature and node capability `pane_cwd`): the request may carry `cwd`, a folder (`~/…` or absolute). The node checks it with the read guard (a key folder or iCloud Drive is refused) and that it is a folder, and gives it to the host as the new tab's starting directory; with `cwd` and no `workspace_id` the tab opens in the first workspace of a host that opens tabs. The folder is never typed into the shell, so a request still cannot run a command (the rule below). The hub answers 409 `node_outdated` for `cwd` to a node without the capability rather than open the terminal elsewhere. The earlier rule that a request could not name a directory is relaxed for this: a full device can `cd` anywhere in the shell it opens, so starting there gives nothing more.
+**Open Terminal Here** (#5832; hub feature and node capability `pane_cwd`): the request may carry `cwd`, a folder (`~/…` or absolute). The node checks it with the read guard (a key folder or iCloud Drive is refused) and that it is a folder, and gives it to the host as the new tab's starting directory; with `cwd` and no `workspace_id` the tab opens in the first workspace of a host that opens tabs. The folder is never typed into the shell, so a request still cannot run a command (the rule below). Orca is the exception in form, not in effect: its `terminal.create` does not honour a starting directory for this kind of create (Orca 1.4.277), so the node asks for the terminal with `command: "cd <folder>"` (the folder checked and quoted, delivered by Orca once the shell is ready), and only when the folder is not the worktree's own. That line is part of the request that makes the terminal and reaches no other shell; the request still names only a folder, and a user's terminal gets no launch grant (`orcaHost.OpenShell`, #17036). With `cwd` and no `workspace_id`, Orca's terminal goes into the worktree that holds the folder, else the one Orca shows. The hub answers 409 `node_outdated` for `cwd` to a node without the capability rather than open the terminal elsewhere. The earlier rule that a request could not name a directory is relaxed for this: a full device can `cd` anywhere in the shell it opens, so starting there gives nothing more.
+
+### Home space: `panes.home` (#24420)
+
+Each computer keeps one workspace for the user's own shells, apart from the Agents' workspaces; the clients call it **My terminals** and never show its herdr label.
+
+- **Which workspace**: the node decides, and says so in `panes.list`: on the computer's own classic herdr server (never herdr-core, Orca or a named herdr session, whose ids are qualified `@<session>:<id>` and whose labels carry the session's name in front), the workspace labelled exactly `Persona ~/`, the lowest id (string order) when several are. Its `workspaces[]` entry has `role: "home"` (`proto.PaneSpaceRole`, a closed type; an unknown role reads as an ordinary workspace), and the classic herdr host's `abilities` has `home_space: true`. A node without the `pane_home_space` capability sets neither. Sessions running in it, and the sub-Agents listed in their root's space there, carry `space_role: "home"` beside `space_id` / `space_name` ([agent-states.md](../protocol/agent-states.md)). Clients find the space by its role, never by matching a label.
+- **Why that label**: herdr names a workspace it opens without a name after its folder, and a workspace opened in the home folder `~`, so herdr's own `~` workspace (often the first one, full of Agents) is an ordinary Agent workspace everywhere. `Persona ~/` ends in a `/`, which no folder's name or git branch can hold, so herdr never gives it; herdr keeps custom labels and workspace ids across its restarts, so the node keeps no state of its own about which workspace it is.
+- **Not an Agent's**: nothing done through Persona makes or unmakes the home space. A workspace the node makes or renames on classic herdr with a label it was given (a task's title, a new space's name, a rename) never gets `Persona ~/`: that label becomes `Persona ~` (`ordinarySpaceLabel`, in `herdrHost.CreateSpaceEnv` and `herdrHost.RenameSpace`). A rename of the home space itself (`space.rename`, `worktree.rename`) is refused `home_space_rename` (`rpc-errors.home_space_rename`, worded in the reader's language) with nothing renamed. Every reader that places an Agent or a folder leaves the home space, and any other `Persona ~/` workspace of the own server that could take over from it, out through one test (`homeSpaceCandidate`): Open Terminal Here with no workspace (`firstLaunchSpace`), the workspace that holds a folder (`herdrHost.directorySpaces`, so neither a runtime's terminal through `launchSpaceHolding` nor a worktree made from a folder alone goes under it), the folder spaces other sessions join (`terminalWorkspaces`, "One folder, one space": an agy or desktop app session in the home folder keeps its folder's own space) and the workspace catalog (`workspaces.list`, so the Agents workspace tree, the workspace board and the task pickers neither show it nor offer it). An Agent's start (`workspaceFor`) looks for a workspace named after its folder, which is never it. Anything else that labels a workspace `Persona ~/` on the computer (the user in herdr, a local Agent renaming one) makes it a candidate: that is accepted, since such a process already runs as the user beside those shells.
+- **`panes.home {reuse, cwd}`** (a node method of its own, `node/panes_home.go`; an older node answers it as an unknown method): calls take turns on the node; each takes herdr's snapshot afresh, then finds or makes the space, then opens or picks a shell. The space is made on first use with `workspace.create {cwd: <home folder>, label: "Persona ~/", focus: false}`, its first tab renamed `shell`. With `reuse`, the answer is the space's highest-numbered tab whose every pane is a plain shell (no `agent`, no `session_id`, no `agent_session`), its first pane; with none, a new tab. Without `reuse`, always a new `shell` tab (`shell-2`… as the space's names leave free), in `cwd` when given (checked as `panes.new` checks it: the read guard, a folder; never typed into the shell), else the home folder; when the space was only just made, that tab opens beside its first one. Nothing is focused on the computer, and its panes get no `persona_tab` mark, so **Close finished terminals** never takes them. The answer is `panes.new`'s: `{pane, terminal: "pane:<id>", tab_id}`.
+- **Refusals**: herdr not running is started as for an Agent's start (`ensureHerdr`, where the node may start it); still not answering is `engine_missing` with the engine's words as `detail`. A computer whose engine has no classic herdr host (Herdr App's herdr-core, Orca, Tern) is refused `home_space_unavailable` (`rpc-errors.home_space_unavailable`, worded in the reader's language).
+- **Hub**: `POST /api/v1/machines/{mid}/panes {home: true, reuse?, cwd?, kind?}` (feature `pane_home_space`), full devices only like every pane route. `home` with `workspace_id` or `new_space` is a 400; a node without the `pane_home_space` capability, or one without `pane_cwd` for `cwd`, is answered 409 `node_outdated` before the node is asked, and an older node the hub has not heard from yet (it then counts as able) answers `panes.home` as an unknown method, which the hub answers 409 `node_outdated` too. Only `{reuse, cwd}` reach the node; `kind` is ignored (the node uses the host that keeps the space). An older hub ignores `home`: without `cwd` it answers 400 `workspace_id is required`, but with `cwd` it opens an ordinary shell (`panes.new`) in the first workspace, or a new one for the folder. So a client sends every home request, above all one with `cwd`, only where the hub lists the feature `pane_home_space` and the computer's listing says `home_space`.
 
 ### Permissions
 
 A pane terminal is a full shell on that computer, stricter than an Agent-session terminal:
 
 - Requires authenticated device token, no new unauthenticated path. Hub `allowed()` has no `GET/POST /machines/{mid}/panes` in `answer` (watch) allowlist or extension-token `routeScopes` (`route_scopes.txt`: `-`, full credentials only).
-- WebSocket `terminal_subscribe` with `pane:` **rejects every non-`full` role, even View Only** (Agent-session terminals remain viewable to `answer`, requiring `full` only for control); `panes.new` also `full`-only.
+- WebSocket `terminal_subscribe` with `pane:` **rejects every non-`full` role, even View Only** (Agent-session terminals remain viewable to `answer`, requiring `full` only for control); `panes.new` and the home space's `panes.home` also `full`-only.
 - HTTP can't bypass it: `GET …/sessions/{mid}/{sid}/screen` (extensions with `agents.read` can read Agent screens) requires `full` for a `pane:` sid (`paneAddressFullOnly`).
 - Control, `attach_busy`, `taken`, 75-second lease and restoration to computer size all unchanged from section 11.
+- The assistant's `home_terminal_read` (#24424, `docs/assistant/assistant.md` "Reading the owner's terminal") reads a
+  pane's screen through the node, not through these routes, so it holds itself to the same bar: it reads only the
+  plain shells of the computer's home space (My terminals), and only for a turn every message of which the owner's own
+  app sent from a `full` device, as the hub vouched. What it reads is cleaned, masked (`transcript.MaskSecrets`), cut
+  to about 8 KB and becomes a tool result of that conversation, so it is as visible as the conversation's other items
+  (like a `mail_read` result): a device with a weaker role that may read the conversation (the watch, an extension
+  with `agents.read`) can see that text, though none of them can start the read. This is a decision, not an
+  oversight: the owner asked for that output in that conversation.
 
 ### Web
 
-- Sidebar Terminal (`/terminal`, only with hub `terminal_panes`); `/terminal/<machine>/<terminal id>` identifies the open terminal, colons encoded (`pane%3Aw1%3Ap2`).
+- The terminal inventory (`/terminal?view=terminals`, **Tabs** beside the sidebar's History, only with hub `terminal_panes`); `/terminal/<machine>/<terminal id>` identifies the open terminal, colons encoded (`pane%3Aw1%3Ap2`). The sidebar's **Terminal** row is the Terminal page below.
 - Wide: computer → space → tab → pane on left (Agent status dot from session, otherwise host `status`; shell terminal icon), terminal on right. Narrow: separate list/terminal pages, × in terminal header returns to list.
   Full page rather than side panel: a side panel sits beside a chat, with nothing to sit beside here; full page has a bookmarkable address and browser history.
 - Input above list is Jump To: filters title, directory, branch, tab, machine name; ↑/↓ select, Enter opens, Esc clears.
@@ -537,8 +563,49 @@ A pane terminal is a full shell on that computer, stricter than an Agent-session
   are checked by `passesToApp`; `attachCustomKeyEventHandler` returns `false`, xterm sends nothing, page keydown handles it. Ctrl+K opens the palette rather than sending `^K` (`\x0b`).
   Unregistered keys still reach programs: plain keys, Shift+Enter, Ctrl+C / R / Z / D, Alt+B… Mac's real ⌃ never counts as Mod, preserving readline ^K ^E ^J. Windows/Linux Ctrl shortcuts override same-name program keys; rebind in Settings › Shortcuts.
 
+### Web: the Terminal page (#24421)
+
+A shell on your computer without picking a workspace: `/shell` (`web/src/views/terminal/ShellPage.tsx`, rules in
+`web/src/lib/home-terminal.ts`; `docs/web/web.md`, "Pages" › **Terminal**). Each computer keeps one **home space** for the
+user's own shells, shown as **My terminals**: the node marks its workspace `role: "home"` in `GET /api/v1/machines/{mid}/panes`
+and says on the host that keeps it `abilities.home_space`; `POST /api/v1/machines/{mid}/panes {home: true, reuse}` opens a
+shell there (`reuse: true`: the highest-numbered plain shell tab, else a new one; `false`: always a new tab), the space made
+on the first one, in the home folder. Only with the hub's `pane_home_space`.
+
+- **What `/shell` opens**: the address's computer, else the one this browser used last, else the only online one that keeps
+  a home space; an offline last computer is said, never swapped for another. On it the address's shell, else the one shown
+  there last while the home space lists it, else the hub's pick (`reuse: true`); the address becomes
+  `/shell/<machine>/<terminal id>` in place. **+** asks for `reuse: false`. Recency is per browser (`localStorage`), ids only.
+- **Plain shells only**: the strip lists the home space's panes with no Agent, no session and no stopped Agent's
+  (`agent`, `session_id`, `agent_session` all empty); an Agent started in one of its tabs stays an Agent elsewhere.
+- **Single pane**: the full interface would show every herdr space and move the computer's focus; the page offers no switch.
+  Same stream, control rules and keys as every pane terminal (`pane:` address, full devices only).
+- **Its label**: the web says **My terminals** for the space, not the node's own name for it (`Persona ~/`), in the
+  sidebar's shell listing (a group of its own at the top, or the Agents' group of the space once an Agent runs there, so
+  it is never drawn twice), the Agents list and every place that names an Agent's space, ⌘K's trail and the node menu.
+  Clients know the space only by `role: "home"` in the listing and `space_role: "home"` on its sessions
+  (`web/src/lib/space-name.ts`), never by a label: a workspace herdr itself calls `~` is an ordinary Agent workspace.
+  The hub's catalog (the paged list's By space) marks the space `role: "home"` when its rows say so, and the web names
+  that group from it. A hub from before that role leaves it out; the web then names the group from the rows and
+  listings it has read (`noteHomeRows`, `noteHomeListing`), so a group none of whose sessions nor its computer's listing
+  has been read yet shows `Persona ~/` until one is. No web menu offers a rename there (the space menu, a chat's ⋯, the
+  node menu, ⌘K).
+- **A computer's page**: its Terminal button opens `/shell/<machine>` only once that computer's listing has a host with
+  `abilities.home_space`; otherwise (and before it is read) it opens its shells as before.
+- **Version pairs**: old hub (no `pane_home_space`): no entry, and `/shell` says to update the hub. New hub, old node (no
+  role, no ability; a request answers 409 `node_outdated`): the computer is listed with "Needs a Persona update" and the
+  page says to update Persona there, never asking it for a shell. That is said only where a classic herdr opens tabs (the
+  only host a node keeps the home space on); a computer whose only hosts are others (Orca, herdr-core, tmux…): "can't
+  keep your terminals"; one with no host that opens tabs: "can't open terminals".
+- **Mock and acceptance**: `MOCK_HOME_TERMINAL=1|seeded|old|node_old` (`scripts/mock/home_terminal_mock.py`, its tests in
+  `scripts/mock/test_home_terminal_mock.py`): the home space labelled `Persona ~/`, an ordinary `~` workspace on the server
+  holding an Agent, and (seeded, or `GET /mock/home_terminal?agent=<machine>`) an Agent in My terminals whose session says
+  `space_role: "home"`; `node web/e2e/home-terminal.mjs <web URL> --hub <mock hub URL> --shots <dir>` (`--mode paged`
+  with `MOCK_SESSIONS_LIST=1 MOCK_SESSIONS_CATALOG=1 MOCK_MANAGERS=1`: the paged list's By space).
+
 ### Not implemented
 
+- iOS, Android and HarmonyOS have no Terminal page or My terminals yet (#24425, `spec/cross-client-tracking.yaml`).
 - iOS: **Agents › ⋯ (list menu) › Terminals**, and **Terminals** on a computer's page (#4754, `apple/Persona/Views/Chats/TerminalsView.swift`): every pane of each computer, the Agents' under their titles, plain ones labelled Terminal with their `foreground` program and folder, a stopped Agent's left behind as "Finished: <title>". A plain pane opens in the existing terminal cover by its `pane:` address (watch and type); an Agent's, and a stopped Agent's, by its session, whose terminal page offers Resume (#4328). Each computer's header menu has New Terminal per workspace and Close Finished Terminals (preview, then confirm); a plain pane closes by swipe or long press, after a confirmation. A plain pane on herdr or Tern renames its tab from its long press and its terminal page's ⋯ (#6996, `tabs/rename`, as the web's node menu; `docs/apple/ios.md`, "Information architecture"), and the page reads the panes again every 8 seconds while it is in front. Android has it too (#2972): Terminal in Agents List Settings, see `docs/android/android.md` ("App shell and direct page entry").
 - Close tabs and split on iOS: outside this version, do it on the computer when needed (iOS closes a pane and renames a plain pane's tab, above).
 - Hosts without sessions or herdr (Paseo, botmux): no panes, empty list.
@@ -547,8 +614,8 @@ A pane terminal is a full shell on that computer, stricter than an Agent-session
 ### Tests
 
 `TestPanesListHasShellsAndAgents`, `TestPanesListRefreshesAStaleLayout`, `TestPaneAddressReachesOnlyTheTerminal`, `TestTerminalWatchStreamsAShellByPaneAddress`,
-`TestNewShellOpensATabInTheWorkspace` (node); `TestPaneTerminalNeedsAFullDevice`, `TestPaneScreenReadsNeedAFullDevice`, `TestNewShellIsAFullDevicesAndNamesNoDirectory`,
-`TestPaneRoutesAreNotForAnswerOnlyDevices` (hub); `web/src/lib/terminals.test.ts`. Screenshots use fake hub `MOCK_TERMINAL_STREAM=1 MOCK_TERMINAL_CONTROL=1 MOCK_TERMINAL_PANES=1` (fabricated pane tree; `pane:` address is a fabricated zsh).
+`TestNewShellOpensATabInTheWorkspace`, the home space's `TestHomeShell*`, `TestHomeSpaceIsTheOwnServersPersonaWorkspace`, `TestHerdrsOwnTildeWorkspaceStaysOrdinary`, `TestAutomaticPlacementLeavesTheHomeSpaceOut`, `TestRenamingNeverMakesOrUnmakesTheHomeSpace` and `TestFolderSpacesLeaveTheHomeSpaceOut` (node, `panes_home_test.go`); `TestPaneTerminalNeedsAFullDevice`, `TestPaneScreenReadsNeedAFullDevice`, `TestNewShellIsAFullDevicesAndNamesNoDirectory`,
+`TestPaneRoutesAreNotForAnswerOnlyDevices`, `TestNewShellHomeIsGatedAndPassesOnlyReuseAndCwd`, `TestNewShellHomeThroughTheMiddleware` (hub, the last through the real middleware with real credentials); `web/src/lib/terminals.test.ts`. Screenshots use fake hub `MOCK_TERMINAL_STREAM=1 MOCK_TERMINAL_CONTROL=1 MOCK_TERMINAL_PANES=1` (fabricated pane tree; `pane:` address is a fabricated zsh).
 Real herdr: `PERSONA_LIVE_PANES=1 go test -tags herdrlive -run TestLivePanes ./internal/node/` (`panes_live_test.go`): list spaces/tabs/panes (snapshot includes sessionless panes, herdr 0.9.5),
 create a temporary tab with `tab create --no-focus`, receive frames via addressed `terminal.watch`, then close it; no existing panes touched or typing injected.
 
@@ -591,7 +658,7 @@ Correct implementation needs node to include herdr scroll offset in frames or a 
 - Output URLs: `@xterm/addon-web-links`, http(s) only, click through `openLink`; no simultaneous `terminal_click` (`linkHit`).
 - Context menu: Copy / Paste / Select All / Find… / Clear Selection, existing `Menu` in `ui/atoms.tsx` unchanged. Since `Menu` anchors only to elements, a zero-size fixed element is placed at the mouse position. Blur xterm while menu is open (focused xterm swallows keys; Esc goes to program instead of closing menu).
 - Mac line-editing keys: ⌘⌫ → `\x15`, ⌘← → `\x01`, ⌘→ → `\x05`, only while controlling and with ⌘ alone (`lineEditBytes`).
-- Options: cursor style, blink, WebGL rendering (`@xterm/addon-webgl`, dynamically loaded on first enable; disable/context loss/no WebGL disposes and falls back to DOM); `persona.terminal.cursorStyle / cursorBlink / webgl`, defaults don't write keys. Appearance (light / dark apart from the page) is section 29.
+- Options: cursor style, blink; `persona.terminal.cursorStyle / cursorBlink`, defaults don't write keys. The renderer (`@xterm/addon-webgl`, dynamically loaded only for a terminal opened with WebGL chosen; context loss / no WebGL disposes it, falls back to DOM and sets the choice back to Standard) is chosen in Settings › Labs and read when a terminal opens (`docs/web/web.md`, "Labs"); the key `persona.terminal.webgl` is unchanged. Appearance (light / dark apart from the page) is section 29.
 - Focus: under control, clicking panel or refocusing window returns keyboard to terminal unless text is selected, a dialog/menu/popover is open, focus is in another input (including Find) or outside-panel control, or terminal is hidden beneath another retained terminal (`inert`).
 
 ### Verification
@@ -605,11 +672,16 @@ Not tested on real herdr: these changes don't touch protocol.
 Computer-changing actions in terminal/sidebar-tree node menus (`docs/web/web.md`, "Node menu"). Hub routes are **`full`-device-only** (`nodeAction` in `hub/panes.go`: `answer` devices and extension tokens 403, `route_scopes.txt` `-`),
 with node methods `panes.close` / `panes.split` / `panes.agent` / `panes.git` / `tabs.close` / `tabs.rename` (`node/panes_actions.go`). Common rules: only host-listed panes/tabs/workspaces (refresh snapshot once if missing), directory comes from the pane, no request field for arbitrary directory or command.
 
-- **Host capability**: `host.SlotCloser` (whole tab), `host.Splitter` (split), implemented only by herdr. Orca, herdr-core, botmux return `unsupported`, and web hides actions. herdr uses `tab close` / `pane split` / `tab rename` / `pane close` (socket `pane.split` etc., CLI fallback `herdr pane split <pane> --direction right --no-focus --cwd …`).
+- **Host capability**: `host.Organizer` (rename a workspace or tab, close a pane), `host.SlotCloser` (whole tab), `host.Splitter` (split); herdr, Rex and Orca (#17043) split and close tabs. A host without one returns `unsupported`.
+  `panes.list` reports what each host does as `abilities` (#17053, `paneAbilities` in `node/panes.go`): `rename` and `close_pane` from `host.Organizer`, `split` and `close_tab` from the other two (an Orca that lacks the call reports false: `canSplit` / `canCloseTab`),
+  `git` for every host whose terminals the node drives (not botmux), and `run_here` for the default engine's host when it can name a pane's foreground programs.
+  The web's menus follow it (`web/src/lib/host-abilities.ts`), so a host that gains an interface gets its items with no client change; for an older node
+  that sends none they keep a table of what it did: herdr everything, Orca rename, close pane and Git, Tern and Rex rename. herdr uses `tab close` / `pane split` / `tab rename` / `pane close` (socket `pane.split` etc., CLI fallback `herdr pane split <pane> --direction right --no-focus --cwd …`).
+- **On Orca** (`node/hostorca_panes.go`, checked on an isolated Orca 1.4.277): a split is `terminal.split` on the pane's terminal, `right` as Orca's `vertical` and `down` as its `horizontal`. The local socket's split takes no folder, so the new shell starts in the worktree and a pane working elsewhere gets `cd <folder>` as the new shell's first command. Close tab is `terminal.closeTab` on one of the tab's terminals. Orca 1.4.277 does not hold `expectedIncarnationId` on either call (it is sent all the same), so the node looks the terminal up afresh just before. An Orca that answers `method_not_found` is refused as `unsupported` with nothing done, and its `abilities` stop offering that action until Orca starts again. Renaming a tab is `terminal.rename`. On a runtime with no window the layouts keep the tab's first title, so the node takes a tab's name from Orca's phone tab model (`session.tabs.list`, its custom name) whenever it reads the layouts (after a rename of its own at once), and the assistant's guarded rename (#15674) checks the name there before renaming; an Orca without that model keeps the layouts' titles.
 - **Close pane**: Agent pane through `session.close` (^C twice to request exit, then close); shell via host `Close`—close tab if last pane, otherwise only pane. **Close tab** directly closes entire tab.
 - **New pane**: `pane split <pane> --direction right|down`, no computer focus stealing, in source pane's directory; returns `pane:<id>`.
 - **Rename tab**: 1–80 characters, whitespace collapsed to single spaces. Agent tabs use existing `session.rename`; others `tabs.rename`.
-- **Run Agent Here…**: only panes at shell prompts (no Agent, no bound session, all foreground programs shells; unreadable foreground also rejected). `panes.agent {pane, launcher}` reuses the full `start` pipeline—
+- **Run Agent Here…**: only panes at shell prompts (no Agent, no bound session, all foreground programs shells; unreadable foreground also rejected). herdr on Windows names only a pane's own shell, so there the node reads what runs inside it from the computer's process table (`node/panefront.go`, [windows.md](../operations/windows.md) "herdr"). On Orca the start's one command goes in through a single-use grant that Orca's `Run` checks again right before typing: the same terminal process, only its shell in front (`terminal.inspectProcess`; an Orca without it refuses, #17039). `panes.agent {pane, launcher}` reuses the full `start` pipeline—
   same launcher command, trust-dialog handling, readiness wait, pane binding, continuation command—without creating a tab, replacing `newTab` with selected pane in `context` (`withAdoptedPane`). Failure **doesn't** close this pane (new-tab failures do close the new tab).
   It answers `{session_id}`, and the clients open that agent's chat as New Agent opens the one it starts (#3287).
   Web and iOS list Claude Code launchers, and Codex launchers that carry `run_here: true` (#5504; web `launchableHere` in `web/src/lib/node-actions.ts`, iOS `NodeMenu.launchableHere`).
@@ -620,9 +692,11 @@ with node methods `panes.close` / `panes.split` / `panes.agent` / `panes.git` / 
   Results and refusals are codes (#1888): success carries an `outcome` (`fetched`, `up_to_date`, `pulled`, `nothing_to_push`, `pushed`) that web and iOS say in their own strings, with an English `message` for older clients; each refusal is a coded 409 the hub words in the client's language (`rpc-errors`: `no_directory`, `detached_head`, `no_upstream`, `uncommitted_changes`, `not_fast_forward`, `push_rejected`; `pull_failed` / `push_failed` / `fetch_failed` carry git's words), the node's words as `detail`. **Pull** uses existing `gitPull`: fast-forward only, reject uncommitted changes; **Fetch** `git fetch --no-recurse-submodules`.
   **Push** asks first in every client (#1883, like the Git panel's Push; Pull and Fetch don't change the remote and run at once). It requires branch/upstream and pending commits (otherwise the `nothing_to_push` outcome), explicit `refs/heads/<branch>:<upstream branch>` without `+`, preventing force push even if `remote.<name>.push = +…` is configured. A remote that rejects a branch behind it is `push_rejected` (pull first; git's words in `detail`).
   All timeout after 60 seconds, don't prompt for passwords (`GIT_TERMINAL_PROMPT=0`, askpass `false`), retain only last 2 KB output.
-- **iOS / Mac** (#3098): Agent-row long-press menus add Split, Git, Close Tab; space ⋯ adds Run Agent Here…, Git, same routes (`docs/apple/ios.md`, "Information architecture"). No standalone terminal; shell pane chosen in Run Agent Here… sheet.
+- **iOS / Mac** (#3098): Agent-row long-press menus add Split, Git, Close Tab; space ⋯ adds Run Agent Here…, Git, same routes, each where the host's `abilities` say it works, with the web's table for an older node (#17056; `docs/apple/ios.md`, "Information architecture"). No standalone terminal; shell pane chosen in Run Agent Here… sheet, which lists the free shells of the space's own host (herdr or Orca) and opens its new tab there.
 - **Apple errors** (#3586): an uncoded node refusal reaches the hub as 502 `internal`. `APIClient.nodeAction` marks that call so the existing sheet / toast keeps the node's actionable reason; other `internal` 5xx responses stay generic instead of exposing private exceptions.
+- **Coded since #17057**: the node's refusals and failures here are coded (`tab_gone`, `pane_gone`, `tab_close_failed`, `pane_close_failed`, `pane_split_failed`, `tab_name_invalid`, Run Agent Here's `pane_has_agent`, `pane_not_at_prompt`, `pane_foreground_unknown`, `pane_directory_unknown`, a host's `unsupported`), so the hub answers a 409 worded in the client's language with the engine's own words as `detail` (`docs/integrations/engines.md`, "Refusals in the reader's language"); an older node's still reach it as 502 `internal`.
 - **Measured** (herdr 0.9.5, local temporary tab): `go test -tags herdrlive -run TestLiveMenuActions ./internal/herdr/` (`HERDR_LIVE_WORKSPACE=<workspace id>`) creates/renames tab, splits twice, closes pane/tab, matching fake herdr node tests.
+  On Orca, the `orcaiso` tests split a pane and close it, rename a tab and close one whole against an isolated Orca server (`node/hostorca_iso_test.go`, `docs/operations/testing.md`, "Isolated Orca runtime (#17058)").
 - **Tests**: `node/panes_actions_test.go` (fake herdr close/rename/split calls, rejection doesn't touch herdr, run in shell pane, rejection/failure preserves pane; real Git fetch/pull/push, force-push config ineffective, reject nonrepo/dirty/detached HEAD),
   `hub/panes_test.go` (every route denies `answer`/extension tokens before node receives it, forwards only named fields, absent from `answer` allowlist, route scopes `-`).
 
@@ -650,11 +724,31 @@ These suggestions apply only to creation and do not establish ownership for clos
   - `POST /machines/{mid}/worktree/prepare {workspace_id, kind?}` → `{root, repoName, branch, path}`: `root` Git top-level, `repoName` repo name (main repo name even from linked worktree), `branch` workspace branch (empty for detached HEAD), `path` herdr checkout directory `<worktrees directory>/<repo name>`.
   - `POST /machines/{mid}/worktree/create {workspace_id, branch, path, kind?}` → `{workspace_id, tab_id?, pane?, terminal?, path, branch}`.
   - Only these fields accepted; no base commit, `--force` or command. Node `worktree.prepare` / `worktree.create` (`node/worktree.go`).
+- **Task branch inspection** (#8357): the node-only `worktree.prepare` request may additionally name a `branch`.
+  If already checked out in this repository, `existing: {path, branch}` is returned only after status and complete
+  live-Agent checks. Explicit branches require a clean tree. For its own generated branch the task manager sends
+  `allow_untracked: true`. The node honors this only for `task/` branches inside the checkouts folder and still refuses
+  tracked or staged changes. An older node ignores the flag and requires a clean tree. The task manager separately
+  checks unfinished-task ownership before reuse. Older nodes omit `existing`; ordinary creation still refuses duplicate checkouts.
+  Since #10365 `existing.path` is the checkouts folder's own spelling (`<path>/<dir name of the branch>`) when it is that
+  checkout, else the home's spelling of git's resolved path (`node/selfprogram.go` `visiblePath`), `in_checkouts` says whether it lies in
+  the checkouts folder (not the main checkout or a folder of the user's own), and once it is known to be the branch's
+  checkout of this repository its git links are made portable (`node/worktree_links.go`), whether it is then handed back or
+  refused (a refusal names it for a workspace `{existing}`). Not on Windows, where Git for Windows misreads a link written
+  with backslashes and no terminal sees only one spelling of the home. The refusals carry codes, `checkout_dirty`, `checkout_in_use`,
+  `checkout_changed`, `checkout_unverified`, with `branch`, `path` and `owner` as data where applicable. A `checkout_dirty`
+  refusal includes up to three changed paths in `files`. A create whose checkout path holds
+  something is refused with code `worktree_path_taken` (data `path`), worded in the request's `locale`; nothing there is adopted.
 - **Unnamed worktrees** (#1399): prepare advertises `automatic_name: true`. A full device may send `{workspace_id, kind: "orca", parent_workspace_id?, auto_name: true}` without a branch or path. Only a boolean `true` enables this alternative; strings and missing fields remain invalid. The node verifies the source repository and parent, then sends Orca a random creature-name seed with `nameWasGenerated: true`, the source HEAD and the chosen parent, omitting `branchNameOverride`. Orca owns branch prefixes, retired names, collision retries and subsequent first-work branch naming. The result returns the actual branch and directory. Explicit branch/path creates keep the existing checks; combining overrides with automatic naming is refused. For other hosts that support worktree creation, the node chooses a unique `persona/worktree-<random>` branch and checkout path, then uses the same checked creation route. Content-based renaming is host-specific. Older nodes keep the manual form; an older hub refuses the new boolean mode safely, so update both before using it.
 - **Creation retries** use the existing operation receipt header on `worktree/create`. Apple keeps one operation ID for unchanged source, parent and naming parameters, so a lost success response can be replayed without creating another randomly named checkout. Changing the target or parameters starts a new operation. A timeout with an unknown outcome keeps its receipt and never dispatches the same operation again; clients must not treat a pending or unknown receipt as a created worktree. This protection requires a hub with the worktree receipt route; older clients without the header retain the original behavior.
 - **Delegate to herdr**: herdr 0.9 has `worktree create` (socket `worktree.create {workspace_id, branch, path, focus}`, CLI fallback `herdr worktree create --workspace … --branch … --path … --no-focus`):
   check out existing branch, otherwise create from workspace HEAD. New workspace carries worktree provenance, grouped under original, recognized by herdr sidebar grouping too. No computer focus stealing (like other menu actions); web navigates itself.
   herdr and Orca implement `host.Worktreer` (`CanWorktree` checks `herdr worktree --help`, `WorktreesDir`, `CreateWorktree`).
+  When no herdr workspace holds the repository (none is open there, or the one there has tabs in different folders, so it is no
+  reliable source), the node calls `herdr worktree create --cwd <repository root>` instead of opening a plain workspace: herdr
+  makes it from that repository, and the workspace still carries its `worktree.repo_key`, so the sidebar files it under the repository.
+  When an Agent's tab opens in a worktree the assistant made for it, the worktree's first shell (marked, below and
+  `docs/integrations/engines.md`) closes at once if nothing is in it, so the workspace holds the Agent's tab, named for its task, not an empty `1` beside it.
 - **Delegate to Orca** (#5325, `node/hostorca_worktree.go`): Orca runtime's `worktree.create {repo: "id:<project id>", name, branchNameOverride, baseBranch?, parentWorktree, activate: false}` (the one call `orca worktree create` makes).
   The new worktree is Orca's own: listed under the source workspace in Orca's sidebar (`parentWorktree`) and in Persona's workspaces; not activated, no setup hooks, no focus stealing. Orca opens a terminal in it itself; the node waits up to 5 seconds for it and points the web client at it.
   - Branch: an existing local branch is checked out as is (no `baseBranch`), otherwise created from the source workspace's HEAD like herdr (`baseBranch` is the current branch as git reads it now, the commit on a detached HEAD; Orca uses the local branch, unpushed commits included, measured 2026-11-05).
@@ -662,6 +756,9 @@ These suggestions apply only to creation and do not establish ownership for clos
   - **Conflicts Orca does not fail on are stopped by the node**: for a branch checked out in another worktree, or a folder that exists (an empty one too), Orca 1.4 does not fail but quietly makes `<branch>-2` in `<name>-2` (measured on Orca 1.4.250 on 2026-11-05; `branchIntent` does not prevent it).
     So the node reads `git worktree list --porcelain` first (and creates nothing when it cannot), answers "branch … is already checked out at …" for a branch in use, and refuses an existing checkout path (an empty directory git could use, Orca cannot); Orca is not called in either case.
     An answer on another branch all the same (checked out elsewhere meanwhile, or Orca's own folder setting taken) is an error naming what Orca made and where (nothing is deleted), not a success.
+  - **A folder project's worktree is made with Git** (#13363): Orca holds each repository as a Git project or as a *folder* project (`repo.show`'s `kind`), and keeps that kind: a later `repo.add` of the same folder as Git answers with the folder project. For a folder project, even one whose folder is a Git checkout, `worktree.create` answers ok without running `git worktree add` or making a branch, whatever the selector (`id:`, `path:`) or `branchIntent`: a directory-level workspace in the existing checkout (id `<repo id>::<path>::workspace:<uuid>`, `path` the checkout's, `branch` and `head` empty), with a terminal open in it (measured on Orca 1.4.277 and 1.4.284 on 2026-11-30, isolated runtimes).
+    So the node asks `repo.show` first and does not ask a folder project for a worktree. It makes the worktree as herdr's Git fallback does, after the checks above (`git worktree add` on the asked branch: an existing one as it is, else a new one from the source workspace's HEAD), then has Orca take the checkout in: `repo.add` makes it a Git project of its own, rooted at the checkout, and `worktree.set` lists it under the source workspace (`parentWorktree`) with a comment saying why (`worktree-composer.orca_folder_project_note`, in the request's language). The answer is that project's worktree, on the asked branch, and the Agent starts there, never in the source checkout. A checkout Orca does not take in is kept, and the error says where (`orca_folder_project_unlisted`).
+    An Orca whose `repo.show` does not tell the kind is asked as before; a directory-level workspace in its answer (told by the id, or by the source workspace's own checkout coming back as `path`, compared with links resolved) gets the same Git worktree for a named branch. For an automatic name, whose branch prefix and generated name are Orca's, it is the error `worktree-composer.orca_directory_workspace` instead. The directory-level workspace such an Orca made stays (nothing in the user's checkout is deleted). Orca can turn a folder project into a Git one (`repo.update {kind: "git"}`, refused while the project has other directory-level workspaces), but that changes the user's project and is the user's call, so the node never does it. Orca's refusal of a repository selector through a linked path is left to Orca (the node selects by `id:`).
 - **Delegate to Paseo** (#6295, `node/runtimeworkspaces.go`): on a Paseo Git workspace (web only), the bridge has Paseo make the worktree as a workspace of
   its own (runtime `workspace.create`, Paseo's `workspace.create.request`), after the node's guards below. The folder is Paseo's: prepare's `path` is
   Paseo's worktrees folder for the repository and the checkout path must be in it (only its last element can be chosen, taken as Paseo names a folder:
@@ -669,21 +766,22 @@ These suggestions apply only to creation and do not establish ownership for clos
   `<name>-1` instead). No terminal opens; the dialog's next step is Start Agent in the new workspace. Details in `docs/integrations/paseo.md` ("Spaces and workspaces").
 - **Old herdr without `worktree`, and Herdr App**: node falls back to `git worktree add` (existing local branch unchanged, otherwise `-b` from repository HEAD, no `--force`), then the host opens an ordinary workspace in the checkout (no native worktree grouping).
   If checkout succeeds but workspace creation fails, keep checkout and explain in error. Other hosts (Tern, botmux) don't support it; menu hidden.
+- **Local files**: whichever way it is made, the new checkout gets the ignored files the repository's `.worktreeinclude` names, such as `.env` ("Local files in a new worktree" below, #20492).
 - **Capability**: each host in `GET /machines/{mid}/panes` adds boolean `worktree` alongside `new_tab`; older nodes without it hide menu.
 - **Default path**: herdr convention `<worktrees.directory>/<repo name>/<branch slug>`, reading `[worktrees] directory` from the config file herdr reads (`$HERDR_CONFIG_PATH`, else `$XDG_CONFIG_HOME/herdr/config.toml`, else `~/.config/herdr/config.toml`, `%APPDATA%\herdr\config.toml` on Windows), default `~/.herdr/worktrees`; `~`/relative paths resolved against user home.
   Slug matches herdr: lowercase, consecutive non-ASCII-alphanumeric characters become one `-`, stripped from ends (`Feat/A_b.c` → `feat-a-b-c`, `fix/中文` → `fix`, demonstrating CJK stripping). Measured on herdr 0.9.5 on 2026-11-05; `herdr.WorktreeSlug` and web `branchSlug` both tested.
 - **Node guards** (`worktreeCreate`, before herdr/git): workspace must be host-listed and in Git repo; branch passes `git check-ref-format --branch`, can't start `-` or be a revision expression such as `@{-1}`.
-  Checkout path absolute (`~/` expanded), not an existing file, existing directory must be empty (Git can reuse it), never inside repo `.git`. Git rejection (branch checked out elsewhere, bad path…) returns original `fatal:` line; no forcing, deleting or partial artifacts on failure.
+  Checkout path absolute (`~/` expanded), not an existing file, existing directory must be empty (Git can reuse it), never inside repo `.git`. Git rejection (branch checked out elsewhere, bad path…) returns original `fatal:` line, after an earlier line that names the cause when there is one (a program the shell could not find, else the last `error:` line): an LFS filter whose `git-lfs` is not on PATH says `git-lfs filter-process: git-lfs: command not found; the remote end hung up unexpectedly`, not only the second half (#10127). No forcing, deleting or partial artifacts on failure.
 - **Dialog** (`views/NewWorktree.tsx`, logic `lib/worktree.ts`): reads repo on open ("Reading repository…"); path follows branch until manually changed, clears to restore auto-follow; immediate branch validation (empty: "Enter a branch name").
   Creation shows spinner and disables dismissal; failure inside dialog ("Couldn't create worktree: …"), missing old-hub/node API says "Persona on this computer is too old; update to create worktrees". Success: toast, reload tree, open new workspace terminal.
 - **iOS / Mac** (#3099): space ⋯ in Agents list has New Worktree…, same two routes/form rules (`WorktreeForm`); success opens New Chat prefilled with new workspace instead of terminal (`docs/apple/ios.md`, "Information architecture").
 - **Tests**: `node/worktree_test.go` (real Git + fake herdr: prepare repo name/branch/config directory/linked worktree/detached HEAD/nonrepo; herdr creation with new/existing branches; rejected paths/branches never touch herdr; Git errors; Git fallback/repeated checkout; `panes.list` includes `worktree`),
-  `node/hostorca_worktree_test.go` (real Git + a fake Orca whose `worktree.create` behaves like Orca 1.4: Orca's default folder; a new branch from the source workspace's branch, under it, not activated, to the terminal Orca opened; an existing branch without a base; a detached HEAD's commit; a branch in use and an existing empty folder refused without asking Orca; Orca's own folder taken as it is; a renamed branch is an error; a workspace Orca does not list),
+  `node/hostorca_worktree_test.go` (real Git + a fake Orca whose `worktree.create` behaves like Orca 1.4: Orca's default folder; a new branch from the source workspace's branch, under it, not activated, to the terminal Orca opened; an existing branch without a base; a detached HEAD's commit; a branch in use and an existing empty folder refused without asking Orca; Orca's own folder taken as it is; a renamed branch is an error; a folder project's worktree made with Git and taken in by Orca under the source workspace, Orca not asked, or after its directory-level workspace told by the id, and kept with an error naming it when Orca does not take it in; an automatic create's directory-level workspace, by its id or by the source's own path through a link, an error saying so; a workspace Orca does not list),
   `herdr/worktrees_test.go` (config parsing, slug, folder name, socket args, CLI fallback), `hub/panes_test.go` (permissions, named fields only), `web/src/lib/worktree.test.ts`, `node-actions.test.ts`, `node-palette.test.ts`, `views/NewWorktree.test.tsx`.
 
 ### Advanced Orca worktree actions
 
-The local Orca adapter also provides a capability-gated composer, GitHub issue/PR source lookup, sparse presets and preview-confirmed workspace removal. The exact HTTP fields, adapter/runtime capability distinction, receipt handling and deletion reconciliation are specified in [the protocol](../protocol/protocol.md#orca-worktree-composer-and-removal). Legacy branch/path creation remains available. Removal keeps branches by default, unregisters folder workspaces without deleting their directories, and requires a fresh instance-bound preview when identity or dirty content changes. A background acknowledgement is not completion; clients reconcile without automatically repeating the destructive request.
+The local Orca adapter also provides a capability-gated composer, GitHub issue/PR source lookup, sparse presets and preview-confirmed workspace removal. The exact HTTP fields, adapter/runtime capability distinction, receipt handling and deletion reconciliation are specified in [the protocol](../protocol/protocol.md#orca-worktree-composer-and-removal). Legacy branch/path creation remains available. Removal keeps branches by default, unregisters folder workspaces without deleting their directories, removes a folder project's worktree the node made with Git by git and has Orca forget its project (#13363), and requires a fresh instance-bound preview when identity or dirty content changes. A background acknowledgement is not completion; clients reconcile without automatically repeating the destructive request.
 
 The sidebar also offers **Close workspace** for herdr. Confirmation ends its terminals and keeps the directory, files
 and branches, including a main checkout or a workspace whose directory has disappeared. A linked Git checkout also
@@ -718,7 +816,131 @@ A new agent can start in a Git worktree of its own, so agents on the same reposi
   worktree workspace Paseo made (#6297); `worktree/remove` then archives that workspace through Paseo, which removes the folder, with Delete
   worktree's guards (below): refused while a session in the workspace still runs (the closed agent has stopped by then; the clients try again for
   a few seconds) or an agent of another engine runs in the folder, and for uncommitted changes or an unmerged branch unless `force`; the branch goes after the folder only with `delete_branch`.
+- **Orca** (#17050, `node/hostorca_agentworktree.go`): where the engine is Orca and the folder's checkout is one of Orca's local git worktrees,
+  Orca makes the worktree as a child of that one (`worktree.create` with `parentWorktree`, same branch and folder name, from that worktree's
+  branch), so Orca's sidebar lists it under its parent; `worktree/add` answers its `workspace_id`. A main checkout Orca does not hold yet is
+  registered first (`repo.add`), under the rules a start in it follows (not the home, the root or a temporary folder); a folder Orca can't
+  hold, or an Orca that isn't running, keeps the plain `git worktree add`. The terminal Orca opens in the new worktree is Persona's first shell:
+  it closes once the Agent's tab opens there, whether the start names the workspace or only the folder. `worktree/status` calls a worktree
+  Persona's (`ours`) when it is under the checkouts directory or Orca lists it as one of its own linked worktrees (not the main checkout, not
+  an SSH target's), wherever Orca's workspace folder is; `worktree/remove` then has Orca remove it (`worktree.rm`, Orca's archive hooks run,
+  the branch kept unless `delete_branch`), after the guards above. An Orca without `worktree.remove-branch-policy.v1` leaves it to git, as
+  before. New Agent on the web and Android offers the switch for a picked Orca workspace too, and the start goes into the worktree Orca made.
+  A repository Orca holds as a folder project gets its worktree from Git, taken in by Orca as a project of its own (section 23's
+  folder-project bullet, #13363). Orca's `worktree.rm` refuses a project's own folder ("Refusing to delete protected worktree
+  path", Orca 1.4.277 and 1.4.284), so `worktree/remove` removes such a worktree with git, after the same guards, and then has Orca forget
+  that project (`repo.rm`, which keeps files; `orcaProjectRootAt` in `node/hostorca_agentworktree.go`).
 - All three are full-device routes like section 23's, and extension tokens never reach them. The body is read field by field, plus the two switches (`flags`, booleans only).
+
+### Cached folders in a new worktree (#23207)
+
+A new worktree also lacks the repository's ignored dependency and build caches (`node_modules`, `.venv`, `target`), so
+its first install or build starts from nothing and every finished task leaves one more full copy on the disk.
+`.worktreeinclude` (next section) copies small files byte for byte and is no way to carry them. A `.worktreeclone` file
+at the top of the main checkout names what to bring along as copy-on-write clones instead, an idea taken from
+Worktrunk's `copy-ignored` step:
+
+```text
+# one path per line, relative to the top of the main checkout
+.venv
+web/node_modules
+packages/*/node_modules
+target
+```
+
+- **Where**: every worktree that gets the `.worktreeinclude` files below, at the same moment and just before them, so a
+  file both name comes with the clone (`node/worktree_clone.go`, called from `copyLocalFiles`).
+- **How**: macOS clones each entry with `clonefile(2)`: on APFS a whole tree in milliseconds, with no extra blocks until
+  either side writes. Linux runs `cp -a --reflink=auto` only after a clone ioctl from one of the entry's files into
+  the new checkout has worked (Btrfs, XFS with reflink, bcachefs, OpenZFS with block cloning). Another volume, a file
+  system without clones (HFS+, ext4) or another system leaves the entry out: never a full copy.
+- **What**: a line is a literal path whose components may hold `*`, `?` and `[…]`; `**`, `..`, `.git`, a backslash,
+  a negation and an absolute path that leaves the checkout are refused. An entry is cloned only when it is a real
+  folder or regular file in the main checkout, no component of its path is a symbolic link on either side, Git tracks
+  nothing at or under it, Git ignores it in both checkouts, and the new checkout has nothing there yet. At most 64
+  entries, within two minutes; links inside a cloned tree stay links, as in the source.
+- **Lock files**: what a running tool keeps while it works is removed from the clone, never from the source: Cargo's
+  `.cargo-lock`, `.lock`, `LOCK`, `index.lock`, `*.lck`, `*.pid`, and sockets, named pipes and devices.
+- **Caveats**: a clone is a snapshot of the main checkout's cache, made while a build there may be running. Tools that
+  write absolute paths into their cache (a Python virtual environment's scripts and `pyvenv.cfg`) still point at the
+  main checkout's copy; recreate such an environment in the worktree when that matters.
+- **Failures**: what was cloned, kept or left out, and whether the file system cannot clone, goes to the node's log
+  (`worktree <path>: cloned …`). The worktree and the Agent's start go on without the missing entries.
+- **Tests**: `node/worktree_clone_test.go`: parsing and refused lines, cloning at listed depths and through globs,
+  links kept as links, lock files removed, tracked, unignored and differently ignored entries left out, links on
+  either side refused, existing entries kept, the entry limit, an unsupported file system leaving nothing behind, the
+  order against `.worktreeinclude`, and the real clone of the system the test runs on (clonefile on macOS; a reflink
+  where Linux has one, skipped otherwise).
+
+### Local files in a new worktree (#20492)
+
+A checkout holds only tracked files, so a new worktree lacks what the repository keeps out of Git: `.env`, signing
+settings, local config. A `.worktreeinclude` file at the top of the main checkout names them, in gitignore syntax. It is
+the file Claude Code reads for its own worktrees (Claude Code docs, "Worktrees", "Copy gitignored files into
+worktrees"), so one file serves both:
+
+```gitignore
+.env
+.env.*
+!.env.example
+config/secrets.json
+```
+
+- **Where**: every worktree the node makes, or asks its engine to make, on this computer: an Agent's own (`worktree.add`,
+  git or Orca), section 23's New worktree… (herdr, Orca, the git fallback, automatic names, checkout-only task
+  worktrees), Paseo's (`workspace.create`), a reviewer's copy (`worktree.snapshot`, after its copied change) and a task
+  workspace made from a local checkout (`task.workspace.prepare`). The node copies once the checkout exists and before
+  it answers, so the Agent starts with the files (`node/worktree_include.go`).
+- **What**: files that match a pattern, are untracked and ignored in the main checkout, and are ignored in the new
+  checkout too (its branch's `.gitignore` may differ), so a copy never shows as a change and is never committed there.
+  Git's own matcher decides (`git ls-files --others --ignored --exclude-from`, `git check-ignore`), negations included;
+  a file inside an ignored folder counts. A worktree made from a linked worktree still takes them from the main
+  checkout; one of a bare repository from the checkout it was made from. A task workspace from a mirror gets none.
+- **Safety**: regular files only. A symbolic link, a path through one on either side, anything in `.git` or outside the
+  checkout is left out. A file the checkout already has is kept as it is. At most 1,000 files and 64 MiB per worktree,
+  within 30 seconds; the rest is left out. A `.worktreeinclude` that is a link or larger than 64 KiB is not read.
+- **Failures**: what was copied, kept or left out, and any error, goes to the node's log (`worktree <path>: …`). The
+  worktree and the Agent's start go on without the missing files.
+- **Not covered**: a worktree an engine makes on its own, outside Persona: Claude Code's `--worktree` and its desktop
+  app's sessions (they copy the same files themselves), and worktrees created in Orca's, herdr's or Codex's own
+  interface. An Orca SSH target's checkout is not on this computer and gets nothing. Removing a worktree removes its
+  copies: ignored files are no change to `worktree/remove` or `git worktree remove`.
+- **Tests**: `node/worktree_include_test.go`, on temporary repositories: matching at any depth and under ignored
+  folders, permissions kept, tracked, unignored, negated and unnamed files left out, a file the new branch does not
+  ignore left out, existing files kept, the count and byte bounds, links on either side and paths out of the checkout
+  refused, another repository refused, `includePathspecs`; and the node's ways in: `worktree.add`, `worktree.create`
+  through herdr, `worktree.snapshot` and a local task workspace. `node/worktree_live_test.go` (`herdrlive`) checks the
+  `.env` in a worktree a real herdr makes.
+
+### Ports for a worktree's dev servers (#23209)
+
+Agents working in parallel worktrees of one repository would all start their dev servers on the framework defaults
+(3000, 5173, 8000…), so the second one fails or talks to the first one's server. Borrowing Worktrunk's `hash_port`, every
+linked worktree gets a block of 10 ports of its own in 20000–29999 (below the Linux and macOS ephemeral ranges), and the
+shell of each start tab the node opens in it is given:
+
+| Variable | Value |
+| --- | --- |
+| `PERSONA_PORT` | the block's first port, for example `24130` |
+| `PERSONA_PORT_RANGE` | the whole block, for example `24130-24139` |
+| `PORT` | the same as `PERSONA_PORT`: the variable most dev servers already read |
+
+- **Which block**: FNV-1a of the worktree's branch (a task's `task/<todo id>`; the folder when detached) picks one of
+  1,000 blocks, so restarts, resumes and every Agent in the worktree get the same ports. The repository's worktrees are
+  taken together: in the order of their keys, each takes its own block or the next free one, so two worktrees of one
+  repository never share a block. The answer depends only on which worktrees exist. Its limit: a new worktree whose
+  key sorts earlier and lands on an existing worktree's block takes it for later starts; Agents already running keep
+  the environment they started with.
+- **Where**: start tabs on engines that take an environment for a new shell (herdr, the Herdr App, Orca), in a linked
+  worktree. The main checkout, a folder outside a repository and a bare repository get nothing and keep the defaults;
+  so do Tern's tabs (no environment) and terminals the user opens. The variables are not startup switches: the typed
+  start line keeps them (`node/startenv.go`).
+- **Metadata**: `worktree.status` reports the block as `port` and `port_range` (`docs/protocol/protocol.md`).
+- **Not a reservation**: nothing holds the ports; a program outside Persona can still take one. The range only keeps
+  Persona's worktrees apart from each other and from the defaults.
+- **Tests**: `node/worktree_ports_test.go`: the hash's range and determinism, collision probing, order independence,
+  the main checkout and folders outside a repository, two real `git worktree add` worktrees, and the start tab's
+  environment.
 
 ## 24. Full herdr UI: a PTY client, switchable beside Single pane (#2357)
 
@@ -981,7 +1203,7 @@ Shared `views/session/terminal/transfer.ts` (`FileTransfer`, also used by Single
 User screenshot: Claude table rows containing Chinese/fullwidth punctuation shift right border by 1–2 cells, adjacent fish pane's left border becomes jagged `||`. Moshi web lacks the issue, so its implementation was checked:
 
 - Moshi registers no Unicode-width addon (xterm default Unicode 6), no CJK font handling. Uses WebGL cell-grid rendering, bundled JetBrainsMono Nerd Font Mono, waiting on `document.fonts.load` before opening.
-- Persona Full view uses DOM renderer (Single pane WebGL optional, off by default), font stack `"JetBrains Mono", "SF Mono", ui-monospace, …`; fonts and CJK fallback (`cjk.ts`, `size-adjust` to exactly two cells) already existed, with `terminalFontReady` before opening.
+- Persona Full view uses DOM renderer (Single pane WebGL optional in Settings › Labs, off by default), font stack `"JetBrains Mono", "SF Mono", ui-monospace, …`; fonts and CJK fallback (`cjk.ts`, `size-adjust` to exactly two cells) already existed, with `terminalFontReady` before opening.
 
 So rather than copy "switch to WebGL", measurements were taken in a temporary session first.
 
@@ -1126,3 +1348,181 @@ Hub: when a computer's connection ends (`connectionEnded` → `terminalsEnded`),
 - Hub: `terminal_reconnect_test.go`. The node's connection closes with the takeover's watch on its way: the app is told at once, and subscribing again takes over on the new connection. The hub hears of the reconnect before the old call fails: the next takeover goes through within 3 seconds, not after 20.
 - iOS: `TerminalTakeoverTests` (a `pane:` terminal takes over and takes keys; the 10-second limit, its reason and the fresh subscription; Retry unsubscribes first; back online subscribes at once). `TerminalTakeoverHangTests` is the UI flow with screenshots, against the mock's `/mock/terminal_node?state=stalled|gone|back`.
 - Web: `terminal/feed.test.ts` (the same three cases).
+
+## 31. Orca terminals: scrolling up, and a quicker plain view (#17048)
+
+Orca has no terminal stream Persona can use on its local socket, so an Orca terminal is the plain view: the apps read
+`GET …/screen` themselves. Two things were missing next to herdr: scrolling up found nothing above the screen (the
+iPhone, reading fewer lines than it asked for, said **— Beginning of output —** at once), and the view changed once a
+second.
+
+### What is above the screen
+
+Orca's screen read (`terminal.read {screen:true}`) is the screen alone, so the host's "recent" read is the screen too. Orca
+keeps the output apart from it, in two forms (measured on Orca 1.4.277 against an isolated runtime):
+
+| Read | What it is | Kept |
+| --- | --- | --- |
+| `terminal.read {terminal, limit}` (no screen, no cursor) | The output tail: the newest lines, escapes stripped, rows a program redrew in place as they ended (a spinner shows once, its last state), the line being written last. For a program on the alternate screen Orca answers with the screen (`source: "screen"`) | 2000 lines and 256 KiB; one read sends at most 32 KiB, the newest (`limited`) |
+| `terminal.read {terminal, cursor, limit}` | The log: every completed line from the cursor on, also each redraw of a program's live rows (an agent's spinner and input box, again and again). `oldestCursor` / `latestCursor` say what is kept | 2000 lines and 256 KiB |
+
+So the tail is the scrollback (`host.Scrollbacker`, `node/hostorca_scrollback.go`). When one read sends less than Orca
+keeps, the log reaches further back only where it agrees with the tail line for line (plain output: a build, a shell);
+a log of redraws is never shown. The node puts the screen below that output (`aboveScreen` in `node/panescreen.go`: the
+output is cut where the screen's rows start, passing over blank lines the screen read leaves out) and pages it as it
+pages herdr's scrollback: `session.screen.before` by anchor, and `session.screen` with `source=recent`. The node's own
+checks of a pane (dialogs, readiness, exits) keep reading the screen: the log and the tail can hold rows the pane no
+longer shows.
+
+Where the kept output begins is said, not guessed: `screen/before` answers `dropped: true` when the page reached the
+oldest line kept and Orca let older output go (or holds it only as a log that does not line up), and the web's top line
+says **— Older output isn't kept —**; without `dropped` it says **— Beginning of output —**, which is then true. A node
+that predates `dropped` sends `at_limit` alone, worded as herdr's ~1000-line cap; `at_limit` is set with `dropped` for
+apps that know only it. Orca reads no output by cursor before the version that added it (no cursors in the answer): the
+tail alone is shown then. A program on the alternate screen (vim, a full-screen agent) has nothing above its screen, as
+under herdr.
+
+### A quicker plain view
+
+`GET …/screen` answers `refresh_ms` for a host whose screen read is cheap (`host.QuickScreen`; Orca: 250, one request
+on its local socket that Orca answers from its own emulator's state). The web (`pollDelay` in `web/src/lib/terminal.ts`)
+reads at that pace while the screen changes and for 3 seconds after, then once a second again; a hidden page reads once a
+second. An idle terminal costs what it did; keys still read again at once. The size label's hint says the screen is read
+several times a second while it changes.
+
+Measured on an isolated Orca 1.4.277 runtime on Linux, reading one terminal through the node's `session.screen` path for
+60 s at each pace: Orca's server and terminal-daemon processes, and the node side (in the same process as the reads),
+as a share of one core.
+
+| Terminal | Pace | Orca CPU | Node CPU |
+| --- | --- | --- | --- |
+| Busy (a 4-row live region redrawn ten times a second, a line printed each second) | No reads | 1.67 % (its own output handling) | — |
+| Busy | Once a second (before) | 1.98 % | 0.06 % |
+| Busy | Four times a second (now, while it changes) | 2.03 % | 0.31 % |
+| Idle shell | Once a second | 0.22 % | 0.07 % |
+| Idle shell | Four times a second | 0.65 % | 0.33 % |
+
+A read costs Orca about a millisecond and the node under one. The quicker pace is used only while the screen changes
+and for 3 seconds after, so an idle terminal stays on the once-a-second row; while it changes, a watching page costs
+under 1 % of one core more (Orca and the node together). Each read is also one request through the hub, as before.
+
+### Tests
+
+- Node: `hostorca_scrollback_test.go` (a short shell paged to where its output began; a long build log reaching back
+  through the log to the oldest kept line, `dropped`; a log of redraws left out, also on an Orca without cursor reads;
+  the alternate screen as before; `refresh_ms` for Orca and not herdr; where the screen begins in the output). The fake
+  runtime (`orcarttest`) answers tail and cursor reads as Orca 1.4.277 does, its 32 KiB cut included.
+- `orcart`: `TestReadTailAndLog`. Web: `lib/terminal.test.ts` ("history anchor", "poll pace").
+
+## 32. Orca terminals at the phone's size (#19324)
+
+On herdr, taking control of a terminal from the phone gives its programs the phone's grid (section 11). Orca streams
+nothing over its local socket (section 31), so an Orca terminal was only read at the computer's size: a 120-column
+screen arrived shrunk or wrapped. Orca's local socket does have the sizing its own phone app uses, as plain requests
+(checked on isolated Orca 1.4.277 and 1.4.284 runtimes):
+
+| Request | What it does |
+| --- | --- |
+| `terminal.resizeForClient {terminal, mode: "mobile-fit", cols, rows, clientId}` | The terminal takes `cols × rows` (Orca keeps 20–1024 × 8–500) for that client; Orca's window shows it as phone-fitted. The answer has the size given and `previousCols` / `previousRows` (the computer's size for a first fit, the last fit's for a fit over a fit). |
+| `terminal.resizeForClient {terminal, mode: "restore", clientId}` | The size from before the first fit comes back. Refused with `no_active_override` when no fit is on the terminal (it was taken back, never made), `not_override_owner` when another client's is, `no_connected_pty` when the terminal has no process. |
+| `terminal.restoreFit {terminal}` | What the person at the computer does (Orca's restore): any fit goes, the computer's size comes back. A later `restore` answers `no_active_override`. |
+| `terminal.getDisplayMode {terminal}` | `{mode, isPhoneFitted}`: a desktop Orca's `auto` turns `desktop` after its restore (a headless Orca is `desktop` throughout); `isPhoneFitted` is Orca's own phone app (its streaming viewers), never a socket client's fit. |
+| `terminal.getAutoRestoreFit {}` | Orca's own setting for giving a fit back after its phone app leaves (`ms`, or `null`: off). Persona only reads it: it applies to Orca's phone app and paired devices, never to a fit made over the socket (checked on 1.4.284 with it at 5 s: a socket fit stayed). |
+
+### What has control
+
+The same action as on herdr: an app that drives the terminal (`terminal_subscribe` with `control`) and says it can
+drive one by reading its screen (`fit: true`, feature `terminal_fit`). Android says so, and the web on a touch device
+(`(pointer: coarse)`, #19343, "The web" below); a desktop browser does not, and keeps the computer's size (the fit is
+Orca's phone mode), and iOS follows in #17056. Watching without control keeps the computer's size.
+
+### The web (#19343)
+
+The terminal panel (`web/src/views/session/terminal/feed.ts`) types into any terminal it reads by screen (an Orca
+terminal, or a node or herdr too old to stream), as Android and iOS do: what xterm and the key bar make goes through
+`POST …/keys` as text and key names (`web/src/lib/terminal-keys.ts`: the bytes turned back into the names `encodeKey`
+makes bytes of, ESC before a character read as alt, reports no key stands for left out). One request is on its way at
+a time; what is typed meanwhile rides in the next (text first, then keys; a backspace takes back text not sent yet,
+Android's `KeyBatcher`), and the screen is read again as soon as one is through, at the node's quicker pace for a while.
+A request the hub refuses (the node's typing gate: a shell in front of an Orca terminal takes no typed text) drops what
+waits behind it and says so in a toast with the hub's words. A pane address has no session, so it takes no `/keys`
+and is never fitted.
+
+The panel's **Control (type)** / **Watch** switch decides whether keys go in, as for a stream. On a touch device, a hub
+with `terminal_fit` and `terminal_control`, every control subscription says `fit: true` (a node that streams the
+terminal pays no attention); `fitted` gives the switch the phone's grid in its hint (`data-grid`), the screen is read
+at that size, and xterm keeps it while the panel changes size (the panel scrolls over it: one fit per drive). Like
+driving a stream, a fitted terminal reads no history above its screen. `taken`
+(someone at the computer took it back, Orca's phone app, another device) shows the hub's words with **Take control**,
+which asks for the fit again (with `takeover`); nothing fits it again on its own. `busy` (Orca's phone app has it)
+asks first, as for a herdr terminal, in words about a phone app holding it once the terminal is read by screen (the
+words name no engine). A fit nobody answers within ten seconds is given up at the hub and asked again at the backoff's
+turn, as a stream's subscription is.
+The size goes back on **Watch** (a subscription without `control`), on leaving the panel (`terminal_unsubscribe`), on
+`pagehide` (the page closing or going into the back-forward cache; `pageshow` from it, and a new connection's `hello`,
+ask for the fit again) and when the socket closes. A desktop browser reads the screen at the panel's width and types
+at the computer's size.
+
+### Route
+
+```
+App ──terminal_subscribe {control:{cols,rows}, fit:true}──▶ hub ──terminal.watch {control:{cols,rows,fit:true}}──▶ node ──resizeForClient mobile-fit──▶ Orca
+App ◀──terminal_control {state:"fitted", cols, rows}────── hub ◀──{cols, rows, control:true, fitted:true}──────── node
+other apps ◀──terminal {unsupported:true}: read the screen
+```
+
+- No frames come. The driving app reads the screen (`GET …/screen`, at Orca's quick pace while it changes, section
+  31) at its own size, and types through `POST …/keys` as before: the typing gate stays Orca's (`docs/integrations/orca.md`,
+  Mapping, "Type without Enter"), so a plain shell still takes no typed text from the phone.
+- One fit per terminal per drive. A later size from the app (the keyboard, a rotation) is not fitted: a terminal the
+  person at the computer took back is never fitted against them by a resize. Another device taking control is a drive
+  of its own (fitted to it, with no size given back in between, as herdr's handover).
+- An app that does not say `fit` (a desktop browser's panel, which asks for control by default) asking for a terminal
+  fitted to a phone cannot take it: it reads the screen at the phone's size, and the phone keeps it.
+- Orca's own phone app having the terminal (`isPhoneFitted`) is `attach_busy`: the app asks before it takes it over
+  (`takeover`), as for a herdr terminal another client holds.
+- The fit is made under Persona's client id (`persona`), the same on every run, so the node that restarts can give back
+  what an earlier run fitted.
+
+### Release
+
+The node gives the size back (`restore`) on every way the drive ends: the app lets go or leaves the page, goes to the
+background or is killed (`terminal_unsubscribe`, the connection closing, the hub's ping), a watch without control
+replaces it, the hub's connection to the node ends (a hub or node restart), the lease runs out (no `terminal.keepalive`
+for 75 s), the engine set changes, the terminal closes. `restore` answering that nothing of Persona's is on the
+terminal counts as given back.
+
+- **Taken back at the computer** (Orca's restore, its window laying the terminal out again): every 2 s the drive checks
+  the window size of the terminal's tty (the shell's, from `terminal.inspectProcess`), and on a desktop Orca its display
+  mode turning `desktop`. The drive then ends as `taken` (`terminal.end` `taken_back`: "Someone at the computer took
+  this terminal back" in the app; Orca's phone app fitting it ends it as taken by another program) and is not fitted
+  again until someone takes control again.
+- **Never left at the phone's size**: before the fit, the node writes it to `terminal-fits.json` in its directory
+  (there only while a fit is), and drops it once given back. A node killed before it gave one back finds it when it
+  starts again and gives it back first, through Orca even when the machine's engine set no longer holds it; a record
+  Orca cannot be asked about yet (not running) is tried again every minute and dropped after a day. A record that cannot
+  be written means no fit is made.
+- One limit: Orca keeps fits in memory. An Orca restarted while a terminal is fitted has no fit to give back
+  (`no_active_override`), and its terminal daemon may keep the phone's size until Orca's window lays the terminal out
+  again.
+- An Orca without `terminal.resizeForClient` (`method_not_found`) keeps the plain view, and the host stops offering it
+  for that runtime.
+
+### Tests
+
+- Node (`terminal_fit_test.go`, the fake runtime checking every request against Orca's schema): the fit and its record,
+  unwatch, a watch without control, the connection ending, the lease, keepalives holding it, taken back by size and by
+  display mode, the terminal closing, an engine switch, an Orca without the method, an app that does not say `fit`,
+  Orca's phone app (busy, takeover), the handover, a record an earlier run left (also without Orca in the engine set),
+  Orca down during the sweep, no record no fit.
+- Hub (`terminal_fit_test.go`): fitted for the driver and plain for the others, keepalive kept, the driver leaving, the
+  last app leaving, no fit without `fit`, an app that cannot drive it kept off it, taken back, the next device, busy and
+  takeover.
+- `orcart`: `TestFitAndUnfit`, `TestAutoRestoreFitIsRead`, `TestFitOnAnOlderOrca`. `orcaiso`:
+  `TestOrcaIsolatedFitAndGiveBack` (the tty's size follows the fit and comes back; Orca's restore noticed).
+- Android: `TerminalFitTest`, `TerminalFitShotsTest`, `HubTerminalTransportTest`, `RealtimeContractTest`.
+- Web: `web/src/lib/terminal-keys.test.ts` (bytes to key names, every key bar key back to its name, the batching),
+  `web/src/views/session/terminal/feed-screen.test.ts` (typing through `/keys` on a desktop and a touch device, one
+  request at a time, a refusal, Watch, a pane address; the fit asked only on touch with `terminal_fit`, read at the size
+  given, Watch / Control, `pagehide` / `pageshow`, a new connection, taken back, Orca's phone app, an unanswered fit),
+  and the browser check `web/e2e/orca-terminal-typing.mjs` (390 and 1440 wide, light and dark).

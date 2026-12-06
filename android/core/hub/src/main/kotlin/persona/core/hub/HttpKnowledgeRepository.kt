@@ -12,6 +12,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -98,6 +99,25 @@ class HttpKnowledgeRepository(
         })
     }
 
+    override suspend fun handOff(id: String, request: MeetingHandoffRequest): MeetingHandoff {
+        val body = buildJsonObject {
+            put("machine_id", JsonPrimitive(request.machineId))
+            put("session_id", JsonPrimitive(request.sessionId))
+            put("title", JsonPrimitive(request.title))
+            put("text", JsonPrimitive(request.text))
+            put("transcript", JsonPrimitive(request.transcript))
+        }
+        val answer = postResult<JsonObject>(url("recordings", recording(id), "handoff"), body)
+        val handoff = answer["handoff"] ?: throw HubFailure(HubError.Protocol)
+        return withContext(dispatcher) {
+            try {
+                JsonCodec.decodeFromString(MeetingHandoff.serializer(), handoff.toString()).also {
+                    if (it.state != "sent" && it.state != "failed") throw HubFailure(HubError.Protocol)
+                }
+            } catch (error: SerializationException) { throw HubFailure(HubError.Protocol, cause = error) }
+        }
+    }
+
     private fun recording(id: String) = id.also { require(it.isNotBlank() && it != "." && it != "..") }
 
     /** A write to the knowledge base's recordings: its answer isn't needed, the page reads the recording back. */
@@ -111,9 +131,50 @@ class HttpKnowledgeRepository(
         }
     }
 
+    /** A recording write whose answer is the authoritative result the page shows at once. */
+    private suspend inline fun <reified T> postResult(url: HttpUrl, body: JsonObject): T {
+        checkScope()
+        val request = Request.Builder().url(url.withRequestManager()).header("Authorization", "Bearer $token")
+            .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+        val answer = http.newCall(request).awaitResponse().use { response ->
+            checkScope()
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            response.body?.string() ?: throw HubFailure(HubError.Protocol)
+        }
+        val decoded = withContext(dispatcher) {
+            try { JsonCodec.decodeFromString<T>(answer) }
+            catch (error: SerializationException) { throw HubFailure(HubError.Protocol, cause = error) }
+        }
+        checkScope()
+        return decoded
+    }
+
     override suspend fun search(query: String): List<KnowledgeHit> {
         if (query.isBlank()) return emptyList()
         return get<KnowledgeSearch>(url("kb-search").newBuilder()
             .addQueryParameter("q", query.trim()).build()).hits
+    }
+
+    override suspend fun topicsCurationEnabled(): Boolean {
+        val response = get<JsonObject>(url("assistant"))
+        return response["kb_topics"]?.let { (it as? JsonPrimitive)?.booleanOrNull } ?: true
+    }
+
+    override suspend fun setTopicsCurationEnabled(enabled: Boolean): Boolean {
+        checkScope()
+        val body = buildJsonObject { put("kb_topics", JsonPrimitive(enabled)) }
+        val request = Request.Builder().url(url("assistant").withRequestManager()).header("Authorization", "Bearer $token")
+            .put(body.toString().toRequestBody("application/json".toMediaType())).build()
+        val answer = http.newCall(request).awaitResponse().use { response ->
+            checkScope()
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            response.body?.string() ?: throw HubFailure(HubError.Protocol)
+        }
+        val decoded = withContext(dispatcher) {
+            try { JsonCodec.decodeFromString<JsonObject>(answer) }
+            catch (error: SerializationException) { throw HubFailure(HubError.Protocol, cause = error) }
+        }
+        checkScope()
+        return decoded["kb_topics"]?.let { (it as? JsonPrimitive)?.booleanOrNull } ?: enabled
     }
 }

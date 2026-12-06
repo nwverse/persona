@@ -6,6 +6,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { seedAgentsDisplay } from "../lib/agents-display";
 import type { Machine, Session } from "../lib/types";
 
 vi.hoisted(() => {
@@ -47,6 +48,8 @@ let root: Root;
 let closed = 0;
 beforeEach(() => {
   reset();
+  // Settings › Agents: the Filter is on for these tests (it is off until the hub says so)
+  seedAgentsDisplay({ show_botmux: true, configured: true, show_filter: true });
   resetAgentListFilters();
   localStorage.clear();
   closed = 0;
@@ -74,6 +77,7 @@ async function search(query: string, listShown = true) {
 }
 /** lib/agent-search.ts loads with the first query typed, or the Filter's first click. */
 async function ticks() {
+  await act(async () => { await vi.dynamicImportSettled(); });
   for (let i = 0; i < 10; i++) await act(async () => { await new Promise((ok) => setTimeout(ok, 0)); });
 }
 /** The Agent rows' titles, top to bottom. */
@@ -117,6 +121,15 @@ describe("⌘K as the Agents list's search", () => {
     expect(titles()).toEqual(["write pinned notes doc"]);
   });
 
+  it("offers Filter Agents list and applies it even when the legacy display flag is off", async () => {
+    seedAgentsDisplay({ show_botmux: true, configured: true, show_filter: false });
+    await search("machine:box");
+    const row = document.body.querySelector<HTMLButtonElement>("[data-testid=palette-filter-list]")!;
+    expect(row).not.toBeNull();
+    await act(async () => row.click());
+    expect(getAgentListFilters().query).toBe("machine:box");
+  });
+
   it("Filter Agents list puts the query on the list, and opens the Agents page where the sidebar is not shown", async () => {
     await search("machine:box");
     const row = document.body.querySelector<HTMLButtonElement>("[data-testid=palette-filter-list]")!;
@@ -142,7 +155,7 @@ describe("⌘K as the Agents list's search", () => {
     act(() => root.unmount());
     root = createRoot(host);
     // the default By to-do is the paged list's on a hub that lists sessions by to-do (#6662)
-    Object.assign(getState(), { features: ["sessions_list", "sessions_todo"], sessionSummaries: sessions });
+    Object.assign(getState(), { features: ["sessions_list", "sessions_agents_only", "sessions_todo"], sessionSummaries: sessions });
     await search("parser");
     expect(titles()).toContain("parser rewrite");
     const row = document.body.querySelector<HTMLButtonElement>("[data-testid=palette-filter-list]")!;

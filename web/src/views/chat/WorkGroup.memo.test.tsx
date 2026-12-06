@@ -4,19 +4,20 @@
 // (fresh-words.ts): only the latest visible words (#2602), and no others.
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // every render of the agent's persisted words (Answer draws them through Markdown with `fade` given, set or not): counted
 const drawn = vi.hoisted(() => [] as { text: string; fade?: boolean }[]);
 vi.mock("../../ui/Markdown", async (load) => {
   const real = await load<typeof import("../../ui/Markdown")>();
   const { createElement } = await import("react");
-  return { ...real, Markdown: (p: ComponentProps<typeof real.Markdown>) => ("fade" in p && drawn.push({ text: p.text, fade: p.fade }), createElement(real.Markdown, p)) };
+  return { ...real, Markdown: (p: ComponentProps<typeof real.Markdown>) => (!p.streaming && "fade" in p && drawn.push({ text: p.text, fade: p.fade }), createElement(real.Markdown, p)) };
 });
 
 import { emptyTaskIndex } from "../../lib/tasks";
 import type { Item } from "../../lib/types";
 import type { Segment, Step } from "../../lib/turns";
+import { loadMarkdown } from "../../ui/MarkdownOnDemand";
 import { ChatContext, type ChatContextValue } from "./chat-context";
 import { addFreshWords, resetFreshWords } from "./fresh-words";
 import { SegmentView } from "./SegmentView";
@@ -45,6 +46,8 @@ const expandFold = async () => {};
 
 let host: HTMLDivElement;
 let root: Root;
+
+beforeAll(() => loadMarkdown());
 
 beforeEach(() => {
   drawn.length = 0;

@@ -1,15 +1,91 @@
 import Foundation
 import SwiftUI
+import PersonaWire
 
 /// The messaging extension point under the Feishu screens (#2138, docs/extensions/extension-messaging.md): while the hub has a
 /// messaging source, the `lark…` requests of APIClient go to `/api/v1/messaging/<source>/…` and what comes back is
 /// history by the display settings, cards) is the extension's now; this only reshapes. Stage 3a of the migration:
 /// the screens move onto the generic models next, and this goes with the old API.
+/// Resolved capability flags for a `contributes.messaging` source (mirrors web `resolveMessagingCapabilities`).
+nonisolated struct MessagingCapabilities: Hashable, Sendable {
+    var canSend: Bool
+    var canRead: Bool
+    var isReadOnly: Bool
+    var hasAccounts: Bool
+    var hasPinned: Bool
+    var hasMentions: Bool
+    var hasAttachments: Bool
+    var hasAttachmentReplies: Bool
+    var hasThreads: Bool
+    var hasTopics: Bool
+    var hasReactions: Bool
+    var hasReadReceipts: Bool
+    var hasChatPins: Bool
+    var hasProfiles: Bool
+    var hasURLPreviews: Bool
+
+    private static let legacyWriteCaps: Set<String> = [
+        ExtensionMessagingCapability.mentions,
+        ExtensionMessagingCapability.attachments,
+        ExtensionMessagingCapability.attachmentReplies,
+        ExtensionMessagingCapability.reactions,
+        ExtensionMessagingCapability.chatPins,
+    ]
+
+    init(capabilities: [String], hasComposerModes: Bool = false) {
+        let caps = Set(capabilities)
+        let explicitReadOnly = caps.contains(ExtensionMessagingCapability.readOnly)
+        let hasLegacyWrite = !caps.isDisjoint(with: Self.legacyWriteCaps) || hasComposerModes
+        let send = !explicitReadOnly && (caps.contains(ExtensionMessagingCapability.send) || hasLegacyWrite)
+        let read = caps.contains(ExtensionMessagingCapability.read) || hasLegacyWrite
+        self.canSend = send
+        self.canRead = read
+        self.isReadOnly = !send
+        self.hasAccounts = caps.contains(ExtensionMessagingCapability.accounts)
+        self.hasPinned = caps.contains(ExtensionMessagingCapability.pinned)
+        self.hasMentions = send && caps.contains(ExtensionMessagingCapability.mentions)
+        self.hasAttachments = send && caps.contains(ExtensionMessagingCapability.attachments)
+        self.hasAttachmentReplies = send && caps.contains(ExtensionMessagingCapability.attachmentReplies)
+        self.hasThreads = caps.contains(ExtensionMessagingCapability.threads)
+        self.hasTopics = caps.contains(ExtensionMessagingCapability.topics)
+        self.hasReactions = caps.contains(ExtensionMessagingCapability.reactions)
+        self.hasReadReceipts = caps.contains(ExtensionMessagingCapability.readReceipts)
+        self.hasChatPins = caps.contains(ExtensionMessagingCapability.chatPins)
+        self.hasProfiles = caps.contains(ExtensionMessagingCapability.profiles)
+        self.hasURLPreviews = caps.contains(ExtensionMessagingCapability.urlPreviews)
+    }
+
+    init(source: ExtensionMessagingSource) {
+        self.init(capabilities: source.capabilities ?? [], hasComposerModes: !(source.composerModes ?? []).isEmpty)
+    }
+}
+
 nonisolated enum MessagingSources {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var byHub: [String: String] = [:]
+    nonisolated(unsafe) private static var allByHub: [String: [ExtensionMessagingSource]] = [:]
     nonisolated(unsafe) private static var byManager: [String: String] = [:]
     nonisolated(unsafe) private static var users: [String: (user: String, at: Date)] = [:]
+
+    /// All messaging sources registered on this hub, in hub order.
+    static func sources(for hub: URL) -> [ExtensionMessagingSource] {
+        lock.lock(); defer { lock.unlock() }
+        return allByHub[key(hub)] ?? []
+    }
+
+    /// Look up one registered messaging source by id on this hub.
+    static func source(id: String, for hub: URL) -> ExtensionMessagingSource? {
+        lock.lock(); defer { lock.unlock() }
+        return (allByHub[key(hub)] ?? []).first { $0.id == id }
+    }
+
+    /// Records the full list of sources discovered from `GET /api/v1/messaging` and updates the primary source.
+    @discardableResult static func setSources(_ list: [ExtensionMessagingSource], for hub: URL) -> Bool {
+        lock.lock()
+        allByHub[key(hub)] = list
+        lock.unlock()
+        return set(list.first?.id, for: hub)
+    }
 
     /// The source the Feishu screens use on this hub, if it has one. Kept across launches: a launch that opens a chat
     /// before the hub's hello is read already asks the source, not the old /api/v1/lark.
@@ -46,13 +122,12 @@ nonisolated enum MessagingSources {
     /// The named manager's source was found this launch: its chats don't ask again.
     static func knows(_ hub: URL, manager: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return byManager[key(hub) + "@" + manager] != nil
+        return !(byManager[key(hub) + "@" + manager] ?? "").isEmpty
     }
 
-    /// Only a source found is kept: with none (an extension restarting lists none for a moment) the next open asks again.
-    static func set(_ source: String, for hub: URL, manager: String) {
+    static func set(_ source: String?, for hub: URL, manager: String) {
         lock.lock(); defer { lock.unlock() }
-        byManager[key(hub) + "@" + manager] = source
+        byManager[key(hub) + "@" + manager] = source ?? ""
     }
 
     /// One hub however its address is written (with or without a trailing /): its scheme, host, port and path.
@@ -77,17 +152,33 @@ nonisolated enum MessagingSources {
 }
 
 extension APIClient {
-    /// The messaging source the Feishu requests go to, the named manager's own; nil: the old /api/v1/lark.
-    var messagingSource: String? { MessagingSources.source(for: config.url, manager: managerID) }
+    /// The messaging source this client routes to: explicit source first, else the hub/manager's primary source; nil: legacy /api/v1/lark.
+    var messagingSource: String? { explicitMessagingSource ?? MessagingSources.source(for: config.url, manager: managerID) }
+
+    /// Metadata of the active messaging source, if discovered on this hub.
+    var messagingSourceMeta: ExtensionMessagingSource? {
+        guard let id = messagingSource else { return nil }
+        return MessagingSources.source(id: id, for: config.url)
+    }
+
+    /// Resolved capabilities for the active messaging source (nil when talking to legacy /api/v1/lark).
+    var messagingCapabilities: MessagingCapabilities? {
+        guard let meta = messagingSourceMeta else { return nil }
+        return MessagingCapabilities(source: meta)
+    }
 
     /// Reads the named manager's sources through it before its Feishu screens read anything, until one is found this launch
     /// (the default's are the hub's, `HubLink.refreshMessagingSources`). `features`: the hub's at its last hello.
     func readMessagingSource(features: Set<String>) async {
-        guard let managerID, features.contains("messaging"), !MessagingSources.knows(config.url, manager: managerID),
+        guard let managerID else { return }
+        guard features.contains("messaging") else {
+            if !features.isEmpty { MessagingSources.set(nil, for: config.url, manager: managerID) }
+            return
+        }
+        guard !MessagingSources.knows(config.url, manager: managerID),
               let raw = try? await request("GET", "/api/v1/messaging"),
-              let list = try? JSON.decoder.decode(ExtensionMessagingSources.self, from: raw),
-              let source = list.sources.first?.id else { return }
-        MessagingSources.set(source, for: config.url, manager: managerID)
+              let list = try? JSON.decoder.decode(ExtensionMessagingSources.self, from: raw) else { return }
+        MessagingSources.set(list.sources.first?.id, for: config.url, manager: managerID)
     }
 
     /// A path under the source.
@@ -100,17 +191,20 @@ extension APIClient {
         return q
     }
 
-    /// By hub, account and manager: two managers may be signed in as two users. The default's names none.
-    private var userKey: String { config.url.absoluteString + "#" + (larkAccount.map(String.init) ?? "") + (managerID.map { "@" + $0 } ?? "") }
+    /// By hub, source, account and manager: two messaging sources or managers on the same hub may sign in as different users.
+    private func userKey(for source: String) -> String {
+        config.url.absoluteString + "#" + source + "#" + (larkAccount.map(String.init) ?? "") + (managerID.map { "@" + $0 } ?? "")
+    }
 
     /// The account's user (`GET me`), kept for the run (or read again once older than `maxAge`): the old screens'
     /// `account_id`.
     func messagingUser(_ source: String, refresh: Bool = false, maxAge: TimeInterval = .infinity) async throws -> String {
-        if !refresh, let u = MessagingSources.user(userKey, maxAge: maxAge) { return u }
+        let key = userKey(for: source)
+        if !refresh, let u = MessagingSources.user(key, maxAge: maxAge) { return u }
         let raw = try await request("GET", messagingPath(source, "me"), query: messagingQuery())
         guard let me = try JSONSerialization.jsonObject(with: raw) as? [String: Any], let user = me["user_id"] as? String, !user.isEmpty
         else { throw LarkOutboxIdentity.Failure.unavailable }
-        MessagingSources.remember(user, userKey)
+        MessagingSources.remember(user, key)
         return user
     }
 
@@ -158,6 +252,35 @@ nonisolated enum MessagingShape {
         return url
     }
 
+    /// A messaging avatar always loads from the selected manager. An older hub
+    /// supplies just the source value: relative media uses its original endpoint.
+    static func avatar(_ row: Object, source: String, account: String?) -> String? {
+        let prefix = "/api/v1/avatars/" + source + "/"
+        if let path = row["avatar_url"] as? String, path.hasPrefix(prefix),
+           let url = URLComponents(string: path), url.fragment == nil,
+           !url.path.dropFirst(prefix.count).isEmpty,
+           url.path.dropFirst(prefix.count).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }),
+           (url.queryItems ?? []).allSatisfy({ $0.name == "account" || $0.name == "messaging" }) {
+            return path
+        }
+        guard let raw = row["avatar"] as? String, !raw.isEmpty, raw.utf8.count <= 2048,
+              let url = URLComponents(string: raw) else { return nil }
+        if url.scheme?.lowercased() == "https", url.host?.isEmpty == false, url.user == nil, url.password == nil {
+            let value = Data(raw.utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            return prefix + value + "?messaging=1"
+        }
+        guard raw.hasPrefix("media/"), url.fragment == nil, !url.path.contains("\\"),
+              url.path.split(separator: "/", omittingEmptySubsequences: false)
+                .allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+        var path = "/api/v1/messaging/" + source + "/" + raw
+        if let account {
+            let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+            path += (path.contains("?") ? "&" : "?") + "account=" + (account.addingPercentEncoding(withAllowedCharacters: unreserved) ?? "")
+        }
+        return path
+    }
+
     static func conversations(_ page: Any, source: String, account: String?, user: String?) -> Any {
         guard var o = page as? Object else { return page }
         o["conversations"] = (o["conversations"] as? [Object] ?? []).map { conversation($0, source: source, account: account) }
@@ -175,7 +298,7 @@ nonisolated enum MessagingShape {
                            ("updated_at", "updated_at"), ("read_position", "read_position"), ("mention_position", "mention_position")] {
             if let v = c[from] { o[to] = v }
         }
-        if let a = media(c["avatar"], source: source, account: account) { o["avatar"] = a }
+        if let a = avatar(c, source: source, account: account) { o["avatar"] = a }
         return o
     }
 
@@ -198,7 +321,7 @@ nonisolated enum MessagingShape {
                          "is_mine": m["mine"] ?? false, "type": senderKind == "system" ? "SYSTEM" : "TEXT", "text": m["text"] ?? "",
                          "recalled": m["recalled"] ?? false, "parts": parts]
         if let v = sender["id"] { o["sender_id"] = v }
-        if let a = media(sender["avatar"], source: source, account: account) { o["sender_avatar"] = a }
+        if let a = avatar(sender, source: source, account: account) { o["sender_avatar"] = a }
         if senderKind == "bot" { o["sender_type"] = "bot" }
         if (m["recalled"] as? Bool) == true, !parts.isEmpty { o["retained"] = true }
         let count = (m["thread"] as? Object)?["count"] as? Int ?? 0
@@ -432,7 +555,7 @@ nonisolated enum MessagingShape {
             o["olk"] = ["version": 1, "state": "decrypted", "publicParts": coverParts, "bodyParts": body] as Object
             o["textPreview"] = cover
         }
-        if let a = media(sender["avatar"], source: source, account: account) { o["senderAvatarUrl"] = a }
+        if let a = avatar(sender, source: source, account: account) { o["senderAvatarUrl"] = a }
         if let t = m["created_at"] { o["createdAt"] = t }
         return o
     }
@@ -476,21 +599,43 @@ extension APIClient {
 
     func messagingConversations(_ source: String, cursor: String?, pinned: Bool) async throws -> LarkConversations {
         try await messagingCall {
-            // Whose list it is: the old API said so with every list; asked again when older than half a minute, so
-            // another person signed in on the same account is not taken for the one before.
-            let user = try await messagingUser(source, maxAge: cursor == nil ? 30 : .infinity)
+            let meta = MessagingSources.source(id: source, for: config.url)
+            let caps = meta.map(MessagingCapabilities.init(source:))
+            if pinned, caps?.hasPinned == false {
+                return LarkConversations(conversations: [], nextCursor: nil, accountID: source)
+            }
+            // Minimal single-account sources do not have to implement GET /me; fall back to the source id as owner.
+            let user: String
+            if caps?.hasAccounts == true || caps?.canSend == true || caps == nil {
+                user = (try? await messagingUser(source, maxAge: cursor == nil ? 30 : .infinity)) ?? source
+            } else {
+                user = source
+            }
             let account = messagingAccount
-            return try await messagingGet(source, pinned ? "pinned" : "conversations",
-                                          query: pinned ? [:] : ["cursor": cursor ?? "", "limit": "60"]) {
+            var page: LarkConversations = try await messagingGet(source, pinned ? "pinned" : "conversations",
+                                                                 query: pinned ? [:] : ["cursor": cursor ?? "", "limit": "60"]) {
                 MessagingShape.conversations($0, source: source, account: account, user: user)
             }
+            let sourceName = meta?.name
+            for i in page.conversations.indices {
+                page.conversations[i].sourceID = source
+                page.conversations[i].sourceName = sourceName
+            }
+            return page
         }
     }
 
     func messagingMessages(_ source: String, _ id: String, before: String?, after: String?, around: String?, topic: Bool,
                            thread: Bool = false, limit: Int = 40) async throws -> LarkMessages {
         try await messagingCall {
-            let user = try await messagingUser(source)
+            let meta = MessagingSources.source(id: source, for: config.url)
+            let caps = meta.map(MessagingCapabilities.init(source:))
+            let user: String
+            if caps?.hasAccounts == true || caps?.canSend == true || caps == nil {
+                user = (try? await messagingUser(source)) ?? source
+            } else {
+                user = source
+            }
             let account = messagingAccount
             let rest = thread ? "messages/\(id)/thread" : "conversations/\(id)/messages"
             return try await messagingGetOffMain(source, rest, query: ["before": before ?? "", "after": after ?? "", "around": around ?? "",
@@ -516,6 +661,72 @@ extension APIClient {
         }
     }
 
+    /// Queries the available outbound sender identities for a messaging conversation
+    /// (`GET /api/v1/messaging/{source}/conversations/{id}/senders`).
+    func messagingSenders(_ source: String, _ conversationID: String, replyTo: String? = nil, thread: Bool = false) async throws -> OutboundSendersResponse {
+        var query = messagingQuery()
+        let effectiveReplyTo = replyTo?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let effectiveReplyTo, !effectiveReplyTo.isEmpty {
+            query["reply_to"] = effectiveReplyTo
+            if thread { query["thread"] = "1" }
+        }
+        let allowed = CharacterSet.urlPathAllowed.subtracting(["/"])
+        let encodedSource = source.addingPercentEncoding(withAllowedCharacters: allowed) ?? source
+        let encodedConversation = conversationID.addingPercentEncoding(withAllowedCharacters: allowed) ?? conversationID
+        let raw = try await request("GET", "/api/v1/messaging/\(encodedSource)/conversations/\(encodedConversation)/senders", query: query)
+        return try JSON.decoder.decode(OutboundSendersResponse.self, from: raw)
+    }
+
+    /// Sends a message using an explicit outbound sender identity (`POST /api/v1/messaging/{source}/conversations/{id}/outbound`).
+    func messagingOutbound(_ source: String, _ conversationID: String, selectedSender: String, text: String,
+                           clientID: String?, mentions: [LarkMention] = [], replyTo: String? = nil,
+                           thread: Bool = false) async throws -> LarkSendReceipt {
+        struct Body: Encodable {
+            var selectedSender: String
+            var text: String
+            var clientID: String
+            var account: String?
+            var replyTo: String?
+            var thread: Bool?
+            var mentions: [MessagingOutboundMention]?
+
+            enum CodingKeys: String, CodingKey {
+                case text, account, thread, mentions
+                case selectedSender = "selected_sender"
+                case clientID = "client_id"
+                case replyTo = "reply_to"
+            }
+        }
+        struct Response: Decodable {
+            var messageID: String?
+            var messageRef: String?
+
+            enum CodingKeys: String, CodingKey {
+                case messageID = "message_id"
+                case messageRef = "message_ref"
+            }
+        }
+        let outboundMentions = OutboundSenderRules.sanitizeOutboundMentions(mentions.map { ($0.userID, $0.name) })
+        let trimmedReplyTo = replyTo?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveReplyTo = trimmedReplyTo?.isEmpty == false ? trimmedReplyTo : nil
+        let allowed = CharacterSet.urlPathAllowed.subtracting(["/"])
+        let encodedSource = source.addingPercentEncoding(withAllowedCharacters: allowed) ?? source
+        let encodedConversation = conversationID.addingPercentEncoding(withAllowedCharacters: allowed) ?? conversationID
+        let body = Body(
+            selectedSender: selectedSender,
+            text: text,
+            clientID: clientID ?? UUID().uuidString.lowercased(),
+            account: messagingAccount,
+            replyTo: effectiveReplyTo,
+            thread: effectiveReplyTo != nil && thread ? true : nil,
+            mentions: outboundMentions.isEmpty ? nil : outboundMentions
+        )
+        let raw = try await request("POST", "/api/v1/messaging/\(encodedSource)/conversations/\(encodedConversation)/outbound",
+                                    query: messagingQuery(), body: body, timeout: Self.larkSendTimeout)
+        let response = try JSON.decoder.decode(Response.self, from: raw)
+        return LarkSendReceipt(messageID: response.messageID ?? response.messageRef)
+    }
+
 }
 
 nonisolated extension MessagingShape {
@@ -523,7 +734,7 @@ nonisolated extension MessagingShape {
     static func profile(_ raw: Any, source: String, account: String?) -> Any {
         guard let p = raw as? Object else { return raw }
         var o: Object = ["displayName": p["name"] ?? ""]
-        if let a = media(p["avatar"], source: source, account: account) { o["avatarUrl"] = a }
+        if let a = avatar(p, source: source, account: account) { o["avatarUrl"] = a }
         if let c = media(p["cover"], source: source, account: account) { o["coverUrl"] = c }
         if let d = p["description"] { o["description"] = d }
         // The line under the name (a note, another name): the name stays the title.
@@ -548,7 +759,7 @@ nonisolated extension MessagingShape {
         if let s = p["summary"] { card["body"] = s }
         if let a = p["author"] as? Object {
             card["author"] = a["name"] ?? ""
-            if let av = media(a["avatar"], source: source, account: account) { card["avatarUrl"] = av }
+            if let av = avatar(a, source: source, account: account) { card["avatarUrl"] = av }
         }
         if !card.isEmpty { o["card"] = card }
         return o
@@ -564,7 +775,7 @@ nonisolated extension MessagingShape {
             let id = a["id"] as? String ?? ""
             x["id"] = Int(id) ?? 0
             x["unread"] = a["unread"] ?? 0
-            x["avatar"] = media(a["avatar"], source: source, account: id == main ? nil : id)
+            x["avatar"] = avatar(a, source: source, account: id == main ? nil : id)
             return x
         }
         o["default"] = Int(main) ?? 1
@@ -587,7 +798,7 @@ nonisolated extension MessagingShape {
         let author = p["author"] as? Object ?? [:]
         var o: Object = ["id": p["id"] ?? "", "userName": author["name"] ?? "", "content": momentsContent(p["parts"])]
         if let id = author["id"] { o["userId"] = id }
-        if let a = media(author["avatar"], source: source, account: account) { o["userAvatarUrl"] = a }
+        if let a = avatar(author, source: source, account: account) { o["userAvatarUrl"] = a }
         o["images"] = (p["images"] as? [Object] ?? []).map { i in
             var x: Object = ["url": media(i["media"], source: source, account: account) ?? ""]
             if let w = i["width"] { x["width"] = w }
@@ -609,7 +820,7 @@ nonisolated extension MessagingShape {
             let author = c["author"] as? Object ?? [:]
             var x: Object = ["id": c["id"] ?? "", "userName": author["name"] ?? "", "content": momentsContent(c["parts"])]
             if let id = author["id"] { x["userId"] = id }
-            if let a = media(author["avatar"], source: source, account: account) { x["userAvatarUrl"] = a }
+            if let a = avatar(author, source: source, account: account) { x["userAvatarUrl"] = a }
             if let t = c["created_at"] as? String, let d = JSON.parseDate(t) { x["createTime"] = d.timeIntervalSince1970 * 1000 }
             if (c["hot"] as? Bool) == true { x["isHot"] = true }
             return x

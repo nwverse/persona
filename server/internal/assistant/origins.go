@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,10 +40,12 @@ const (
 	OriginSpawned   = "spawned"
 	OriginLarkAgent = "lark_agent"
 	OriginExtension = "extension"
+	// OriginWeeklyReview is a weekly review meeting's call conversation (#19127); origin_ref is the review's id.
+	OriginWeeklyReview = "weekly_review"
+	// OriginAside is a read-only side chat opened beside another assistant conversation (aside.go,
+	// docs/assistant/assistant.md "Side chats"); origin_ref is that conversation's public id.
+	OriginAside = "aside"
 )
-
-// purposeLarkAgent is the model purpose the Feishu plugin's /agent conversations run under.
-const purposeLarkAgent = "lark.agent"
 
 // Who noted an origin: the start itself, or the backfill (which a redo may judge again).
 const (
@@ -103,8 +107,8 @@ func (s *Service) saveOriginsLocked(ctx context.Context) error {
 	return st.PutSetting(ctx, originsKey, s.origins.m)
 }
 
-// originSet notes where a conversation the hub just started comes from, and the extension that opened it (ext, "" for
-// none): it replaces whatever the backfill may have guessed from the list in between.
+// originSet records a new conversation's origin and opener (ext, "" for none), replacing any backfill guess.
+// It schedules the snapshot so the start can answer without waiting for the hub.
 func (s *Service) originSet(ctx context.Context, machine, id, origin, ref, ext string) {
 	if id == "" {
 		return
@@ -128,7 +132,7 @@ func (s *Service) originSet(ctx context.Context, machine, id, origin, ref, ext s
 	if err != nil {
 		s.logf("save conversation origins: %v", err)
 	}
-	s.publish(ctx)
+	s.publishSoon()
 }
 
 // originMadeMain drops the extension that opened conversation id, which becomes the main one: it is the user's from
@@ -157,6 +161,66 @@ func (s *Service) originMadeMain(ctx context.Context, id string) error {
 		s.publish(ctx)
 	}
 	return err
+}
+
+// originNoted: the book has where conversation id on machine comes from, so this manager's assistant started it (the
+// start, or the backfill of one of its assistant rows). false while the book cannot be read.
+func (s *Service) originNoted(ctx context.Context, machine, id string) bool {
+	if id == "" {
+		return false
+	}
+	b := &s.origins
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.originsLocked(ctx) {
+		return false
+	}
+	o := b.m[id]
+	return o != nil && (o.MachineID == "" || o.MachineID == machine)
+}
+
+// inboxOrigin reads the supervisor-eligibility fact from the origin book. known is false only when the book cannot be
+// read: a successful read without a record is non-Inbox and keeps ordinary-side behavior while asynchronous backfill
+// catches up.
+func (s *Service) inboxOrigin(ctx context.Context, machine, id string) (inbox, known bool) {
+	b := &s.origins
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.originsLocked(ctx) {
+		return false, false
+	}
+	o := b.m[id]
+	return o != nil && o.Origin == OriginInbox && (o.MachineID == "" || s.sameMachine(machine, o.MachineID)), true
+}
+
+// originMachine returns the computer recorded when conversation id was opened, or "" if unknown.
+func (s *Service) originMachine(ctx context.Context, id string) string {
+	if id == "" {
+		return ""
+	}
+	b := &s.origins
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.originsLocked(ctx) {
+		return ""
+	}
+	if o := b.m[id]; o != nil {
+		return o.MachineID
+	}
+	return ""
+}
+
+// taskOwnOrigin verifies that the saved destination belongs to an ordinary task conversation.
+func (s *Service) taskOwnOrigin(ctx context.Context, t schedule.Task) bool {
+	b := &s.origins
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.originsLocked(ctx) {
+		return false
+	}
+	o := b.m[t.RunSessionID]
+	return o != nil && o.Origin == OriginTask && (o.Ref == "" || o.Ref == t.ID) &&
+		(o.MachineID == "" || o.MachineID == t.RunMachineID)
 }
 
 type shownOrigin struct{ origin, ref, machine, ext string }
@@ -200,24 +264,24 @@ func (s *Service) gatherOriginEvidence(ctx context.Context) originEvidence {
 		}
 		b.mu.Unlock()
 	}
-	if sc, err := s.lockedSchedule(ctx); err == nil {
+	if sc, err := s.schedule().LockedSchedule(ctx); err == nil {
 		into := map[string]bool{} // conversations tasks send into: the user's, not the task's
-		for _, t := range sc.tasks {
+		for _, t := range sc.Tasks {
 			if t.SessionID != "" {
 				into[t.SessionID] = true
 			}
 		}
-		for _, t := range sc.tasks {
+		for _, t := range sc.Tasks {
 			if t.RunSessionID != "" {
 				ev.tasks[t.RunSessionID] = t.ID
 			}
 		}
-		for _, r := range sc.runs {
+		for _, r := range sc.Runs {
 			if r.SessionID != "" && !into[r.SessionID] && ev.tasks[r.SessionID] == "" {
 				ev.tasks[r.SessionID] = r.RefID
 			}
 		}
-		sc.mu.Unlock()
+		sc.Mu.Unlock()
 	}
 	return ev
 }
@@ -248,8 +312,14 @@ func guessOrigin(id, title, by string, ev originEvidence) (origin, ref string) {
 		return OriginInbox, ""
 	}
 	raw := strings.TrimSpace(title)
+	body := raw
+	if src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: raw}); src != nil && src.Kind == proto.SourceNotice && src.Title == "Inbox" {
+		if blocks, _ := compat.FindLeadingContextBlocks(raw); len(blocks) > 0 && strings.Contains(blocks[0].Attrs(), `kind="message-source"`) {
+			body = strings.TrimSpace(raw[blocks[0].End():])
+		}
+	}
 	switch {
-	case strings.HasPrefix(raw, inboxFirst):
+	case strings.HasPrefix(body, inboxFirst):
 		return OriginInbox, ""
 	case strings.HasPrefix(raw, taskFirstPfx):
 		return OriginTask, ""

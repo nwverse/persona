@@ -1,10 +1,12 @@
 package bus
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -20,20 +22,24 @@ var ErrOffline = errors.New("not connected to the hub")
 // stableAfter: a connection that stayed up this long starts the backoff over when it drops.
 const stableAfter = time.Minute
 
-// Client keeps a service's connection to the hub's bus up until Run's context ends: dial with the token, say the
-// handshake, serve the hub's calls and events until the connection drops, dial again. Between tries it waits
-// Backoff, doubling up to MaxBackoff; a rejected token (ErrRejected) waits MaxBackoff every time.
+// Long retries probe health and reconnect when an initially unreachable hub recovers.
+const (
+	probeOver  = 3 * time.Second
+	probeEvery = 2 * time.Second
+)
+
+// Client reconnects and handshakes with capped backoff until cancellation or token revocation.
 type Client struct {
 	Hub        string       // the hub's base URL, http(s)://host:port
 	Token      string       // the service's bus token
 	HTTPClient *http.Client // optional: a TLS client pinned to the hub's key for its public port
 
-	// HelloMethod is the handshake (manager.hello for a manager's token) and HelloParams what it says, asked afresh
-	// on every connection. OnHello gets the hub's answer before the connection counts as up; an error from it drops
-	// the connection.
+	// HelloParams is evaluated per handshake. OnHello runs before the peer is published.
 	HelloMethod string
 	HelloParams func() any
 	OnHello     func(result json.RawMessage) error
+	// OnConnecting supplies a connection-specific event handler before the handshake starts.
+	OnConnecting func() rpc.EventHandler
 
 	// OnRequest answers the hub's calls, OnEvent takes its one-way events (nil: calls fail, events are dropped).
 	OnRequest rpc.Handler
@@ -45,24 +51,25 @@ type Client struct {
 	// Zero values are the protocol's: 1 s doubling to a minute; a ping every 30 s, 20 s for its pong.
 	Backoff, MaxBackoff    time.Duration
 	PingEvery, PingTimeout time.Duration
-	// StopWhenRevoked: Run returns ErrRevoked once the hub refuses the token itself, instead of trying it again every
-	// MaxBackoff (a manager whose token only a new install code replaces).
+	// StopWhenRevoked ends Run on explicit revocation.
 	StopWhenRevoked bool
-	// StopWhenRejected: with StopWhenRevoked, any refusal of the token (ErrRejected too: a hub from before revoked
-	// tokens were told apart answers a plain 401) is taken for a revoke (the built-in manager's own service, which
-	// must not run next to the child such a hub starts).
+	// StopWhenRejected also accepts a legacy plain refusal when StopWhenRevoked is enabled.
 	StopWhenRejected bool
-	// Uncompressed: offer the hub no compression (permessage-deflate) on the bus. For a service on the hub's own
-	// machine, whose bytes never leave it: compressing them only costs CPU, and each end keeps a flate state with its
-	// context (about 0.85 MB) and its largest compressed message. A hub only compresses when it is offered.
+	// Uncompressed skips permessage-deflate for local services.
 	Uncompressed bool
+	// ManagerLanes enables framing for a manager that offers assistantwire.CapabilityBusLanes in HelloParams.
+	ManagerLanes bool
+
+	// probeOver, probeEvery, maxMessage replace the constants of the same names (tests).
+	probeOver, probeEvery time.Duration
+	maxMessage            int
 
 	mu   sync.Mutex
 	peer *rpc.Peer     // the connection that said its handshake; nil between connections
 	up   chan struct{} // closed while peer is set
 }
 
-func orDefault(d, def time.Duration) time.Duration {
+func orDefault[T ~int | ~int64](d, def T) T {
 	if d > 0 {
 		return d
 	}
@@ -80,8 +87,10 @@ func (c *Client) Run(ctx context.Context) error {
 	if c.HelloMethod == "" {
 		return errors.New("bus: the client has no HelloMethod")
 	}
-	first, most := orDefault(c.Backoff, time.Second), orDefault(c.MaxBackoff, time.Minute)
+	most := orDefault(c.MaxBackoff, time.Minute)
+	first := min(orDefault(c.Backoff, time.Second), most)
 	delay := first
+	reach := c.prober()
 	for {
 		began := time.Now()
 		helloed, err := c.session(ctx)
@@ -91,27 +100,93 @@ func (c *Client) Run(ctx context.Context) error {
 		if helloed && time.Since(began) >= stableAfter {
 			delay = first
 		}
-		if c.StopWhenRevoked && errors.Is(err, ErrRevoked) {
+		if c.StopWhenRevoked && (errors.Is(err, ErrRevoked) || c.StopWhenRejected && errors.Is(err, ErrRejected)) {
 			c.logf("bus: the hub refused this token: %v; not trying again", err)
+			if !errors.Is(err, ErrRevoked) {
+				err = fmt.Errorf("%w (%v)", ErrRevoked, err)
+			}
 			return err
 		}
-		if c.StopWhenRevoked && c.StopWhenRejected && errors.Is(err, ErrRejected) {
-			c.logf("bus: the hub refused this token: %v; not trying again", err)
-			return fmt.Errorf("%w (%v)", ErrRevoked, err)
-		}
-		wait := delay
+		wait, probe := delay, reach
 		if errors.Is(err, ErrRejected) {
-			wait = most
+			wait, probe = most, nil // the hub answered, and said no: only someone fixing the token helps
 		} else {
-			delay = min(delay*2, most)
+			delay += min(delay, most-delay)
 		}
 		c.logf("bus: the connection to the hub ended: %v; again in %s", err, wait)
+		if err := c.pause(ctx, wait, probe); err != nil {
+			return err
+		}
+	}
+}
+
+// pause ends a long wait early only when an initially unreachable hub recovers.
+func (c *Client) pause(ctx context.Context, d time.Duration, reach func(context.Context, time.Duration) bool) error {
+	deadline := time.After(d)
+	var look <-chan time.Time
+	every := orDefault(c.probeEvery, probeEvery)
+	if reach != nil && d > orDefault(c.probeOver, probeOver) && !reach(ctx, every) {
+		t := time.NewTicker(every)
+		defer t.Stop()
+		look = t.C
+	}
+	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(wait):
+		case <-deadline:
+			return nil
+		case <-look:
+			if reach(ctx, every) {
+				c.logf("bus: the hub answers again; trying now")
+				return nil
+			}
 		}
 	}
+}
+
+// healthPath is the hub's one route without authentication (hub/hello.go): {"ok": true, …} while it runs.
+const healthPath = "/api/v1/health"
+
+// prober checks the hub's health through the same proxy or pinned client used for upgrades.
+func (c *Client) prober() func(ctx context.Context, within time.Duration) bool {
+	u, err := HTTPURL(c.Hub, healthPath)
+	if err != nil {
+		return nil
+	}
+	hc := cmp.Or(c.HTTPClient, http.DefaultClient)
+	return func(ctx context.Context, within time.Duration) bool {
+		ctx, cancel := context.WithTimeout(ctx, within)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return false
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		var body struct {
+			OK bool `json:"ok"`
+		}
+		return resp.StatusCode/100 == 2 && json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body) == nil && body.OK
+	}
+}
+
+// HTTPURL resolves a Hub path through the same reverse proxy as the bus.
+func HTTPURL(hub, path string) (string, error) {
+	base, err := hubURL(hub, path)
+	if err != nil {
+		return "", err
+	}
+	switch base.Scheme {
+	case "ws":
+		base.Scheme = "http"
+	case "wss":
+		base.Scheme = "https"
+	}
+	return base.String(), nil
 }
 
 // session is one connection: dial, handshake, serve until it drops. helloed: the handshake went through.
@@ -122,23 +197,47 @@ func (c *Client) session(ctx context.Context) (helloed bool, err error) {
 	if c.Uncompressed {
 		mode = websocket.CompressionDisabled
 	}
-	ws, err := dial(sctx, c.Hub, c.Token, c.HTTPClient, mode)
+	ws, err := upgrade(sctx, c.Hub, c.Token, c.HTTPClient, Path, "", mode, false)
 	if err != nil {
 		return false, err
 	}
 	defer ws.CloseNow()
-	conn := NewConn(sctx, ws)
+	limit := orDefault(c.maxMessage, MaxMessage)
+	conn := newConn(sctx, ws, int64(limit))
+	p := rpc.New("s", conn)
+	p.ReadLimit, p.WriteLimit = limit, limit
+	p.OnWriteRejected = func(kind, op string, size, max int) {
+		c.logf("bus: rejected outgoing %s %s: %d bytes (limit %d)", kind, op, size, max)
+	}
+	p.OnRequest, p.OnEvent, p.Cancels = c.OnRequest, c.OnEvent, c.Cancels
+	if c.ManagerLanes {
+		EnableManagerLanes(p)
+		enableManagerReplies(p)
+		// The manager is the sole initiator of an upgrade, after reading the hub's hello.
+		p.AcceptLanes = func() bool { return false }
+		answer := p.OnRequest
+		p.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+			if method == MethodPing {
+				return struct{}{}, nil
+			}
+			if answer == nil {
+				return nil, fmt.Errorf("no handler for %s", method)
+			}
+			return answer(ctx, method, params)
+		}
+	}
+	if c.OnConnecting != nil {
+		p.OnEvent = c.OnConnecting()
+	}
+	served := make(chan error, 1)
+	go func() { served <- p.Serve(sctx, conn) }()
 	go func() {
-		err := Keepalive(sctx, ws, orDefault(c.PingEvery, PingEvery), orDefault(c.PingTimeout, PingTimeout))
+		err := conn.Keepalive(sctx, p, orDefault(c.PingEvery, PingEvery), orDefault(c.PingTimeout, PingTimeout))
 		if sctx.Err() == nil {
 			c.logf("bus: %v: hanging up", err)
 			_ = ws.CloseNow()
 		}
 	}()
-	p := rpc.New("s", conn)
-	p.OnRequest, p.OnEvent, p.Cancels = c.OnRequest, c.OnEvent, c.Cancels
-	served := make(chan error, 1)
-	go func() { served <- p.Serve(sctx, conn) }()
 
 	var params any = map[string]any{}
 	if c.HelloParams != nil {
@@ -147,13 +246,14 @@ func (c *Client) session(ctx context.Context) (helloed bool, err error) {
 	var res json.RawMessage
 	hctx, hcancel := context.WithTimeout(sctx, HelloTimeout)
 	err = p.Call(hctx, c.HelloMethod, params, &res)
-	hcancel()
 	if err != nil {
-		var coded *rpc.Error
-		if errors.As(err, &coded) && coded.Code == CodeWrongIdentity {
-			err = fmt.Errorf("%w: %s", ErrRejected, coded.Message)
-		}
+		err = helloError(err, p, served, sctx, hctx)
+		hcancel()
 		return false, fmt.Errorf("%s: %w", c.HelloMethod, err)
+	}
+	hcancel()
+	if c.ManagerLanes {
+		c.upgradeManagerLanes(sctx, p, res)
 	}
 	if c.OnHello != nil {
 		if err := c.OnHello(res); err != nil {
@@ -162,7 +262,49 @@ func (c *Client) session(ctx context.Context) (helloed bool, err error) {
 	}
 	c.setPeer(p)
 	defer c.setPeer(nil)
-	return true, closeReason(<-served)
+	select {
+	case err := <-served:
+		return true, closeReason(err)
+	case <-p.Done():
+		// A service can close its peer while Serve is still in a handler. Retire the socket immediately.
+		return true, closeReason(cmp.Or(p.Err(), rpc.ErrClosed))
+	}
+}
+
+// helloError preserves a refusal or explicit revocation that raced with the handshake write.
+func helloError(err error, p *rpc.Peer, served <-chan error, sctx, hctx context.Context) error {
+	var coded *rpc.Error
+	if errors.As(err, &coded) {
+		if coded.Code == CodeWrongIdentity {
+			return fmt.Errorf("%w: %s", ErrRejected, coded.Message)
+		}
+		return err
+	}
+	var ce websocket.CloseError
+	if errors.As(err, &ce) {
+		return closeReason(err)
+	}
+	perr := p.Err()
+	if perr != nil {
+		if errors.As(perr, &ce) {
+			return closeReason(perr)
+		}
+		err = perr // A write may have closed the RPC peer before Serve returned the close frame.
+	}
+	if sctx.Err() != nil || hctx.Err() != nil {
+		return err
+	}
+	// Allow the reader to publish a close frame racing with a failed write.
+	select {
+	case serr := <-served:
+		if serr != nil && (perr == nil || errors.As(serr, &ce)) {
+			return closeReason(serr)
+		}
+	case <-time.After(50 * time.Millisecond):
+	case <-hctx.Done():
+	case <-sctx.Done():
+	}
+	return err
 }
 
 // closeReason says why the hub closed the connection: a revoked token or a refused handshake is ErrRejected.
@@ -185,16 +327,20 @@ func closeReason(err error) error {
 func (c *Client) setPeer(p *rpc.Peer) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if p != nil && c.peer == nil {
+		close(c.ready())
+	} else if p == nil && c.peer != nil {
+		c.up = nil
+	}
+	c.peer = p
+}
+
+// ready returns the current handshake signal while mu is held.
+func (c *Client) ready() chan struct{} {
 	if c.up == nil {
 		c.up = make(chan struct{})
 	}
-	switch {
-	case p != nil && c.peer == nil:
-		close(c.up)
-	case p == nil && c.peer != nil:
-		c.up = make(chan struct{})
-	}
-	c.peer = p
+	return c.up
 }
 
 // Peer is the connection that said its handshake, nil while there is none.
@@ -207,10 +353,7 @@ func (c *Client) Peer() *rpc.Peer {
 // Wait returns once the client is connected and its handshake went through, or when ctx ends.
 func (c *Client) Wait(ctx context.Context) error {
 	c.mu.Lock()
-	if c.up == nil {
-		c.up = make(chan struct{})
-	}
-	up := c.up
+	up := c.ready()
 	c.mu.Unlock()
 	select {
 	case <-up:
@@ -236,4 +379,30 @@ func (c *Client) Notify(event string, params any) error {
 		return ErrOffline
 	}
 	return p.Notify(event, params)
+}
+
+const (
+	// EventCredentialRevoked tells managers which device credential was signed out.
+	EventCredentialRevoked = "credential.revoked"
+	// MethodCredentialRevoked checks a queued message's sender even if its manager missed the event.
+	MethodCredentialRevoked = "credential.is_revoked"
+)
+
+// DeviceCredential identifies a device credential by its hub-issued ID.
+type DeviceCredential struct {
+	ID string `json:"credential_id"`
+}
+
+// CredentialStatus is the hub's answer about a device credential.
+type CredentialStatus struct {
+	Revoked bool `json:"revoked"`
+}
+
+// CredentialRevoked checks the hub before a manager sends a queued message with device provenance.
+func CredentialRevoked(ctx context.Context, call func(context.Context, string, any, any) error, id string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var status CredentialStatus
+	err := call(ctx, MethodCredentialRevoked, DeviceCredential{ID: id}, &status)
+	return status.Revoked, err
 }

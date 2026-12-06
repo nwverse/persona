@@ -107,6 +107,7 @@ The "Needs" column: unread = Lark's unread / read position; feed = the conversat
 - **Call the CLI, not the Open Platform directly**: the hub runs `lark-cli … --as user --format json` as a subprocess. Credentials and refresh stay in lark-cli's own storage; the hub never touches the app secret or tokens;
   one call takes 100–300 ms, enough for the polling volume. All calls and JSON adaptation live in one package (`internal/larkcli`), contract-tested against recorded JSON, with a pinned minimum supported version.
 - **Where it is installed**: the hub machine (also where the assistant runs). The user runs `lark-cli auth login` on that machine; the hub only reads `auth status`.
+- **Status reads are cached in the runner** (`server/internal/modules/lark/larkcli/status_cache.go`, #15540): every lark-cli run is a Node.js process, and the connector's status, the Inbox poll, thread reads and park replies all ask. `--version` runs again only when the resolved executable's path, size or modification time changes (with a 30-minute backstop). `auth status` is shared for 30 seconds per execution profile, and concurrent callers wait on one run. Bound park-reply identity checks (`FreshAuthStatus`) bypass this cache to read live before and after listing messages so mid-read account switches still fail closed. A login starting or finishing, a logout, `config init`, or a real call failing as not signed in or expired drops it at once; a sign-in made in a terminal shows within 30 seconds. Failures are kept for only 5 seconds, so "not installed" and transient errors are read again soon.
 - **lark-cli first**: official, MIT, risk levels built into its commands, skills compiled into the CLI. If someone wants the community feishu-cli later, add another adapter; the connector stays the same.
 
 ## Configuration (`hub.json`)
@@ -142,6 +143,25 @@ User decision 2026-11-03: **@me, my direct chats, and new replies in topics I ta
 
 One poll's search may page through a lot (tenants with many large groups): `--page-limit` caps it, the rest continues in the next round, and the volume is measured in L4.
 
+### Inbox image display
+
+For everyday Inbox readers, standalone image messages expose typed `media` on conversation messages and
+`preview_media` on the Inbox connector block. Web shows a thumbnail and reuses the full-size image viewer.
+Loading and failure remain visible; Retry requests the image again. The authenticated image download starts when
+the tile intersects the viewport, so mounted rows clipped by collapsed sections or outside the scroll view do not
+fetch images. Browsers without IntersectionObserver keep the existing immediate-load fallback. Older clients ignore these optional fields.
+The same message can gain preview media after an upgrade without increasing its unread or message count.
+Retained image placeholders are upgraded locally from their saved source projection, without replaying history or
+adding CLI reads. Completed rows also gain this metadata for the exact saved message while staying completed, including deliveries
+that already carry a read/replied completion receipt. Media enrichment happens before lifecycle early returns.
+
+The hub re-reads the exact source message and verifies its image key before invoking
+`im +messages-resources-download --as user`. The CLI owns authorization. A private temporary download is removed
+on every outcome; only passive raster images of at most 4 MiB enter the existing authenticated connector media
+cache. Web fetches bytes with authorization headers and renders a revocable blob URL, without putting credentials
+in image URLs. Images that exceed the limit, revoked resources and permission failures show a retry placeholder.
+This display path does not add image inference calls to Inbox triage or summaries.
+
 ## Gate (done in the first step)
 
 Every Bash call from the assistant goes through the PreToolUse gate in `node/larkgate.go`, which today only recognizes `ol`. Add a branch that recognizes `lark-cli`:
@@ -152,7 +172,7 @@ Every Bash call from the assistant goes through the PreToolUse gate in `node/lar
 | `auth login / logout`, `config …`, `profile …`, `update`, switching `--profile`, reading lark-cli's credential files | Deny: logging in, switching apps and changing config are done by the user |
 | `api GET / HEAD …` | Allow |
 | Other `api` methods | Phone confirmation; the card shows the method, path and `--data` |
-| Domain commands (`im +messages-send` etc.) | Ask lark-cli for the risk level by running the same words plus `--help` (cached per command): `read` is allowed; `write`, `high-risk-write`, or no answer all need phone confirmation, with the full command on the card |
+| Domain commands (`im +messages-send` etc.) | Ask lark-cli for the risk level by running the same words plus `--help` (cached per command): `read` is allowed; `write`, `high-risk-write`, or no answer all need phone confirmation, with the full command on the card. A command lark-cli does not have (its `--help` is the parent group's, whose `Available Commands` lack the last word) runs, and lark-cli answers "unknown subcommand" (#10845) |
 | `event consume` | Allow (read-only); the prompt requires `--max-events` / `--timeout` |
 | A command the gate cannot parse (loops, `$(…)`) containing a lark-cli write | Phone confirmation for the whole command (same as `ol`) |
 
@@ -168,7 +188,7 @@ Codex app-server approvals use the same `larkCheck`.
   Acceptance: the assistant can look up recent messages, documents and calendar; sending a message shows a confirmation card and nothing is sent after denial; hubs with the Lark gateway behave the same (existing goldens unchanged).
 - [x] **L2 Connector skeleton**: added the subprocess-only `internal/larkcli` adapter, version and auth/status checks, and the `larkcli` connector with Settings status plus `larkcli_chats`, `larkcli_messages`, and `larkcli_search` read tools.
 - [ ] **L3 Knowledge base**: `Archive` (conversations, messages, people, groups: search polling + backfill; attachments), `Items` (calendar, meetings, Minutes, document titles). Acceptance: the knowledge base has Lark conversations and people, in the same format as the Lark gateway source.
-- [x] **L4 Inbox**: `Inbox`: @me, direct chats, replies in topics I take part in ("What the Inbox collects"); bounded `messages-search` polling, Postgres-backed cursor/topic state, grouping and reply detection; collection follows `lark.prefer` and falls back when the gateway is unavailable. Inbox replies use `messages-reply` / `messages-send` as the bot identity. Messages from the app bound to lark-cli are consumed to prevent bot feedback loops; Inbox kinds match the gateway (`dm`, `bot`, `mention`, `group`) and expose chat and sender mute tags.
+- [x] **L4 Inbox**: `Inbox`: @me, direct chats, replies in topics I take part in ("What the Inbox collects"); bounded `messages-search` polling, Postgres-backed cursor/topic state, grouping and reply detection; collection follows `lark.prefer` and falls back when the gateway is unavailable. Inbox replies use `messages-reply` / `messages-send` as the bot identity. Messages from the app bound to lark-cli and from the bot of Persona's channel config are consumed to prevent bot feedback loops; Inbox kinds match the gateway (`dm`, `bot`, `mention`, `group`) and expose chat and sender mute tags.
   - #2691 adds watched document comments (`kind: "doc"`) to the same lark-cli Inbox lifecycle; the document poller has separate watch state, follows the same `lark.prefer` rule, and remains read-only.
 - [ ] **L5 `/agent`**: recognize requests by search polling, reactions, context, replies; `/agent` in document comments is not done.
 - [ ] **L6 App**: the conversation page's messages, sending, replies, reactions and media wired to lark-cli (same JSON); the document reader uses markdown; unread, labels and Moments are hidden for this source.

@@ -23,6 +23,8 @@ export interface Manifest {
    * instead.
    */
   tags?: string[];
+  /** Client platforms this extension's UI supports. Omitted means all platforms. */
+  clients?: Platform[];
   engines?: Engines;
   runtime?: Runtime;
   node?: NodeRuntime;
@@ -46,10 +48,12 @@ export interface Manifest {
    */
   extension_pack?: PackMember[];
   /**
-   * The configuration's JSON Schema, in the subset every app draws as a form (docs "Configuration: the form subset").
+   * The configuration's JSON Schema, in the settings-form subset (docs "Configuration: the form subset"). Capable
+   * clients draw declared entry lists after opting in; other clients receive compatibility projections.
    */
   configuration?: unknown;
   secrets?: SecretSpec[];
+  setup_guide?: SetupGuideSpec;
   /** The program checks a change of its settings or secrets before the hub saves it (settings.check). */
   settings_check?: boolean;
   permissions?: Permissions;
@@ -64,6 +68,7 @@ export interface Manifest {
    * executable; writes and arbitrary command lines are not part of this contract.
    */
   host_integrations?: HostIntegrationSpec[];
+  upgrade?: UpgradeSpec;
 }
 
 /**
@@ -125,6 +130,28 @@ export interface ToolNPM {
 }
 
 /**
+ * A sign-in flow the extension supports: steps (fields, device_code, qr) or loopback_oauth (client-owned localhost
+ * HTTP callback).
+ */
+export type AuthMode = "steps" | "loopback_oauth";
+export const AUTH_MODES: readonly AuthMode[] = ["steps", "loopback_oauth"];
+
+/** A AuthMode this app does not know, kept as it came. */
+export interface UnknownAuthMode {
+  unknown: string;
+}
+
+/** A raw AuthMode: one this app knows, or UnknownAuthMode with the raw value. */
+export function parseAuthMode(raw: string): AuthMode | UnknownAuthMode {
+  const known = AUTH_MODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAuthMode = { unknown: raw };
+  return unknown;
+}
+
+/**
  * The extension signs in: its program answers auth.status, auth.step and auth.logout (docs "Sign-in (auth)").
  */
 export interface AuthSpec {
@@ -135,6 +162,26 @@ export interface AuthSpec {
    * do leave it out of its pages.
    */
   page?: string;
+  /** Sign-in flows the extension supports; absent means ["steps"]. */
+  flows?: AuthMode[];
+}
+
+/**
+ * What the extension asks of the hub around an automatic upgrade (docs "Backup before an upgrade"). The hub snapshots
+ * the data directory before every automatic upgrade whether or not this is there. Hubs before it refuse the manifest.
+ */
+export interface UpgradeSpec {
+  /** auto (the default): the upgrade goes ahead when the snapshot fails; required: no snapshot, no upgrade. */
+  backup?: string;
+  /**
+   * Before the snapshot the hub calls upgrade.prepare on the installed version's program; an error stops the upgrade.
+   */
+  prepare?: boolean;
+  /**
+   * Once the new version is up the hub calls its upgrade.health; an error rolls the upgrade back and restores the
+   * snapshot.
+   */
+  health_check?: boolean;
 }
 
 export interface Dependency {
@@ -253,15 +300,38 @@ export interface SecretSpec {
   name: string;
   title: string;
   description?: string;
+  /**
+   * Optional settings section, using the same vocabulary as configuration fields. An empty string is equivalent to
+   * omission.
+   */
+  section?: string;
   required?: boolean;
   /** last4: once set, the settings show its last four characters. */
   hint?: unknown;
 }
 
 /**
+ * Plain-text instructions for setting up the extension, in the order its author declares.
+ */
+export interface SetupGuideSpec {
+  title: string;
+  summary?: string;
+  steps: SetupGuideStep[];
+}
+
+export interface SetupGuideStep {
+  title: string;
+  description?: string;
+  /** An absolute HTTPS link with a host and no credentials, whitespace, or backslashes. */
+  url?: string;
+  link_label?: string;
+}
+
+/**
  * A closed vocabulary: a permission the hub does not know fails the install.
  */
 export interface Permissions {
+  browser?: BrowserPermission;
   network?: string[];
   /** The old way: the hub's full token. With hub scopes, the scopes win. */
   hub_api?: boolean;
@@ -284,6 +354,11 @@ export interface Permissions {
    */
   agent_runtimes?: boolean;
   /**
+   * The routine sends its local date and language to this extension and may include its facts and report sections in
+   * the briefing.
+   */
+  routine_facts?: boolean;
+  /**
    * It receives the error and crash reports of the hub and the user's devices, scrubbed (no message text, tokens,
    * user names, machine names or IP addresses). Needed by contributes.error_reports.
    */
@@ -295,6 +370,15 @@ export interface Permissions {
    * contributes.auth_relay.
    */
   auth_relay?: boolean;
+}
+
+/**
+ * Sites the extension may open with browser.run. Exact HTTPS origins only: no user information, path, query, fragment
+ * or host wildcard. Hubs normalize the scheme and host to lowercase, drop a trailing slash and the default port 443.
+ * This does not grant network access to the extension's own program.
+ */
+export interface BrowserPermission {
+  sites: string[];
 }
 
 /**
@@ -316,15 +400,21 @@ export interface Contributes {
   connectors?: ConnectorItem[];
   voice?: NamedItem[];
   transcription?: NamedItem[];
+  speech?: NamedItem[];
   computer?: NamedItem[];
   browser?: NamedItem[];
   iphone?: NamedItem[];
   quota?: QuotaItem[];
+  usage?: UsageItem[];
   providers?: ProviderItem[];
+  model_channels?: ModelChannelItem[];
   api?: APIItem[];
   assistant?: AssistantItem[];
   mcp_servers?: MCPServerItem[];
+  mcp_tools?: MCPToolItem[];
+  prompt_sections?: PromptSectionItem[];
   ui?: UIItem[];
+  track_kinds?: TrackKindItem[];
   agent_sources?: AgentSourceItem[];
   channel?: ChannelItem[];
   events?: EventsItem[];
@@ -336,9 +426,21 @@ export interface Contributes {
   triage_templates?: TriageTemplateItem[];
   agent_filters?: AgentFilterItem[];
   tunnels?: TunnelItem[];
+  routine_facts?: RoutineFactsItem[];
+  schedules?: ScheduleItem[];
+  notification_categories?: NotificationCategoryItem[];
+  inbox_scopes?: InboxScopeItem[];
   error_reports?: ErrorReportsItem[];
   auth_relay?: AuthRelayItem[];
   secret_providers?: SecretProviderItem[];
+  repository_providers?: RepositoryProviderItem[];
+  text_lookup?: TextLookupItem[];
+  memory_sources?: MemorySourceItem[];
+  disk_offload?: DiskOffloadItem[];
+  web_shells?: WebShellItem[];
+  web_surfaces?: WebSurfaceItem[];
+  cloud_hosts?: CloudHostItem[];
+  code_intelligence?: CodeIntelligenceItem[];
   messaging?: MessagingItem[];
   /** Extra keys are opaque JSON; declared properties keep their own types. */
   [key: string]: unknown;
@@ -352,9 +454,68 @@ export interface Contributes {
  */
 export interface SkillItem {
   id: string;
+  /** What the extension's contributions list calls it; the id when absent. */
+  title?: string;
   /** The directory, relative to the package (or to the data directory with source data). */
   dir: string;
   source?: ContentSource;
+  /**
+   * Programs the skill runs, by name (docs "Programs in a skill", #16265): each one package path per darwin-<arch>,
+   * linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at bin/<name> in the skill
+   * (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest.
+   */
+  programs?: Record<string, Record<string, string>>;
+  /**
+   * The Agents Persona starts on every computer get the skill too, in their plugin beside the built-in skills (docs
+   * "Skills for Agents on every computer", #16265); without it, only the assistant does. Part of what the owner
+   * agrees to. Takes effect only for a package from the official market or one under extension dev. Not with source
+   * data. Hubs before it refuse the manifest.
+   */
+  agents?: boolean;
+}
+
+/**
+ * Identifies one web_shells contribution within its extension.
+ */
+export type WebShellID = string & { readonly __brand: "WebShellID" };
+/** A WebShellID from its raw string. */
+export function webShellID(raw: string): WebShellID {
+  return raw as WebShellID;
+}
+
+/**
+ * A static Web/Desktop frontend bundle (docs "Web shells", #15396): a package directory containing index.html and
+ * static assets, served on the hub origin only when the user explicitly selects it, with a guaranteed ?shell=builtin
+ * fallback.
+ */
+export interface WebShellItem {
+  id: WebShellID;
+  /** Display name shown in Settings › Appearance. */
+  name: string;
+  /** Short summary of the layout or workflow this shell provides. */
+  description?: string;
+  /** Directory inside the package containing index.html and static assets. */
+  dir: string;
+}
+
+/**
+ * Identifies one web_surfaces contribution within its extension.
+ */
+export type WebSurfaceID = string & { readonly __brand: "WebSurfaceID" };
+/** A WebSurfaceID from its raw string. */
+export function webSurfaceID(raw: string): WebSurfaceID {
+  return raw as WebSurfaceID;
+}
+
+/**
+ * A read-only Web surface for the credential-free HTML runtime. Settings v2 must be enabled on the owning manager.
+ */
+export interface WebSurfaceItem {
+  id: WebSurfaceID;
+  name: string;
+  description?: string;
+  /** A package-relative directory of local files, including index.html. */
+  dir: string;
 }
 
 /**
@@ -407,15 +568,73 @@ export interface ThemeColors {
 }
 
 /**
- * A theme (Theme Color): the design system's role colors for light and dark; the apps check the contrast and do not
- * offer one that fails.
+ * A theme with role colors for light and dark. Themes declaring static content tokens are offered only in Settings
+ * v2.
  */
 export interface ThemeItem {
   id: string;
   name: string;
   light: ThemeColors;
   dark: ThemeColors;
+  tokens?: ThemeTokens;
 }
+
+/**
+ * Settings v2 tokens for ordinary content and message bubbles. Persona owns the appearance and placement of approval
+ * cards, identity chrome, and recovery controls.
+ */
+export interface ThemeTokens {
+  colors?: ThemeTokenColors;
+  radii?: ThemeTokenRadii;
+  shadow?: ThemeShadow;
+  border_strength?: ThemeBorderStrength;
+  density?: ThemeDensity;
+  typography?: ThemeTypography;
+  bubble_style?: ThemeBubbleStyle;
+}
+
+export interface ThemeTokenColors {
+  light: ThemeTokenPalette;
+  dark: ThemeTokenPalette;
+}
+
+export interface ThemeTokenPalette {
+  content: ThemeTextSurface;
+  bubble?: ThemeTextSurface;
+}
+
+/**
+ * An opaque surface and its text colors. The hub requires each text color to have at least 4.5:1 contrast against
+ * this surface.
+ */
+export interface ThemeTextSurface {
+  surface: string;
+  text: string;
+  muted_text?: string;
+}
+
+/**
+ * Panel and message-bubble corner radii in logical pixels.
+ */
+export interface ThemeTokenRadii {
+  panel: number;
+  bubble: number;
+}
+
+export type ThemeShadow = "none" | "subtle" | "raised" | (string & {});
+export const THEME_SHADOWS = ["none", "subtle", "raised"] as const;
+
+export type ThemeBorderStrength = "subtle" | "standard" | "strong" | (string & {});
+export const THEME_BORDER_STRENGTHS = ["subtle", "standard", "strong"] as const;
+
+export type ThemeDensity = "compact" | "comfortable" | "spacious" | (string & {});
+export const THEME_DENSITIES = ["compact", "comfortable", "spacious"] as const;
+
+export type ThemeTypography = "system" | "sans" | "serif" | (string & {});
+export const THEME_TYPOGRAPHIES = ["system", "sans", "serif"] as const;
+
+export type ThemeBubbleStyle = "filled" | "outlined" | "plain" | (string & {});
+export const THEME_BUBBLE_STYLES = ["filled", "outlined", "plain"] as const;
 
 /**
  * The look every app draws itself: Mochi (the default).
@@ -550,6 +769,343 @@ export interface SecretProviderItem {
 }
 
 /**
+ * A code-hosting source on the exact hosts it names, for the repository catalog and a to-do's repositories and links
+ * there: the manager asks the program (repo.parse, repo.check, repo.link, repo.describe; repository.schema.json) and
+ * re-checks every answer. Needs the program to speak the protocol. A host another installed extension claims, on or
+ * off, fails the install, and so does one host in two items.
+ */
+export interface RepositoryProviderItem {
+  id: string;
+  /**
+   * What the source is called (Acme Code): the catalog and a to-do's repositories show it. Not only spaces, no
+   * control characters.
+   */
+  name: string;
+  /**
+   * The exact host names whose addresses it reads (code.example.com): lowercase, no scheme, port, path or wildcard,
+   * not an IP address, and not a host the built-in GitHub and GitLab read.
+   */
+  hosts: string[];
+  /**
+   * What it calls the link kinds it names (each at most once; the others keep their usual words). Only relabels: the
+   * kinds stay issue and pull_request.
+   */
+  link_kinds?: RepositoryLinkLabel[];
+  /**
+   * What else the program answers (#11584): pr_status, the state of a pull request for delivery checks
+   * (repo.pr_status). Without it the manager reads repo.describe's state. Each at most once.
+   */
+  capabilities?: RepositoryCapability[];
+}
+
+/**
+ * Identifies one text_lookup dictionary within its extension.
+ */
+export type TextLookupContributionID = string & { readonly __brand: "TextLookupContributionID" };
+/** A TextLookupContributionID from its raw string. */
+export function textLookupContributionID(raw: string): TextLookupContributionID {
+  return raw as TextLookupContributionID;
+}
+
+/**
+ * A dictionary the apps ask for the meaning of a word the user taps (text_lookup.state, text_lookup.lookup,
+ * text_lookup.save, text_lookup.remove). Needs the program to speak the protocol. Only English (languages ["en"]) for
+ * now.
+ */
+export interface TextLookupItem {
+  id: TextLookupContributionID;
+  /** What the dictionary is called, in a few words. */
+  name?: string;
+  /** The languages it looks up. Only "en" is accepted for now; omitted means ["en"]. */
+  languages?: string[];
+}
+
+/**
+ * Identifies one code_intelligence provider within its extension.
+ */
+export type CodeIntelligenceContributionID = string & { readonly __brand: "CodeIntelligenceContributionID" };
+/** A CodeIntelligenceContributionID from its raw string. */
+export function codeIntelligenceContributionID(raw: string): CodeIntelligenceContributionID {
+  return raw as CodeIntelligenceContributionID;
+}
+
+/**
+ * A question a code_intelligence provider answers about a file the built-in file viewer shows: definition,
+ * implementation, references, hover, symbols (the file's outline). workspace_symbols and call_hierarchy are reserved:
+ * a manifest may name them, the manager does not ask for them yet.
+ */
+export type CodeIntelCapability = "definition" | "implementation" | "references" | "hover" | "symbols" | "workspace_symbols" | "call_hierarchy";
+export const CODE_INTEL_CAPABILITIES: readonly CodeIntelCapability[] = ["definition", "implementation", "references", "hover", "symbols", "workspace_symbols", "call_hierarchy"];
+
+/** A CodeIntelCapability this app does not know, kept as it came. */
+export interface UnknownCodeIntelCapability {
+  unknown: string;
+}
+
+/** A raw CodeIntelCapability: one this app knows, or UnknownCodeIntelCapability with the raw value. */
+export function parseCodeIntelCapability(raw: string): CodeIntelCapability | UnknownCodeIntelCapability {
+  const known = CODE_INTEL_CAPABILITIES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelCapability = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A provider of code intelligence for the built-in file viewer (docs/extensions/extensions.md "Code intelligence for
+ * the file viewer"): where a name is defined or implemented, where it is used, what it is, and a file's outline, on a
+ * computer's files. The manager asks the program (code_intel.status, code_intel.definition,
+ * code_intel.implementation, code_intel.references, code_intel.hover, code_intel.symbols;
+ * code_intelligence.schema.json). Needs the program to speak the protocol.
+ */
+export interface CodeIntelligenceItem {
+  id: CodeIntelligenceContributionID;
+  /** What the provider is called, in a few words. */
+  name?: string;
+  /** The questions it answers, each once. */
+  capabilities: CodeIntelCapability[];
+  /**
+   * The language ids it knows (go, typescript, python, rust…), as the Language Server Protocol names them. Omitted
+   * says nothing.
+   */
+  languages?: string[];
+}
+
+/**
+ * A provider that moves items from a computer to storage elsewhere, lists what it already holds and brings items back
+ * (docs/server/machine-usage-map.md "Extension point disk_offload"): the disk usage map draws its inventory beside
+ * the computer's disk and offers Offload; the manager asks the program (offload.inventory, offload.run, offload.job,
+ * offload.cancel; offload.schema.json) after the user confirmed. Needs the program to speak the protocol.
+ */
+export interface DiskOffloadItem {
+  id: string;
+  /**
+   * What the map and its menus call the provider (Offload to Example Cloud). Not only spaces, no control characters.
+   */
+  name: string;
+  /** What it takes from the map; without it, files and folders. */
+  kinds?: DiskOffloadKind[];
+  /** Items it holds can be brought back (Restore on the map's cloud side). */
+  restore?: boolean;
+}
+
+/**
+ * A provider of cloud instances and hosted servers (docs/design/machine-cloud-ops.md): it lists the instances of the
+ * accounts the user set it up with, says how each is, and starts, stops and restarts them, reads their addresses
+ * back, snapshots them and opens their console, for the computers' page and the assistant. The manager asks the
+ * program (cloud.instances, cloud.instance, cloud.action, cloud.snapshots; cloud.schema.json), a write only after its
+ * safety gate passed. The vendor's credentials are the extension's own secrets. Needs the program to speak the
+ * protocol.
+ */
+export interface CloudHostItem {
+  id: CloudProviderID;
+  /** What the computers' page calls the provider (Example Cloud). Not only spaces, no control characters. */
+  name: string;
+  /**
+   * A short lowercase id of whose machines these are (aws, gcp, oci, a panel's own name): the badge beside a bound
+   * computer. Several contributions may share one.
+   */
+  vendor: string;
+  /**
+   * Actions of its own beside the standard ones (renew, a keep-alive probe), each id once. An instance offers one by
+   * naming its id in custom_actions.
+   */
+  custom_actions?: CloudCustomAction[];
+}
+
+/**
+ * A provider's own action on an instance. safety is the gate the hub holds it to; confirm is what the confirmation
+ * asks, in a sentence (needed unless safety is read).
+ */
+export interface CloudCustomAction {
+  id: CloudCustomActionID;
+  /** The button's words (Renew). Not only spaces, no control characters. */
+  title: string;
+  safety: CloudSafety;
+  /** The confirmation's sentence. Not only spaces, no control characters. */
+  confirm?: string;
+}
+
+/**
+ * The gate an action on a cloud instance passes before a program hears of it: read (none: it changes nothing),
+ * confirm (a person agreed to exactly this action), destructive (a person agreed and acknowledged the instance by its
+ * id: it may lose what is unsaved).
+ */
+export type CloudSafety = "read" | "confirm" | "destructive";
+export const CLOUD_SAFETIES: readonly CloudSafety[] = ["read", "confirm", "destructive"];
+
+/** A CloudSafety this app does not know, kept as it came. */
+export interface UnknownCloudSafety {
+  unknown: string;
+}
+
+/** A raw CloudSafety: one this app knows, or UnknownCloudSafety with the raw value. */
+export function parseCloudSafety(raw: string): CloudSafety | UnknownCloudSafety {
+  const known = CLOUD_SAFETIES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudSafety = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * What a disk_offload provider takes: file, dir (a folder) or app (a macOS app bundle).
+ */
+export type DiskOffloadKind = "file" | "dir" | "app" | (string & {});
+export const DISK_OFFLOAD_KINDS = ["file", "dir", "app"] as const;
+
+/**
+ * The extension's memory, read by the manager one entry at a time (memory.entries; memory.schema.json) so the hub
+ * decides which entries reach which scene (a conversation's standing context, a recall, a dispatched task, the
+ * Inbox's helper). Needs the program to speak the protocol; one per extension. Once declared, the hub stops
+ * delivering the extension's own text outlets (its assistant instructions, project context, Inbox context and its
+ * connectors' read tools in the assistant's conversations) directly.
+ */
+export interface MemorySourceItem {
+  id: string;
+  /** What settings call the source (My memory). Not only spaces, no control characters. */
+  name: string;
+}
+
+/**
+ * A repository provider's optional answer: pr_status (repo.pr_status).
+ */
+export type RepositoryCapability = "pr_status" | (string & {});
+export const REPOSITORY_CAPABILITIES = ["pr_status"] as const;
+
+/**
+ * The word a repository provider shows for one kind of its links (MR for a pull_request).
+ */
+export interface RepositoryLinkLabel {
+  kind: RepositoryLinkKind;
+  /** Not only spaces, no control characters. */
+  label: string;
+}
+
+/**
+ * The kinds of a to-do's links to a repository: an issue, or a pull request (a merge request).
+ */
+export type RepositoryLinkKind = "issue" | "pull_request" | (string & {});
+export const REPOSITORY_LINK_KINDS = ["issue", "pull_request"] as const;
+
+/**
+ * Identifies one routine facts source within its extension.
+ */
+export type RoutineContributionID = string & { readonly __brand: "RoutineContributionID" };
+/** A RoutineContributionID from its raw string. */
+export function routineContributionID(raw: string): RoutineContributionID {
+  return raw as RoutineContributionID;
+}
+
+/**
+ * A source of facts and report sections for a scheduled briefing. Requires an RPC runtime and
+ * permissions.routine_facts.
+ */
+export interface RoutineFactsItem {
+  id: RoutineContributionID;
+  title: string;
+}
+
+/**
+ * Identifies one scheduled job within its extension.
+ */
+export type ScheduleContributionID = string & { readonly __brand: "ScheduleContributionID" };
+/** A ScheduleContributionID from its raw string. */
+export function scheduleContributionID(raw: string): ScheduleContributionID {
+  return raw as ScheduleContributionID;
+}
+
+/**
+ * A job the extension host runs on a schedule through schedule.run (#13402). Exactly one of every_minutes and cron
+ * must be given: every_minutes is 5 to 10080 minutes; cron is a standard 5-field rule (or an alias) read in the
+ * owner's time zone with runs at least 5 minutes apart. Requires an RPC runtime. At most 8 jobs per manifest.
+ */
+export interface ScheduleItem {
+  id: ScheduleContributionID;
+  /** Shown to the owner and translated with l10n/<lang>.json schedules.<id>. */
+  title: string;
+  /** Run every N minutes, 5 to 10080 (at most once a week). */
+  every_minutes?: number;
+  /**
+   * A 5-field cron rule or an alias (@hourly, @daily, @midnight, @weekly, @monthly, @yearly, @annually), in the
+   * owner's time zone; runs at least 5 minutes apart. @every, a seconds field and TZ= are refused.
+   */
+  cron?: string;
+  /**
+   * When true, an occurrence that ended interrupted or unavailable is retried (same run id, at most 3 attempts).
+   * Defaults to false.
+   */
+  durable?: boolean;
+}
+
+/**
+ * Identifies one notification category within its extension.
+ */
+export type NotificationCategoryID = string & { readonly __brand: "NotificationCategoryID" };
+/** A NotificationCategoryID from its raw string. */
+export function notificationCategoryID(raw: string): NotificationCategoryID {
+  return raw as NotificationCategoryID;
+}
+
+/**
+ * The category's default alert priority, with the same meaning as POST /api/v1/notify push_level: P0 must interrupt,
+ * P1 is the default (worth knowing), P2 is background news. The manifest default is P1; an alert without an explicit
+ * push level takes its category's priority. Closed: a newer value is decoded as unknown and the alert keeps its own
+ * level.
+ */
+export type NotificationPriority = "P0" | "P1" | "P2";
+export const NOTIFICATION_PRIORITIES: readonly NotificationPriority[] = ["P0", "P1", "P2"];
+
+/** A NotificationPriority this app does not know, kept as it came. */
+export interface UnknownNotificationPriority {
+  unknown: string;
+}
+
+/** A raw NotificationPriority: one this app knows, or UnknownNotificationPriority with the raw value. */
+export function parseNotificationPriority(raw: string): NotificationPriority | UnknownNotificationPriority {
+  const known = NOTIFICATION_PRIORITIES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownNotificationPriority = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A kind of alert the extension sends with contributes.notification_categories (#13402): an id, a 1 to 40 character
+ * title and a default priority. The extension needs the notify scope (permissions.hub: [notify]) or hub_api. At most
+ * 16 categories per manifest. Categories are shown at install but not agreed to; each appears as a contribution whose
+ * switch later becomes the owner's mute. Alerts are not categorized yet in this slice.
+ */
+export interface NotificationCategoryItem {
+  id: NotificationCategoryID;
+  /** Shown to the owner and translated with l10n/<lang>.json notification_categories.<id>. */
+  title: string;
+  /** Default push grading urgency P0/P1/P2; omitted reads as P1. */
+  priority?: NotificationPriority;
+}
+
+/**
+ * Identifies one Inbox scope provider within its extension.
+ */
+export type InboxScopeContributionID = string & { readonly __brand: "InboxScopeContributionID" };
+/** A InboxScopeContributionID from its raw string. */
+export function inboxScopeContributionID(raw: string): InboxScopeContributionID {
+  return raw as InboxScopeContributionID;
+}
+
+/**
+ * A provider of Inbox scopes (inbox_scope.list, inbox_scope.channels): named sets of connector channels the user can
+ * narrow the Inbox to. Requires an RPC runtime.
+ */
+export interface InboxScopeItem {
+  id: InboxScopeContributionID;
+  name: string;
+}
+
+/**
  * It is given the error and crash reports of the hub and the user's devices (error_reports.deliver): needs the
  * program to speak the protocol, on_startup and permissions.error_reports.
  */
@@ -599,6 +1155,20 @@ export interface AgentFilterItem {
 }
 
 /**
+ * One write action's policy (docs/extensions/connectors.md "Write policies").
+ */
+export interface ConnectorWritePolicy {
+  /** The exact action name, the connector's id and _ first. */
+  action: string;
+  /** What it does can be undone afterwards. */
+  reversible?: boolean;
+  /** The top-level string argument naming the resource it writes to. */
+  resource_arg?: string;
+  /** Its only effect is this hub-guarded ledger (needs reversible and resource_arg). */
+  ledger?: string;
+}
+
+/**
  * The connector protocol's manifest (docs/protocol/connector-protocol.md).
  */
 export interface ConnectorItem {
@@ -609,6 +1179,16 @@ export interface ConnectorItem {
   agent_tools?: string[];
   unlisted?: string[];
   confirm_always?: string[];
+  /**
+   * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+   * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+   * same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+   * resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+   * assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
+   * among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
+   * action whose name sends, pays, deletes or touches credentials is refused.
+   */
+  write_policies?: ConnectorWritePolicy[];
   poll_seconds?: number;
   kinds?: string[];
   kind_descriptions?: Record<string, string>;
@@ -623,8 +1203,43 @@ export interface ConnectorItem {
   sends_as_user?: boolean;
 }
 
+export interface TrackAttention {
+  push_cap?: string;
+  deep_default?: string;
+  enter_mode?: string;
+}
+
+export interface TrackSidebar {
+  group?: string;
+  order?: number;
+  icon?: string;
+}
+
+export interface TrackKindConfig {
+  schema: 1;
+  template: string;
+  user_instructions?: string;
+  context: string;
+  default_categories: string[];
+  tag_focus: string[];
+  rhythms: (Record<string, unknown>)[];
+  attention: TrackAttention;
+  supervision: string;
+  usage: (Record<string, unknown>)[];
+  assembly: string;
+  capture_target?: boolean;
+  channels: string[];
+  sidebar: TrackSidebar;
+}
+
+export interface TrackKindItem {
+  id: string;
+  title: string;
+  config: TrackKindConfig;
+}
+
 /**
- * A contribution with only an id and a name: voice, transcription, computer, browser.
+ * A contribution with only an id and a name: voice, transcription, speech, computer, browser.
  */
 export interface NamedItem {
   id: string;
@@ -635,6 +1250,15 @@ export interface QuotaItem {
   id: string;
   name: string;
   hosts?: string[];
+}
+
+export interface UsageItem {
+  id: string;
+  name: string;
+  hosts?: string[];
+  direct?: boolean;
+  remote_address?: string;
+  remote_key?: string;
 }
 
 export interface ProviderItem {
@@ -656,6 +1280,64 @@ export interface ProviderModel {
   name?: string;
 }
 
+/**
+ * Identifies one model channel contribution within its extension.
+ */
+export type ModelChannelContributionID = string & { readonly __brand: "ModelChannelContributionID" };
+/** A ModelChannelContributionID from its raw string. */
+export function modelChannelContributionID(raw: string): ModelChannelContributionID {
+  return raw as ModelChannelContributionID;
+}
+
+export type ModelChannelProtocol = "anthropic_messages" | "openai_responses" | "openai_chat" | "gemini_native" | (string & {});
+export const MODEL_CHANNEL_PROTOCOLS = ["anthropic_messages", "openai_responses", "openai_chat", "gemini_native"] as const;
+
+export type ModelChannelCredentialMode = "hub_managed" | "none" | (string & {});
+export const MODEL_CHANNEL_CREDENTIAL_MODES = ["hub_managed", "none"] as const;
+
+export type ModelChannelAuthMode = "api_key" | "bearer" | (string & {});
+export const MODEL_CHANNEL_AUTH_MODES = ["api_key", "bearer"] as const;
+
+/**
+ * Credential slot metadata for a model channel. Never carries secret values.
+ */
+export interface ModelChannelCredential {
+  mode: ModelChannelCredentialMode;
+  required?: boolean;
+  auth?: ModelChannelAuthMode;
+  allow_reference?: boolean;
+  key_hint?: string;
+}
+
+/**
+ * One static protocol endpoint declared in the manifest for a non-dynamic model channel.
+ */
+export interface ModelChannelStaticEndpoint {
+  protocol: ModelChannelProtocol;
+  base_url?: string;
+  api?: boolean;
+}
+
+/**
+ * A live model channel backed by an extension. Metadata stays synced with the hub while credentials remain sealed on
+ * the hub.
+ */
+export interface ModelChannelItem {
+  id: ModelChannelContributionID;
+  name: string;
+  description?: string;
+  dynamic?: boolean;
+  default_channel_name?: string;
+  protocols: ModelChannelProtocol[];
+  supports_direct_api?: boolean;
+  base_url?: string;
+  endpoints?: ModelChannelStaticEndpoint[];
+  models?: ProviderModel[];
+  credential?: ModelChannelCredential;
+  config_keys?: string[];
+  adopt_launchers?: string[];
+}
+
 export interface APIItem {
   id: string;
   prefix: string;
@@ -672,6 +1354,8 @@ export interface APIReceipt {
 
 export interface AssistantItem {
   id: string;
+  /** What the extension's contributions list calls it; the id when absent. */
+  title?: string;
   skills?: string[];
   instructions?: string;
   gate?: string;
@@ -685,6 +1369,8 @@ export interface AssistantItem {
 export interface MCPServerItem {
   /** The server's name for the assistant; not persona or persona. */
   id: string;
+  /** What the extension's contributions list calls it; the id when absent. */
+  title?: string;
   /** Looked up on PATH, then in ~/bin. */
   command: string;
   /**
@@ -702,16 +1388,98 @@ export interface MCPServerItem {
 }
 
 /**
+ * The tool's name, starting with the extension id without '-' and then '_' (example-notes: examplenotes_find); a
+ * letter first, a-z0-9_ only, at most 64 characters.
+ */
+export type MCPToolName = string & { readonly __brand: "MCPToolName" };
+/** A MCPToolName from its raw string. */
+export function mCPToolName(raw: string): MCPToolName {
+  return raw as MCPToolName;
+}
+
+/**
+ * What an assistant tool does: read only reads; write acts on the user's behalf (sends, changes, deletes).
+ */
+export type MCPToolAccess = "read" | "write" | (string & {});
+export const MCPTOOL_ACCESSES = ["read", "write"] as const;
+
+/**
+ * The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs
+ * refuse. Opaque JSON: A JSON Schema shown to the model; the hub checks its shape at install and never reads its
+ * values.
+ */
+export type MCPToolInputSchema = unknown;
+
+/**
+ * A tool the extension gives the assistant, declared in the manifest so the hub reads and checks it at install
+ * (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)"). Its id is the tool's name; the program
+ * speaks the protocol. Serving the tools comes in later #13401 PRs.
+ */
+export interface MCPToolItem {
+  id: MCPToolName;
+  /** What the tool does, for the model; translated in l10n's mcp_tools.<name>.description. */
+  description: string;
+  input_schema: MCPToolInputSchema;
+  access: MCPToolAccess;
+  /**
+   * The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
+   * one under extension dev. Without it only the assistant's conversations get it.
+   */
+  agents?: boolean;
+}
+
+/**
+ * Identifies one prompt section within its extension.
+ */
+export type PromptSectionContributionID = string & { readonly __brand: "PromptSectionContributionID" };
+/** A PromptSectionContributionID from its raw string. */
+export function promptSectionContributionID(raw: string): PromptSectionContributionID {
+  return raw as PromptSectionContributionID;
+}
+
+/**
+ * A section of the assistant's instructions, static Markdown in one package file per language
+ * (docs/extensions/extensions.md "Assistant prompt sections (`prompt_sections`, #13401)"). At most 3 per extension;
+ * the manifest and its files are checked at install, and rendering into the assistant's instructions comes in a
+ * following #13401 PR.
+ */
+export interface PromptSectionItem {
+  id: PromptSectionContributionID;
+  /**
+   * The section's .md file in the package by language (zh-Hans, en, ja); zh-Hans or en is required. Each file is a
+   * regular UTF-8 file inside the package and at most 6 KB.
+   */
+  files: Record<string, string>;
+  /**
+   * Tools of this extension's mcp_tools the section is about: the section is included only while all of them are
+   * switched on. Every name must be one of this manifest's mcp_tools.
+   */
+  tools?: MCPToolName[];
+}
+
+/**
  * A place in the apps the extension draws (docs "UI slots").
  */
 export interface UIItem {
   id: string;
   title: string;
   placement: Placement;
+  /**
+   * Client platforms this UI supports. Omitted inherits the extension's clients; an explicit list can only narrow
+   * them.
+   */
+  clients?: Platform[];
+  /** Full pages only. Another declarative full page in this extension to open when this page is unsupported. */
+  fallback_ui?: string;
   /** launcher_section only. */
   hosts?: string[];
   /** nav_page only. */
   icon?: NavIcon;
+  /**
+   * nav_page only: the icon's named color in the sidebar, the same colors as a row's icon_color, drawn only while the
+   * owner chose Colored sidebar icons (#10822); without it the icon stays the sidebar's neutral ink.
+   */
+  icon_color?: Color;
   /** overview_card, capsule_card and widget only: a nav_page or extension_page of the same extension. */
   opens?: string;
   /** inbox_item only: one of the extension's own connectors. */
@@ -720,6 +1488,70 @@ export interface UIItem {
   families?: WidgetFamily[];
   /** widget only: how often the widget is drawn again on its own (30 when not said). */
   refresh_minutes?: number;
+  /**
+   * nav_page only: the sidebar group the page goes in unless the user put it elsewhere (#9071). Title translated in
+   * l10n's groups.
+   */
+  group?: UIGroup;
+  /** An optional custom Web page for a full-page placement. A static-only page needs no RPC runtime. */
+  web_bundle?: WebBundle;
+}
+
+/**
+ * Static pages have no action bridge. Privileged pages may declare named extension actions.
+ */
+export type WebBundleTier = "static" | "privileged";
+export const WEB_BUNDLE_TIERS: readonly WebBundleTier[] = ["static", "privileged"];
+
+/** A WebBundleTier this app does not know, kept as it came. */
+export interface UnknownWebBundleTier {
+  unknown: string;
+}
+
+/** A raw WebBundleTier: one this app knows, or UnknownWebBundleTier with the raw value. */
+export function parseWebBundleTier(raw: string): WebBundleTier | UnknownWebBundleTier {
+  const known = WEB_BUNDLE_TIERS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownWebBundleTier = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Verified files for a full page, contained in web/<tier>/<page id>/ within the extension package.
+ */
+export interface WebBundle {
+  tier: WebBundleTier;
+  /** A listed .html or .htm entry relative to the page directory. */
+  entry: string;
+  /** Every file in the page directory, in ascending path order with each path listed once. */
+  files: WebBundleFile[];
+  /** Privileged only. Exact extension action names that the page may request. */
+  allowed_actions?: string[];
+  /** Privileged only. Optional confirmation requirements keyed by allowed action name. */
+  action_metadata?: Record<string, WebBundleActionMetadata>;
+}
+
+export interface WebBundleActionMetadata {
+  /** Persona asks the user for confirmation before invoking the action. */
+  confirm?: boolean;
+  /** Persona asks for destructive confirmation before invoking the action. */
+  destructive?: boolean;
+}
+
+export interface WebBundleFile {
+  path: string;
+  sha256: string;
+  bytes: number;
+}
+
+/**
+ * A sidebar group a nav_page names (docs "UI slots"): pages of any extension naming the same id share it.
+ */
+export interface UIGroup {
+  id: string;
+  title: string;
 }
 
 export interface AgentSourceItem {
@@ -740,12 +1572,22 @@ export interface ChannelItem {
 
 export interface ChannelCapabilities {
   images_in?: boolean;
+  /**
+   * It can send pictures: the hub puts an answer's pictures in channel.send's images instead of leaving them as
+   * Markdown in the text.
+   */
+  images_out?: boolean;
   files_in?: boolean;
   voice_in?: boolean;
   format?: string;
   max_text?: number;
   asks?: string;
   push?: boolean;
+  /**
+   * It only replies to incoming messages or triggers and cannot send unsolicited proactive messages without reply_to;
+   * testing checks connectivity instead of calling channel.send.
+   */
+  reply_only?: boolean;
   typing?: boolean;
   progress?: boolean;
   threads?: boolean;
@@ -804,8 +1646,8 @@ export interface RPCError {
   data?: unknown;
 }
 
-export type ErrorCode = "not_initialized" | "unknown_method" | "wrong_protocol" | "no_capability" | "no_contribution" | "permission_denied" | "timeout" | "unsupported" | (string & {});
-export const ERROR_CODES = ["not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "timeout", "unsupported"] as const;
+export type ErrorCode = "not_initialized" | "unknown_method" | "wrong_protocol" | "no_capability" | "no_contribution" | "permission_denied" | "browser_site_denied" | "browser_site_guard_unavailable" | "timeout" | "unsupported" | (string & {});
+export const ERROR_CODES = ["not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "browser_site_denied", "browser_site_guard_unavailable", "timeout", "unsupported"] as const;
 
 /**
  * Methods of the base; every other method is <namespace>.<method>, the namespace an extension point's.
@@ -828,11 +1670,44 @@ export interface AuthStatus {
 }
 
 /**
- * auth.step: step "" starts over; values are the fields of the step before.
+ * What an auth.step prompt shows: device_code, qr, or loopback_oauth. Absent (or empty in Go) means fields to fill.
+ */
+export type AuthPromptKind = "device_code" | "qr" | "loopback_oauth";
+export const AUTH_PROMPT_KINDS: readonly AuthPromptKind[] = ["device_code", "qr", "loopback_oauth"];
+
+/** A AuthPromptKind this app does not know, kept as it came. */
+export interface UnknownAuthPromptKind {
+  unknown: string;
+}
+
+/** A raw AuthPromptKind: one this app knows, or UnknownAuthPromptKind with the raw value. */
+export function parseAuthPromptKind(raw: string): AuthPromptKind | UnknownAuthPromptKind {
+  const known = AUTH_PROMPT_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAuthPromptKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Opaque CSRF state returned on a loopback_oauth prompt and echoed back on the loopback callback. Free text, not a
+ * closed set.
+ */
+export type AuthPromptState = string;
+
+/**
+ * auth.step: step "" starts over; values are the fields of the step before; callback_url is an optional loopback HTTP
+ * callback URL offered by a client that supports loopback_oauth.
  */
 export interface AuthStepParams {
   step: string;
   values?: Record<string, string>;
+  /**
+   * Optional loopback HTTP callback URL (http://127.0.0.1:<port>/..., http://localhost:<port>/..., or
+   * http://[::1]:<port>/...) for loopback_oauth.
+   */
+  callback_url?: string;
 }
 
 export interface AuthField {
@@ -843,16 +1718,21 @@ export interface AuthField {
 }
 
 /**
- * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter) or a QR
- * code (url, scanned with another app), or done. For device_code and qr the app asks the same step again (no values)
- * every interval seconds.
+ * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter), a QR
+ * code (url, scanned with another app), loopback_oauth (url to open in the browser and opaque state checked on
+ * callback), or done. For device_code and qr the app asks the same step again (no values) every interval seconds.
  */
 export interface AuthPrompt {
   step?: string;
   fields?: AuthField[];
-  /** Empty: fields to fill; device_code; qr. */
-  kind?: string;
+  /** Absent or empty: fields to fill; device_code; qr; loopback_oauth. */
+  kind?: AuthPromptKind;
   url?: string;
+  /**
+   * Opaque state for loopback_oauth, echoed on the loopback callback and verified before submitting the authorization
+   * code.
+   */
+  state?: AuthPromptState;
   user_code?: string;
   interval?: number;
   hint?: string;
@@ -862,11 +1742,37 @@ export interface AuthPrompt {
   expires_at?: string;
 }
 
+/**
+ * settings.check (manifest settings_check): the configuration and secrets as a change would leave them, before the
+ * hub saves it. The program answers whether they work (SettingsCheckResult) within 10 seconds.
+ */
+export interface SettingsCheckParams {
+  /** The whole configuration as it would be saved, the schema's defaults filled in. */
+  config: unknown;
+  secrets: Record<string, string>;
+  /**
+   * The egress proxy URL for this check only, when the program runs behind the proxy and a config: entry of
+   * permissions.network names an address: requests sent through it reach the addresses this configuration names, its
+   * ordinary requests only the saved ones. It stops working once the check answers. Absent: use the program's
+   * ordinary proxy (an older hub sends none).
+   */
+  proxy?: string;
+}
+
+/**
+ * settings.check's answer: ok, or why not in one sentence for the owner (the hub takes every secret out of it and
+ * cuts it to 300 characters).
+ */
+export interface SettingsCheckResult {
+  ok: boolean;
+  error?: string;
+}
+
 export type HubRole = "center" | "member" | (string & {});
 export const HUB_ROLES = ["center", "member"] as const;
 
-export type HubCapability = "inbox_group" | "inbox_group_state" | (string & {});
-export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state"] as const;
+export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | (string & {});
+export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities"] as const;
 
 /**
  * What the hub sends first. The extension is under extension; hubs before the rename (#1844) send it as plugin, newer
@@ -879,6 +1785,11 @@ export interface InitializeParams {
   plugin?: ExtensionInfo;
   /** The configuration with the schema's defaults filled in. */
   config?: unknown;
+  /**
+   * The manager's source-privacy boundary, sent only to an extension contributing a selected connector. Runtime
+   * authorization input, not extension settings persisted in the extension registry.
+   */
+  inbox_visibility?: unknown;
   secrets?: Record<string, string>;
   granted: Permissions;
   /** The contributions this run is for, by extension point. */
@@ -937,6 +1848,11 @@ export interface UIParams {
   state: string;
   action?: string;
   values?: Record<string, string>;
+  /**
+   * ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that lets
+   * the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
+   */
+  owner_ui_token?: string;
   placement: Placement;
   size: Size;
   ui_version: number;
@@ -1028,6 +1944,11 @@ export interface UIContext {
   platform?: Platform;
   ui_version?: number;
   /**
+   * Component types this client cannot draw even within ui_version (such as ["scene"] while rendering v12 "map"). The
+   * hub downgrades each listed type in place.
+   */
+  unsupported?: string[];
+  /**
    * Explicit stream opt-in, independent of ui_version. Absent means snapshot-only. Contract only: no current client
    * or hub advertises it.
    */
@@ -1061,6 +1982,10 @@ export interface UIPlace {
   opens?: string;
   badge?: Badge;
   connector?: string;
+  /** A nav_page's sidebar group, its title in the request's language (#9071). */
+  group?: UIGroup;
+  /** A nav_page's icon color as its manifest names it, drawn only with Colored sidebar icons (#10822). */
+  icon_color?: Color;
 }
 
 export interface UIPlaces {
@@ -1315,9 +2240,84 @@ export interface AuthRelayResult {
 }
 
 /**
+ * text_lookup.state's parameters: which contribution to ask for the words the user saved and whether saved words are
+ * underlined.
+ */
+export interface TextLookupStateParams {
+  contribution: string;
+}
+
+/**
+ * What text_lookup.state answers. words is capped by the manager at 5000.
+ */
+export interface TextLookupStateResult {
+  underline_saved: boolean;
+  words?: string[];
+}
+
+/**
+ * text_lookup.lookup's parameters: the word the user tapped, an optional sentence around it, the word's language and
+ * the language of the app.
+ */
+export interface TextLookupLookupParams {
+  contribution: string;
+  word: string;
+  context?: string;
+  lang: string;
+  ui_lang: string;
+}
+
+/**
+ * One meaning of a looked-up word.
+ */
+export interface TextLookupSense {
+  pos?: string;
+  text: string;
+}
+
+/**
+ * What text_lookup.lookup answers: found is false when the dictionary has no entry.
+ */
+export interface TextLookupLookupResult {
+  found: boolean;
+  word: string;
+  lemma?: string;
+  phonetic?: string;
+  senses?: TextLookupSense[];
+  saved: boolean;
+}
+
+/**
+ * text_lookup.save's parameters: the word to remember, an optional sentence around it and where the user saved it
+ * from.
+ */
+export interface TextLookupSaveParams {
+  contribution: string;
+  word: string;
+  context?: string;
+  source?: string;
+}
+
+/**
+ * text_lookup.remove's parameters: the saved word to forget.
+ */
+export interface TextLookupRemoveParams {
+  contribution: string;
+  word: string;
+}
+
+/**
+ * What text_lookup.save and text_lookup.remove answer: whether the word is saved afterwards.
+ */
+export interface TextLookupSavedResult {
+  saved: boolean;
+}
+
+/**
  * What a secret value is resolved for: kind extension (an extension's secret, id its id), launcher (a launcher's or
- * model provider's key, id its name, machine the computer it goes to) or agent_run (handed to one Agent run after the
- * user approved it on the phone, id the variable's name, machine and session the Agent's).
+ * model provider's key, id its name, machine the computer it goes to), agent_run (handed to one Agent run after the
+ * user approved it on the phone, id the variable's name, machine and session the Agent's) or fill (filled into a page
+ * in the browser after the user approved it on the phone, id the site's host, machine the computer).
  */
 export interface SecretPurpose {
   kind: string;
@@ -1335,11 +2335,42 @@ export interface SecretsDescribeParams {
 }
 
 /**
- * What secrets.describe answers: words for people (the item and field), never a value.
+ * What secrets.describe answers: words for people (the item and field), never a value. A provider whose items keep
+ * websites says them too, with the field's kind: a fill in the browser goes only to a page on one of the item's
+ * websites, and only into a field that fits its kind.
  */
 export interface SecretsDescribeResult {
   title: string;
   detail?: string;
+  /**
+   * The item's websites, scheme, host and path only (never a user name, password, query or fragment); none for an
+   * item without any.
+   */
+  websites?: string[];
+  kind?: SecretFieldKind;
+}
+
+/**
+ * A referenced field's kind, which fields a browser fill may put its value into: concealed (a password: a password
+ * field only), otp (a one-time password's secret: the current code goes in, never the secret) or text (anything
+ * else).
+ */
+export type SecretFieldKind = "concealed" | "otp" | "text";
+export const SECRET_FIELD_KINDS: readonly SecretFieldKind[] = ["concealed", "otp", "text"];
+
+/** A SecretFieldKind this app does not know, kept as it came. */
+export interface UnknownSecretFieldKind {
+  unknown: string;
+}
+
+/** A raw SecretFieldKind: one this app knows, or UnknownSecretFieldKind with the raw value. */
+export function parseSecretFieldKind(raw: string): SecretFieldKind | UnknownSecretFieldKind {
+  const known = SECRET_FIELD_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSecretFieldKind = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -1349,6 +2380,11 @@ export interface SecretsResolveParams {
   contribution: string;
   reference: string;
   purpose: SecretPurpose;
+  /**
+   * The manager still holds an earlier value of the reference and uses it if this fails: the provider must not ask
+   * the user (no authorization prompt), and answers not_signed_in at once when it cannot answer without them.
+   */
+  quiet?: boolean;
 }
 
 /**
@@ -1357,6 +2393,53 @@ export interface SecretsResolveParams {
  */
 export interface SecretsResolveResult {
   value: string;
+}
+
+/**
+ * A public field name/type or edit action (delete, keep_value); never a value or source path.
+ */
+export interface SecretStoreField {
+  name: string;
+  type?: string;
+  delete?: boolean;
+  keep_value?: boolean;
+}
+
+/**
+ * The canonical public target approved on the secret storage card.
+ */
+export interface SecretStoreTarget {
+  operation: string;
+  vault: string;
+  item?: string;
+  title?: string;
+  category?: string;
+  fields: SecretStoreField[];
+}
+
+/**
+ * secrets.store: describe metadata, prepare an expiring node HPKE key after explicit approval, commit one encrypted
+ * payload.
+ */
+export interface SecretStoreParams {
+  contribution?: string;
+  phase: string;
+  target: SecretStoreTarget;
+  machine: string;
+  session: string;
+  key_id?: string;
+  sealed?: string;
+}
+
+/**
+ * Metadata and a recipient key, or references of written fields. Never values.
+ */
+export interface SecretStoreResult {
+  target: SecretStoreTarget;
+  vault_name?: string;
+  key?: string;
+  key_id?: string;
+  references?: Record<string, string>;
 }
 
 /**
@@ -1381,6 +2464,12 @@ export interface ExtensionNotification {
   ui?: string;
   state?: string;
   actions?: NotifyAction[];
+  /**
+   * The extension's notification category id (one of its manifest notification_categories), when the alert named one
+   * (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+   * constructors keep the historical (extension, ui, state, actions) parameter order.
+   */
+  category?: NotificationCategoryID;
 }
 
 /**
@@ -1394,6 +2483,12 @@ export const TONES = ["neutral", "positive", "caution", "danger"] as const;
  */
 export type TextStyle = "body" | "secondary" | "caption" | "code" | "title" | "headline" | (string & {});
 export const TEXT_STYLES = ["body", "secondary", "caption", "code", "title", "headline"] as const;
+
+/**
+ * A progress drawing hint: bar (the default) or ring.
+ */
+export type ProgressStyle = "bar" | "ring" | (string & {});
+export const PROGRESS_STYLES = ["bar", "ring"] as const;
 
 /**
  * date, time, datetime, multichoice and multiline are UI version 6. Values stay strings: date YYYY-MM-DD, time HH:MM
@@ -1453,8 +2548,9 @@ export const PLATFORMS = ["ios", "mac", "android", "web"] as const;
 
 /**
  * The fixed icon set: a nav_page's icon, a row's, an empty state's (UI version 3 for the last two and the icons after
- * money; 4 for those after settings; 6 for those after file, and a metric's, a tile's, a row action's). Each app
- * draws its own icon for the meaning; an unknown one draws as the default (extension; plugin is its old name).
+ * money; 4 for those after settings; 6 for those after file, and a metric's, a tile's, a row action's; 8 a
+ * section's). Each app draws its own icon for the meaning; an unknown one draws as the default (extension; plugin is
+ * its old name).
  */
 export type NavIcon = "plugin" | "chart" | "gauge" | "list" | "bell" | "doc" | "calendar" | "money" | "extension" | "person" | "chat" | "mail" | "link" | "folder" | "star" | "check" | "warning" | "clock" | "tag" | "search" | "settings" | "branch" | "commit" | "code" | "pull_request" | "merge" | "file" | "home" | "sofa" | "light" | "power" | "fan" | "thermometer" | "droplet" | "lock" | "unlock" | "door" | "window" | "camera" | "video" | "play" | "pause" | "stop" | "speaker" | "music" | "tv" | "plug" | "battery" | "bolt" | "sun" | "moon" | "cloud" | "rain" | "snow" | "wind" | "leaf" | "car" | "location" | "robot" | "wifi" | "shield" | "trend_up" | "trend_down" | "wallet" | "bank" | "heart" | "plus" | "minus" | "trash" | "edit" | "refresh" | "share" | "info" | (string & {});
 export const NAV_ICONS = ["plugin", "chart", "gauge", "list", "bell", "doc", "calendar", "money", "extension", "person", "chat", "mail", "link", "folder", "star", "check", "warning", "clock", "tag", "search", "settings", "branch", "commit", "code", "pull_request", "merge", "file", "home", "sofa", "light", "power", "fan", "thermometer", "droplet", "lock", "unlock", "door", "window", "camera", "video", "play", "pause", "stop", "speaker", "music", "tv", "plug", "battery", "bolt", "sun", "moon", "cloud", "rain", "snow", "wind", "leaf", "car", "location", "robot", "wifi", "shield", "trend_up", "trend_down", "wallet", "bank", "heart", "plus", "minus", "trash", "edit", "refresh", "share", "info"] as const;
@@ -1478,9 +2574,31 @@ export interface View {
    * to this root map.
    */
   pages?: Record<string, View>;
+  /**
+   * Bounded client-local reactive data store (UI version 14): max 32 KB UTF-8, max 128 keys recursively, max depth 4,
+   * max array length 256, finite leaf primitives only.
+   */
+  model?: DataModel;
+  /** Preferred presentation mode for the card (UI version 14): inline (default), side_panel, or fullscreen. */
+  display_mode?: ViewDisplayMode;
+  /**
+   * An assistant card's few numbers that say it at a glance (#23000), in the order drawn: a client that folds the
+   * card (a pinned card's bar) shows them beside its title, and keeps them on top as the open card's index. Absent
+   * for none. The card's root only: a detail page carries none, and extension views leave it out.
+   */
+  counts?: ViewCount[];
+  /**
+   * An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the
+   * owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`)
+   * or nothing is left for them on it, so every device shows the same. Clients only read it. Absent for false. The
+   * card's root only: a detail page carries none, and extension views leave it out.
+   */
+  needs_look?: boolean;
 }
 
 export interface Section {
+  /** Whether to show this section. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   /** Stable section identity in stream protocol 1 (UI version 7); optional for legacy snapshots. */
   key?: string;
   title?: string;
@@ -1488,6 +2606,16 @@ export interface Section {
   items: Component[];
   more?: More;
   pane?: Pane;
+  span?: SectionSpan;
+  /** Drawn before the title. */
+  icon?: NavIcon;
+  icon_color?: Color;
+  link?: SectionLink;
+  /**
+   * How many rows sit side by side in the section on a wide screen (UI version 8), in reading order; one on a narrow
+   * screen and when absent. Other components keep the whole width.
+   */
+  columns?: number;
 }
 
 /**
@@ -1519,17 +2647,27 @@ export type Component =
   | ComposerComponent
   | ImageComponent
   | GridComponent
-  | CarouselComponent;
-export const COMPONENT_TYPES = ["text", "metric", "progress", "row", "button", "link", "field", "divider", "chart", "stat_grid", "segmented", "markdown", "table", "empty", "loading", "html", "header", "breadcrumb", "file_tree", "code", "diff", "comment_thread", "composer", "image", "grid", "carousel"] as const;
-export const COMPONENT_SINCE: Record<string, number> = { text: 1, metric: 1, progress: 1, row: 1, button: 1, link: 1, field: 1, divider: 1, chart: 2, stat_grid: 2, segmented: 2, markdown: 3, table: 3, empty: 3, loading: 3, html: 4, header: 4, breadcrumb: 4, file_tree: 4, code: 4, diff: 4, comment_thread: 4, composer: 4, image: 6, grid: 6, carousel: 6 };
+  | CarouselComponent
+  | GraphComponent
+  | SceneComponent
+  | MapComponent
+  | CellStripComponent
+  | MatrixGridComponent
+  | DiagramComponent
+  | FormulaComponent
+  | ControlBarComponent;
+export const COMPONENT_TYPES = ["text", "metric", "progress", "row", "button", "link", "field", "divider", "chart", "stat_grid", "segmented", "markdown", "table", "empty", "loading", "html", "header", "breadcrumb", "file_tree", "code", "diff", "comment_thread", "composer", "image", "grid", "carousel", "graph", "scene", "map", "cell_strip", "matrix_grid", "diagram", "formula", "control_bar"] as const;
+export const COMPONENT_SINCE: Record<string, number> = { text: 1, metric: 1, progress: 1, row: 1, button: 1, link: 1, field: 1, divider: 1, chart: 2, stat_grid: 2, segmented: 2, markdown: 3, table: 3, empty: 3, loading: 3, html: 4, header: 4, breadcrumb: 4, file_tree: 4, code: 4, diff: 4, comment_thread: 4, composer: 4, image: 6, grid: 6, carousel: 6, graph: 10, scene: 11, map: 12, cell_strip: 14, matrix_grid: 14, diagram: 14, formula: 14, control_bar: 14 };
 
 /**
  * A paragraph.
  */
 export interface TextComponent {
   type: "text";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
-  text: string;
+  text: BindableString;
   style?: TextStyle;
 }
 
@@ -1538,26 +2676,36 @@ export interface TextComponent {
  */
 export interface MetricComponent {
   type: "metric";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
-  label: string;
-  value: string;
-  detail?: string;
-  tone?: Tone;
+  label: BindableString;
+  value: BindableString;
+  detail?: BindableString;
+  tone?: BindableTone;
   icon?: NavIcon;
-  icon_color?: Color;
+  icon_color?: BindableColor;
   spark?: Spark;
 }
 
 /**
- * A bar filled to ratio (0 to 1).
+ * Progress toward a goal, filled to ratio (0 to 1).
  */
 export interface ProgressComponent {
   type: "progress";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
-  label: string;
-  ratio: number;
-  detail?: string;
-  tone?: Tone;
+  label: BindableString;
+  ratio: BindableNumber;
+  /**
+   * A drawing hint; omitted means bar. Apple Home Screen widgets (small, medium and large) draw ring as a ring; other
+   * surfaces draw a bar. Apps that do not recognize this field keep drawing a bar. Native stream does not accept this
+   * field.
+   */
+  style?: ProgressStyle;
+  detail?: BindableString;
+  tone?: BindableTone;
 }
 
 /**
@@ -1565,10 +2713,12 @@ export interface ProgressComponent {
  */
 export interface RowComponent {
   type: "row";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
-  title: string;
-  subtitle?: string;
-  value?: string;
+  title: BindableString;
+  subtitle?: BindableString;
+  value?: BindableString;
   badge?: Badge;
   action?: Action;
   /** At most one of icon, avatar and thumbnail. */
@@ -1591,6 +2741,8 @@ export interface RowComponent {
  */
 export interface ButtonComponent {
   type: "button";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   action: Action;
@@ -1602,6 +2754,8 @@ export interface ButtonComponent {
  */
 export interface LinkComponent {
   type: "link";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   url: string;
@@ -1612,6 +2766,8 @@ export interface LinkComponent {
  */
 export interface FieldComponent {
   type: "field";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   name: string;
   label: string;
@@ -1632,6 +2788,8 @@ export interface FieldComponent {
  */
 export interface DividerComponent {
   type: "divider";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
 }
 
@@ -1642,6 +2800,8 @@ export interface DividerComponent {
  */
 export interface ChartComponent {
   type: "chart";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   kind: ChartKind;
   series: ChartSeries[];
@@ -1660,6 +2820,8 @@ export interface ChartComponent {
  */
 export interface StatGridComponent {
   type: "stat_grid";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   stats: Stat[];
 }
@@ -1669,6 +2831,8 @@ export interface StatGridComponent {
  */
 export interface SegmentedComponent {
   type: "segmented";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   name: string;
   choices: Choice[];
@@ -1683,6 +2847,8 @@ export interface SegmentedComponent {
  */
 export interface MarkdownComponent {
   type: "markdown";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   text: string;
 }
@@ -1693,10 +2859,23 @@ export interface MarkdownComponent {
  */
 export interface TableComponent {
   type: "table";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   columns: TableColumn[];
   rows: (string[])[];
   caption?: string;
+  /** Whether the person can sort rows by a column locally. */
+  sortable?: boolean;
+  /** Optional styles tied to the original row and column indexes. */
+  cell_styles?: TableCellStyle[];
+}
+
+export interface TableCellStyle {
+  row: number;
+  col: number;
+  tone?: Tone;
+  badge?: Badge;
 }
 
 /**
@@ -1704,6 +2883,8 @@ export interface TableComponent {
  */
 export interface EmptyComponent {
   type: "empty";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   detail?: string;
@@ -1718,6 +2899,8 @@ export interface EmptyComponent {
  */
 export interface LoadingComponent {
   type: "loading";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: string;
 }
@@ -1728,6 +2911,8 @@ export interface LoadingComponent {
  */
 export interface HtmlComponent {
   type: "html";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   html: string;
   height?: number;
@@ -1740,6 +2925,8 @@ export interface HtmlComponent {
  */
 export interface HeaderComponent {
   type: "header";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title: string;
   subtitle?: string;
@@ -1753,6 +2940,8 @@ export interface HeaderComponent {
  */
 export interface BreadcrumbComponent {
   type: "breadcrumb";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   crumbs: Crumb[];
 }
@@ -1764,6 +2953,8 @@ export interface BreadcrumbComponent {
  */
 export interface FileTreeComponent {
   type: "file_tree";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   entries: TreeEntry[];
   selected?: string;
@@ -1777,6 +2968,8 @@ export interface FileTreeComponent {
  */
 export interface CodeComponent {
   type: "code";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   path?: string;
   language?: string;
@@ -1790,6 +2983,13 @@ export interface CodeComponent {
    * (…/blob/<sha>/a.go#L{start}-L{end}).
    */
   line_url?: string;
+  /**
+   * Go to definition (UI version 13): a name in the code chosen to follow it (⌘/Ctrl-click or ⌘/Ctrl+B on it; Alt+F7
+   * for its usages) calls ui.action with action and values {path, line, column (1-based, in characters), word,
+   * intent: definition or references}; ⌘[ (Ctrl+Alt+← elsewhere) calls it with {path, intent: back}. An older app
+   * leaves it out.
+   */
+  navigate?: Action;
 }
 
 /**
@@ -1800,6 +3000,8 @@ export interface CodeComponent {
  */
 export interface DiffComponent {
   type: "diff";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   path: string;
   old_path?: string;
@@ -1844,6 +3046,8 @@ export interface DiffComponent {
  */
 export interface CommentThreadComponent {
   type: "comment_thread";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: string;
   comments: Comment[];
@@ -1857,6 +3061,8 @@ export interface CommentThreadComponent {
  */
 export interface ComposerComponent {
   type: "composer";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   name: string;
   placeholder?: string;
@@ -1871,6 +3077,8 @@ export interface ComposerComponent {
  */
 export interface ImageComponent {
   type: "image";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   src: ImageSource;
   /** Read out, and shown when the picture does not load. */
@@ -1888,6 +3096,8 @@ export interface ImageComponent {
  */
 export interface GridComponent {
   type: "grid";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   tiles: Tile[];
   max_columns?: number;
@@ -1899,10 +3109,373 @@ export interface GridComponent {
  */
 export interface CarouselComponent {
   type: "carousel";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
   key?: string;
   title?: string;
   tiles: Tile[];
   width?: TileWidth;
+}
+
+/**
+ * Nodes joined by edges, drawn as a canvas the person can pan, zoom, fit and open full screen (UI version 10): work
+ * split into parts, a plan's steps, a family of things. The app lays it out (layout, direction) and draws each node
+ * with its own design system; tapping a node does its action, as a row's (or opens its in-place inspector first on
+ * the web when the node carries facts, detail or links, with the action inside); a node with children folds them.
+ * Each node counts as a component of the page. The hub refuses ids that repeat, an edge naming an unknown node or
+ * itself, a repeated edge, a cycle, a second parent in a tree, and selected or folded naming an unknown node. In a
+ * card it is a still preview that opens full screen. An older app gets a row per node in reading order, indented.
+ */
+export interface GraphComponent {
+  type: "graph";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
+  /** Keeps the person's pan, zoom and folding across redraws of the page. */
+  key?: string;
+  nodes: GraphNode[];
+  edges?: GraphEdge[];
+  /** An ordered walkthrough that highlights nodes and edges already in the graph. */
+  steps?: GraphStep[];
+  layout?: GraphLayout;
+  direction?: GraphDirection;
+  /** A node's id: drawn as selected, and the canvas opens centred on it. */
+  selected?: string;
+  /**
+   * Ids of nodes whose children start folded. Once the person folds or unfolds one, the app keeps their choice for
+   * this key.
+   */
+  folded?: string[];
+}
+
+/**
+ * One node of a graph (UI version 10): a box with a title, a state line, a badge, an icon and a progress bar, in
+ * tone's role color or color's named color (never both), with optional timing and inspector details.
+ */
+export interface GraphNode {
+  id: string;
+  title: string;
+  subtitle?: string;
+  badge?: Badge;
+  tone?: Tone;
+  color?: Color;
+  icon?: NavIcon;
+  /** A thin bar along the node's foot, 0 to 1. */
+  progress?: number;
+  /**
+   * Nodes with the same parents and the same group sit next to each other inside one frame titled with it (the same
+   * task tried several ways).
+   */
+  group?: string;
+  action?: Action;
+  /** Unix timestamp in seconds when this node started. */
+  started_at?: number;
+  /** Unix timestamp in seconds when this node ended; omitted while still running. */
+  ended_at?: number;
+  /** Short label/value readings shown in the node inspector. */
+  facts?: Fact[];
+  /** Plain-text summary, verifier feedback or error shown in the node inspector. */
+  detail?: string;
+  /** HTTPS links shown in the node inspector (for example work and verifier sessions across attempts). */
+  links?: GraphNodeLink[];
+}
+
+/**
+ * An https link shown in a graph node's inspector (UI version 10).
+ */
+export interface GraphNodeLink {
+  title: string;
+  url: string;
+}
+
+/**
+ * An edge from one node to another (UI version 10): from is the parent, to the child.
+ */
+export interface GraphEdge {
+  from: string;
+  to: string;
+  label?: string;
+  tone?: Tone;
+}
+
+export interface GraphStepEdge {
+  from: string;
+  to: string;
+}
+
+export interface GraphStep {
+  title: string;
+  detail?: string;
+  nodes?: string[];
+  edges?: GraphStepEdge[];
+}
+
+/**
+ * tree (the default): every node has at most one parent, children under it, a parent centred over its children.
+ * layered: a node may have several parents; each node sits one layer past its furthest parent (a plan whose steps
+ * wait for several others).
+ */
+export type GraphLayout = "tree" | "layered" | (string & {});
+export const GRAPH_LAYOUTS = ["tree", "layered"] as const;
+
+/**
+ * right (the default): roots at the start, children after them, so a wide fan-out reads down the screen like an
+ * outline. down: roots at the top, children below.
+ */
+export type GraphDirection = "right" | "down" | (string & {});
+export const GRAPH_DIRECTIONS = ["right", "down"] as const;
+
+/**
+ * A small 3D model the person can turn, zoom and tap (UI version 11): a home with its rooms and furniture as simple
+ * shapes, each device pinned where it is with its state, and a light in the model for lamps that are on. The app
+ * builds it with its own engine; the extension sends shapes, never a model file or code. Metres; plan coordinates [x,
+ * y] with x east and y north, heights up from the floor; angles in degrees counter-clockwise from +x seen from above.
+ * Each pin counts as a component of the page; a view has at most one scene. In a card it is a still preview that
+ * opens full screen. An older app gets the poster as an image, or without one a row per pin.
+ */
+export interface SceneComponent {
+  type: "scene";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
+  /** Keeps the person's camera across redraws of the page. */
+  key?: string;
+  /** What the model shows, in a sentence: read out first, and shown when it cannot be drawn. */
+  alt: string;
+  caption?: string;
+  /**
+   * A picture of the model for an older app (an image in its place) and for share as image. Without it an older app
+   * gets a row per pin.
+   */
+  poster?: ImageSource;
+  camera?: SceneCamera;
+  shapes: SceneShape[];
+  labels?: SceneLabel[];
+  pins?: ScenePin[];
+}
+
+/**
+ * Where the model is first seen from (UI version 11), orthographic, around the centre of the shapes' bounding box.
+ * Each field has its default when absent.
+ */
+export interface SceneCamera {
+  /**
+   * The camera's direction from the centre, in degrees counter-clockwise from +x (east): 225 (the default) stands
+   * south-west, looking north-east.
+   */
+  yaw?: number;
+  /** Degrees above the floor plane: 35 by default, 90 straight down. */
+  pitch?: number;
+  /** 1 (the default) fits the shapes' bounding box in the view; 2 draws it twice as large. */
+  zoom?: number;
+}
+
+/**
+ * One shape of a scene (UI version 11), told apart by kind: a box, a cylinder or a prism, standing from bottom to top
+ * (metres above the floor, at least 0.005 apart). Without color, the material's own.
+ */
+export type SceneShape =
+  | SceneBox
+  | SceneCylinder
+  | ScenePrism;
+export const SCENE_SHAPE_KINDS = ["box", "cylinder", "prism"] as const;
+
+/**
+ * A box (UI version 11): at yaw 0, size[0] along +x and size[1] along +y. round rounds its corners seen from above
+ * (at most half the smaller size); the app bevels its upright edges no more than half its height. wall says the box
+ * is a wall, for an app's cutaway (#13036): the outer walls between the camera and the rooms are drawn low (a wall
+ * with a floor on the camera's side, between two rooms, keeps its height), what stands in one is cut to that height,
+ * and what stands tall in front of one is drawn see-through; an app without a cutaway draws it as any box.
+ */
+export interface SceneBox {
+  kind: "box";
+  center: number[];
+  size: number[];
+  yaw?: number;
+  round?: number;
+  bottom: number;
+  top: number;
+  color?: string;
+  material?: SceneMaterial;
+  wall?: boolean;
+}
+
+/**
+ * An upright cylinder (UI version 11): a round table's top, a stool, a lamp's stem.
+ */
+export interface SceneCylinder {
+  kind: "cylinder";
+  center: number[];
+  radius: number;
+  bottom: number;
+  top: number;
+  color?: string;
+  material?: SceneMaterial;
+}
+
+/**
+ * A floor plan's polygon raised from bottom to top (UI version 11): a room's floor, an L-shaped counter. The hub
+ * refuses a polygon that is not simple: a point twice, an edge shorter than 0.005, an edge folding back, edges that
+ * touch, an area under 0.0001.
+ */
+export interface ScenePrism {
+  kind: "prism";
+  points: (number[])[];
+  bottom: number;
+  top: number;
+  color?: string;
+  material?: SceneMaterial;
+}
+
+/**
+ * How a shape's surface looks (UI version 11): matte (the default), glass (see-through), metal, screen (dark and
+ * glossy), tile and wood (the app's own pattern, in metres, in the shape's color).
+ */
+export type SceneMaterial = "matte" | "glass" | "metal" | "screen" | "tile" | "wood" | (string & {});
+export const SCENE_MATERIALS = ["matte", "glass", "metal", "screen", "tile", "wood"] as const;
+
+/**
+ * A quiet name on the floor (UI version 11): a room's. Not tappable and not a component of the page; read out after
+ * alt.
+ */
+export interface SceneLabel {
+  text: string;
+  at: number[];
+  height?: number;
+}
+
+/**
+ * A device in the model (UI version 11): a pin at its place with its label and state, in tone's role color or color's
+ * named color (never both); with light on, the model lights up around it. Tapping it does its action, as a tile's.
+ * state is required when a tone other than neutral, a color or a light that is on says something, so it never rides
+ * on color or light alone. A scene has at most 16 pins with a light on.
+ */
+export interface ScenePin {
+  id: string;
+  at: number[];
+  /** Metres above the floor: a ceiling lamp's 2.4, an AC's 2.2. 0 when absent. */
+  height?: number;
+  label: string;
+  /** In plain words: On, Off, 26 °C. */
+  state?: string;
+  icon?: NavIcon;
+  tone?: Tone;
+  color?: Color;
+  light?: SceneLight;
+  action?: Action;
+}
+
+/**
+ * A lamp's light (UI version 11): when on, the model is lit around the pin, warm or cool. Off (the default) adds no
+ * light.
+ */
+export interface SceneLight {
+  on?: boolean;
+  warmth?: SceneWarmth;
+}
+
+/**
+ * warm (the default): a lamp's yellow light; cool: a white one.
+ */
+export type SceneWarmth = "warm" | "cool" | (string & {});
+export const SCENE_WARMTHS = ["warm", "cool"] as const;
+
+/**
+ * An interactive native map (UI version 12): route polylines and markers (waypoints, origin, destination, pins) with
+ * distance/duration metadata and external https map links. Drawn as a snapshot preview in cards and inline tool
+ * views; tapping opens an interactive sheet unless static is true. An older app gets the caption, route summaries,
+ * marker rows and links.
+ */
+export interface MapComponent {
+  type: "map";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
+  /** Keeps camera state across redraws of the page. */
+  key?: string;
+  title?: string;
+  /** Read out by screen readers and shown as fallback text when the map cannot be drawn. */
+  alt: string;
+  caption?: string;
+  aspect?: ImageAspect;
+  viewport?: MapViewport;
+  markers?: MapMarker[];
+  routes?: MapRoute[];
+  links?: MapLink[];
+  /** When true, stays a non-interactive snapshot and does not open an interactive sheet. */
+  static?: boolean;
+  /**
+   * When true (or when multiple routes/stops exist without a compact override), shows a companion route/stop list
+   * beneath the map.
+   */
+  show_list?: boolean;
+}
+
+/**
+ * Travel mode of a route polyline (UI version 12).
+ */
+export type MapTravelMode = "driving" | "walking" | "transit" | "cycling" | (string & {});
+export const MAP_TRAVEL_MODES = ["driving", "walking", "transit", "cycling"] as const;
+
+/**
+ * Semantic role of a marker on a map (UI version 12).
+ */
+export type MapMarkerKind = "origin" | "destination" | "waypoint" | "pin" | "user" | (string & {});
+export const MAP_MARKER_KINDS = ["origin", "destination", "waypoint", "pin", "user"] as const;
+
+/**
+ * A geographic point in WGS-84 (UI version 12).
+ */
+export interface MapCoordinate {
+  lat: number;
+  lon: number;
+}
+
+/**
+ * Initial map framing in WGS-84 when not auto-fitted to markers and routes (UI version 12).
+ */
+export interface MapViewport {
+  center: MapCoordinate;
+  span_lat?: number;
+  span_lon?: number;
+}
+
+/**
+ * One location pin on a map (UI version 12), in tone's role color or color's named color (never both).
+ */
+export interface MapMarker {
+  id: string;
+  lat: number;
+  lon: number;
+  kind?: MapMarkerKind;
+  label: string;
+  subtitle?: string;
+  detail?: string;
+  icon?: NavIcon;
+  tone?: Tone;
+  color?: Color;
+  action?: Action;
+}
+
+/**
+ * One route polyline on a map (UI version 12), in WGS-84 coordinates.
+ */
+export interface MapRoute {
+  id: string;
+  label?: string;
+  mode?: MapTravelMode;
+  distance_meters?: number;
+  duration_seconds?: number;
+  summary?: string;
+  selected?: boolean;
+  tone?: Tone;
+  color?: Color;
+  points: MapCoordinate[];
+}
+
+/**
+ * An https link shown beside or inside a map component (UI version 12).
+ */
+export interface MapLink {
+  title: string;
+  url: string;
 }
 
 /**
@@ -2011,21 +3584,56 @@ export interface Tile {
   control?: RowControl;
   actions?: RowAction[];
   action?: Action;
+  /** Draws the tile as a ring (UI version 9): never with an image or a spark. */
+  gauge?: Gauge;
+}
+
+/**
+ * A tile's ring (UI version 9), for a quota or a usage: filled to ratio, with the tile's value and the unit in its
+ * centre (the percentage when the tile has no value), the title below. Without color, the tile's color, else the
+ * app's accent. An older app gets the tile without it: the unit after the value, the percentage in the subtitle, the
+ * color as the tile's.
+ */
+export interface Gauge {
+  /** How full the ring is, 0 to 1. */
+  ratio: number;
+  /** A short word under the value (USD, GB, h), as a control's unit. */
+  unit?: string;
+  color?: Color;
 }
 
 /**
  * stack: sections one under another. split: on a wide screen the side pane's sections in a column at the start, the
  * rest beside it, each scrolling on its own; on a narrow one the side pane folds into a bar on top that opens as a
- * sheet.
+ * sheet. columns (UI version 8): on a wide screen the sections are cards in a grid, two columns or three when there
+ * is room, in reading order (left to right, then down), each row as tall as its tallest card; on a narrow one a
+ * single column, as stack. An older app gets stack.
  */
-export type Layout = "stack" | "split" | (string & {});
-export const LAYOUTS = ["stack", "split"] as const;
+export type Layout = "stack" | "split" | "columns" | (string & {});
+export const LAYOUTS = ["stack", "split", "columns"] as const;
 
 /**
  * Where a section of a split view goes.
  */
 export type Pane = "main" | "side" | (string & {});
 export const PANES = ["main", "side"] as const;
+
+/**
+ * How much of a row of a columns view a section takes (UI version 8): full, the whole row; absent, one column. Other
+ * layouts ignore it.
+ */
+export type SectionSpan = "full" | (string & {});
+export const SECTION_SPANS = ["full"] as const;
+
+/**
+ * A link beside a section's title (UI version 8), such as the page that has all of it: pressing it calls ui.action
+ * with action (which may answer with a push) or pushes action.push. An older app on a full page gets it as the
+ * section's last row.
+ */
+export interface SectionLink {
+  title: string;
+  action: Action;
+}
 
 export type FileStatus = "added" | "modified" | "deleted" | "renamed" | (string & {});
 export const FILE_STATUSES = ["added", "modified", "deleted", "renamed"] as const;
@@ -2143,6 +3751,36 @@ export interface AssistantView {
   view: View;
   created_at: string;
   updated_at: string;
+  /** Fail-closed context sensitivity classification for Phase 3 HTML/MCP execution routing. */
+  sensitivity?: ViewSensitivity;
+  /**
+   * Where the card is pinned in its conversation besides where it was shown; absent for none. A conversation has at
+   * most one pinned card.
+   */
+  pin?: AssistantViewPin;
+}
+
+/**
+ * Where a live card is pinned in its conversation (#23000): top, a bar under the conversation's header that opens to
+ * the card, in place of the card in the transcript. A client that does not draw the bar, or does not know the value,
+ * draws the card where it was shown.
+ */
+export type AssistantViewPin = "top";
+export const ASSISTANT_VIEW_PINS: readonly AssistantViewPin[] = ["top"];
+
+/** A AssistantViewPin this app does not know, kept as it came. */
+export interface UnknownAssistantViewPin {
+  unknown: string;
+}
+
+/** A raw AssistantViewPin: one this app knows, or UnknownAssistantViewPin with the raw value. */
+export function parseAssistantViewPin(raw: string): AssistantViewPin | UnknownAssistantViewPin {
+  const known = ASSISTANT_VIEW_PINS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAssistantViewPin = { unknown: raw };
+  return unknown;
 }
 
 export interface ViewAction {
@@ -2258,8 +3896,8 @@ export interface Action {
    */
   reply?: string;
   /**
-   * Assistant only: an https URL or a validated persona/persona session, task, kb or file target, opened inside the
-   * app.
+   * Assistant only, except that a full extension page may open persona://session/<machine>/<session> or
+   * persona://task/<id>: an https URL or a validated persona session, task, kb or file target, opened inside the app.
    */
   open?: string;
   /** Assistant only: return one page within the card. */
@@ -2270,10 +3908,15 @@ export interface Action {
    */
   push?: Push;
   /**
-   * Values the action carries (UI version 4): sent with the page's and the component's values, these winning on a
-   * name they share. An older app sends none.
+   * Local DataModel mutation map (UI version 14). Mutually exclusive with reply/open/push/pop; cannot combine with
+   * confirm or submit; never consumes persistent reply.
    */
-  values?: Record<string, string>;
+  set?: SetActionTarget;
+  /**
+   * Values the action carries (UI version 4; BindableString entries in UI version 14): sent with the page's and the
+   * component's values, these winning on a name they share. An older app sends none.
+   */
+  values?: Record<string, BindableString>;
 }
 
 /**
@@ -2362,10 +4005,20 @@ export interface EmptyButton {
   action: Action;
 }
 
-export interface Badge {
-  text: string;
-  tone?: Tone;
+/**
+ * One of an assistant card's counts (#23000): how many there are of one thing the card lists, its short label and its
+ * named color. The hub's words and color: a client draws them as they come, never counting the card's rows itself.
+ */
+export interface ViewCount {
+  label: string;
+  count: number;
   color?: Color;
+}
+
+export interface Badge {
+  text: BindableString;
+  tone?: BindableTone;
+  color?: BindableColor;
 }
 
 export interface Choice {
@@ -2399,10 +4052,10 @@ export interface ChartPoint {
 }
 
 export interface Stat {
-  label: string;
-  value: string;
-  detail?: string;
-  tone?: Tone;
+  label: BindableString;
+  value: BindableString;
+  detail?: BindableString;
+  tone?: BindableTone;
   spark?: Spark;
 }
 
@@ -2486,10 +4139,299 @@ export interface CardPart {
 }
 
 /**
+ * Presentation mode for an assistant or extension card (UI version 14).
+ */
+export type ViewDisplayMode = "inline" | "side_panel" | "fullscreen" | (string & {});
+export const VIEW_DISPLAY_MODES = ["inline", "side_panel", "fullscreen"] as const;
+
+/**
+ * Fail-closed context sensitivity classification for assistant HTML/MCP cards (UI version 14).
+ */
+export type ViewSensitivity = "sensitive" | "non_sensitive" | (string & {});
+export const VIEW_SENSITIVITIES = ["sensitive", "non_sensitive"] as const;
+
+/**
+ * Bounded client-local reactive data store for UI version 14 (max 32 KB UTF-8, <= 128 keys total recursively, max
+ * depth 4, max array length 256, leaf primitives only).
+ */
+export interface DataModel {
+  /** Extra keys are opaque JSON; declared properties keep their own types. */
+  [key: string]: unknown;
+}
+
+/**
+ * Exact allowlist of 28 deterministic pure expression operators (UI version 14).
+ */
+export type ExprOp = "add" | "sub" | "mul" | "div" | "mod" | "round" | "clamp" | "min" | "max" | "eq" | "ne" | "lt" | "lte" | "gt" | "gte" | "and" | "or" | "not" | "if" | "fmt" | "concat" | "fixed" | "percent" | "get" | "len" | "map" | "index" | "lookup" | (string & {});
+export const EXPR_OPS = ["add", "sub", "mul", "div", "mod", "round", "clamp", "min", "max", "eq", "ne", "lt", "lte", "gt", "gte", "and", "or", "not", "if", "fmt", "concat", "fixed", "percent", "get", "len", "map", "index", "lookup"] as const;
+
+/**
+ * One element of an $expr S-expression array (operator name, scalar literal, or nested $expr call) (UI version 14).
+ * Opaque JSON: An $expr array holds an allowlisted operator name followed by JSON scalar literals or recursive $expr
+ * AST nodes validated by CheckExpr.
+ */
+export type ExprArg = unknown;
+
+/**
+ * Deterministic allowlisted expression call node (UI version 14): {"$expr": [op, ...args]} (array length 1..16, max
+ * AST depth 8, max 200 nodes).
+ */
+export interface ExprCall {
+  $expr: ExprArg[];
+}
+
+/**
+ * Deterministic allowlisted expression AST node (max AST depth 8, max 200 nodes). Form: {"$expr": [op, ...args]} or
+ * JSON scalar.
+ */
+export type ExprNode = ExprCall | string | number | boolean | null;
+
+/**
+ * String literal (<= 2000 chars) or $expr binding (UI version 14).
+ */
+export type BindableString = string | ExprCall;
+
+/**
+ * Finite number literal or $expr binding (UI version 14).
+ */
+export type BindableNumber = number | ExprCall;
+
+/**
+ * Boolean literal or $expr binding (UI version 14).
+ */
+export type BindableBoolean = boolean | ExprCall;
+
+/**
+ * Semantic Tone or $expr binding (UI version 14).
+ */
+export type BindableTone = Tone | ExprCall;
+
+/**
+ * Named Color or $expr binding (UI version 14).
+ */
+export type BindableColor = Color | ExprCall;
+
+/**
+ * Local DataModel mutation map (UI version 14). Mutates 1..16 keys in View.model locally with zero Hub roundtrip and
+ * never consumes persistent reply.
+ */
+export interface SetActionTarget {
+  /** Extra keys are opaque JSON; declared properties keep their own types. */
+  [key: string]: unknown;
+}
+
+/**
+ * Stable identifier of a cell within a cell_strip or matrix_grid (UI version 14).
+ */
+export type CellID = string & { readonly __brand: "CellID" };
+/** A CellID from its raw string. */
+export function cellID(raw: string): CellID {
+  return raw as CellID;
+}
+
+/**
+ * One cell of a cell_strip or matrix_grid (UI version 14).
+ */
+export interface CellItem {
+  id?: CellID;
+  label: BindableString;
+  value?: BindableString;
+  tone?: BindableTone;
+  color?: BindableColor;
+  active?: BindableBoolean;
+  width_ratio?: BindableNumber;
+}
+
+/**
+ * A horizontal strip of proportional or uniform cells for byte masks, SIMD lanes, cache lines and traffic splits (UI
+ * version 14).
+ */
+export interface CellStripComponent {
+  type: "cell_strip";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
+  key?: string;
+  title?: BindableString;
+  caption?: BindableString;
+  cells: CellItem[];
+}
+
+/**
+ * A 2D grid of cells with optional row and column labels for matrices, attention weights and memory layouts (UI
+ * version 14).
+ */
+export interface MatrixGridComponent {
+  type: "matrix_grid";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
+  key?: string;
+  title?: BindableString;
+  columns: number;
+  row_labels?: BindableString[];
+  col_labels?: BindableString[];
+  cells: CellItem[];
+}
+
+/**
+ * Allowlisted vector primitive kind inside a diagram component (UI version 14).
+ */
+export type DiagramNodeKind = "rect" | "circle" | "line" | "path" | "text" | "group";
+export const DIAGRAM_NODE_KINDS: readonly DiagramNodeKind[] = ["rect", "circle", "line", "path", "text", "group"];
+
+/** A DiagramNodeKind this app does not know, kept as it came. */
+export interface UnknownDiagramNodeKind {
+  unknown: string;
+}
+
+/** A raw DiagramNodeKind: one this app knows, or UnknownDiagramNodeKind with the raw value. */
+export function parseDiagramNodeKind(raw: string): DiagramNodeKind | UnknownDiagramNodeKind {
+  const known = DIAGRAM_NODE_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownDiagramNodeKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Horizontal text alignment inside a diagram node (UI version 14).
+ */
+export type DiagramTextAnchor = "start" | "middle" | "end" | (string & {});
+export const DIAGRAM_TEXT_ANCHORS = ["start", "middle", "end"] as const;
+
+/**
+ * One declarative vector node inside a diagram component (UI version 14). No scripts, external href/url() or
+ * foreignObject.
+ */
+export interface DiagramNode {
+  kind: DiagramNodeKind;
+  x?: BindableNumber;
+  y?: BindableNumber;
+  x2?: BindableNumber;
+  y2?: BindableNumber;
+  w?: BindableNumber;
+  h?: BindableNumber;
+  r?: BindableNumber;
+  rx?: BindableNumber;
+  d?: string;
+  text?: BindableString;
+  text_anchor?: DiagramTextAnchor;
+  fill_tone?: BindableTone;
+  fill_color?: BindableColor;
+  stroke_tone?: BindableTone;
+  stroke_color?: BindableColor;
+  stroke_width?: BindableNumber;
+  opacity?: BindableNumber;
+  children?: DiagramNode[];
+}
+
+/**
+ * An allowlisted declarative vector diagram rendered natively on every client (UI version 14).
+ */
+export interface DiagramComponent {
+  type: "diagram";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
+  key?: string;
+  alt: string;
+  view_box: number[];
+  aspect?: ImageAspect;
+  nodes: DiagramNode[];
+}
+
+/**
+ * Node kind inside a structured formula component (UI version 14).
+ */
+export type FormulaTermKind = "symbol" | "op" | "value" | "fraction" | "group";
+export const FORMULA_TERM_KINDS: readonly FormulaTermKind[] = ["symbol", "op", "value", "fraction", "group"];
+
+/** A FormulaTermKind this app does not know, kept as it came. */
+export interface UnknownFormulaTermKind {
+  unknown: string;
+}
+
+/** A raw FormulaTermKind: one this app knows, or UnknownFormulaTermKind with the raw value. */
+export function parseFormulaTermKind(raw: string): FormulaTermKind | UnknownFormulaTermKind {
+  const known = FORMULA_TERM_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownFormulaTermKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * One structured term of a formula (UI version 14).
+ */
+export interface FormulaTerm {
+  kind: FormulaTermKind;
+  text?: BindableString;
+  sub?: BindableString;
+  sup?: BindableString;
+  tone?: BindableTone;
+  color?: BindableColor;
+  num?: FormulaTerm[];
+  den?: FormulaTerm[];
+  children?: FormulaTerm[];
+}
+
+/**
+ * A structured mathematical or compute formula block with live $expr-bound values (UI version 14).
+ */
+export interface FormulaComponent {
+  type: "formula";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
+  key?: string;
+  title?: BindableString;
+  terms: FormulaTerm[];
+  caption?: BindableString;
+}
+
+/**
+ * Control bar interaction kind (UI version 14): pills or slider.
+ */
+export type ControlBarKind = "pills" | "slider" | (string & {});
+export const CONTROL_BAR_KINDS = ["pills", "slider"] as const;
+
+/**
+ * Scalar value assigned to View.model by a control_bar option (UI version 14).
+ */
+export type ControlBarValue = string | number | boolean;
+
+/**
+ * One selectable pill option of a control_bar (UI version 14).
+ */
+export interface ControlBarOption {
+  label: string;
+  value: ControlBarValue;
+}
+
+/**
+ * A client-local reactive control bar (pills or slider) bound to a View.model key with zero Hub roundtrip (UI version
+ * 14).
+ */
+export interface ControlBarComponent {
+  type: "control_bar";
+  /** Whether to show this item. Defaults to true. A binding can read the local view model. */
+  visible?: BindableBoolean;
+  key?: string;
+  kind: ControlBarKind;
+  label?: string;
+  bind: string;
+  options?: ControlBarOption[];
+  min?: number;
+  max?: number;
+  /** Positive step size (> 0, checked by the hub). */
+  step?: number;
+  unit?: string;
+}
+
+/**
  * What a source supports (docs "3. Capabilities"). The apps show only what is supported; an unknown one is ignored.
  */
-export type MessagingCapability = "accounts" | "pinned" | "mentions" | "attachments" | "attachment_replies" | "threads" | "topics" | "reactions" | "read_receipts" | "chat_pins" | "profiles" | "url_previews" | "documents" | "doc_comments" | "posts" | "edit_history" | "translation" | (string & {});
-export const MESSAGING_CAPABILITIES = ["accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"] as const;
+export type MessagingCapability = "send" | "read" | "read_only" | "accounts" | "pinned" | "mentions" | "attachments" | "attachment_replies" | "threads" | "topics" | "reactions" | "read_receipts" | "chat_pins" | "profiles" | "url_previews" | "documents" | "doc_comments" | "posts" | "edit_history" | "translation" | (string & {});
+export const MESSAGING_CAPABILITIES = ["send", "read", "read_only", "accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"] as const;
 
 /**
  * A message box mode besides plain (docs "7. Composer modes"): what is sent is handled by the extension (encoded,
@@ -2580,6 +4522,8 @@ export interface MessagingAccount {
   id: string;
   name?: string;
   avatar?: string;
+  /** Hub-supplied avatar path derived from avatar. Old sources supply only avatar. */
+  avatar_url?: string;
   tenant?: string;
   signed_in: boolean;
   unread?: number;
@@ -2597,6 +4541,8 @@ export interface MessagingConversation {
   id: string;
   name: string;
   avatar?: string;
+  /** Hub-supplied avatar path derived from avatar. Old sources supply only avatar. */
+  avatar_url?: string;
   kind: MessagingConversationKind;
   unread: number;
   marked_unread?: boolean;
@@ -2621,6 +4567,8 @@ export interface MessagingPerson {
   id?: string;
   name: string;
   avatar?: string;
+  /** Hub-supplied avatar path derived from avatar. Old sources supply only avatar. */
+  avatar_url?: string;
   kind?: string;
 }
 
@@ -3034,6 +4982,8 @@ export interface MessagingProfile {
   id: string;
   name: string;
   avatar?: string;
+  /** Hub-supplied avatar path derived from avatar. Old sources supply only avatar. */
+  avatar_url?: string;
   cover?: string;
   kind?: string;
   subtitle?: string;
@@ -3511,4 +5461,1246 @@ export interface UIPageSnapshot {
   version: number;
   rootKey: string;
   view: View;
+}
+
+/**
+ * Opaque stable identifier of a stream protocol 2 surface (UI version 14). Never an authority claim or a credential.
+ */
+export type SurfaceID = string & { readonly __brand: "SurfaceID" };
+/** A SurfaceID from its raw string. */
+export function surfaceID(raw: string): SurfaceID {
+  return raw as SurfaceID;
+}
+
+/**
+ * Opens a stream protocol 2 surface in read-only mode (persistent reply/open actions locked until surface_commit
+ * passes CheckAssistantView and registration).
+ */
+export interface SurfaceBeginFrame {
+  op: "surface_begin";
+  protocol: 2;
+  surface_id: SurfaceID;
+  seq: number;
+  ui_version: number;
+  title?: string;
+  fallback: string;
+  display_mode?: ViewDisplayMode;
+  model?: DataModel;
+}
+
+/**
+ * Applies an RFC 7396 Merge Patch subset to View.model while enforcing UI v14 DataModel budgets and prototype-key
+ * rejection.
+ */
+export interface SurfacePatchModelFrame {
+  op: "patch_model";
+  protocol: 2;
+  surface_id: SurfaceID;
+  seq: number;
+  patch: DataModel;
+}
+
+/**
+ * Creates, updates, reorders or removes a keyed section in a stream protocol 2 surface.
+ */
+export interface SurfacePatchSectionFrame {
+  op: "patch_section";
+  protocol: 2;
+  surface_id: SurfaceID;
+  seq: number;
+  section_key: string;
+  title?: string;
+  footer?: string;
+  before_section?: string;
+  remove?: boolean;
+}
+
+/**
+ * Atomically inserts, replaces or removes a complete component node by section_key and item_key (never partial
+ * property merges).
+ */
+export interface SurfacePatchItemFrame {
+  op: "patch_item";
+  protocol: 2;
+  surface_id: SurfaceID;
+  seq: number;
+  section_key: string;
+  item_key: string;
+  before_item?: string;
+  item?: Component;
+  remove?: boolean;
+}
+
+/**
+ * Finalizes a stream protocol 2 surface, triggering full CheckAssistantView validation and registration.
+ */
+export interface SurfaceCommitFrame {
+  op: "surface_commit";
+  protocol: 2;
+  surface_id: SurfaceID;
+  seq: number;
+  /**
+   * Set true by the Hub only after CheckAssistantView and durable registration succeed, lifting the read-only lock on
+   * persistent reply/open actions.
+   */
+  registered?: boolean;
+  view_key?: string;
+  version?: number;
+}
+
+/**
+ * Aborts a stream protocol 2 surface safely to plain-text fallback while keeping persistent actions locked.
+ */
+export interface SurfaceAbortFrame {
+  op: "surface_abort";
+  protocol: 2;
+  surface_id: SurfaceID;
+  seq: number;
+  reason?: string;
+  fallback?: string;
+}
+
+/**
+ * One JSONL frame of stream protocol 2 (UI version 14) carrying surface_id and monotonic seq.
+ */
+export type SurfaceStreamFrame =
+  | SurfaceBeginFrame
+  | SurfacePatchModelFrame
+  | SurfacePatchSectionFrame
+  | SurfacePatchItemFrame
+  | SurfaceCommitFrame
+  | SurfaceAbortFrame;
+export const SURFACE_STREAM_FRAME_OPS = ["surface_begin", "patch_model", "patch_section", "patch_item", "surface_commit", "surface_abort"] as const;
+export const SURFACE_STREAM_FRAME_SINCE: Record<string, number> = { surface_begin: 14, patch_model: 14, patch_section: 14, patch_item: 14, surface_commit: 14, surface_abort: 14 };
+
+/**
+ * WebSocket event type of a stream protocol 2 surface envelope.
+ */
+export type SurfaceStreamEnvelopeType = "assistant_surface_stream";
+export const SURFACE_STREAM_ENVELOPE_TYPES: readonly SurfaceStreamEnvelopeType[] = ["assistant_surface_stream"];
+
+/** A SurfaceStreamEnvelopeType this app does not know, kept as it came. */
+export interface UnknownSurfaceStreamEnvelopeType {
+  unknown: string;
+}
+
+/** A raw SurfaceStreamEnvelopeType: one this app knows, or UnknownSurfaceStreamEnvelopeType with the raw value. */
+export function parseSurfaceStreamEnvelopeType(raw: string): SurfaceStreamEnvelopeType | UnknownSurfaceStreamEnvelopeType {
+  const known = SURFACE_STREAM_ENVELOPE_TYPES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSurfaceStreamEnvelopeType = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Hub-relayed WebSocket envelope for assistant stream protocol 2 surface updates.
+ */
+export type SurfaceStreamEnvelope = {
+  type: SurfaceStreamEnvelopeType;
+  conversation: string;
+  surface_id: SurfaceID;
+  /** True while streaming or aborted; becomes false only on a Hub-verified surface_commit with registered: true. */
+  readonly: boolean;
+} & (
+  | { frame: SurfaceStreamFrame }
+);
+
+/**
+ * Whether the provider can work on this computer: ready; needs_install (its tool is not on the computer: the first
+ * offload asks to install it, OffloadTool); needs_setup (the user has to set it up first, in the extension's
+ * settings: detail says what); unavailable (detail says why).
+ */
+export type OffloadState = "ready" | "needs_install" | "needs_setup" | "unavailable" | (string & {});
+export const OFFLOAD_STATES = ["ready", "needs_install", "needs_setup", "unavailable"] as const;
+
+/**
+ * What an offloaded item was: a file, a dir (folder), an app, an app's data (app_data), a bundle of items moved
+ * together, a session archive, or other.
+ */
+export type OffloadItemKind = "file" | "dir" | "app" | "app_data" | "bundle" | "session" | "other" | (string & {});
+export const OFFLOAD_ITEM_KINDS = ["file", "dir", "app", "app_data", "bundle", "session", "other"] as const;
+
+/**
+ * What offload.run does: offload (move paths away) or restore (bring items back by id).
+ */
+export type OffloadAction = "offload" | "restore" | (string & {});
+export const OFFLOAD_ACTIONS = ["offload", "restore"] as const;
+
+/**
+ * offload.run's answer: started (a job runs: job), needs_install (the tool is missing and install was not given:
+ * nothing happened; tool), refused (nothing happened; items say why), ok (a dry run's answer: items).
+ */
+export type OffloadRunStatus = "started" | "needs_install" | "refused" | "ok" | (string & {});
+export const OFFLOAD_RUN_STATUSES = ["started", "needs_install", "refused", "ok"] as const;
+
+/**
+ * A job: running, done, failed (error says why) or canceled.
+ */
+export type OffloadJobState = "running" | "done" | "failed" | "canceled" | (string & {});
+export const OFFLOAD_JOB_STATES = ["running", "done", "failed", "canceled"] as const;
+
+/**
+ * What a running job does now: install (its tool), check, upload, verify, cleanup (removing the originals), download
+ * (a restore).
+ */
+export type OffloadPhase = "install" | "check" | "upload" | "verify" | "cleanup" | "download" | (string & {});
+export const OFFLOAD_PHASES = ["install", "check", "upload", "verify", "cleanup", "download"] as const;
+
+/**
+ * One item of a job: pending, running, done, failed or skipped.
+ */
+export type OffloadJobItemStatus = "pending" | "running" | "done" | "failed" | "skipped" | (string & {});
+export const OFFLOAD_JOB_ITEM_STATUSES = ["pending", "running", "done", "failed", "skipped"] as const;
+
+/**
+ * The program the provider needs on the computer. source is one sentence in the caller's language saying where it
+ * comes from and where it is installed; the install confirmation shows it.
+ */
+export interface OffloadTool {
+  name: string;
+  title?: string;
+  version?: string;
+  installed: boolean;
+  source?: string;
+  detail?: string;
+}
+
+/**
+ * One item the provider holds of this computer. bytes is the size it had on disk, what the map draws so both sides
+ * share one scale; stored_bytes what it takes where it is stored; origin_path where it was and where a restore puts
+ * it; stub_path the placeholder left behind, if any; local_bytes what of it is still on the computer (a cache). Times
+ * are Unix seconds.
+ */
+export interface OffloadItem {
+  id: string;
+  name: string;
+  kind: OffloadItemKind;
+  bytes: number;
+  stored_bytes?: number;
+  origin_path?: string;
+  stub_path?: string;
+  local_bytes?: number;
+  offloaded_at?: number;
+  used_at?: number;
+  /** Items moved together share a group (an app and its data). */
+  group?: string;
+  restorable: boolean;
+}
+
+/**
+ * What the inventory left out past its 500 largest items.
+ */
+export interface OffloadMore {
+  count: number;
+  bytes: number;
+}
+
+/**
+ * offload.inventory: what the provider holds of machine. refresh asks it not to answer from its own cache.
+ */
+export interface OffloadInventoryParams {
+  contribution: string;
+  locale: string;
+  machine: UIMachine;
+  refresh?: boolean;
+}
+
+/**
+ * What the provider holds of the computer, largest first, at most 500 items (the rest summed in more). at is when it
+ * was read (Unix seconds); total_bytes the items' bytes together, stored_bytes what they take where they are stored;
+ * partial when the list may be incomplete. items may be left out when there are none; the manager's answer to the
+ * apps always has it.
+ */
+export interface OffloadInventory {
+  state: OffloadState;
+  detail?: string;
+  tool?: OffloadTool;
+  at: number;
+  total_bytes: number;
+  stored_bytes?: number;
+  partial?: boolean;
+  items?: OffloadItem[];
+  more?: OffloadMore;
+}
+
+/**
+ * offload.run: offload paths (absolute, on machine, each already agreed by the node's protection rules) or restore
+ * items (ids of the inventory), at most 50. dry_run only checks and answers status ok with each item; install lets
+ * the job install the tool first (the user agreed to that too). request_id is the same for a retry of the same
+ * request.
+ */
+export interface OffloadRunParams {
+  contribution: string;
+  locale: string;
+  machine: UIMachine;
+  action: OffloadAction;
+  paths?: string[];
+  items?: string[];
+  dry_run?: boolean;
+  install?: boolean;
+  request_id: string;
+}
+
+/**
+ * One path or item of a run's answer: why it is refused (reason, in the caller's language), or a dry run's verdict
+ * (ok, bytes). refusal is set only by the manager, when the computer's own protection rules refused the path before
+ * the program was asked (a machine.storage.check refusal code: credentials, app_managed, ...).
+ */
+export interface OffloadRunItem {
+  path?: string;
+  id?: string;
+  ok?: boolean;
+  reason?: string;
+  refusal?: string;
+  bytes?: number;
+}
+
+/**
+ * offload.run's answer (OffloadRunStatus).
+ */
+export interface OffloadRunResult {
+  status: OffloadRunStatus;
+  job?: string;
+  tool?: OffloadTool;
+  items?: OffloadRunItem[];
+}
+
+/**
+ * offload.job and offload.cancel: the job offload.run started.
+ */
+export interface OffloadJobParams {
+  contribution: string;
+  locale: string;
+  machine: UIMachine;
+  job: string;
+}
+
+/**
+ * One path (offload) or item (restore) of a job.
+ */
+export interface OffloadJobItem {
+  path?: string;
+  id?: string;
+  status: OffloadJobItemStatus;
+  error?: string;
+  bytes?: number;
+}
+
+/**
+ * How a job goes. A job belongs to the extension: a client that lost track asks the inventory again. items may be
+ * left out; the manager's answer to the apps always has it.
+ */
+export interface OffloadJob {
+  state: OffloadJobState;
+  phase?: OffloadPhase;
+  done_bytes: number;
+  total_bytes: number;
+  freed_bytes?: number;
+  error?: string;
+  items?: OffloadJobItem[];
+}
+
+/**
+ * One enabled disk_offload contribution, as GET /api/v1/extensions/-/offload lists it for the apps.
+ */
+export interface OffloadProvider {
+  extension: string;
+  id: string;
+  name: string;
+  kinds: DiskOffloadKind[];
+  restore: boolean;
+}
+
+/**
+ * GET /api/v1/extensions/-/offload?machine=: the providers the map can offer on that computer.
+ */
+export interface OffloadProviders {
+  providers: OffloadProvider[];
+}
+
+/**
+ * POST /api/v1/extensions/{id}/-/offload/{cid}/run, an app's request: without dry_run or confirm it is refused
+ * (confirmation_required); install only after the user agreed to the tool's install confirmation.
+ */
+export interface OffloadRunRequest {
+  machine: string;
+  action: OffloadAction;
+  paths?: string[];
+  items?: string[];
+  dry_run?: boolean;
+  confirm?: boolean;
+  install?: boolean;
+}
+
+/**
+ * The run route's 202 answer: the job to follow with GET …/jobs/{job}.
+ */
+export interface OffloadStarted {
+  job: string;
+}
+
+/**
+ * An offload route's error: error in the reader's language and a code (bad_request, confirmation_required, read_only,
+ * not_found, machine_offline, node_outdated, tool_install_required with tool, offload_refused with items,
+ * plugin_failed (detail: the provider's own words, one line), usage_failed, deadline).
+ */
+export interface OffloadError {
+  error: string;
+  code: string;
+  tool?: OffloadTool;
+  detail?: string;
+  items?: OffloadRunItem[];
+}
+
+/**
+ * A provider's own name for a set of credentials, a project or a panel login: opaque to the hub, never a secret.
+ */
+export type CloudAccountID = string & { readonly __brand: "CloudAccountID" };
+/** A CloudAccountID from its raw string. */
+export function cloudAccountID(raw: string): CloudAccountID {
+  return raw as CloudAccountID;
+}
+
+/**
+ * An instance's id at its vendor: opaque to the hub, kept as given.
+ */
+export type CloudInstanceID = string & { readonly __brand: "CloudInstanceID" };
+/** A CloudInstanceID from its raw string. */
+export function cloudInstanceID(raw: string): CloudInstanceID {
+  return raw as CloudInstanceID;
+}
+
+/**
+ * A snapshot's id at its vendor.
+ */
+export type CloudSnapshotID = string & { readonly __brand: "CloudSnapshotID" };
+/** A CloudSnapshotID from its raw string. */
+export function cloudSnapshotID(raw: string): CloudSnapshotID {
+  return raw as CloudSnapshotID;
+}
+
+/**
+ * One request to act, the same for its retries.
+ */
+export type CloudRequestID = string & { readonly __brand: "CloudRequestID" };
+/** A CloudRequestID from its raw string. */
+export function cloudRequestID(raw: string): CloudRequestID {
+  return raw as CloudRequestID;
+}
+
+/**
+ * A computer's id at the hub.
+ */
+export type CloudMachineID = string & { readonly __brand: "CloudMachineID" };
+/** A CloudMachineID from its raw string. */
+export function cloudMachineID(raw: string): CloudMachineID {
+  return raw as CloudMachineID;
+}
+
+/**
+ * A cloud_hosts contribution's id (manifest.schema.json ID).
+ */
+export type CloudProviderID = string & { readonly __brand: "CloudProviderID" };
+/** A CloudProviderID from its raw string. */
+export function cloudProviderID(raw: string): CloudProviderID {
+  return raw as CloudProviderID;
+}
+
+/**
+ * A custom action's id, as the manifest declares it (manifest.schema.json ID).
+ */
+export type CloudCustomActionID = string & { readonly __brand: "CloudCustomActionID" };
+/** A CloudCustomActionID from its raw string. */
+export function cloudCustomActionID(raw: string): CloudCustomActionID {
+  return raw as CloudCustomActionID;
+}
+
+/**
+ * One line for people, in the reader's language: why something failed or was refused. Free text, not a closed set.
+ */
+export type CloudMessage = string;
+
+/**
+ * error.code a provider answers besides the base ErrorCode: not_found (no such instance or account, or the
+ * credentials cannot see it), not_signed_in (credentials are missing, expired or refused: the user sets them in the
+ * extension's settings), unsupported (this instance has no such action), invalid_state (the action does not apply to
+ * the state the instance is in, such as start on a running one), rate_limited (the vendor's API asks to slow down),
+ * capacity (the vendor has no capacity or quota for it now, such as a spot instance that cannot be placed), refused
+ * (the vendor said no: say why in message), failed (anything else, say why in message). The manager shows the message
+ * on one line, clipped.
+ */
+export type CloudErrorCode = "not_found" | "not_signed_in" | "unsupported" | "invalid_state" | "rate_limited" | "capacity" | "refused" | "failed";
+export const CLOUD_ERROR_CODES: readonly CloudErrorCode[] = ["not_found", "not_signed_in", "unsupported", "invalid_state", "rate_limited", "capacity", "refused", "failed"];
+
+/** A CloudErrorCode this app does not know, kept as it came. */
+export interface UnknownCloudErrorCode {
+  unknown: string;
+}
+
+/** A raw CloudErrorCode: one this app knows, or UnknownCloudErrorCode with the raw value. */
+export function parseCloudErrorCode(raw: string): CloudErrorCode | UnknownCloudErrorCode {
+  const known = CLOUD_ERROR_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudErrorCode = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * An instance's state in the words every vendor's are mapped to: running; stopped (off, and can be started);
+ * starting; stopping; rebooting; preempted (a spot instance the vendor took back: off, and start may bring it back);
+ * terminated (gone or being deleted: nothing acts on it); unknown (the provider cannot say).
+ */
+export type CloudInstanceState = "running" | "stopped" | "starting" | "stopping" | "rebooting" | "preempted" | "terminated" | "unknown";
+export const CLOUD_INSTANCE_STATES: readonly CloudInstanceState[] = ["running", "stopped", "starting", "stopping", "rebooting", "preempted", "terminated", "unknown"];
+
+/** A CloudInstanceState this app does not know, kept as it came. */
+export interface UnknownCloudInstanceState {
+  unknown: string;
+}
+
+/** A raw CloudInstanceState: one this app knows, or UnknownCloudInstanceState with the raw value. */
+export function parseCloudInstanceState(raw: string): CloudInstanceState | UnknownCloudInstanceState {
+  const known = CLOUD_INSTANCE_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudInstanceState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * What can be asked of an instance. Power: start, stop (a graceful shutdown), reboot (a graceful restart), hard_reset
+ * (reset without shutting the system down), force_stop (power off without shutting it down). Operations: sync_ip
+ * (read its addresses back from the vendor now), snapshot_list (its snapshots, asked with cloud.snapshots, never
+ * cloud.action), snapshot_create, console (a link to its page or console at the vendor), custom (one of the
+ * manifest's custom_actions, named by its id). The safety level of each is the hub's (manifest.schema.json
+ * CloudSafety): sync_ip, snapshot_list and console read; start, stop, reboot and snapshot_create confirm; hard_reset
+ * and force_stop destructive; a custom action's is the manifest's.
+ */
+export type CloudActionKind = "start" | "stop" | "reboot" | "hard_reset" | "force_stop" | "sync_ip" | "snapshot_list" | "snapshot_create" | "console" | "custom";
+export const CLOUD_ACTION_KINDS: readonly CloudActionKind[] = ["start", "stop", "reboot", "hard_reset", "force_stop", "sync_ip", "snapshot_list", "snapshot_create", "console", "custom"];
+
+/** A CloudActionKind this app does not know, kept as it came. */
+export interface UnknownCloudActionKind {
+  unknown: string;
+}
+
+/** A raw CloudActionKind: one this app knows, or UnknownCloudActionKind with the raw value. */
+export function parseCloudActionKind(raw: string): CloudActionKind | UnknownCloudActionKind {
+  const known = CLOUD_ACTION_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudActionKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * cloud.action's answer: done (it has taken effect: instance, snapshot or url say what is there now), accepted (the
+ * vendor took the request and the instance is on its way: read its state to follow), refused (nothing happened;
+ * message says why).
+ */
+export type CloudActionStatus = "done" | "accepted" | "refused";
+export const CLOUD_ACTION_STATUSES: readonly CloudActionStatus[] = ["done", "accepted", "refused"];
+
+/** A CloudActionStatus this app does not know, kept as it came. */
+export interface UnknownCloudActionStatus {
+  unknown: string;
+}
+
+/** A raw CloudActionStatus: one this app knows, or UnknownCloudActionStatus with the raw value. */
+export function parseCloudActionStatus(raw: string): CloudActionStatus | UnknownCloudActionStatus {
+  const known = CLOUD_ACTION_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudActionStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A snapshot: creating, ready, failed or deleting.
+ */
+export type CloudSnapshotState = "creating" | "ready" | "failed" | "deleting";
+export const CLOUD_SNAPSHOT_STATES: readonly CloudSnapshotState[] = ["creating", "ready", "failed", "deleting"];
+
+/** A CloudSnapshotState this app does not know, kept as it came. */
+export interface UnknownCloudSnapshotState {
+  unknown: string;
+}
+
+/** A raw CloudSnapshotState: one this app knows, or UnknownCloudSnapshotState with the raw value. */
+export function parseCloudSnapshotState(raw: string): CloudSnapshotState | UnknownCloudSnapshotState {
+  const known = CLOUD_SNAPSHOT_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudSnapshotState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * One instance of a provider: the account that holds it (the provider's own name for a set of credentials, a project
+ * or a panel login, never a secret) and its id at the vendor. Both are opaque to the hub and kept as given.
+ */
+export interface CloudInstanceRef {
+  account: CloudAccountID;
+  id: CloudInstanceID;
+}
+
+/**
+ * An instance's size. size is the vendor's name for it (its instance type, machine type or shape); cpu its virtual
+ * CPUs (a burstable share may be a fraction); memory_mb and disk_gb what it has.
+ */
+export interface CloudSpec {
+  size?: string;
+  cpu?: number;
+  memory_mb?: number;
+  disk_gb?: number;
+  arch?: string;
+  os?: string;
+}
+
+/**
+ * What ends or interrupts an instance. spot: the vendor may take it back at any time (spot, preemptible). expires_at:
+ * when what was paid for ends. renews_at: when it is charged or renewed next. keepalive_at: by when the account has
+ * to show activity to keep it (a free tier's idle rule). auto_renew: it renews by itself.
+ */
+export interface CloudLifecycle {
+  spot?: boolean;
+  expires_at?: string;
+  renews_at?: string;
+  keepalive_at?: string;
+  auto_renew?: boolean;
+}
+
+/**
+ * One instance as its provider reads it. account and id name it (CloudInstanceRef); display_name is what people call
+ * it. public_ips and private_ips are plain IPv4 or IPv6 addresses, the one to reach it by first. console_url is an
+ * https address of its page at the vendor, without credentials. actions are what can be asked of this instance now
+ * (never custom; snapshot_list means cloud.snapshots answers), custom_actions the manifest's custom actions that
+ * apply to it. observed_at is when the provider read it from the vendor. state_detail says more about the state in
+ * the caller's language, one line.
+ */
+export interface CloudInstance {
+  account: CloudAccountID;
+  id: CloudInstanceID;
+  display_name?: string;
+  state: CloudInstanceState;
+  state_detail?: string;
+  region?: string;
+  zone?: string;
+  public_ips?: string[];
+  private_ips?: string[];
+  spec?: CloudSpec;
+  lifecycle?: CloudLifecycle;
+  console_url?: string;
+  actions?: CloudActionKind[];
+  custom_actions?: CloudCustomActionID[];
+  observed_at?: string;
+}
+
+/**
+ * cloud.instances: every instance of every account the provider is set up with. refresh asks it not to answer from
+ * its own cache.
+ */
+export interface CloudInstancesParams {
+  contribution: string;
+  locale: string;
+  refresh?: boolean;
+}
+
+/**
+ * The provider's instances, at most 500. partial when the list may be incomplete (an account could not be read:
+ * detail says which, in the caller's language). instances may be left out when there are none.
+ */
+export interface CloudInstanceList {
+  instances?: CloudInstance[];
+  partial?: boolean;
+  detail?: string;
+}
+
+/**
+ * cloud.instance: how one instance is now. refresh asks the vendor rather than the provider's cache. Answered with
+ * the CloudInstance of that account and id, or not_found.
+ */
+export interface CloudInstanceParams {
+  contribution: string;
+  locale: string;
+  instance: CloudInstanceRef;
+  refresh?: boolean;
+}
+
+/**
+ * cloud.action: act on one instance. action is never snapshot_list; custom carries the manifest's custom action id in
+ * custom. name is a new snapshot's name (snapshot_create). The gate of the action's safety level has passed before
+ * the program hears of it. request_id is the same for a retry of the same request: a program that already did it
+ * answers what it answered.
+ */
+export interface CloudActionParams {
+  contribution: string;
+  locale: string;
+  instance: CloudInstanceRef;
+  action: CloudActionKind;
+  custom?: CloudCustomActionID;
+  name?: string;
+  request_id: CloudRequestID;
+}
+
+/**
+ * One snapshot of an instance.
+ */
+export interface CloudSnapshot {
+  id: CloudSnapshotID;
+  name?: string;
+  state: CloudSnapshotState;
+  created_at?: string;
+  size_gb?: number;
+}
+
+/**
+ * cloud.action's answer (CloudActionStatus). instance is the instance after the request when the program knows it
+ * (sync_ip always answers it); snapshot the one snapshot_create made; url what console opens: an https address, which
+ * may be signed and short-lived (expires_at). message is one line for people in the caller's language: why it was
+ * refused, or what a custom action found.
+ */
+export interface CloudActionResult {
+  status: CloudActionStatus;
+  instance?: CloudInstance;
+  snapshot?: CloudSnapshot;
+  url?: string;
+  expires_at?: string;
+  message?: string;
+}
+
+/**
+ * cloud.snapshots: one instance's snapshots, newest first. Asked only of an instance whose actions name
+ * snapshot_list.
+ */
+export interface CloudSnapshotsParams {
+  contribution: string;
+  locale: string;
+  instance: CloudInstanceRef;
+}
+
+/**
+ * An instance's snapshots, at most 200. snapshots may be left out when there are none; the manager's answer to the
+ * apps always has it.
+ */
+export interface CloudSnapshotList {
+  snapshots?: CloudSnapshot[];
+}
+
+/**
+ * One enabled cloud_hosts contribution, as the manager lists it for the apps.
+ */
+export interface CloudProvider {
+  extension: string;
+  id: CloudProviderID;
+  name: string;
+  vendor: string;
+}
+
+/**
+ * GET /api/v1/extensions/-/cloud: the enabled providers. No program is asked.
+ */
+export interface CloudProviders {
+  providers: CloudProvider[];
+}
+
+/**
+ * One thing the apps can ask of a host, with the gate the hub holds it to (safety). id, title and confirm_text are a
+ * custom action's, from the manifest.
+ */
+export interface CloudHostAction {
+  action: CloudActionKind;
+  id?: CloudCustomActionID;
+  title?: string;
+  safety: CloudSafety;
+  confirm_text?: string;
+}
+
+/**
+ * One instance as the manager gives it to the apps: its provider (extension, provider, provider_name, vendor), the
+ * instance as the program answered it and the hub re-checked it, the actions it takes with their safety levels, and
+ * machine_id when a computer is bound to it.
+ */
+export interface CloudHost {
+  extension: string;
+  provider: CloudProviderID;
+  provider_name: string;
+  vendor: string;
+  instance: CloudInstance;
+  actions: CloudHostAction[];
+  machine_id?: CloudMachineID;
+}
+
+/**
+ * A provider whose instances could not be listed: code is a CloudError code, error says why in the reader's language.
+ */
+export interface CloudProviderProblem {
+  extension: string;
+  provider: CloudProviderID;
+  provider_name: string;
+  code: string;
+  error: CloudMessage;
+}
+
+/**
+ * GET /api/v1/extensions/-/cloud/instances: every enabled provider's instances together, the bound ones naming their
+ * computer. A provider that failed is in problems and the others' instances are still listed; partial when a provider
+ * said its own list may be incomplete.
+ */
+export interface CloudHosts {
+  hosts: CloudHost[];
+  problems: CloudProviderProblem[];
+  partial?: boolean;
+}
+
+/**
+ * A computer bound to an instance: machine_id ↔ (extension, provider, account, instance). The rest is what the hub
+ * last read of it, kept so the computers' list draws a badge without asking a program: provider_name, vendor,
+ * display_name, state and public_ip as of seen_at.
+ */
+export interface CloudBinding {
+  machine_id: CloudMachineID;
+  extension: string;
+  provider: CloudProviderID;
+  account: CloudAccountID;
+  instance: CloudInstanceID;
+  bound_at: string;
+  provider_name?: string;
+  vendor?: string;
+  display_name?: string;
+  state?: CloudInstanceState;
+  public_ip?: string;
+  seen_at?: string;
+}
+
+/**
+ * GET /api/v1/extensions/-/cloud/bindings: every binding, by machine id. No program is asked.
+ */
+export interface CloudBindings {
+  bindings: CloudBinding[];
+}
+
+/**
+ * PUT /api/v1/machines/{mid}/cloud: bind the computer to this instance (replacing its binding). The instance must be
+ * one the provider answers now, and bound to no other computer.
+ */
+export interface CloudBindRequest {
+  extension: string;
+  provider: CloudProviderID;
+  account: CloudAccountID;
+  instance: CloudInstanceID;
+}
+
+/**
+ * Where a start-and-reconnect is: starting (waiting for the instance to run), reconnecting (it runs: the computer's
+ * node is being connected again), done (the computer is connected), failed (error says why; the instance may still be
+ * running).
+ */
+export type CloudRecoveryPhase = "starting" | "reconnecting" | "done" | "failed";
+export const CLOUD_RECOVERY_PHASES: readonly CloudRecoveryPhase[] = ["starting", "reconnecting", "done", "failed"];
+
+/** A CloudRecoveryPhase this app does not know, kept as it came. */
+export interface UnknownCloudRecoveryPhase {
+  unknown: string;
+}
+
+/** A raw CloudRecoveryPhase: one this app knows, or UnknownCloudRecoveryPhase with the raw value. */
+export function parseCloudRecoveryPhase(raw: string): CloudRecoveryPhase | UnknownCloudRecoveryPhase {
+  const known = CLOUD_RECOVERY_PHASES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudRecoveryPhase = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A start-and-reconnect the manager is running or last ran for a computer. It lives in the manager's memory: after
+ * its restart there is none, and the instance's state and the computer's own Reconnect say the rest. ip_changed: the
+ * instance came back with another public address than the binding last had.
+ */
+export interface CloudRecovery {
+  phase: CloudRecoveryPhase;
+  started_at: string;
+  error?: CloudMessage;
+  ip_changed?: boolean;
+}
+
+/**
+ * GET /api/v1/machines/{mid}/cloud: the computer's binding and, when the provider answered, its host now. bound
+ * false: no binding, nothing else. problem: the provider could not be asked or failed (the binding still stands),
+ * with a CloudError code. recovery: a start-and-reconnect in progress or just ended.
+ */
+export interface CloudMachine {
+  bound: boolean;
+  binding?: CloudBinding;
+  host?: CloudHost;
+  problem?: CloudProviderProblem;
+  recovery?: CloudRecovery;
+}
+
+/**
+ * POST /api/v1/machines/{mid}/cloud/actions, an app's request on the instance the computer is bound to. id names a
+ * custom action. confirm: a person agreed to exactly this action (needed for safety confirm and destructive, else
+ * confirmation_required). acknowledge: the instance's id typed or shown back (needed for destructive, else
+ * acknowledgement_required). name: a new snapshot's name. reconnect (start only): once the instance runs, connect the
+ * computer's node again (CloudRecovery).
+ */
+export interface CloudActionRequest {
+  action: CloudActionKind;
+  id?: CloudCustomActionID;
+  confirm?: boolean;
+  acknowledge?: string;
+  name?: string;
+  reconnect?: boolean;
+}
+
+/**
+ * The actions route's answer: status done or accepted (a refusal is a CloudError), the host after it when the program
+ * said, the snapshot it made, the url to open (console), the provider's one line (message) and the
+ * start-and-reconnect it began (recovery).
+ */
+export interface CloudActionOutcome {
+  status: CloudActionStatus;
+  host?: CloudHost;
+  snapshot?: CloudSnapshot;
+  url?: string;
+  expires_at?: string;
+  message?: string;
+  recovery?: CloudRecovery;
+}
+
+/**
+ * GET /api/v1/machines/{mid}/cloud/snapshots: the bound instance's snapshots, newest first.
+ */
+export interface CloudSnapshots {
+  snapshots: CloudSnapshot[];
+}
+
+/**
+ * One audited change: a bind, an unbind or an action asked of an instance, with who asked (actor: a device, or the
+ * assistant for a tool call a person approved) and how it ended (outcome: done, accepted, refused, failed). Never a
+ * credential, an address or a provider's words.
+ */
+export interface CloudAuditEntry {
+  at: string;
+  extension: string;
+  event: string;
+  actor: string;
+  machine_id?: CloudMachineID;
+  provider?: CloudProviderID;
+  instance?: CloudInstanceID;
+  action?: string;
+  safety?: string;
+  outcome?: string;
+}
+
+/**
+ * GET /api/v1/machines/{mid}/cloud/audit: what was asked of the computer's instances, newest first.
+ */
+export interface CloudAudit {
+  audit: CloudAuditEntry[];
+}
+
+/**
+ * A cloud route's error: error in the reader's language and a code: bad_request, read_only, not_found (no such
+ * computer, provider or instance), not_bound, already_bound (machine_id: the computer that holds the instance),
+ * confirmation_required and acknowledgement_required (safety says which gate), unsupported, invalid_state,
+ * not_signed_in, rate_limited, capacity, refused, plugin_failed (detail: the provider's own words, one line),
+ * provider_off, deadline, no_database.
+ */
+export interface CloudError {
+  error: CloudMessage;
+  code: string;
+  safety?: CloudSafety;
+  detail?: string;
+  machine_id?: CloudMachineID;
+}
+
+/**
+ * A computer's id at the hub.
+ */
+export type CodeIntelMachineID = string & { readonly __brand: "CodeIntelMachineID" };
+/** A CodeIntelMachineID from its raw string. */
+export function codeIntelMachineID(raw: string): CodeIntelMachineID {
+  return raw as CodeIntelMachineID;
+}
+
+/**
+ * What a symbol is, in the provider's own word (function, method, struct, class, interface, variable, constant,
+ * field…): a label to show and pick an icon by, not a closed set. Free text, not a closed set.
+ */
+export type CodeIntelSymbolKind = string;
+
+/**
+ * Whether a language's server is there on the computer: ok, missing (its program is not installed: binary names it)
+ * or disabled (the user switched it off).
+ */
+export type CodeIntelLanguageStatus = "ok" | "missing" | "disabled";
+export const CODE_INTEL_LANGUAGE_STATUSES: readonly CodeIntelLanguageStatus[] = ["ok", "missing", "disabled"];
+
+/** A CodeIntelLanguageStatus this app does not know, kept as it came. */
+export interface UnknownCodeIntelLanguageStatus {
+  unknown: string;
+}
+
+/** A raw CodeIntelLanguageStatus: one this app knows, or UnknownCodeIntelLanguageStatus with the raw value. */
+export function parseCodeIntelLanguageStatus(raw: string): CodeIntelLanguageStatus | UnknownCodeIntelLanguageStatus {
+  const known = CODE_INTEL_LANGUAGE_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelLanguageStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Why a provider did not answer, as its program returns it in the error's code: invalid (the question is malformed,
+ * or a file outside every repository came without repo), not_found (no such file), forbidden (the provider does not
+ * read this path: outside the repositories it was set up with, or a secret), unsupported (no language it knows has
+ * this file), stale (the file changed since the viewer read it: data is CodeIntelStaleData), machine_offline (the
+ * computer is not connected), unavailable (anything else that may pass).
+ */
+export type CodeIntelErrorCode = "invalid" | "not_found" | "forbidden" | "unsupported" | "stale" | "machine_offline" | "unavailable";
+export const CODE_INTEL_ERROR_CODES: readonly CodeIntelErrorCode[] = ["invalid", "not_found", "forbidden", "unsupported", "stale", "machine_offline", "unavailable"];
+
+/** A CodeIntelErrorCode this app does not know, kept as it came. */
+export interface UnknownCodeIntelErrorCode {
+  unknown: string;
+}
+
+/** A raw CodeIntelErrorCode: one this app knows, or UnknownCodeIntelErrorCode with the raw value. */
+export function parseCodeIntelErrorCode(raw: string): CodeIntelErrorCode | UnknownCodeIntelErrorCode {
+  const known = CODE_INTEL_ERROR_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelErrorCode = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A stale error's data: the file's revision now, for the viewer to read it again.
+ */
+export interface CodeIntelStaleData {
+  revision: string;
+}
+
+/**
+ * One language a provider knows on a computer, and whether its server is there.
+ */
+export interface CodeIntelLanguage {
+  lang: string;
+  status: CodeIntelLanguageStatus;
+  /** The server program it runs, or would run once installed. */
+  binary?: string;
+}
+
+/**
+ * code_intel.status's parameters: whether the provider works on this computer.
+ */
+export interface CodeIntelStatusParams {
+  contribution: CodeIntelligenceContributionID;
+  machine: CodeIntelMachineID;
+  ui_lang?: string;
+}
+
+/**
+ * code_intel.status's answer: available false says the provider does not work on this computer now; languages are the
+ * ones it knows there, roots the folders it reads.
+ */
+export interface CodeIntelStatusResult {
+  available: boolean;
+  languages?: CodeIntelLanguage[];
+  roots?: string[];
+}
+
+/**
+ * The parameters of code_intel.definition, implementation, references and hover: a place in a file. path is absolute;
+ * repo is the repository it belongs to when the provider cannot tell from path (a file of a toolchain reached by an
+ * earlier answer: send that answer's repo back); revision the viewer's FileContent.revision.
+ */
+export interface CodeIntelPositionParams {
+  contribution: CodeIntelligenceContributionID;
+  machine: CodeIntelMachineID;
+  path: string;
+  repo?: string;
+  line: number;
+  col: number;
+  revision?: string;
+  ui_lang?: string;
+}
+
+/**
+ * code_intel.symbols's parameters: a whole file, with repo and revision as in CodeIntelPositionParams.
+ */
+export interface CodeIntelFileParams {
+  contribution: CodeIntelligenceContributionID;
+  machine: CodeIntelMachineID;
+  path: string;
+  repo?: string;
+  revision?: string;
+  ui_lang?: string;
+}
+
+/**
+ * A place an answer points at: path absolute; repo the repository it is in (empty outside every repository, such as a
+ * toolchain's sources); rel the path within repo; preview the line's text, at most 300 characters.
+ */
+export interface CodeIntelLocation {
+  path: string;
+  repo?: string;
+  rel?: string;
+  line: number;
+  col: number;
+  preview?: string;
+}
+
+/**
+ * The answer of code_intel.definition, implementation and references: at most 200 places; word the name asked about;
+ * no_server the language whose server is not installed (not an error: the viewer offers to install it); warming true
+ * when the language's server just started and may not know the answer yet (the viewer asks once more a moment later).
+ */
+export interface CodeIntelLocationsResult {
+  locations: CodeIntelLocation[];
+  word?: string;
+  no_server?: string;
+  warming?: boolean;
+}
+
+/**
+ * code_intel.hover's answer: text says what the name is (at most 16 000 characters), Markdown when markdown is true;
+ * word, no_server and warming as in CodeIntelLocationsResult. An empty text says nothing is known.
+ */
+export interface CodeIntelHoverResult {
+  text: string;
+  markdown?: boolean;
+  word?: string;
+  no_server?: string;
+  warming?: boolean;
+}
+
+/**
+ * One entry of a file's outline: depth 0 is top level, 1 inside it and so on; container the enclosing symbol's name.
+ */
+export interface CodeIntelSymbol {
+  name: string;
+  kind: CodeIntelSymbolKind;
+  detail?: string;
+  container?: string;
+  line: number;
+  col: number;
+  depth: number;
+}
+
+/**
+ * code_intel.symbols's answer: at most 500 symbols in the file's order; no_server and warming as in
+ * CodeIntelLocationsResult.
+ */
+export interface CodeIntelSymbolsResult {
+  symbols: CodeIntelSymbol[];
+  no_server?: string;
+  warming?: boolean;
+}
+
+/**
+ * Why GET /api/v1/machines/{mid}/code-intel/status answered available false: no_provider (no code_intelligence
+ * provider is on), not_on_machine (the provider's program does not run on this computer), offline (the computer is
+ * not connected), failed (the provider did not answer).
+ */
+export type CodeIntelUnavailableReason = "no_provider" | "not_on_machine" | "offline" | "failed";
+export const CODE_INTEL_UNAVAILABLE_REASONS: readonly CodeIntelUnavailableReason[] = ["no_provider", "not_on_machine", "offline", "failed"];
+
+/** A CodeIntelUnavailableReason this app does not know, kept as it came. */
+export interface UnknownCodeIntelUnavailableReason {
+  unknown: string;
+}
+
+/** A raw CodeIntelUnavailableReason: one this app knows, or UnknownCodeIntelUnavailableReason with the raw value. */
+export function parseCodeIntelUnavailableReason(raw: string): CodeIntelUnavailableReason | UnknownCodeIntelUnavailableReason {
+  const known = CODE_INTEL_UNAVAILABLE_REASONS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelUnavailableReason = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * What GET /api/v1/machines/{mid}/code-intel/status answers, always with 200: whether the file viewer offers code
+ * intelligence for this computer's files, from which provider, what it answers (capabilities), the languages it knows
+ * there and the folders it reads. available false carries reason.
+ */
+export interface CodeIntelState {
+  available: boolean;
+  reason?: CodeIntelUnavailableReason;
+  extension?: string;
+  contribution?: CodeIntelligenceContributionID;
+  name?: string;
+  capabilities?: CodeIntelCapability[];
+  languages?: CodeIntelLanguage[];
+  roots?: string[];
+}
+
+/**
+ * The body of POST /api/v1/machines/{mid}/code-intel/definition, implementation, references and hover: a place in a
+ * file, as in CodeIntelPositionParams.
+ */
+export interface CodeIntelQuery {
+  path: string;
+  repo?: string;
+  line: number;
+  col: number;
+  revision?: string;
+}
+
+/**
+ * The body of POST /api/v1/machines/{mid}/code-intel/symbols: a whole file, as in CodeIntelFileParams.
+ */
+export interface CodeIntelFileQuery {
+  path: string;
+  repo?: string;
+  revision?: string;
+}
+
+/**
+ * The code of a code-intel route's error: invalid (400), code_intel_unavailable (404: no provider is on or ready),
+ * code_intel_not_on_machine (404), code_intel_machine_offline (409), code_intel_forbidden (403: the provider does not
+ * read this path; the viewer quietly offers nothing), code_intel_not_found (404), code_intel_unsupported (422),
+ * code_intel_stale (409: revision is the file's now), code_intel_timeout (504), code_intel_failed (502).
+ */
+export type CodeIntelRouteErrorCode = "invalid" | "code_intel_unavailable" | "code_intel_not_on_machine" | "code_intel_machine_offline" | "code_intel_forbidden" | "code_intel_not_found" | "code_intel_unsupported" | "code_intel_stale" | "code_intel_timeout" | "code_intel_failed";
+export const CODE_INTEL_ROUTE_ERROR_CODES: readonly CodeIntelRouteErrorCode[] = ["invalid", "code_intel_unavailable", "code_intel_not_on_machine", "code_intel_machine_offline", "code_intel_forbidden", "code_intel_not_found", "code_intel_unsupported", "code_intel_stale", "code_intel_timeout", "code_intel_failed"];
+
+/** A CodeIntelRouteErrorCode this app does not know, kept as it came. */
+export interface UnknownCodeIntelRouteErrorCode {
+  unknown: string;
+}
+
+/** A raw CodeIntelRouteErrorCode: one this app knows, or UnknownCodeIntelRouteErrorCode with the raw value. */
+export function parseCodeIntelRouteErrorCode(raw: string): CodeIntelRouteErrorCode | UnknownCodeIntelRouteErrorCode {
+  const known = CODE_INTEL_ROUTE_ERROR_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelRouteErrorCode = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A code-intel route's error body: message is one line for people, code what the app acts on, revision the file's
+ * current revision with code_intel_stale.
+ */
+export interface CodeIntelError {
+  message: string;
+  code: CodeIntelRouteErrorCode;
+  revision?: string;
 }

@@ -9,7 +9,12 @@ import persona.core.terminal.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
-enum class TerminalControl { Watching, Starting, Active, Busy }
+/**
+ * Driving the terminal: not (Watching), asked (Starting), its stream at the phone's size (Active), another program holds
+ * it (Busy), or — a terminal no host streams, Orca's — fitted to the phone's size and read by screen, keys through
+ * `/keys` (Fitted, docs/integrations/terminal.md "32. Orca terminals at the phone's size").
+ */
+enum class TerminalControl { Watching, Starting, Active, Busy, Fitted }
 
 /** What the notice above the terminal says about the stream; the page shows it in its language. */
 enum class TerminalNote(@StringRes val text: Int) {
@@ -19,12 +24,17 @@ enum class TerminalNote(@StringRes val text: Int) {
     Unsupported(R.string.terminal_note_unsupported), TakenOver(R.string.terminal_note_taken),
 }
 
+/** What the hub said about driving the terminal: a screen read does not clear it (a fitted terminal taken back). */
+private val controlNotes = setOf(TerminalNote.Busy, TerminalNote.Unsupported, TerminalNote.TakenOver)
+
 /**
  * Brings back a session that isn't running ("Resume session", #4345): a Claude Code session in a terminal engine resumes
- * in a new tab with what it ran with, as iOS does (#4328). Others resume with their next message.
+ * in the shell it left, or a new tab when that shell is gone, with what it ran with.
  */
 interface TerminalResumer {
     fun canResume(key: SessionKey): Boolean
+    /** A stopped Agent can resume even while its retained shell streams successfully. */
+    fun isStopped(key: SessionKey): Boolean = false
     /** Returns once the agent is up; throws [TerminalResumeFailed] with the hub's words, or anything else when it can't tell. */
     suspend fun resume(key: SessionKey)
 }
@@ -50,9 +60,16 @@ data class TerminalUiState(
     val resumable: Boolean = false,
     /** Resume session is on its way: the hub answers once the agent is up (up to a couple of minutes). */
     val resuming: Boolean = false,
+    /** The size the computer gave the terminal for the phone while [TerminalControl.Fitted]. */
+    val fit: TerminalSize? = null,
+    /** The hub fitted this terminal to the phone before: "Read-only" can take it again although nothing streams. */
+    val fittable: Boolean = false,
 ) {
     /** The phone drives the pane at its own size (or is about to): keys go straight into the stream. */
     val driving: Boolean get() = control == TerminalControl.Active && online
+
+    /** The terminal has the phone's size while the phone reads its screen; keys go through `/keys`. */
+    val fitted: Boolean get() = control == TerminalControl.Fitted && online
 }
 
 class TerminalViewModel(val key: SessionKey, private val transport: TerminalTransport,
@@ -74,8 +91,14 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
     private var phone: TerminalSize? = null
     private var wanted = preferences.drive
     private var subscribed = false
+    /** Hub page presence survives an unsupported stream until this page leaves. */
+    private var viewing = false
     private var running = false
     private var unsupported = false
+    /** The hub fitted this terminal to the phone on this page (it streams nothing: taking it again fits it again). */
+    private var fittable = false
+    /** The last subscription asked for the fit along with control. */
+    private var askedFit = false
     private var resize: Job? = null
     private var retryAt = 0L
     private var failures = 0
@@ -88,12 +111,13 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
     suspend fun run(): Unit = coroutineScope {
         check(!running)
         running = true
+        unsupported = false; retryAt = 0 // a retained page registers again when it becomes visible
         val receiver = launch(start = CoroutineStart.UNDISPATCHED) {
             transport.events.collect { event ->
                 when (event) {
                     is TerminalEvent -> if (event.machineId == key.machineId && event.sessionId == key.sessionId) receive(event)
                     is TerminalControlEvent -> if (event.machineId == key.machineId && event.sessionId == key.sessionId) control(event)
-                    is Hello -> { subscribed = false; unsupported = false; retryAt = 0 }
+                    is Hello -> { subscribed = false; viewing = false; unsupported = false; retryAt = 0 }
                     else -> Unit
                 }
             }
@@ -102,15 +126,20 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
             while (isActive) {
                 val online = transport.connection.value == ConnectionState.Online
                 _state.update { it.copy(online = online, wheel = "terminal_scroll" in transport.features.value,
-                    resumable = it.note == TerminalNote.NoTerminal && resumer?.canResume(key) == true) }
+                    resumable = online && (it.note == TerminalNote.NoTerminal || resumer?.isStopped(key) == true) && resumer?.canResume(key) == true) }
                 if (!online) {
-                    subscribed = false
+                    subscribed = false; viewing = false
                     _state.update { it.copy(control = TerminalControl.Watching, note = TerminalNote.Offline) }
                 } else if ("terminal_stream" in transport.features.value && !unsupported) {
                     if (!subscribed && now >= retryAt) subscribe()
-                } else if (now >= pollAt) {
+                } else {
+                    if (!viewing && now >= retryAt) subscribe()
+                    if (now < pollAt) { delay(250); continue }
                     val version = revision
-                    _state.update { it.copy(control = TerminalControl.Watching, streaming = false) }
+                    // A fitted terminal is read by screen too, at the phone's size: it stays fitted (and the question whether
+                    // to take one from Orca's phone app stays up).
+                    _state.update { it.copy(control = if (it.control == TerminalControl.Fitted || it.control == TerminalControl.Busy) it.control
+                        else TerminalControl.Watching, streaming = false) }
                     try {
                         val screen = transport.screen(key)
                         val lines = withContext(parserDispatcher) {
@@ -118,9 +147,10 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
                         }
                         // Reading the screen is said under the title ("Updates every second"), as iOS does: a card above the terminal
                         // with a "Retry" that only brought it back said it a second time, and changed the terminal's height.
+                        // What the hub said about driving it (taken back, busy) stays until the user acts on it.
                         if (version == revision) _state.update { it.copy(lines = lines, cols = lines.maxOfOrNull { row -> row.size } ?: 0,
                             rows = lines.size, cursor = null, screenStart = 0, loaded = true,
-                            note = if (screen.status == "offline") TerminalNote.NoTerminal else null) }
+                            note = if (screen.status == "offline") TerminalNote.NoTerminal else it.note?.takeIf { note -> note in controlNotes }) }
                         pollAt = now + 1000
                     } catch (e: CancellationException) { throw e }
                     catch (_: Exception) { failed(TerminalNote.ReadFailed); pollAt = retryAt }
@@ -131,11 +161,11 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
             receiver.cancel()
             resize?.cancel(); revision++
             transport.unsubscribe(key)
-            running = false; subscribed = false; appliedPhone = null
+            running = false; subscribed = false; viewing = false; appliedPhone = null
             // The pane goes back to the computer's size: what scrolled off at the phone's size goes with it.
             frames.forgetScrollback()
             TerminalModifiers.Key.entries.forEach { modifiers[it] = ModifierState.OFF }
-            _state.update { it.copy(control = TerminalControl.Watching, marked = "", modifiers = emptyMap()) }
+            _state.update { it.copy(control = TerminalControl.Watching, marked = "", modifiers = emptyMap(), fit = null) }
         }
     }
 
@@ -158,10 +188,16 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
      */
     fun watch(remember: Boolean = true) {
         if (remember) remember(false)
+        // A terminal fitted to the phone streams nothing: the hub hears "only watching" here, which gives the computer's
+        // size back (a plain resubscribe would be skipped while the page still reads the screen).
+        val fitted = unsupported && fittable && _state.value.control in listOf(TerminalControl.Fitted, TerminalControl.Starting)
         wanted = false; revision++; resize?.cancel(); frames.forget(); frames.forgetScrollback(); appliedPhone = null
-        _state.update { it.copy(control = TerminalControl.Watching, marked = "", note = null) }
+        _state.update { it.copy(control = TerminalControl.Watching, marked = "", note = null, fit = null) }
         subscribed = false; retryAt = 0
-        if (running && _state.value.online) subscribe()
+        if (!running || !_state.value.online) return
+        if (fitted) {
+            if (transport.subscribe(key, null, 0, null)) viewing = true
+        } else subscribe()
     }
     fun takeOver(force: Boolean = false) {
         if (!running || !_state.value.online) return
@@ -271,17 +307,24 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
     }
 
     private fun subscribe(force: Boolean = false) {
-        if ("terminal_stream" !in transport.features.value || unsupported) return
-        val drive = wanted && "terminal_control" in transport.features.value
+        val features = transport.features.value
+        val stream = "terminal_stream" in features && !unsupported
+        // A terminal no host streams that the hub fitted to the phone before (Orca's) is taken again by fitting it.
+        val fit = wanted && "terminal_control" in features && "terminal_fit" in features
+        val refit = !stream && fit && fittable
+        if (!stream && viewing && !refit) return
+        val drive = stream && wanted && "terminal_control" in features || refit
         val size = if (drive) phone ?: return else null
-        if (transport.subscribe(key, frames.epoch, frames.seq, size, force)) {
-            subscribed = true; appliedPhone = size
+        val sent = if (size != null && fit) transport.subscribeFit(key, frames.epoch, frames.seq, size, force)
+            else transport.subscribe(key, frames.epoch, frames.seq, size, drive && force)
+        if (sent) {
+            viewing = true; subscribed = stream || refit; appliedPhone = size; askedFit = size != null && fit
             _state.update {
                 val control = if (!drive) TerminalControl.Watching
                     else if (it.control == TerminalControl.Active) TerminalControl.Active else TerminalControl.Starting
                 // Taking over and watching by choice say so in the title, not in a notice above the terminal: a notice
                 // coming and going changes the terminal's height, and a driven pane lays itself out again each time.
-                it.copy(streaming = true, control = control, note = null)
+                it.copy(streaming = stream, control = control, note = null)
             }
         }
     }
@@ -289,7 +332,14 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
         if (!subscribed) return
         if (frame.error != null) {
             subscribed = false; unsupported = frame.unsupported; frames.forget()
-            _state.update { it.copy(control = TerminalControl.Watching) }
+            // Orca's own phone app has the terminal (busy, asked with fit): nothing streams it either, so the question
+            // stays up and its "Take over" fits it.
+            val busy = frame.unsupported && _state.value.control == TerminalControl.Busy
+            if (busy && askedFit) fittable = true
+            _state.update { it.copy(control = if (busy) TerminalControl.Busy else TerminalControl.Watching, fit = null, fittable = fittable) }
+            // A fitted terminal let go (taken back, the lease): read by screen as before, which is no failure; what the
+            // hub said about it stays.
+            if (frame.unsupported && (fittable || busy)) return
             failed(if (frame.error?.contains("not running") == true) TerminalNote.NoTerminal else TerminalNote.StreamStopped)
             return
         }
@@ -315,10 +365,17 @@ class TerminalViewModel(val key: SessionKey, private val transport: TerminalTran
         if (!subscribed) return
         when (event.state) {
             "active" -> if (wanted) _state.update { it.copy(control = TerminalControl.Active, note = null) }
+            // No stream comes: the screen is read at the phone's size now, keys go through /keys (one fit per drive: a
+            // later size of the view does not fit it again).
+            "fitted" -> if (wanted) {
+                unsupported = true; fittable = true; frames.forget(); frames.forgetScrollback(); pollAt = 0
+                val size = runCatching { TerminalSize(event.cols ?: 0, event.rows ?: 0) }.getOrNull() ?: phone
+                _state.update { it.copy(control = TerminalControl.Fitted, fit = size, fittable = true, streaming = false, note = null) }
+            } else if (transport.subscribe(key, null, 0, null)) viewing = true // asked for, but only watching now
             "busy" -> { wanted = false; frames.forgetScrollback(); _state.update { it.copy(control = TerminalControl.Busy, note = TerminalNote.Busy) } }
             else -> {
                 wanted = false; resize?.cancel(); frames.forgetScrollback()
-                _state.update { it.copy(control = TerminalControl.Watching, marked = "",
+                _state.update { it.copy(control = TerminalControl.Watching, marked = "", fit = null,
                     note = if (event.state == "unsupported") TerminalNote.Unsupported else TerminalNote.TakenOver) }
             }
         }

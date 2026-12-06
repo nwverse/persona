@@ -21,7 +21,9 @@ const ManifestMost = 256 << 10
 const SecretsMost = 32
 
 var (
-	idPattern     = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	idPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	// textLookupID is an extension-point item id that may be longer than a manifest id (up to 64).
+	textLookupID  = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 	secretPattern = lazyre.New(`^[a-z][a-z0-9_]{0,31}$`)
 	envPattern    = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	platformKey   = lazyre.New(`^[a-z0-9]+-[a-z0-9]+$`)
@@ -43,7 +45,9 @@ type Manifest struct {
 	Icon string `json:"icon,omitempty"`
 	// Tags are what the market shows and searches (docs/extensions/extensions.md "Extension market"). Packages and indexes carry the
 	// manifest without them (PackagedManifest): hubs before tags read manifests strictly and would refuse it.
-	Tags             []string                   `json:"tags,omitempty"`
+	Tags []string `json:"tags,omitempty"`
+	// Clients describes where the extension's UI can be drawn. Omitted means all client platforms.
+	Clients          clientPlatforms            `json:"clients,omitempty"`
 	Engines          Engines                    `json:"engines,omitzero"`
 	Runtime          *Runtime                   `json:"runtime,omitempty"`
 	Node             *NodeRuntime               `json:"node,omitempty"`
@@ -59,6 +63,7 @@ type Manifest struct {
 	ExtensionPack []PackMember    `json:"extension_pack,omitempty"`
 	Configuration json.RawMessage `json:"configuration,omitempty"`
 	Secrets       []SecretSpec    `json:"secrets,omitempty"`
+	SetupGuide    setupGuide      `json:"setup_guide,omitzero"`
 	// SettingsCheck: the program checks a change of its settings or secrets before the hub saves it (settings.check,
 	// configured.go, #5906).
 	SettingsCheck bool        `json:"settings_check,omitempty"`
@@ -70,6 +75,42 @@ type Manifest struct {
 	// HostIntegrations declares typed, read-only access to a configured host
 	// CLI. Unlike Tools, it never installs a program or accepts a command line.
 	HostIntegrations []HostIntegrationSpec `json:"host_integrations,omitempty"`
+	// Upgrade is what the extension asks of the hub around an automatic upgrade: a backup it may not go without, a
+	// prepare call to the old program, a health check of the new one (docs/extensions/extensions.md "Backup before an
+	// upgrade"). Hubs before it refuse the manifest (strict).
+	Upgrade *upgradeSpec `json:"upgrade,omitempty"`
+}
+
+// upgradeSpec is a manifest's upgrade object; it is read through BackupRequired, UpgradePrepare and
+// UpgradeHealthCheck.
+type upgradeSpec struct {
+	// Backup is BackupAuto (the default: the hub snapshots the data and upgrades even when the snapshot fails) or
+	// BackupRequired (no snapshot, no upgrade).
+	Backup string `json:"backup,omitempty"`
+	// Prepare: before the snapshot the hub calls upgrade.prepare on the program of the installed version; an error
+	// stops the upgrade.
+	Prepare bool `json:"prepare,omitempty"`
+	// HealthCheck: once the new version is up the hub calls its upgrade.health; an error rolls the upgrade back.
+	HealthCheck bool `json:"health_check,omitempty"`
+}
+
+// Backup choices of a manifest's upgrade.backup.
+const (
+	BackupAuto     = "auto"
+	BackupRequired = "required"
+)
+
+// BackupRequired says whether m may not be upgraded without a snapshot of its data.
+func (m *Manifest) BackupRequired() bool {
+	return m != nil && m.Upgrade != nil && m.Upgrade.Backup == BackupRequired
+}
+
+// UpgradePrepare says whether m's program answers upgrade.prepare.
+func (m *Manifest) UpgradePrepare() bool { return m != nil && m.Upgrade != nil && m.Upgrade.Prepare }
+
+// UpgradeHealthCheck says whether m's program answers upgrade.health.
+func (m *Manifest) UpgradeHealthCheck() bool {
+	return m != nil && m.Upgrade != nil && m.Upgrade.HealthCheck
 }
 
 // Engines are what the extension runs on.
@@ -152,6 +193,8 @@ type SecretSpec struct {
 	Title       string `json:"title"`
 	Description string `json:"description,omitempty"`
 	Required    bool   `json:"required,omitempty"`
+	// Section groups the secret with configuration fields in the same settings section.
+	Section settingsSection `json:"section,omitzero"`
 	// Hint "last4": once set, the settings show its last four characters (configured.go, #5906).
 	Hint string `json:"hint,omitempty"`
 }
@@ -180,6 +223,9 @@ func Parse(data []byte) (*Manifest, error) {
 	}
 	if err := m.Validate(); err != nil {
 		return nil, err
+	}
+	if m.Permissions.Browser != nil {
+		m.Permissions.Browser = normalizedBrowser(m.Permissions.Browser)
 	}
 	if !ValidIconPath(m.Icon) {
 		m.Icon = ""

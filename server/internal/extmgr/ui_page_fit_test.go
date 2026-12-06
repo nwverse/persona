@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 type fitInput struct {
@@ -56,6 +57,7 @@ func fitInputs(t *testing.T) []fitInput {
 // The memo answers exactly as FitNative, errors included, whatever the order of
 // the inputs; and the inputs differ in every key the memo compares.
 func TestPageFitMemoMatchesFitNative(t *testing.T) {
+	testkit.Slow(t, "fits every example view in every slot, UI version and language, in four orders")
 	inputs := fitInputs(t)
 	want := map[int]string{}
 	differs := map[string]bool{}
@@ -144,6 +146,35 @@ func TestPageFitMemoKeepsTheAnswer(t *testing.T) {
 	var none *pageFitMemo
 	if _, err := none.fitNative(raw, extension.UISlots[0], extension.UIVersion, i18n.En); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPageFitMemoMatchesFitNativeUnsupported(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "schema", "extension", "examples", "View.v12-map-route.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatal(err)
+	}
+	secs := obj["sections"].([]any)
+	sec0 := secs[0].(map[string]any)
+	sec0["key"] = "s0"
+	rawWithKey, _ := json.Marshal(obj)
+
+	var memo pageFitMemo
+	slot := extension.UISlots[0]
+	keep, err := memo.fitNativeFor(rawWithKey, slot, 12, nil, i18n.En)
+	if err != nil {
+		t.Fatal(err)
+	}
+	downgraded, err := memo.fitNativeFor(rawWithKey, slot, 12, []string{"map"}, i18n.En)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(keep, downgraded) {
+		t.Fatal("unsupported [map] reused cached non-downgraded answer")
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -56,19 +57,30 @@ func (n *Node) withResumeHost(ctx context.Context, id string) context.Context {
 }
 
 // checkStartHost refuses a start naming a host the machine does not enable, or one that cannot start sessions; nothing
-// is started. "" is the default host, always fine here (the empty set is refused later).
+// is started. "" is the default host, always fine here (the empty set is refused later). Antigravity companion
+// starts are handled by the runtime before this check. The hub may retry its own writable selection on the default
+// host after agy_companion_offline (#13447).
 func (n *Node) checkStartHost(kind string) error {
 	if kind == "" {
 		return nil
+	}
+	if kind == proto.HostAgy {
+		if !n.agyRuntimeConnected() {
+			return refusal(proto.CodeAgyCompanionOffline, i18n.T(i18n.Default, "rpc-errors."+proto.CodeAgyCompanionOffline), nil)
+		}
+		const reason = "agy_companion_launcher_unsupported"
+		return refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.Default, "rpc-errors.agy_companion_launcher_unsupported"),
+			map[string]any{"reason": reason})
 	}
 	if !proto.IsEngineHost(kind) {
 		return fmt.Errorf("unknown host %q", kind)
 	}
 	name := proto.EngineNames[kind]
-	if !n.hostEnabled(kind) {
-		return refusal(engineMissing, fmt.Sprintf("这台电脑没有启用 %s，不能在 %s 里新开会话，这次没有发送。", name, name), nil)
+	if !n.hostEnabled(kind) { // the hub words it by its engine and reason (apierr's engineMissingKeys, #17057)
+		return refusal(engineMissing, i18n.T(i18n.Default, "rpc-errors.engine_not_enabled", i18n.Args{"engine": name}),
+			map[string]any{"engine": kind, "reason": engineNotEnabled})
 	}
-	if kind == proto.EnginePaseo || kind == proto.EngineCindy {
+	if proto.RuntimeEngine(kind) {
 		return nil // its runtime starts sessions (runtimecontrol.go)
 	}
 	if _, ok := n.hosts.Get(kind).(host.Launcher); !ok {

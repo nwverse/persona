@@ -1,4 +1,5 @@
 import MarkdownUI
+import PersonaKit
 import SwiftUI
 
 // A GitHub pull request or issue opened from the inbox, as GitHub's own thread page: a header (repository and number,
@@ -80,13 +81,9 @@ struct GitHubThreadView: View {
         .task {
             if !model.loaded { await model.load() }
         }
-        #if os(macOS)
-        .macLinkPanel($link)
-        #else
         .sheet(item: $link) { t in
             if let key = app.assistantMain ?? app.assistantCurrent { LinkSheet(target: t, key: key) }
         }
-        #endif
     }
 
     /// Between the description and the timeline: the entries before the oldest shown.
@@ -166,7 +163,7 @@ struct GitHubThreadHeader: View {
                     .accessibilityLabel("Status: \(GitHubThread.stateTitle(chat.state))") // not the symbol's name
                     .accessibilityIdentifier("github.state")
                 if let a = chat.author {
-                    ThreadAvatar(connector: connector, name: a.name, ref: a.avatar, size: Theme.Size.iconS)
+                    ThreadAvatar(connector: connector, person: a, size: Theme.Size.iconS)
                     Text("Opened by \(a.name)").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -263,7 +260,7 @@ struct GitHubByline: View {
 
     var body: some View {
         HStack(spacing: Theme.Space.sm) {
-            ThreadAvatar(connector: connector, name: person.name, ref: person.avatar, size: Theme.Size.iconS)
+            ThreadAvatar(connector: connector, person: person, size: Theme.Size.iconS)
             Text(person.name).font(Theme.Font.captionStrong).lineLimit(1)
             if let detail {
                 Label {
@@ -523,8 +520,9 @@ struct GitHubMarkdown: View {
     var text: String
 
     var body: some View {
-        Markdown(text)
+        Markdown(SingleTildeEscape.apply(text))
             .markdownTheme(.persona)
+            .asksBeforePictures() // other people wrote it (#9474)
             .readingContent()
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)

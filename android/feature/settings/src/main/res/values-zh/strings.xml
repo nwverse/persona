@@ -6,4 +6,38 @@
     <string name="settings_language_system_now">现在是%1$s</string>
     <string name="settings_language_caption">跟随系统时使用第一首选语言，没有对应翻译时用英文。</string>
     <string name="settings_model_assistant">助手</string>
+    <string name="settings_sidebar">侧边栏</string>
+    <string name="settings_sidebar_separate">分开</string>
+    <string name="settings_sidebar_merged">合并</string>
+    <string name="settings_sidebar_auto_hint">未手动选择时会自动适配：平板与展开的折叠屏默认合并，手机默认分开。</string>
+    <string name="settings_sidebar_icons">侧栏图标</string>
+    <string name="settings_sidebar_icons_monochrome">单色</string>
+    <string name="settings_sidebar_icons_colored">彩色</string>
+    <string name="settings_sidebar_icons_hint">单色时侧栏的页面图标保持中性灰色，和以前一样；彩色时每个页面各有一种颜色。仅保存在本机。</string>
+    <string name="settings_needs_you_auto_open">进入主对话时自动展开「要你处理」</string>
+    <string name="settings_needs_you_auto_open_hint">进入主对话且有待处理事项时自动展开。底部数量胶囊始终保留，可随时手动展开或收起。</string>
+    <string name="settings_return_key_sends">按回车发送</string>
+    <string name="settings_return_key_sends_hint">回车直接发送，Shift + 回车换行</string>
+    <string name="settings_agent_icons">Agent 图标</string>
+    <string name="settings_agent_icon_backdrop_bare">无底托</string>
+    <string name="settings_agent_icon_backdrop_circle">圆形底托</string>
+    <string name="settings_agent_engine_badge">托管引擎角标</string>
+    <string name="settings_agent_engine_badge_hint">在 Agent 图标右下角显示所属运行环境角标（如 Orca、herdr、Paseo、T3 Code）。</string>
+    <!-- #13402 Extension alerts in Settings › Notifications and Automatic runs on an extension's page. -->
+    <string name="settings_extension_alerts_title">扩展提醒</string>
+    <string name="settings_extension_alerts_footer">关闭后，你的所有设备都不再收到这类提醒。</string>
+    <string name="settings_extension_alerts_toggle_failed">无法更改这类提醒：%1$s</string>
+    <!-- Secondary line of an Extension alerts row: the extension name followed by the plain reason the switch is unavailable. -->
+    <string name="settings_extension_alerts_row_subtitle">%1$s · %2$s</string>
+    <!-- can_disable=false means the extension is read-only (configured in the assistant's hub.json/manager.json, or an identity problem); the alert is not a required category. -->
+    <string name="settings_extension_alerts_reason_read_only">在这个助手的配置文件中设置，请到那里修改</string>
+    <string name="settings_extension_alerts_reason_owner_only">只有所有者可以更改这类提醒</string>
+    <string name="settings_ext_schedules_title">自动运行</string>
+    <string name="settings_ext_schedules_footer">这些会在 hub 所在的机器上自动运行。要停止某一项，在上方列表中把它关掉。</string>
+    <string name="settings_ext_schedule_next">下次：%1$s</string>
+    <string name="settings_ext_schedule_last">上次：%1$s</string>
+    <string name="settings_ext_schedule_off">已关闭</string>
+    <string name="settings_ext_schedule_held">等扩展可以运行时再开始</string>
+    <string name="settings_ext_point_schedules">自动运行</string>
+    <string name="settings_ext_point_notification_categories">提醒</string>
 </resources>

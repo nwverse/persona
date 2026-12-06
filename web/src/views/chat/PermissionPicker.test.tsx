@@ -17,6 +17,9 @@ vi.hoisted(() => {
 const api = vi.hoisted(() => vi.fn(async () => ({})));
 vi.mock("../../lib/api", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../lib/api")>()), api }));
 vi.mock("../../lib/store", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../lib/store")>()), upsertSession: vi.fn() }));
+// the app's own confirmation (#18014)
+const askConfirm = vi.hoisted(() => vi.fn(async (_request: { title: string; message?: string; confirmLabel: string }) => false));
+vi.mock("../../ui/confirm", () => ({ askConfirm }));
 
 import { PermissionPicker, usePlanMode, type PlanMode } from "./PermissionPicker";
 import { requestPermissionPicker } from "../../lib/permissions-command";
@@ -60,15 +63,26 @@ const panel = () => document.querySelector<HTMLElement>('[role="menu"]')!;
 const label = (id: string) => PERMISSION_MODES.find((m) => m.id === id)!.title;
 
 describe("the chip (#5324)", () => {
-  it("names each mode in cindy's words, with its symbol and a chevron, and says what it does on hover", () => {
+  it("names each mode in cindy's words, with its symbol and a chevron (the assistant's default: its symbol alone), and says what it does on hover", () => {
     expect(PERMISSION_MODES.map((m) => m.title)).toEqual([
       t("lib-session-actions.mode_default"), t("lib-session-actions.mode_accept_edits"), t("lib-session-actions.mode_plan"), t("lib-session-actions.mode_auto"), t("lib-session-actions.mode_bypass_permissions"),
     ]);
     for (const m of PERMISSION_MODES) {
       const html = renderToStaticMarkup(<PermissionPicker session={{ ...session, permission_mode: m.id }} assistant />);
-      expect(html).toContain(`>${m.title}<`);
       expect(html).toContain(`aria-label="${t("chat-sessiondialogs.header_mode", { mode: m.title })}"`);
       expect(html).toContain(`title="${m.id === "bypassPermissions" ? t("lib-session-actions.bypass_warning") : m.detail}"`);
+      if (m.id === "default") {
+        // the assistant's box says only what is not as usual: at the default mode the chip is its symbol alone, the
+        // words staying its accessible name and tooltip
+        expect(html).not.toContain(`>${m.title}<`);
+        expect(html.match(/<svg/g)).toHaveLength(1);
+        // an Agent's own composer still names the default mode in words
+        const agent = renderToStaticMarkup(<PermissionPicker session={{ ...session, assistant: false, permission_mode: m.id } as Session} />);
+        expect(agent).toContain(`>${m.title}<`);
+        expect(agent.match(/<svg/g)).toHaveLength(2);
+        continue;
+      }
+      expect(html).toContain(`>${m.title}<`);
       expect(html.match(/<svg/g)).toHaveLength(2); // the mode's symbol and the chevron
     }
     // a mode this page has no name for is named by its ID
@@ -334,12 +348,25 @@ describe("Plan mode, the + panel's check row (#5324)", () => {
   });
 
   it("asks first when it leaves a Full access the agent can't come back to", async () => {
-    const ask = vi.fn(() => false);
-    vi.stubGlobal("confirm", ask);
+    askConfirm.mockClear();
+    askConfirm.mockResolvedValueOnce(false);
     probe(agent({ session_id: "p4", permission_mode: "bypassPermissions" }));
     await act(async () => plan!.toggle());
-    expect(ask).toHaveBeenCalledOnce();
-    expect(String((ask.mock.calls[0] as unknown[])[0])).toContain(t("chat-sessiondialogs.leave_bypass_detail"));
+    expect(askConfirm).toHaveBeenCalledOnce();
+    expect(askConfirm.mock.calls[0][0].message).toBe(t("chat-sessiondialogs.leave_bypass_detail"));
+    expect(api).not.toHaveBeenCalled();
+    askConfirm.mockResolvedValueOnce(true);
+    await act(async () => plan!.toggle());
+    expect(api).toHaveBeenLastCalledWith(expect.stringContaining("/modes"), expect.objectContaining({ json: { permission_mode: "plan" } }));
+  });
+
+  it("does not apply a confirmation to a conversation opened while it was visible", async () => {
+    let answer!: (approved: boolean) => void;
+    askConfirm.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    probe(agent({ session_id: "original", permission_mode: "bypassPermissions" }));
+    await act(async () => plan!.toggle());
+    probe(agent({ session_id: "other", permission_mode: "bypassPermissions" }));
+    await act(async () => answer(true));
     expect(api).not.toHaveBeenCalled();
   });
 });
@@ -360,5 +387,51 @@ describe("the pick drawn before the hub answers (#6476)", () => {
     // where shift+tab reaches it, it is drawn at once
     await applyModes(() => ({ ...s, bypass_available: true }), { permission_mode: "bypassPermissions" });
     expect(up).toHaveBeenLastCalledWith(expect.objectContaining({ permission_mode: "bypassPermissions" }));
+  });
+});
+
+// #8261: a session of an agent that is not Claude Code lists the modes it takes (Paseo's Grok): the chip names its own
+// approval "Launcher default" (no mode reported is it), the menu offers that and Full access alone, and a pick goes to
+// the session as any mode does.
+describe("a session that lists its modes (#8261)", () => {
+  const grok = (permission_mode?: string) => ({ machine_id: "mac", session_id: "g1", agent: "paseo", agent_label: "Grok", source_kind: "runtime", status: "idle",
+    permission_mode, capabilities: { read: true, send: true, modes: false, permission_modes: ["default", "bypassPermissions"] } }) as unknown as Session;
+
+  it("names its own approval, offers it and Full access alone, and switches", async () => {
+    act(() => root.render(<PermissionPicker session={grok()} />));
+    expect(chip().textContent).toBe(t("lib-session-actions.mode_launcher_default"));
+    expect(chip().getAttribute("title")).toBe(t("lib-session-actions.mode_launcher_default_detail"));
+    expect(chip().dataset.mode).toBe("default");
+    open();
+    expect(rows().map((r) => r.textContent)).toEqual([
+      expect.stringContaining(t("lib-session-actions.mode_launcher_default")), expect.stringContaining(t("lib-session-actions.mode_bypass_permissions")),
+    ]);
+    // into Full access asks first, as Claude Code's does: the row turns into its question, a second choice runs it
+    act(() => rows()[1].click());
+    act(() => rows()[1].click());
+    await act(async () => {});
+    expect(api).toHaveBeenLastCalledWith(expect.stringContaining("/sessions/mac/g1/modes"), expect.objectContaining({ json: { permission_mode: "bypassPermissions" } }));
+  });
+
+  it("in Full access: the chip says so in red", () => {
+    act(() => root.render(<PermissionPicker session={grok("bypassPermissions")} />));
+    expect(chip().textContent).toBe(t("lib-session-actions.mode_bypass_permissions"));
+    expect(chip().className).toContain("text-red");
+  });
+
+  it("opens its listed-modes menu when invoked via /permissions", () => {
+    act(() => root.render(<PermissionPicker session={grok()} />));
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    let opened = false;
+    act(() => {
+      opened = requestPermissionPicker("mac/g1");
+    });
+    expect(opened).toBe(true);
+    expect(rows().map((r) => r.textContent)).toEqual([
+      expect.stringContaining(t("lib-session-actions.mode_launcher_default")),
+      expect.stringContaining(t("lib-session-actions.mode_bypass_permissions")),
+    ]);
+    expect(rows()[0].getAttribute("aria-checked")).toBe("true");
+    expect(rows()[1].getAttribute("aria-checked")).toBe("false");
   });
 });

@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import BeautifulUI
 @testable import Persona
+import PersonaWire
 
 /// A question card stays where it is, waiting, while its answer is on its way, and keeps its picks and an error with Retry
 /// when the answer fails (#6279).
@@ -62,11 +63,52 @@ struct QuestionSendingTests {
         #expect(other != nil && other != op)
     }
 
-    @Test func aFinishedCardLeavesNothing() {
+    @Test func aFinishedCardLeavesNothing() throws {
+        var a = AnswerAttempts()
+        let started = a.begin("ix", answer)
+        let op = try #require(started)
+        let finished = a.finish("ix", op: op)
+        #expect(finished)
+        #expect(a.progress("ix") == nil && a.retryable("ix") == nil)
+    }
+
+    @Test func anOldNilOccurrenceCompletionDoesNotFinishAReplacement() throws {
+        var a = AnswerAttempts()
+        let started = a.begin("ix", answer)
+        let old = try #require(started)
+        _ = a.begin("ix", answer, occurrence: "2026-11-21T12:00:01Z")
+        let finished = a.finish("ix", op: old)
+        #expect(!finished)
+        #expect(a.progress("ix") == .sending)
+    }
+
+    @Test func aReplacementCompletionRetiresTheOldOperation() throws {
+        var a = AnswerAttempts()
+        let started = a.begin("ix", answer)
+        let old = try #require(started)
+        let replaced = a.begin("ix", answer, occurrence: "2026-11-21T12:00:01Z")
+        let replacement = try #require(replaced)
+        let finished = a.finish("ix", op: replacement)
+        #expect(finished)
+        let oldFinished = !a.owns("ix", op: old) && !a.finish("ix", op: old)
+        #expect(oldFinished)
+    }
+
+    @Test func anOldNilOccurrenceFailureDoesNotFailAReplacement() {
         var a = AnswerAttempts()
         _ = a.begin("ix", answer)
-        a.finish("ix")
-        #expect(a.progress("ix") == nil && a.retryable("ix") == nil)
+        _ = a.begin("ix", answer, occurrence: "2026-11-21T12:00:01Z")
+        a.fail("ix", "old request failed")
+        #expect(a.progress("ix") == .sending)
+    }
+
+    @Test func equivalentOccurrenceTextStillIdentifiesTheSameAttempt() throws {
+        var a = AnswerAttempts()
+        let started = a.begin("ix", answer, occurrence: "2026-11-21T20:00:00.123456789+08:00")
+        let op = try #require(started)
+        a.fail("ix", "offline", occurrence: "2026-11-21T12:00:00.123456789Z")
+        let repeated = a.begin("ix", answer, occurrence: "2026-11-21T12:00:00.123456789Z")
+        #expect(repeated == op)
     }
 
     // MARK: The model
@@ -125,6 +167,128 @@ struct QuestionSendingTests {
         #expect(model.pendingInteractions.isEmpty && model.answerProgress(ix.uid) == nil)
     }
 
+    @Test func interactionDeliveryFieldsRoundTrip() throws {
+        let json = #"{"id":"ix_1","machine_id":"m","session_id":"","kind":"question","can_queue_answer":true,"answer_delivery":"queued"}"#
+        let ix = try JSON.decoder.decode(Interaction.self, from: Data(json.utf8))
+        #expect(ix.canQueueAnswer == true && ix.answerDelivery == "queued")
+        let encoded = try JSON.encoder.encode(ix)
+        let object = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(object["can_queue_answer"] as? Bool == true && object["answer_delivery"] as? String == "queued")
+        #expect(try JSON.decoder.decode(Interaction.self, from: encoded) == ix)
+
+        let legacy = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"question"}"#.utf8))
+        #expect(legacy.canQueueAnswer == nil && legacy.answerDelivery == nil)
+        let legacyEncoded = try #require(try JSONSerialization.jsonObject(with: JSON.encoder.encode(legacy)) as? [String: Any])
+        #expect(legacyEncoded["can_queue_answer"] == nil && legacyEncoded["answer_delivery"] == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func queuedReceiptKeepsTheCardAndBlocksAnotherAnswer(_ legacy: Bool) async {
+        let hub = FakeHub()
+        var ix = card()
+        ix.canQueueAnswer = legacy ? nil : true
+        let model = model(hub, ix)
+        hub.on("POST", path) { _ in
+            if legacy { throw APIError(status: 409, message: "queued", fields: ["code": "answer_queued"]) }
+            return Data(#"{"ok":true,"status":"queued"}"#.utf8)
+        }
+
+        await model.resolve(ix, answer)
+        #expect(model.interactions[ix.uid]?.answerDeliveryState == .queued)
+        #expect(model.answerProgress(ix.uid) == nil && model.answerFailure(ix.uid) == nil && model.toast == nil)
+        await model.retryAnswer(ix)
+        await model.resolve(ix, .cancelled) // The stale card still has no delivery status.
+        #expect(hub.sent("POST", path).map { $0.headers["Prefer"] } == [legacy ? nil : "respond-async"])
+
+        model.handle(.interactionResolved(ix.id, assistant: nil), group: "")
+        #expect(model.pendingInteractions.isEmpty)
+    }
+
+    @Test(arguments: ["input_draft", "dialog_open"])
+    func lateQueuedReceiptLeavesNewerTerminalStateAnswerable(_ status: String) async {
+        let hub = FakeHub()
+        let ix = card()
+        let model = model(hub, ix)
+        var updated = ix
+        updated.answerDelivery = status
+        hub.on("POST", path) { _ in
+            model.handle(.interaction(updated), group: "")
+            return Data(#"{"ok":true,"status":"queued"}"#.utf8)
+        }
+
+        await model.resolve(ix, answer)
+        #expect(model.interactions[ix.uid]?.answerDelivery == status)
+        #expect(model.interactions[ix.uid]?.answerDeliveryState?.blocksAnswer == false)
+        #expect(model.answerFailure(ix.uid) == nil)
+
+        hub.on("POST", path, json: #"{"ok":true,"status":"queued"}"#)
+        await model.resolve(updated, answer)
+        #expect(model.interactions[ix.uid]?.answerDeliveryState == .queued)
+        let ops = hub.sent("POST", path).compactMap { $0.headers[OpRetry.header] }
+        #expect(ops.count == 2 && Set(ops).count == 2)
+    }
+
+    @Test func reconnectSnapshotsReconcileDeliveryWithoutUndoingANewerReceipt() async {
+        let hub = FakeHub()
+        let ix = card()
+        let model = model(hub, ix)
+        hub.on("POST", path, json: #"{"ok":true,"status":"queued"}"#)
+        await model.resolve(ix, answer)
+
+        model.replaceInteractions("", [ix], askedAt: .distantPast)
+        #expect(model.interactions[ix.uid]?.answerDeliveryState == .queued)
+        var updated = ix
+        updated.answerDelivery = "unconfirmed"
+        model.replaceInteractions("", [updated], askedAt: .distantFuture)
+        #expect(model.interactions[ix.uid]?.answerDeliveryState == .unconfirmed)
+        await model.resolve(ix, answer)
+        #expect(hub.sent("POST", path).count == 1)
+        model.replaceInteractions("", [ix], askedAt: .distantFuture)
+        #expect(model.interactions[ix.uid]?.answerDeliveryState == nil)
+    }
+
+    @Test func lateQueuedReceiptDoesNotRestoreAClosedCard() async {
+        let hub = FakeHub()
+        let ix = card()
+        let model = model(hub, ix)
+        hub.on("POST", path) { _ in
+            model.handle(.interactionResolved(ix.id, assistant: nil), group: "")
+            return Data(#"{"ok":true,"status":"queued"}"#.utf8)
+        }
+        await model.resolve(ix, answer)
+        #expect(model.pendingInteractions.isEmpty && model.answerProgress(ix.uid) == nil)
+    }
+
+    @Test(arguments: ["unconfirmed", "answer_unconfirmed"])
+    func unconfirmedConflictKeepsTheCardLockedAndReportsAnError(_ code: String) async {
+        let hub = FakeHub()
+        let ix = card()
+        let model = model(hub, ix)
+        hub.on("POST", path) { _ in
+            throw APIError(status: 409, message: "receipt unconfirmed", fields: ["code": code])
+        }
+        await model.resolve(ix, answer)
+        #expect(model.interactions[ix.uid]?.answerDeliveryState == .unconfirmed)
+        #expect(model.answerFailure(ix.uid) == nil && model.toast?.message == "receipt unconfirmed")
+        #expect(model.toast?.style == .error)
+        await model.retryAnswer(ix)
+        await model.resolve(ix, answer)
+        #expect(hub.sent("POST", path).count == 1)
+    }
+
+    @Test func goneAnswerClosesTheCardWithTheDeliveryError() async {
+        let hub = FakeHub()
+        let ix = card()
+        let model = model(hub, ix)
+        hub.on("POST", path) { _ in
+            throw APIError(status: 410, message: "gone", fields: ["code": "codex_answer_gone"])
+        }
+        await model.resolve(ix, answer)
+        #expect(model.pendingInteractions.isEmpty && model.answerFailure(ix.uid) == nil)
+        #expect(model.toast?.message == "Agent 已结束或问题已关闭，回答未能送达。")
+        #expect(model.toast?.style == .error)
+    }
+
     @Test func aFailedAnswerKeepsTheCardWithItsErrorAndRetrySendsTheSameOp() async {
         let hub = FakeHub()
         let ix = card()
@@ -177,6 +341,162 @@ struct QuestionSendingTests {
         }
         await model.resolve(ix, answer)
         #expect(model.pendingInteractions.isEmpty && model.answerProgress(ix.uid) == nil)
+    }
+
+    @Test func aLateQuestionAnswerResponseKeepsASameIDReplacement() async {
+        let hub = FakeHub()
+        var first = card()
+        first.createdAt = Date(timeIntervalSince1970: 1_000)
+        var replacement = first
+        replacement.createdAt = first.createdAt!.addingTimeInterval(1)
+        replacement.summary = "replacement"
+        let model = model(hub, first)
+        hub.on("POST", path) { _ in
+            model.handle(.interaction(replacement), group: "")
+            return Data(#"{"ok":true}"#.utf8)
+        }
+        await model.resolve(first, answer)
+        #expect(model.interactions[first.uid]?.createdAt == replacement.createdAt)
+        model.replaceInteractions("", [replacement])
+        #expect(model.interactions[first.uid]?.createdAt == replacement.createdAt)
+    }
+
+    @Test func aLateAlreadyResponseDoesNotPublishForAReplacement() async {
+        let hub = FakeHub()
+        var first = card()
+        first.createdAt = Date(timeIntervalSince1970: 1_000)
+        var replacement = first
+        replacement.createdAt = first.createdAt!.addingTimeInterval(1)
+        replacement.summary = "replacement"
+        let model = model(hub, first)
+        hub.on("POST", path) { _ in
+            model.handle(.interaction(replacement), group: "")
+            return Data(#"{"ok":true,"already":true,"status":"resolved","resolution":{"answered_by":"assistant","answers":{"用哪个库？":"pgx"}}}"#.utf8)
+        }
+        await model.resolve(first, answer)
+        #expect(model.interactions[first.uid]?.summary == "replacement")
+        #expect(model.delegatedAnswers.isEmpty && model.toast == nil)
+    }
+
+    @Test func aReplacementArrivingDuringAPermissionAnswerStaysPending() async {
+        let hub = FakeHub()
+        var first = card(kind: .permission)
+        first.createdAt = Date(timeIntervalSince1970: 1_000)
+        var replacement = first
+        replacement.createdAt = first.createdAt!.addingTimeInterval(1)
+        replacement.summary = "replacement"
+        let model = model(hub, first)
+        hub.on("POST", path) { _ in
+            model.handle(.interaction(replacement), group: "")
+            return Data(#"{"ok":true}"#.utf8)
+        }
+        await model.resolve(first, Resolution(allow: true))
+        #expect(model.interactions[first.uid]?.createdAt == replacement.createdAt)
+        model.replaceInteractions("", [replacement])
+        #expect(model.interactions[first.uid]?.createdAt == replacement.createdAt)
+    }
+
+    @Test func catchUpInstallsANanosecondReplacementWithoutRevertingToAnOlderSnapshot() throws {
+        let first = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000001Z"}"#.utf8))
+        let replacement = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000002Z","summary":"replacement"}"#.utf8))
+        let model = model(FakeHub(), first)
+        model.replaceInteractions("", [replacement])
+        #expect(model.interactions[first.uid]?.createdAtWire == replacement.createdAtWire)
+        model.replaceInteractions("", [first])
+        #expect(model.interactions[first.uid]?.createdAtWire == replacement.createdAtWire)
+        model.handle(.interaction(first), group: "")
+        #expect(model.interactions[first.uid]?.createdAtWire == replacement.createdAtWire)
+    }
+
+    @Test func catchUpInstallsANanosecondOnlyReplacement() throws {
+        let first = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000001Z"}"#.utf8))
+        let replacement = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000002Z"}"#.utf8))
+        #expect(first == replacement) // Compatibility Date equality is why this exercises the store's occurrence fence.
+        let model = model(FakeHub(), first)
+        model.replaceInteractions("", [replacement])
+        #expect(model.interactions[first.uid]?.createdAtWire == replacement.createdAtWire)
+    }
+
+    @Test func watchAnswerCompletionRemovesOnlyItsDisplayedOccurrence() throws {
+        let first = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000001Z"}"#.utf8))
+        let replacement = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000002Z"}"#.utf8))
+        #expect(interactionRemovalMatches(first, resolved: first))
+        #expect(!interactionRemovalMatches(replacement, resolved: first))
+        var legacy = first
+        legacy.createdAt = nil
+        #expect(interactionRemovalMatches(replacement, resolved: legacy))
+    }
+
+    @Test func aSameIDReplacementIsANewArrivalButItsReplayIsNot() throws {
+        let first = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000001Z"}"#.utf8))
+        let replacement = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000002Z"}"#.utf8))
+        #expect(AppModel.announcesInteraction(replacement, replacing: first))
+        #expect(!AppModel.announcesInteraction(replacement, replacing: replacement))
+    }
+
+    @Test func aNanosecondReplacementSurvivesAnEarlierResolvedEvent() throws {
+        let first = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000001Z"}"#.utf8))
+        let replacement = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000002Z","summary":"replacement"}"#.utf8))
+        let hub = FakeHub()
+        let model = model(hub, first)
+        model.handle(.interaction(replacement), group: "")
+        let resolved = try #require(ServerEvent.decode(Data(#"{"type":"interaction_resolved","id":"ix_1","created_at":"2026-11-21T01:02:03.000000001Z"}"#.utf8)))
+        model.handle(resolved, group: "")
+        #expect(model.interactions[first.uid]?.createdAtWire == "2026-11-21T01:02:03.000000002Z")
+        model.replaceInteractions("", [replacement])
+        #expect(model.interactions[first.uid]?.createdAtWire == replacement.createdAtWire)
+    }
+
+    @Test func anEarlierResolvedEventDoesNotBlockANewerPermissionRetry() async throws {
+        let first = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000001Z"}"#.utf8))
+        let replacement = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000002Z","summary":"replacement"}"#.utf8))
+        let resolved = try #require(ServerEvent.decode(Data(#"{"type":"interaction_resolved","id":"ix_1","created_at":"2026-11-21T01:02:03.000000001Z"}"#.utf8)))
+        let hub = FakeHub()
+        let model = model(hub, replacement)
+        hub.on("POST", path) { _ in
+            // The permission card is optimistically hidden while B is in flight.
+            // A's delayed withdrawal must not poison B's put-back state.
+            model.handle(resolved, group: "")
+            throw APIError(status: 400, message: "try again")
+        }
+        await model.resolve(replacement, Resolution(allow: true))
+        #expect(model.interactions[first.uid]?.createdAtWire == replacement.createdAtWire)
+        model.replaceInteractions("", [replacement])
+        #expect(model.interactions[first.uid]?.createdAtWire == replacement.createdAtWire)
+    }
+
+    @Test func aDatedAnswerCannotRemoveAnArrivedLegacyReplacement() async throws {
+        var dated = card()
+        dated.createdAt = Date(timeIntervalSince1970: 1_000)
+        let first = try JSON.decoder.decode(Interaction.self, from: JSONEncoder().encode(dated))
+        var replacement = first
+        replacement.createdAt = nil
+        replacement.summary = "legacy replacement"
+        let hub = FakeHub()
+        let model = model(hub, first)
+        hub.on("POST", path) { _ in
+            model.handle(.interaction(replacement), group: "")
+            return Data(#"{"ok":true}"#.utf8)
+        }
+        await model.resolve(first, answer)
+        #expect(model.interactions[first.uid]?.summary == "legacy replacement")
+        model.replaceInteractions("", [replacement])
+        #expect(model.interactions[first.uid]?.summary == "legacy replacement")
+    }
+
+    @Test func anOrdinaryDatedAnswerCannotRestoreItsHubEndedOccurrence() async throws {
+        let ix = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000001Z"}"#.utf8))
+        let resolved = try #require(ServerEvent.decode(Data(#"{"type":"interaction_resolved","id":"ix_1","created_at":"2026-11-21T01:02:03.000000001Z"}"#.utf8)))
+        let hub = FakeHub()
+        let model = model(hub, ix)
+        hub.on("POST", path) { _ in
+            model.handle(resolved, group: "")
+            throw APIError(status: 400, message: "request failed after withdrawal")
+        }
+        await model.resolve(ix, Resolution(allow: true))
+        #expect(model.interactions[ix.uid] == nil && model.answerProgress(ix.uid) == nil)
+        model.replaceInteractions("", [])
+        #expect(model.interactions[ix.uid] == nil)
     }
 
     @Test func otherCardsStillGoAtOnce() async {

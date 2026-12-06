@@ -4,7 +4,7 @@
 // live turn and rendered every one of its work groups again.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
@@ -21,6 +21,7 @@ import { receiveLive, resetLive } from "../../lib/live";
 import { reset, upsertSession } from "../../lib/store";
 import { segments } from "../../lib/turns";
 import type { Item, Session } from "../../lib/types";
+import { loadMarkdown } from "../../ui/MarkdownOnDemand";
 import { SegmentView } from "./SegmentView";
 import { forgetExpanded } from "./expanded";
 
@@ -46,6 +47,7 @@ const items: Item[] = [
 
 let host: HTMLDivElement;
 let root: Root;
+beforeAll(() => loadMarkdown());
 beforeEach(() => {
   forgetExpanded();
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -64,6 +66,23 @@ afterEach(() => {
 });
 
 describe("status-line pushes", () => {
+  it("keeps the answer, Markdown paragraph and live work row mounted as the saved reply replaces the stream", () => {
+    const prompt = it_({ role: "user", kind: "text", text: "Check it." }, 0);
+    const persisted = it_({ role: "assistant", kind: "text", text: "Ready for review." }, 1);
+    const draw = (saved: boolean) => act(() => root.render(<SegmentView seg={segments(saved ? [prompt, persisted] : [prompt])[0]} live mid="m" sid="s"
+      streaming={saved ? undefined : "Ready for review."} batchedWords expandFold={async () => {}} />));
+    draw(false);
+    const prose = host.querySelector("[data-latest-text] .prose-j");
+    const paragraph = prose?.querySelector("p");
+    const work = host.querySelector("[data-work-group]");
+    expect(paragraph?.textContent).toBe("Ready for review.");
+    expect(work).not.toBeNull();
+    draw(true);
+    expect(host.querySelector("[data-latest-text] .prose-j")).toBe(prose);
+    expect(host.querySelector("[data-latest-text] p")).toBe(paragraph);
+    expect(host.querySelector("[data-work-group]")).toBe(work);
+  });
+
   it("do not redraw the folded work; the thinking card follows only after manual expansion", () => {
     const [seg] = segments(items);
     act(() => root.render(<SegmentView seg={seg} live mid="m" sid="s" expandFold={async () => {}} />));
@@ -79,6 +98,18 @@ describe("status-line pushes", () => {
     act(() => receiveLive({ machine_id: "m", session_id: "s", live: { verb: "Frosting", thinking: false, elapsed_s: 6 } }));
     expect(titles.n).toBe(0);
     expect(host.querySelector('[data-thinking="live"]')).toBeNull();
+  });
+
+  it("does not redraw work rows for more words in the same expanded narration", () => {
+    const [seg] = segments(items);
+    const expandFold = async () => {};
+    const draw = (streaming: string) => act(() => root.render(<SegmentView seg={seg} live mid="m" sid="s" expandFold={expandFold} streaming={streaming} />));
+    draw("Checking");
+    act(() => (host.querySelector("[data-work-group] > button") as HTMLButtonElement).click());
+    expect(host.querySelector("[data-work-detail] [data-latest-text] [data-answer='streaming']")).not.toBeNull();
+    titles.n = 0;
+    draw("Checking the output.");
+    expect(titles.n).toBe(0);
   });
 
   it("keeps narration through new tool calls, replaces it on new words, and folds it when the turn ends", () => {

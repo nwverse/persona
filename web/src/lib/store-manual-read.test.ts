@@ -8,7 +8,7 @@ import { api } from "./api";
 import { connect, getSession, getState, markRead, markSeen, reset, viewSession as openView } from "./store";
 import { manualRead, setManualReadLocal } from "./manual-read";
 import { SEEN_CONFIRM_MS } from "./seen-outbox";
-import { stateOf } from "./format";
+import { activityOf } from "./format";
 import type { Session } from "./types";
 
 vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: vi.fn() }));
@@ -79,10 +79,10 @@ function online(rows: Session[] = [unread()]) {
   sock().push({ type: "sessions", machine_id: "mac", sessions: rows });
   return sock();
 }
-const shown = () => stateOf(getSession("mac", "s1")!);
+const shown = () => activityOf(getSession("mac", "s1")!);
 
 let hubManual: boolean | undefined;
-const unreadCount = () => getState().sessions.mac.filter((s) => stateOf(s) === "unread").length;
+const unreadCount = () => getState().sessions.mac.filter((s) => activityOf(s) === "unread").length;
 
 describe("manual mark as read off (the default)", () => {
   it("marks a viewed chat seen, as before, without saying it was the user's", () => {
@@ -143,7 +143,7 @@ describe("manual mark as read on", () => {
     viewSession("mac", "s1");
     markRead("mac", "s1");
     s.push({ type: "sessions", machine_id: "mac", sessions: [unread({ state: "idle", seen_at: "2026-01-01T00:00:01Z" })] });
-    expect(getState().seen).toEqual({});
+    expect(shown()).toBe("idle"); // recorded: the mark settles, the row is read
     s.sent = [];
     s.push({ type: "sessions", machine_id: "mac", sessions: [unread({ updated_at: "2026-01-01T00:05:00Z", seen_at: "2026-01-01T00:00:01Z" })] });
     expect(shown()).toBe("unread");
@@ -166,7 +166,16 @@ describe("turning the switch", () => {
     expect(unreadCount()).toBe(0);
     setManualReadLocal(true);
     expect(shown()).toBe("unread");
-    expect(stateOf(getSession("mac", "s2")!)).toBe("idle"); // the user's own mark stays
+    expect(activityOf(getSession("mac", "s2")!)).toBe("idle"); // the user's own mark stays
+  });
+
+  it("on: a look the hub already recorded stays read", () => {
+    const s = online();
+    viewSession("mac", "s1")();
+    // the hub's list shows the look recorded: the mark only settles now
+    s.push({ type: "sessions", machine_id: "mac", sessions: [unread({ state: "idle", seen_at: "2026-01-01T00:00:01Z" })] });
+    setManualReadLocal(true);
+    expect(shown()).toBe("idle");
   });
 
   it("off: the chats on screen are seen, as opening them would", () => {

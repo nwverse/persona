@@ -66,6 +66,9 @@ func (d *DB) SearchCursors(ctx context.Context) ([]SearchCursorRow, error) {
 // reset drops the conversation's rows first: its transcript was rewritten, so the page starts it over.
 func (d *DB) PutSearchItems(ctx context.Context, machine, session, history string, afterSeq int, items []SearchItemRow, reset bool) error {
 	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := conversationAvailableTx(ctx, tx, machine, session); err != nil {
+			return err
+		}
 		b := &pgx.Batch{}
 		if reset {
 			b.Queue(`DELETE FROM assistant_search_items WHERE machine_id = $1 AND session_id = $2`, machine, session)
@@ -93,11 +96,15 @@ func (d *DB) PutSearchItems(ctx context.Context, machine, session, history strin
 // DropSearchConversation removes a conversation from the index: its rows and its cursor.
 func (d *DB) DropSearchConversation(ctx context.Context, machine, session string) error {
 	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
-		b := &pgx.Batch{}
-		b.Queue(`DELETE FROM assistant_search_items WHERE machine_id = $1 AND session_id = $2`, machine, session)
-		b.Queue(`DELETE FROM assistant_search_cursors WHERE machine_id = $1 AND session_id = $2`, machine, session)
-		return tx.SendBatch(ctx, b).Close()
+		return dropSearchConversationTx(ctx, tx, machine, session)
 	})
+}
+
+func dropSearchConversationTx(ctx context.Context, tx pgx.Tx, machine, session string) error {
+	b := &pgx.Batch{}
+	b.Queue(`DELETE FROM assistant_search_items WHERE machine_id = $1 AND session_id = $2`, machine, session)
+	b.Queue(`DELETE FROM assistant_search_cursors WHERE machine_id = $1 AND session_id = $2`, machine, session)
+	return tx.SendBatch(ctx, b).Close()
 }
 
 // PurgeSearch empties the index: every row and every cursor.
@@ -164,6 +171,31 @@ func (d *DB) SearchAssistantItems(ctx context.Context, machines, sessions, words
 		var r SearchHitRow
 		var ts *time.Time
 		if err := rows.Scan(&r.MachineID, &r.SessionID, &r.Seq, &r.ItemID, &r.Role, &ts, &r.Body, &r.Hits); err != nil {
+			return nil, err
+		}
+		if ts != nil {
+			r.TS = *ts
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SearchUserItemsBetween returns what the user wrote in the indexed conversations at a time in [from, to), oldest
+// first, at most limit (the weekly review's day digests, internal/modules/weekly-review). A message the index has no
+// time for is left out.
+func (d *DB) SearchUserItemsBetween(ctx context.Context, from, to time.Time, limit int) ([]SearchHitRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT machine_id, session_id, seq, item_id, role, ts, body FROM assistant_search_items
+		WHERE role = 'user' AND ts >= $1 AND ts < $2 ORDER BY ts, seq, item_id LIMIT $3`, from, to, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SearchHitRow
+	for rows.Next() {
+		var r SearchHitRow
+		var ts *time.Time
+		if err := rows.Scan(&r.MachineID, &r.SessionID, &r.Seq, &r.ItemID, &r.Role, &ts, &r.Body); err != nil {
 			return nil, err
 		}
 		if ts != nil {

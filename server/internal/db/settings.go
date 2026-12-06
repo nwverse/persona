@@ -177,6 +177,33 @@ func (d *DB) Setting(ctx context.Context, key string, out any) (bool, error) {
 	return true, json.Unmarshal(raw, out)
 }
 
+// SettingsPrefix returns the raw values of every key under prefix. Callers that migrate a whole family use this
+// instead of a catalog, so dormant and unknown records are not skipped.
+func (d *DB) SettingsPrefix(ctx context.Context, prefix string) (map[string]json.RawMessage, error) {
+	const limit = 100000
+	rows, err := d.pool.Query(ctx, `SELECT key, value FROM `+d.settingsTable()+` WHERE starts_with(key, $1) LIMIT $2`, prefix, limit+1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	values := map[string]json.RawMessage{}
+	for rows.Next() {
+		if len(values) == limit {
+			return nil, fmt.Errorf("settings prefix %q has more than %d keys", prefix, limit)
+		}
+		var key string
+		var raw json.RawMessage
+		if err := rows.Scan(&key, &raw); err != nil {
+			return nil, err
+		}
+		values[key] = raw
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
 func (d *DB) PutSetting(ctx context.Context, key string, v any) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
@@ -188,6 +215,17 @@ func (d *DB) PutSetting(ctx context.Context, key string, v any) error {
 		return err
 	}
 	if !isHubKey(key) {
+		if l := d.writerLease.Load(); l != nil && d.sets != HubSet {
+			if key == ManagerWriterLeaseKey {
+				return ErrWriterLeaseLost
+			}
+			return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+				if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
+					return err
+				}
+				return put(tx)
+			})
+		}
 		return put(d.pool)
 	}
 	if shared, err := d.sharedWithOlderHub(ctx); err != nil || !shared {
@@ -208,31 +246,110 @@ func (d *DB) PutSetting(ctx context.Context, key string, v any) error {
 	return err
 }
 
+// UpdateSetting edits the current value under a row lock, including on the
+// first write. edit receives nil for a missing key and returns nil to leave
+// the value alone. It must do no I/O. Only a successful commit returns a value.
+func (d *DB) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	if isHubKey(key) {
+		return nil, fmt.Errorf("update setting: %s is a hub key", key)
+	}
+	var saved json.RawMessage
+	err := pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		var err error
+		saved, err = d.updateSettingTx(ctx, tx, key, edit)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return saved, nil
+}
+
+func (d *DB) updateSettingTx(ctx context.Context, tx pgx.Tx, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	if isHubKey(key) {
+		return nil, fmt.Errorf("update setting: %s is a hub key", key)
+	}
+	if l := d.writerLease.Load(); l != nil && d.sets != HubSet {
+		if key == ManagerWriterLeaseKey {
+			return nil, ErrWriterLeaseLost
+		}
+		if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
+			return nil, err
+		}
+	}
+	table := d.settingsTable()
+	tag, err := tx.Exec(ctx, `INSERT INTO `+table+` (key, value) VALUES ($1, 'null')
+		ON CONFLICT (key) DO NOTHING`, key)
+	if err != nil {
+		return nil, err
+	}
+	missing := tag.RowsAffected() == 1
+	var current json.RawMessage
+	if !missing {
+		if err := tx.QueryRow(ctx, `SELECT value FROM `+table+` WHERE key = $1 FOR UPDATE`, key).Scan(&current); err != nil {
+			return nil, err
+		}
+	}
+	next, err := edit(current)
+	if err != nil {
+		return nil, err
+	}
+	if next == nil {
+		if missing {
+			_, err = tx.Exec(ctx, `DELETE FROM `+table+` WHERE key = $1`, key)
+		}
+		return current, err
+	}
+	var saved json.RawMessage
+	err = tx.QueryRow(ctx, `UPDATE `+table+` SET value = $2, updated_at = now()
+		WHERE key = $1 RETURNING value`, key, next).Scan(&saved)
+	return saved, err
+}
+
 // PutSettings writes several settings in one transaction: all of them or none (a model profile's switch writes the
 // categories it sets, the launchers and what it replaced together, docs/assistant/model-profiles.md). Only keys of this
 // database's own: a hub key, kept for an older hub too, goes through PutSetting.
 func (d *DB) PutSettings(ctx context.Context, values map[string]any) error {
+	keys, raws, err := encodeSettings(values)
+	if err != nil {
+		return err
+	}
+	l := d.writerLease.Load()
+	if l != nil && d.sets != HubSet && slices.Contains(keys, ManagerWriterLeaseKey) {
+		return ErrWriterLeaseLost
+	}
+	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
+			return err
+		}
+		return putSettings(ctx, tx, d.settingsTable(), keys, raws)
+	})
+}
+
+func encodeSettings(values map[string]any) ([]string, [][]byte, error) {
 	keys := slices.Sorted(maps.Keys(values)) // one lock order
 	raws := make([][]byte, len(keys))
 	for i, key := range keys {
 		if isHubKey(key) {
-			return fmt.Errorf("put settings: %s is a hub key", key)
+			return nil, nil, fmt.Errorf("put settings: %s is a hub key", key)
 		}
 		raw, err := json.Marshal(values[key])
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		raws[i] = raw
 	}
-	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
-		for i, key := range keys {
-			if _, err := tx.Exec(ctx, `INSERT INTO `+d.settingsTable()+` (key, value, updated_at) VALUES ($1, $2, now())
-				ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()`, key, raws[i]); err != nil {
-				return err
-			}
+	return keys, raws, nil
+}
+
+func putSettings(ctx context.Context, q execer, table string, keys []string, raws [][]byte) error {
+	for i, key := range keys {
+		if _, err := q.Exec(ctx, `INSERT INTO `+table+` (key, value, updated_at) VALUES ($1, $2, now())
+			ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()`, key, raws[i]); err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // execer is a pool or a transaction.
@@ -281,14 +398,172 @@ func (d *DB) CompareSetting(ctx context.Context, key string, revision int64, val
 	if err != nil {
 		return false, err
 	}
+	if l := d.writerLease.Load(); l != nil && d.sets != HubSet && !isHubKey(key) {
+		if key == ManagerWriterLeaseKey {
+			return false, ErrWriterLeaseLost
+		}
+		var ok bool
+		err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+			if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
+				return err
+			}
+			var cerr error
+			ok, cerr = compareSetting(ctx, tx, d.settingsTable(), key, revision, raw)
+			return cerr
+		})
+		return ok, err
+	}
+	return compareSetting(ctx, d.pool, d.settingsTable(), key, revision, raw)
+}
+
+var errSettingRevisionConflict = errors.New("setting revision conflict")
+
+// SettingWithRevision decodes a manager setting and returns its monotonic row revision (0 and false when absent).
+func (d *DB) SettingWithRevision(ctx context.Context, key string, out any) (int64, bool, error) {
+	if d.sets == HubSet {
+		return 0, false, errors.New("setting revision requires a manager database")
+	}
+	var raw []byte
+	var rev int64
+	err := d.pool.QueryRow(ctx, `SELECT value, revision FROM `+d.settingsTable()+` WHERE key = $1`, key).Scan(&raw, &rev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return rev, true, json.Unmarshal(raw, out)
+}
+
+// CompareSettingRevision atomically replaces a manager setting only if its row revision equals expectedRev
+// (0 means the row must not exist yet), returning the new row revision and true on success.
+// Works for all JSON shapes (arrays, maps, objects) without changing the stored JSON format.
+func (d *DB) CompareSettingRevision(ctx context.Context, key string, expectedRev int64, value any) (int64, bool, error) {
+	if d.sets == HubSet {
+		return 0, false, errors.New("compare setting revision requires a manager database")
+	}
+	if isHubKey(key) {
+		return 0, false, fmt.Errorf("compare setting revision: %s is a hub key", key)
+	}
+	if key == ManagerWriterLeaseKey {
+		return 0, false, ErrWriterLeaseLost
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return 0, false, err
+	}
+	if l := d.writerLease.Load(); l != nil {
+		var rev int64
+		var ok bool
+		err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+			if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
+				return err
+			}
+			var cerr error
+			rev, ok, cerr = compareSettingRevisionRow(ctx, tx, d.settingsTable(), key, expectedRev, raw)
+			return cerr
+		})
+		return rev, ok, err
+	}
+	return compareSettingRevisionRow(ctx, d.pool, d.settingsTable(), key, expectedRev, raw)
+}
+
+// CompareSettingsRevisions atomically writes multiple manager settings in one transaction while verifying that
+// each key with a non-negative entry in expected still has that row revision. A negative or absent expected
+// revision writes that companion key unconditionally inside the same transaction.
+func (d *DB) CompareSettingsRevisions(ctx context.Context, expected map[string]int64, values map[string]any) (map[string]int64, bool, error) {
+	if d.sets == HubSet {
+		return nil, false, errors.New("compare settings revisions requires a manager database")
+	}
+	keys, raws, err := encodeSettings(values)
+	if err != nil {
+		return nil, false, err
+	}
+	if slices.Contains(keys, ManagerWriterLeaseKey) {
+		return nil, false, ErrWriterLeaseLost
+	}
 	table := d.settingsTable()
-	tag, err := d.pool.Exec(ctx, `INSERT INTO `+table+` AS s (key, value, updated_at)
+	l := d.writerLease.Load()
+	revs := make(map[string]int64, len(keys))
+	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
+			return err
+		}
+		for i, key := range keys {
+			want, check := expected[key]
+			if check && want >= 0 {
+				rev, ok, err := compareSettingRevisionRow(ctx, tx, table, key, want, raws[i])
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return errSettingRevisionConflict
+				}
+				revs[key] = rev
+				continue
+			}
+			var rev int64
+			if err := tx.QueryRow(ctx, `INSERT INTO `+table+` (key, value, updated_at) VALUES ($1, $2::jsonb, now())
+				ON CONFLICT (key) DO UPDATE SET value = $2::jsonb, updated_at = now()
+				RETURNING revision`, key, raws[i]).Scan(&rev); err != nil {
+				return err
+			}
+			revs[key] = rev
+		}
+		return nil
+	})
+	if errors.Is(err, errSettingRevisionConflict) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return revs, true, nil
+}
+
+type settingRowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func compareSettingRevisionRow(ctx context.Context, q settingRowQuerier, table, key string, expectedRev int64, raw json.RawMessage) (int64, bool, error) {
+	var newRev int64
+	var err error
+	if expectedRev == 0 {
+		err = q.QueryRow(ctx, `INSERT INTO `+table+` (key, value, updated_at) VALUES ($1, $2::jsonb, now())
+			ON CONFLICT (key) DO NOTHING RETURNING revision`, key, raw).Scan(&newRev)
+	} else {
+		err = q.QueryRow(ctx, `UPDATE `+table+` SET value = $2::jsonb, updated_at = now()
+			WHERE key = $1 AND revision = $3 RETURNING revision`, key, raw, expectedRev).Scan(&newRev)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return newRev, true, nil
+}
+
+func compareSetting(ctx context.Context, q execer, table, key string, revision int64, raw json.RawMessage) (bool, error) {
+	tag, err := q.Exec(ctx, `INSERT INTO `+table+` AS s (key, value, updated_at)
 		SELECT $1, $2::jsonb, now() WHERE $3::bigint = 0
 		ON CONFLICT (key) DO UPDATE SET value = $2::jsonb, updated_at = now()
 		WHERE COALESCE((s.value->>'revision')::bigint, 0) = $3`, key, raw, revision)
 	if revision != 0 && err == nil && tag.RowsAffected() == 0 {
-		tag, err = d.pool.Exec(ctx, `UPDATE `+table+` SET value = $2::jsonb, updated_at = now()
+		tag, err = q.Exec(ctx, `UPDATE `+table+` SET value = $2::jsonb, updated_at = now()
 			WHERE key = $1 AND COALESCE((value->>'revision')::bigint, 0) = $3`, key, raw, revision)
 	}
 	return tag.RowsAffected() == 1, err
+}
+
+// PutSettingIfUnset migrates a legacy client preference without overwriting a
+// concurrent explicit choice. The unique key arbitrates across manager processes.
+func (d *DB) PutSettingIfUnset(ctx context.Context, key string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = d.pool.Exec(ctx, `INSERT INTO `+d.settingsTable()+` (key, value, updated_at)
+ VALUES ($1, $2, now()) ON CONFLICT (key) DO NOTHING`, key, raw)
+	return err
 }

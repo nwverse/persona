@@ -4,23 +4,33 @@
 import { t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { extensionSignatureLabel } from "../../lib/extension-market";
 import { previewBlocked } from "../../lib/extension-model";
-import { bytes } from "../../lib/format";
+import { bytes, safeWebURL } from "../../lib/format";
 import { Button, Collapse, cx, Dialog, toast, useNow } from "../../ui/atoms";
 import { Switch } from "../../views/settings/SettingsParts";
 import { AdminError, errorText, getExtensions, getMetricsOverview, installExtension, previewExtension, rollbackExtension, setExtensionEnabled, uninstallExtension, upgradeExtension, uploadExtension } from "../api";
 import { AdminIcon, type AdminIconName } from "../icons";
-import { canRollBack, canUpgrade, extensionRunNote, extensionSourceLabel, extensionStatus, pointLabel, sourceProblem, uploadProblem } from "../logic";
+import { canRollBack, canUpgrade, extensionRunNote, extensionSourceLabel, extensionStatus, pointLabel, rollbackTargetVersion, sourceProblem, uploadProblem } from "../logic";
 import { devDialog } from "../router";
 import { ExtensionMarkets } from "./ExtensionMarket";
 import { Permissions, PreviewBody } from "./ExtensionPreview";
 import { ExtensionRunning, RunColumns } from "./ExtensionRunning";
-import { linkedExtension, NetworkBlock } from "./ExtensionNetwork";
+import { AdminExtensionAssistant, useAdminExtensionAssistant } from "../extension-scope";
+import { linkedAssistant, linkedExtension, NetworkBlock } from "./ExtensionNetwork";
 import type { AdminExtension, ExtensionOverview, ExtensionPreview } from "../types";
 import { Card, Dot, EmptyState, ErrorBox, Field, Loader, Notice, PageHeader, Segmented, Tag, useLoad, useVisiblePoll } from "../parts";
 
 export function Extensions() {
-  const { data, error, loading, reload, set } = useLoad(getExtensions);
+  const assistantId = linkedAssistant();
+  return <AdminExtensionAssistant.Provider value={assistantId}>
+    <ExtensionList key={JSON.stringify(assistantId ?? null)} />
+  </AdminExtensionAssistant.Provider>;
+}
+
+function ExtensionList() {
+  const assistantId = useAdminExtensionAssistant();
+  const { data, error, loading, reload, set } = useLoad(() => getExtensions(assistantId), [assistantId]);
   const [installing, setInstalling] = useState(() => ["install", "upload", "preview"].includes(devDialog()));
   const [upgrading, setUpgrading] = useState<AdminExtension | null>(null);
   const [removing, setRemoving] = useState<AdminExtension | null>(null);
@@ -44,11 +54,11 @@ export function Extensions() {
   const [running, setRunning] = useState<Record<string, ExtensionOverview> | null>(null);
   const live = useRef(true);
   const loadRunning = useCallback(() => {
-    void getMetricsOverview("24h").then(
+    void getMetricsOverview("24h", assistantId).then(
       (o) => live.current && setRunning(Object.fromEntries(o.extensions.map((x) => [x.id, x]))),
       () => live.current && setRunning(null),
     );
-  }, []);
+  }, [assistantId]);
   useEffect(() => {
     live.current = true;
     loadRunning();
@@ -58,8 +68,8 @@ export function Extensions() {
   }, [loadRunning]);
   useVisiblePoll(loadRunning, 60_000);
 
-  const replace = (p: AdminExtension) => data && set({ ...data, extensions: data.extensions.map((x) => (x.id === p.id ? p : x)) });
-  const missing = error instanceof AdminError && (error.status === 404 || error.code === "no_plugins");
+  const replace = (p: AdminExtension) => set((cur) => cur && { ...cur, extensions: cur.extensions.map((x) => (x.id === p.id ? p : x)) });
+  const missing = assistantId === undefined && error instanceof AdminError && (error.status === 404 || error.code === "no_plugins");
 
   return (
     <>
@@ -138,6 +148,7 @@ function ExtensionRow({
 }) {
   // Dev only (screenshots): ?dialog=details opens the rows that can roll back. ?extension=<id> (the settings page's link
   // to its network block, #5696) opens that one.
+  const assistantId = useAdminExtensionAssistant();
   const linked = linkedExtension() === p.id;
   const [open, setOpen] = useState(() => linked || (devDialog() === "details" && canRollBack(p)));
   const [busy, setBusy] = useState(false);
@@ -145,7 +156,7 @@ function ExtensionRow({
   const toggle = async (on: boolean) => {
     setBusy(true);
     try {
-      onChanged(await setExtensionEnabled(p.id, on));
+      onChanged(await setExtensionEnabled(p.id, on, assistantId));
       toast(on ? t("admin-pages-extensions.enabled", { name: p.name }) : t("admin-pages-extensions.disabled", { name: p.name }), "ok");
     } catch (e) {
       toast(errorText(e), "error");
@@ -154,6 +165,7 @@ function ExtensionRow({
     }
   };
   const contributes = Object.entries(p.contributes ?? {});
+  const sig = extensionSignatureLabel(p.market_signature);
   return (
     <div className="px-4 py-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -167,6 +179,11 @@ function ExtensionRow({
               {p.version && <span className="font-mono text-[11.5px] text-ink-3">{p.version}</span>}
               {p.attached?.version && <Tag tone="red">{t("admin-logic.ext_program_version", { version: p.attached.version })}</Tag>}
               <Tag tone={p.source === "installed" ? "accent" : "gray"}>{extensionSourceLabel(p.source)}</Tag>
+              {sig && (
+                <Tag tone={sig.tone} title={p.market_signature?.key_id ? t("admin-pages-extensions.signature_key", { key: p.market_signature.key_id }) : undefined}>
+                  {sig.text}
+                </Tag>
+              )}
             </span>
             <span className="mt-1 flex min-w-0 items-center gap-1.5 text-[11.5px] text-ink-3">
               <Dot tone={st.tone} pulse={p.status === "starting"} />
@@ -230,16 +247,19 @@ function ExtensionRow({
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-[12px]">
             {extensionRunNote(p) && <Meta label={t("admin-pages-extensions.now")}>{extensionRunNote(p)}</Meta>}
             {contributes.length > 0 && <Meta label={t("admin-pages-extensions.provides")}>{contributes.map(([point, ids]) => t("admin-pages-extensions.provides_item", { point: pointLabel(point), ids: ids.join(t("admin-pages-extensions.list_sep")) })).join(t("admin-pages-extensions.group_sep"))}</Meta>}
-            {p.previous_version && <Meta label={t("admin-pages-extensions.previous_version")} mono>{p.previous_version}</Meta>}
+            {rollbackTargetVersion(p) && <Meta label={t("admin-pages-extensions.previous_version")} mono>{rollbackTargetVersion(p)}</Meta>}
             {p.origin && <Meta label={t("admin-pages-extensions.installed_from")} mono>{p.origin}</Meta>}
             {p.publisher && <Meta label={t("admin-pages-extensions.publisher")}>{p.publisher}</Meta>}
-            {p.homepage && (
-              <Meta label={t("admin-pages-extensions.homepage")}>
-                <a href={p.homepage} target="_blank" rel="noreferrer noopener" className="text-accent-ink hover:underline">
-                  {p.homepage}
-                </a>
-              </Meta>
-            )}
+            {(() => {
+              const homepage = safeWebURL(p.homepage, true);
+              return homepage ? (
+                <Meta label={t("admin-pages-extensions.homepage")}>
+                  <a href={homepage} target="_blank" rel="noreferrer noopener" className="text-accent-ink hover:underline">
+                    {homepage}
+                  </a>
+                </Meta>
+              ) : null;
+            })()}
             {p.read_only && <Meta label={t("admin-pages-extensions.changes")}>{t("admin-pages-extensions.changes_hub_json")}</Meta>}
           </dl>
           {p.warnings?.map((w) => (
@@ -306,6 +326,7 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const input = useRef<HTMLInputElement>(null);
+  const assistantId = useAdminExtensionAssistant();
 
   useEffect(() => {
     if (!open) return;
@@ -315,8 +336,8 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
     setPreview(null);
     setError("");
     // Dev only (screenshots): ?dialog=preview shows a preview straight away.
-    if (devDialog() === "preview" || devDialog() === "upgrade") void previewExtension("dir:/opt/persona-extensions/example-notes", upgrade?.id).then(setPreview, () => {});
-  }, [open, upgrade?.id]);
+    if (devDialog() === "preview" || devDialog() === "upgrade") void previewExtension("dir:/opt/persona-extensions/example-notes", upgrade?.id, assistantId).then(setPreview, () => {});
+  }, [assistantId, open, upgrade?.id]);
 
   const typed = way === "upload" ? "" : sourceProblem(sourceOf(way, value));
   const fileProblem = way === "upload" && file ? uploadProblem(file, uploadMost) : "";
@@ -326,7 +347,7 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
     setBusy(true);
     setError("");
     try {
-      setPreview(way === "upload" && file ? await uploadExtension(file, upgrade?.id) : await previewExtension(sourceOf(way, value), upgrade?.id));
+      setPreview(way === "upload" && file ? await uploadExtension(file, upgrade?.id, assistantId) : await previewExtension(sourceOf(way, value), upgrade?.id, assistantId));
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -338,7 +359,7 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
     setBusy(true);
     setError("");
     try {
-      const p = upgrade ? await upgradeExtension(upgrade.id, preview) : await installExtension(preview);
+      const p = upgrade ? await upgradeExtension(upgrade.id, preview, assistantId) : await installExtension(preview, assistantId);
       toast(upgrade ? t("admin-pages-extensionmarket.upgraded", { name: p.name, version: p.version ?? "" }) : t("admin-pages-extensionmarket.installed", { name: p.name }), "ok");
       onDone();
       onClose();
@@ -416,14 +437,18 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
 }
 
 function RollBackDialog({ extension, onClose, onDone }: { extension: AdminExtension | null; onClose: () => void; onDone: (p: AdminExtension) => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => setError(""), [extension]);
+  // The destination comes from the server affordance (the previous package version or the yielded
+  // built-in), with the previous_version proxy for older hubs (#21926).
+  const target = extension ? rollbackTargetVersion(extension) : "";
   const go = async () => {
     if (!extension) return;
     setBusy(true);
     try {
-      const p = await rollbackExtension(extension.id);
+      const p = await rollbackExtension(extension.id, assistantId);
       toast(t("admin-pages-extensions.rolled_back", { name: p.name, version: p.version ?? "" }), "ok");
       onDone(p);
     } catch (e) {
@@ -443,13 +468,13 @@ function RollBackDialog({ extension, onClose, onDone }: { extension: AdminExtens
             {t("admin-parts.cancel")}
           </Button>
           <Button tone="primary" busy={busy} onClick={() => void go()}>
-            {t("admin-pages-extensions.back_to", { version: extension?.previous_version ?? "" })}
+            {t("admin-pages-extensions.back_to", { version: target })}
           </Button>
         </>
       }
     >
       <p className="text-[12.5px] leading-relaxed text-ink-2">
-        {tRich("admin-pages-extensions.roll_back_detail", { from: <span className="font-mono text-ink">{extension?.version}</span>, to: <span className="font-mono text-ink">{extension?.previous_version}</span> })}
+        {tRich("admin-pages-extensions.roll_back_detail", { from: <span className="font-mono text-ink">{extension?.version}</span>, to: <span className="font-mono text-ink">{target}</span> })}
       </p>
       {error && <p className="mt-2 text-[12.5px] text-red">{error}</p>}
     </Dialog>
@@ -457,6 +482,7 @@ function RollBackDialog({ extension, onClose, onDone }: { extension: AdminExtens
 }
 
 function UninstallDialog({ extension, onClose, onDone }: { extension: AdminExtension | null; onClose: () => void; onDone: () => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [keep, setKeep] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -466,7 +492,7 @@ function UninstallDialog({ extension, onClose, onDone }: { extension: AdminExten
     if (!extension || busy || warnings) return;
     setBusy(true);
     try {
-      const result = await uninstallExtension(extension.id, keep);
+      const result = await uninstallExtension(extension.id, keep, assistantId);
       if (result.warnings?.length) setWarnings(result.warnings);
       else {
         toast(t("admin-pages-extensions.uninstalled", { name: extension.name }), "ok");

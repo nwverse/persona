@@ -1,0 +1,16 @@
+{
+  "on_this_page": "本页目录",
+  "assistant_proactive": "主动与通知",
+  "assistant_tasks_agents": "任务与 Agent",
+  "assistant_models_permissions": "模型与权限",
+  "assistant_outbound_auth": "外发与授权",
+  "assistant_meetings_recordings": "会议与录音",
+  "assistant_memory_repos": "记忆与代码库",
+  "hub_updates": "版本与更新",
+  "hub_recovery_mirrors": "数据恢复",
+  "general_basics": "基础与导航",
+  "general_features": "功能与翻译",
+  "general_hub_about": "服务端 与关于",
+  "agents_general": "显示与过滤",
+  "detail_empty": "把鼠标移到某个设置上（或用键盘选中它），这里会显示它的说明。"
+}

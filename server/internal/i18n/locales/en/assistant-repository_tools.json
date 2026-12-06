@@ -1,0 +1,5 @@
+{
+  "add": "Save {name} ({url}) for this assistant after checking that the repository exists? You can remove it in Settings › Repositories.",
+  "add_reference": "Save {name} ({url}) for this assistant as an unverified repository reference? You can remove it in Settings › Repositories.",
+  "agent_check": "The Agent shared its check at {url}."
+}

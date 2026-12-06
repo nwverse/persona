@@ -1,6 +1,7 @@
 package extmgr
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -43,6 +44,8 @@ func serveUIExtensionForTest() {
 		var c extension.UIParams
 		_ = json.Unmarshal(params, &c)
 		switch {
+		case method == "action" && p.Action == "where":
+			return map[string]any{"toast": fmt.Sprintf("%s/%s %s", c.Contribution, c.Platform, c.State)}, nil
 		case method == "action" && p.Action == "save":
 			return map[string]any{"toast": "存好了：" + p.Values["note"]}, nil
 		case method == "action" && p.Action == "invalidate":
@@ -142,14 +145,39 @@ func serveUIExtensionForTest() {
 		if seen != "" {
 			items = append(items, map[string]any{"type": "text", "text": seen})
 		}
-		return map[string]any{"title": "示例", "state": "page=1", "sections": []any{map[string]any{"title": "概况", "items": items}}}, nil
+		return map[string]any{"title": cmp.Or(os.Getenv("EXAMPLE_UI_ID"), "示例"), "state": "page=1", "sections": []any{map[string]any{"title": "概况", "items": items}}}, nil
 	}
-	_ = pserve.Serve(context.Background(), os.Stdin, os.Stdout, pserve.Program{ID: "example-ui", Version: cmp.Or(os.Getenv("EXAMPLE_UI_VERSION"), "1.0.0"),
+	_ = pserve.Serve(context.Background(), os.Stdin, os.Stdout, pserve.Program{ID: cmp.Or(os.Getenv("EXAMPLE_UI_ID"), "example-ui"), Version: cmp.Or(os.Getenv("EXAMPLE_UI_VERSION"), "1.0.0"),
 		Init: func(_ context.Context, _ extension.InitializeParams, h *pserve.Hub) (map[string]any, error) {
 			hub = h
 			return nil, nil
 		},
 		Namespaces: map[string]pserve.Handler{
+			"test": func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+				if method == "exit" {
+					os.Exit(1)
+				}
+				return nil, pserve.UnknownMethod(method)
+			},
+			// upgrade.prepare leaves prepared-<to> in its data; upgrade.health fails with EXAMPLE_UI_UNHEALTHY
+			// (extension_upgrade_backup_test.go).
+			"upgrade": func(_ context.Context, method string, params json.RawMessage) (any, error) {
+				switch method {
+				case "prepare":
+					var in struct {
+						To      string `json:"to"`
+						DataDir string `json:"data_dir"`
+					}
+					_ = json.Unmarshal(params, &in)
+					return map[string]any{"ok": true}, os.WriteFile(filepath.Join(in.DataDir, "prepared-"+in.To), []byte("ok"), 0o600)
+				case "health":
+					if why := os.Getenv("EXAMPLE_UI_UNHEALTHY"); why != "" {
+						return map[string]any{"ok": false, "error": why}, nil
+					}
+					return map[string]any{"ok": true}, nil
+				}
+				return nil, pserve.UnknownMethod(method)
+			},
 			"ui": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 				if method != "render" && method != "action" {
 					return nil, pserve.UnknownMethod(method)
@@ -157,11 +185,11 @@ func serveUIExtensionForTest() {
 				return ui(ctx, method, params)
 			},
 			"event": func(_ context.Context, method string, params json.RawMessage) (any, error) {
-				if method == "agent.finished" || method == "kb.changed" || method == "kb.forgotten" || method == "todo.changed" || method == "todo.decision" ||
-					method == "leader.changed" || method == "leader.report" {
+				if method == "assistant.entries.changed" || method == "agent.finished" || method == "kb.changed" || method == "kb.forgotten" || method == "todo.changed" || method == "todo.decision" ||
+					method == "leader.changed" || method == "leader.report" || method == "placement.pending" || method == "lark.messages" || method == "agent.changed" {
 					finished.Add(1)
 				}
-				if method == "todo.changed" || method == "todo.decision" || method == "leader.changed" || method == "leader.report" {
+				if method == "todo.changed" || method == "todo.decision" || method == "leader.changed" || method == "leader.report" || method == "placement.pending" || method == "lark.messages" || method == "agent.changed" {
 					seenMu.Lock()
 					todoSeen += "<" + method + " " + string(params) + ">"
 					seenMu.Unlock()
@@ -182,15 +210,17 @@ func uiPackage(t *testing.T) string {
 			       {"id": "broken", "title": "坏的", "placement": "plugin_page"},
 			       {"id": "panel", "title": "网关面板", "placement": "launcher_section", "hosts": ["127.0.0.1"]},
 			       {"id": "any", "title": "任意网关", "placement": "launcher_section"},
-			       {"id": "nav", "title": "用量", "placement": "nav_page", "icon": "chart"},
+			       {"id": "nav", "title": "用量", "placement": "nav_page", "icon": "chart", "icon_color": "teal", "group": {"id": "work", "title": "工作台"}},
 			       {"id": "card", "title": "用量", "placement": "overview_card", "opens": "nav"},
 			       {"id": "bigcard", "title": "太大的卡片", "placement": "overview_card"},
 			       {"id": "box", "title": "这台机器", "placement": "machine_section"},
 			       {"id": "list", "title": "笔记", "placement": "extension_page"},
 			       {"id": "badpush", "title": "乱跳", "placement": "extension_page"}],
 			"events": [{"id": "agents", "subscribe": ["agent.finished"]}]},
-		"permissions": {"launcher_keys": true}}`, runtime.GOOS+"-"+runtime.GOARCH)
+		"permissions": {"hub": ["agents.attention"], "launcher_keys": true}}`, runtime.GOOS+"-"+runtime.GOARCH)
 	_ = os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(manifest), 0o644)
+	_ = os.MkdirAll(filepath.Join(dir, extension.L10nDir), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, extension.L10nDir, "en.json"), []byte(`{"groups": {"work": "Workbench"}}`), 0o644)
 	return dir
 }
 
@@ -291,7 +321,7 @@ func TestExtensionUISlots(t *testing.T) {
 
 	_, all := call(t, mux, "GET", "/api/v1/plugins/-/ui", master, "")
 	list := fmt.Sprint(all["ui"])
-	for _, want := range []string{"id:nav", "icon:chart", "size:full", "id:card", "opens:nav", "size:compact", "id:box", "plugin_name:Example UI", "id:home"} {
+	for _, want := range []string{"id:nav", "icon:chart", "size:full", "id:card", "opens:nav", "size:compact", "id:box", "plugin_name:Example UI", "id:home", "group:map[id:work title:工作台]", "icon_color:teal"} {
 		if !strings.Contains(list, want) {
 			t.Fatalf("every slot's but launchers' (%s): %s", want, list)
 		}
@@ -302,6 +332,19 @@ func TestExtensionUISlots(t *testing.T) {
 	_, nav := call(t, mux, "GET", "/api/v1/plugins/-/ui?placement=nav_page", master, "")
 	if l, _ := nav["ui"].([]any); len(l) != 1 {
 		t.Fatalf("one slot: %v", nav)
+	}
+	// the nav_page's group (#9071), its title in the request's language from l10n's groups
+	en := httptest.NewRequest("GET", "/api/v1/extensions/-/ui?placement=nav_page", nil)
+	en.Header.Set("Authorization", "Bearer "+master)
+	en.Header.Set("Accept-Language", "en")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, en)
+	if !strings.Contains(w.Body.String(), `"group":{"id":"work","title":"Workbench"}`) {
+		t.Fatalf("the group in English: %s", w.Body.String())
+	}
+	// and its icon color as the manifest names it (#10822), on the new path as on the old one above
+	if !strings.Contains(w.Body.String(), `"icon_color":"teal"`) {
+		t.Fatalf("the icon color: %s", w.Body.String())
 	}
 
 	_, out := call(t, mux, "POST", "/api/v1/plugins/example-ui/-/ui/nav", master,
@@ -350,6 +393,114 @@ func TestExtensionUISlots(t *testing.T) {
 	})
 }
 
+func TestExtensionUISlotNavIconURL(t *testing.T) {
+	const bundledURL = "/api/v1/extensions/example-ui/-/nav-icon?v=1.0.0"
+	mask := testNavIconPNG(t)
+	logo := testLogoPNG(t)
+	for _, tc := range []struct {
+		name    string
+		asset   []byte
+		wantURL string
+	}{
+		{name: "valid navigation icon", asset: mask, wantURL: bundledURL},
+		{name: "full-color asset only"},
+		{name: "empty template", asset: logo},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := extensionTestHub(t)
+			h.opts.Pages = &fakePages{}
+			mux := h.routes()
+			dir := uiPackage(t)
+			if err := os.Mkdir(filepath.Join(dir, "assets"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, extension.IconPath), logo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.asset != nil {
+				if err := os.WriteFile(filepath.Join(dir, extension.NavIconPath), tc.asset, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			installDir(t, mux, h.cfg.Token, dir)
+			waitLong(t, "the extension up", func() bool {
+				hp := h.extensions.get("example-ui")
+				return hp != nil && hp.proc != nil && hp.proc.Ready()
+			})
+			if tc.wantURL != "" {
+				inbox := inboxUIPackage(t)
+				if err := os.Mkdir(filepath.Join(inbox, "assets"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(inbox, extension.NavIconPath), mask, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				installDir(t, mux, h.cfg.Token, inbox)
+				waitLong(t, "the Inbox extension up", func() bool {
+					hp := h.extensions.get("example-chat")
+					return hp != nil && hp.proc != nil && hp.proc.Ready()
+				})
+			}
+
+			phone := deviceToken("phone", roleFull)
+			for _, route := range []struct {
+				prefix, extensionKey, pagePlacement string
+			}{
+				{"extensions", "extension", "extension_page"},
+				{"plugins", "plugin", "plugin_page"},
+			} {
+				t.Run(route.prefix, func(t *testing.T) {
+					code, out := call(t, mux, "GET", "/api/v1/"+route.prefix+"/-/ui", phone, "")
+					if code != http.StatusOK {
+						t.Fatalf("list UI places: %d %v", code, out)
+					}
+					placements := map[string]string{}
+					for _, raw := range out["ui"].([]any) {
+						place := raw.(map[string]any)
+						if _, present := place["icon_url"]; present {
+							t.Errorf("UI place %v included icon_url", place["id"])
+						}
+						id, placement := place["id"].(string), place["placement"].(string)
+						wantURL := ""
+						switch place[route.extensionKey] {
+						case "example-ui":
+							placements[id] = placement
+							if place[route.extensionKey+"_name"] != "Example UI" {
+								t.Errorf("missing extension name: %v", place)
+							}
+							if id == "nav" {
+								wantURL = tc.wantURL
+								if place["icon"] != "chart" {
+									t.Errorf("navigation place lost its semantic icon: %v", place)
+								}
+							}
+						case "example-chat":
+							placements[id] = placement
+						case PagesExtension:
+							placements[PagesExtension] = placement
+						}
+						iconURL, present := place["nav_icon_url"]
+						if present != (wantURL != "") || (present && iconURL != wantURL) {
+							t.Errorf("UI place %q nav_icon_url = %v (present: %v), want %q", id, iconURL, present, wantURL)
+						}
+					}
+					if placements["nav"] != "nav_page" || placements["card"] != "overview_card" ||
+						placements["box"] != "machine_section" || placements["home"] != route.pagePlacement ||
+						placements[PagesExtension] != "nav_page" || (tc.wantURL != "" && placements["event"] != "inbox_item") {
+						t.Errorf("missing UI places or unexpected placements: %v", placements)
+					}
+				})
+			}
+			if tc.wantURL != "" {
+				response := logoRequest(mux, tc.wantURL, phone, "")
+				if response.Code != http.StatusOK || !bytes.Equal(response.Body.Bytes(), mask) {
+					t.Errorf("navigation icon response: status %d, body size %d", response.Code, response.Body.Len())
+				}
+			}
+		})
+	}
+}
+
 // UI version 3: the new components, search, filter and more reach an app that draws them; an older one gets them
 // drawn with what it knows; pushes go to the extension's own whole pages only; ui.invalidate reaches the apps once a
 // second, as extension_ui and never plugin_ui; extension_page is plugin_page under the old paths.
@@ -357,8 +508,6 @@ func TestExtensionUIVersion3(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	mux := h.routes()
 	master := h.cfg.Token
-	defer func(w time.Duration) { invalidateWait = w }(invalidateWait)
-	invalidateWait = 50 * time.Millisecond
 	_, pv := call(t, mux, "POST", "/api/v1/extensions/-/preview", master, `{"source": "dir:`+uiPackage(t)+`"}`)
 	call(t, mux, "POST", "/api/v1/extensions/-/install", master, fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"]))
 	waitLong(t, "the extension up", func() bool {

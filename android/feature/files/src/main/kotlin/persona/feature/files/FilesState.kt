@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import persona.core.hub.HubFailure
 
 enum class FilesPane { Files, Git }
 
@@ -281,6 +282,16 @@ class FilesController(
     /** A file's whole bytes into [into] (audio plays from a local copy); see [SessionFiles.download]. */
     suspend fun download(path: String, into: java.io.File): Long = api.download(machineId, cwd, path, into)
 
+    /** Streams [path]'s whole bytes into [into], reporting `(downloaded, total)` as chunks arrive. */
+    suspend fun download(
+        path: String,
+        into: java.io.OutputStream,
+        onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
+    ): Long = api.download(machineId, cwd, path, into, onProgress)
+
+    /** Recently previewed metadata for [path], if still in the LRU cache. */
+    internal fun cachedContent(path: String): SessionFileContent? = contents[path]
+
     /**
      * A file's thumbnail (`file/thumb`): the cache key (machine, path and the listing's size and time, so a changed file
      * is asked again) and the loader at a pixel size.
@@ -323,7 +334,9 @@ class FilesController(
             try {
                 when (top) {
                     is FileSelection.File -> {
-                        val file = api.filePreview(machineId, cwd, top.path)
+                        val file = if (TableFiles.isWorkbook(top.path) || TableFiles.isDelimited(top.path)) {
+                            api.boundedFile(machineId, cwd, top.path, InlineFileBudget(MaxDocumentBytes.toInt()), preview = true)
+                        } else api.filePreview(machineId, cwd, top.path)
                         if (generation != previewGeneration) return@launch
                         // A folder opens in the browser: opened from the conversation, as the breadcrumb's top (back
                         // returns to the conversation from there); from a page here, where the browser can reach it.
@@ -359,8 +372,53 @@ class FilesController(
         }
     }
 
-    /** Whether this machine's hub renames and trashes (`file_edit`): a row's menu offers Rename and Move to Trash then. */
+    /** Whether this machine's hub offers file changes (`file_edit`). */
     val editsFiles: Boolean get() = api.editsFiles(machineId)
+
+    private val mutableMove = MutableStateFlow<FileMove?>(null)
+    internal val moveStatus = mutableMove.asStateFlow()
+
+    /** The picker browses on the same machine without changing the folder behind it. */
+    internal fun destinationBrowser(scope: CoroutineScope) = FilesController(api, machineId, cwd, scope, describe)
+
+    internal fun move(source: MoveSource, directory: String, report: (FileEdit) -> Unit) {
+        if (!editsFiles || mutableMove.value != null || !source.canMoveInto(directory)) return
+        sendMove(source, directory, null, report)
+    }
+
+    internal fun answerMove(conflict: FileMove.Conflict, policy: SessionMoveConflictPolicy?, report: (FileEdit) -> Unit) {
+        if (mutableMove.value !== conflict) return
+        if (policy == null) mutableMove.value = null
+        else sendMove(conflict.source, conflict.directory, policy, report)
+    }
+
+    private fun sendMove(source: MoveSource, directory: String, policy: SessionMoveConflictPolicy?, report: (FileEdit) -> Unit) {
+        mutableMove.value = FileMove.Pending
+        edits.launch {
+            val moved = try {
+                api.move(machineId, cwd, source.path, directory, policy)
+            } catch (cancelled: CancellationException) {
+                mutableMove.value = null
+                throw cancelled
+            } catch (error: Exception) {
+                val refusal = editRefusal(error, FilesPaths.name(source.path))
+                if (policy == null && HubFailure.from(error).status == 409 && refusal is EditRefusal.Exists) {
+                    mutableMove.value = FileMove.Conflict(source, directory, refusal.name)
+                } else {
+                    mutableMove.value = null
+                    report(FileEdit.Failed(refusal))
+                }
+                return@launch
+            }
+            // A folder move can invalidate listings and previews at every path beneath it.
+            listings.clear()
+            contents.clear()
+            directory()
+            refreshGit()
+            mutableMove.value = null
+            report(FileEdit.Moved(FilesPaths.name(moved.to), FilesPaths.name(directory)))
+        }
+    }
 
     /**
      * Renames [path] to [name] in its folder (`files/rename`), then reads the folder shown again (iOS `FolderEdits.rename`).

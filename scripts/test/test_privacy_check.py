@@ -217,6 +217,22 @@ class AddressHintTests(unittest.TestCase):
 
 
 class LoopbackTests(unittest.TestCase):
+    def test_build_config_override_cannot_read_hub_credentials(self):
+        with tempfile.TemporaryDirectory(prefix="privacy-check-test-") as temp:
+            home = Path(temp)
+            runtime = home / ".persona"
+            runtime.mkdir()
+            config = runtime / "hub.json"
+            config.write_text('{"token":"fixture-runtime-value"}')
+            alias = home / "build.json"
+            alias.symlink_to(config)
+            overrides = {"XDG_CONFIG_HOME": str(home / ".config"), "PERSONA_CONFIG": str(config),
+                         pc.CONFIG_ENV[1]: str(alias)}
+            with patch.dict(os.environ, overrides), patch.object(pc, "HOME", str(home)):
+                with patch.object(pc, "open", wraps=open, create=True) as opened:
+                    pc.config_values()
+                self.assertTrue({str(config), str(alias)}.isdisjoint(call.args[0] for call in opened.call_args_list))
+
     def test_both_config_and_private_word_profiles_are_scanned(self):
         with tempfile.TemporaryDirectory(prefix="privacy-check-test-") as temp:
             home = Path(temp)
@@ -358,10 +374,12 @@ class OrdinaryWordTests(unittest.TestCase):
     WORD = "attic"  # a made-up machine id
     CODE = ['attic := os.Getenv("PERSONA_ATTIC")', "// the attic machine runs the node", "let attic_id = attic"]
 
-    def scan(self, config, words):
+    def scan(self, config, words, home_name=None):
         """pc.term_sources() with only this config and private-words.txt on the machine."""
         with tempfile.TemporaryDirectory(prefix="privacy-check-test-") as temp:
             home = Path(temp)
+            if home_name:
+                home /= home_name
             directory = home / ".config/persona"
             directory.mkdir(parents=True)
             (directory / "config.json").write_text(json.dumps(config))
@@ -428,6 +446,16 @@ class OrdinaryWordTests(unittest.TestCase):
         self.assertEqual(pc.private_kind("attic-team", sources), "private value (10 chars) from private-words.txt")
         self.assertEqual(pc.private_kind("other-value", sources), "private value (11 chars)")
 
+    def test_the_published_persona_service_account_home_is_not_private(self):
+        sources = self.scan({}, "", home_name="persona")[0]
+        self.assertNotIn("/home/persona", sources)
+        self.assertNotIn("/Users/persona", sources)
+
+    def test_another_users_home_is_still_private(self):
+        sources = self.scan({}, "", home_name="alice")[0]
+        self.assertEqual(sources["/home/alice"], ["the home directory"])
+        self.assertEqual(sources["/Users/alice"], ["the home directory"])
+
     def test_a_key_that_holds_a_value_is_not_printed(self):
         bundle = "com.zorblax.persona"  # a made-up bundle id
         config = self.machines(self.WORD)
@@ -456,6 +484,8 @@ class OrdinaryWordTests(unittest.TestCase):
         labels = pc.profile_labels((root / "scripts/persona_config.py").read_text(), "provisioning_profiles")
         labels |= pc.profile_labels((root / "scripts/test/fixtures/deployment/persona_config.py.fixture").read_text(), "export_options")
         self.assertIn("Persona Share App Store", labels)
+        # The SiriKit extension's default, set only with app.siri_calls on (#9290): pinning it is as generic as the rest.
+        self.assertIn("Persona Call Intents App Store", labels)
         self.assertGreater(len(labels), 5)  # The public historical fixture contributes its literal labels too.
         with patch.object(pc, "public_profile_labels", return_value=frozenset(labels)):
             for label in labels:
@@ -551,6 +581,71 @@ class OrdinaryWordTests(unittest.TestCase):
         config["lan_host"] = "attic.lan"
         config["profile"] = "Zorb Share Prod"
         self.assertEqual(self.scan(config, "Cellar\n")[2], {self.WORD})
+
+
+class AppIdentifierTests(unittest.TestCase):
+    """An app identifier (a reverse-DNS value held only under a bundle_id, application_id or app_group key) matches as a
+    whole identifier: what the apps derive from it with dots still matches, a longer identifier that only starts the
+    same way (a public default committed on purpose) does not (#9461)."""
+
+    BUNDLE = "com.someone.app"  # a made-up bundle id
+    DERIVED = ["com.someone.app", "group.com.someone.app", "com.someone.app.watchkitapp.widgets",
+               "ABCDE12345.com.someone.app", "COM.SOMEONE.APP", '"com.someone.app"', "(com.someone.app)",
+               "apple/com.someone.app.plist", "com.someone.app/"]
+    LONGER = ["com.someone.appd", "com.someone.app-node", "com.someone.app_test", "com.someone.apps.x",
+              "net.com.someone.appx", "xcom.someone.app", "my-com.someone.app"]
+
+    def scan(self, config, words=""):
+        """pc.term_sources() with only this config and private-words.txt on the machine."""
+        with tempfile.TemporaryDirectory(prefix="privacy-check-test-") as temp:
+            home = Path(temp)
+            directory = home / ".config/persona"
+            directory.mkdir(parents=True)
+            (directory / "config.json").write_text(json.dumps(config))
+            (directory / "private-words.txt").write_text(words)
+            env = {k: v for k, v in os.environ.items() if k not in pc.CONFIG_ENV}
+            env["XDG_CONFIG_HOME"] = str(home / ".config")
+            with patch.object(pc, "HOME", str(home)), patch.object(pc, "ROOT", str(home)), \
+                    patch.dict(os.environ, env, clear=True):
+                return list(pc.term_sources()[0])
+
+    def hits(self, words, text):
+        return pc.problems("see " + text + " here", words)
+
+    def test_derived_identifiers_match_and_longer_ones_do_not(self):
+        words = self.scan({"app": {"bundle_id": self.BUNDLE}})
+        self.assertIn(self.BUNDLE, words)
+        for text in self.DERIVED:
+            with self.subTest(text=text):
+                self.assertEqual(self.hits(words, text), [self.BUNDLE])
+        for text in self.LONGER:
+            with self.subTest(text=text):
+                self.assertEqual(self.hits(words, text), [])
+        self.assertEqual(pc.problems("apple/" + self.BUNDLE + ".plist", words), [self.BUNDLE])
+
+    def test_every_app_identifier_key_counts(self):
+        for section, key, value in [("app", "watch_widget_bundle_id", "com.someone.widgetkit"),
+                                    ("app", "app_group", "group.com.someone.shared"),
+                                    ("app", "watch_app_group", "group.com.someone.watch"),
+                                    ("android", "application_id", "com.someone.droid")]:
+            with self.subTest(key=key):
+                words = self.scan({section: {key: value}})
+                self.assertIn(value, words)
+                self.assertEqual(self.hits(words, value + ".debug"), [value])
+                self.assertEqual(self.hits(words, value + "d"), [])
+
+    def test_the_same_value_elsewhere_keeps_the_substring_match(self):
+        for config, listed in [({"app": {"bundle_id": self.BUNDLE}, "hosts": [self.BUNDLE]}, ""),
+                               ({"app": {"bundle_id": self.BUNDLE}}, self.BUNDLE + "\n")]:
+            with self.subTest(config=config, listed=listed):
+                words = self.scan(config, listed)
+                self.assertEqual(self.hits(words, self.BUNDLE + "d"), [self.BUNDLE])
+
+    def test_other_values_keep_their_matching(self):
+        # a dotted host under another key, and an app-identifier key holding something that is no reverse-DNS id
+        words = self.scan({"lan_host": "build.someone.net", "app": {"bundle_id": "someoneapp"}})
+        self.assertEqual(self.hits(words, "xbuild.someone.network"), ["build.someone.net"])
+        self.assertEqual(self.hits(words, "someoneapps"), ["someoneapp"])
 
 
 class NpmLockTests(unittest.TestCase):
@@ -766,6 +861,25 @@ class PrivacyCheckIntegrationTests(unittest.TestCase):
         self.git("add", "web/package-lock.json")
         result = self.scan()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_full_scan_matches_an_app_identifier_as_a_whole_identifier(self):
+        # #9461: a private bundle id no longer fails the whole-repo scan on a longer public identifier that starts the
+        # same way; what is derived from it with dots still does, and the report never carries the value.
+        config = self.home / ".config/persona/config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"app": {"bundle_id": "com.someone.app"}}))
+        (self.repo / "signing.go").write_text('// defaults: com.someone.appd, com.someone.app-node\n')
+        self.git("add", "signing.go")
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (self.repo / "entitlements.txt").write_text("group.com.someone.app\n")
+        self.git("add", "entitlements.txt")
+        result = self.scan()
+        self.assertNotEqual(result.returncode, 0)
+        output = result.stdout + result.stderr
+        self.assertIn("entitlements.txt:1: private value (15 chars) from config app.bundle_id", output)
+        self.assertNotIn("signing.go", output)
+        self.assertNotIn("com.someone", output)
 
     def test_public_site_address_is_allowed_only_in_public_entry_points(self):
         config = self.home / ".config/persona/config.json"
@@ -1223,6 +1337,25 @@ class PublicAdministratorTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.assert_private(self.scan())
 
+    def test_reference_line_among_the_generated_owner_block_still_authorizes(self):
+        target = self.repo / ".github/CODEOWNERS"
+        target.write_text(self.REFERENCES[".github/CODEOWNERS"]
+                          + "# BEGIN persona-core (generated from schema/core-paths.txt by scripts/hooks/codeowners.py; do not edit)\n"
+                          + "/.github/CODEOWNERS @reviewer-one\n"
+                          + "/server/ @reviewer-one @reviewer-two\n"
+                          + "# END persona-core\n")
+        self.git("-c", "core.hooksPath=", "commit", "-qam", "Test generated owner block")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_two_published_reference_lines_authorize_nothing(self):
+        target = self.repo / ".github/CODEOWNERS"
+        target.write_text(self.REFERENCES[".github/CODEOWNERS"] + "/docs/SUPER_RULES.md @another-admin\n")
+        self.git("-c", "core.hooksPath=", "commit", "-qam", "Test conflicting reference lines")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.assert_private(self.scan())
+
     def test_unreadable_published_evidence_fails_closed(self):
         errors = (OSError("unavailable"), subprocess.CalledProcessError(1, "git"),
                   subprocess.TimeoutExpired("git", 10))
@@ -1506,6 +1639,46 @@ class RangeAndPushTests(unittest.TestCase):
                 self.assert_refused_cleanly(result, "refs/heads/" + branch)
                 self.assertIn(hit + ": private value", result.stderr)
 
+    SHOTS_HINT = ('pre-push: refused %s: screenshots never get a branch of their own; show them in the PR '
+                  '(docs/operations/collaboration.md, "Screenshots in PRs")')
+
+    def remote_has(self, remote, ref):
+        return self.run_command("git", "--git-dir", str(remote), "rev-parse", "--verify", "-q", ref).returncode == 0
+
+    def test_pre_push_refuses_screenshot_branches_with_one_line(self):
+        remote = self.root / "remote.git"
+        self.run_command("git", "init", "-q", "--bare", str(remote))
+        self.commit("clean.md", "nothing private here\n")
+        self.orphan("shots", "a clean picture\n")
+        for source, ref in (("shots", "refs/heads/artifacts/12-screenshots"), ("shots", "refs/heads/pr-assets/12"),
+                            ("topic", "refs/heads/pr-assets/12/dark"), ("topic", "refs/heads/artifacts/x")):
+            with self.subTest(ref=ref):
+                result = self.run_command("git", "push", "-q", str(remote), "%s:%s" % (source, ref))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual([l for l in result.stderr.splitlines() if l.startswith("pre-push:")],
+                                 [self.SHOTS_HINT % ref])
+                self.assertFalse(self.remote_has(remote, ref))
+        # One screenshot branch fails the whole push, without the privacy line for the clean branch beside it.
+        result = self.run_command("git", "push", "-q", str(remote), "topic", "shots:refs/heads/pr-assets/13")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([l for l in result.stderr.splitlines() if l.startswith("pre-push:")],
+                         [self.SHOTS_HINT % "refs/heads/pr-assets/13"])
+        self.assertFalse(self.remote_has(remote, "refs/heads/topic"))
+
+    def test_pre_push_lets_other_branches_and_screenshot_branch_deletions_through(self):
+        remote = self.root / "remote.git"
+        self.run_command("git", "init", "-q", "--bare", str(remote))
+        self.commit("clean.md", "nothing private here\n")
+        for ref in ("refs/heads/fix/12-pr-assets", "refs/heads/docs/artifacts/12", "refs/heads/artifacts"):
+            with self.subTest(ref=ref):
+                result = self.run_command("git", "push", "-q", str(remote), "topic:" + ref)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(self.remote_has(remote, ref))
+        self.git("push", "--no-verify", "-q", str(remote), "topic:refs/heads/pr-assets/12")  # one made before the rule
+        result = self.run_command("git", "push", "-q", str(remote), ":refs/heads/pr-assets/12")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.remote_has(remote, "refs/heads/pr-assets/12"))
+
     def test_range_with_unrelated_ends_scans_the_whole_head(self):
         self.orphan("shots", "a clean picture\n", message="clean")
         self.assertEqual(self.scan("--range", "HEAD..shots").returncode, 0)
@@ -1659,15 +1832,40 @@ class GitBatchTests(unittest.TestCase):
     def test_git_without_cat_file_z_reads_the_same_objects(self):
         # #3224: Git 2.30 (Debian 11) has no -z for cat-file; the requests go one per line instead
         names = [name for name in self.payloads if "\n" not in name]
+        sent = []
+        real_run = subprocess.run
+
+        def capture_run(*args, **kwargs):
+            if kwargs.get("stdin") is not None and hasattr(kwargs["stdin"], "read"):
+                pos = kwargs["stdin"].tell()
+                sent.append(kwargs["stdin"].read())
+                kwargs["stdin"].seek(pos)
+            elif "input" in kwargs:
+                sent.append(kwargs["input"])
+            return real_run(*args, **kwargs)
+
         with patch.dict(os.environ, {"PATH": self.old_git_path()}), patch.object(pc, "ROOT", str(self.repo)), \
-                patch.object(pc.subprocess, "run", wraps=subprocess.run) as run:
+                patch.object(pc.subprocess, "run", side_effect=capture_run) as run:
             for prefix in (":", "HEAD:"):
                 with self.subTest(prefix=prefix):
                     self.assertEqual(pc.git_file_data(list(self.payloads) + ["missing.txt"], prefix), self.payloads)
         batches = [c.args[0] for c in run.call_args_list if "cat-file" in c.args[0]]
         self.assertEqual(batches, [["git", "-C", str(self.repo), "cat-file", "--batch", "-z"],
                                    ["git", "-C", str(self.repo), "cat-file", "--batch"]] * 2)
-        self.assertEqual(run.call_args_list[1].kwargs["input"], b"".join(b":" + n.encode() + b"\n" for n in names + ["missing.txt"]))
+        self.assertEqual(sent[1], b"".join(b":" + n.encode() + b"\n" for n in names + ["missing.txt"]))
+
+    def test_large_batch_over_pipe_buffer_does_not_deadlock(self):
+        # Requests > 64 KB paired with > 256 KB stdout output would block when fed via a pipe instead of a temp file.
+        big_a = b"a" * (128 * 1024)
+        big_b = b"b" * (128 * 1024)
+        (self.repo / "big-a.txt").write_bytes(big_a)
+        (self.repo / "big-b.txt").write_bytes(big_b)
+        self.git("add", "big-a.txt", "big-b.txt")
+        self.git("commit", "-q", "--no-verify", "-m", "large batch blobs")
+        missing = [f"missing-entry-{i:04d}-" + ("x" * 70) + ".txt" for i in range(1200)]
+        with patch.object(pc, "ROOT", str(self.repo)):
+            got = pc.git_file_data(["big-a.txt"] + missing + ["big-b.txt"], "HEAD:")
+        self.assertEqual(got, {"big-a.txt": big_a, "big-b.txt": big_b})
 
     def test_commit_and_merge_scans_complete_with_git_without_cat_file_z(self):
         # the pre-commit hook's --staged scan and merge-pr.sh's --range scan both read the objects in one batch

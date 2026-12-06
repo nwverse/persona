@@ -49,6 +49,7 @@ import persona.core.chatlist.*
 import persona.core.navigation.Navigator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import persona.core.inbox.*
 
 /** The host sets this while an in-app sheet or overlay covers the conversation. */
 val LocalLarkReadOccluded = staticCompositionLocalOf { false }
@@ -56,16 +57,28 @@ val LocalLarkReadOccluded = staticCompositionLocalOf { false }
 
 internal val LocalLarkMessageDisplay = staticCompositionLocalOf { LarkMessageDisplay.Hidden }
 
+/** Messages metadata never overrides an Inbox item's manager-scoped landing or a deep link's established lookup. */
+internal fun larkMessagesSummary(route: LarkRoute, rows: List<LarkChatSummary>?): LarkChatSummary? =
+    if (route.fromMessages) rows?.firstOrNull { it.id == route.feedId } else null
+
 @Composable
 fun LarkScreen(repository: InboxRepository, route: LarkRoute, navigator: Navigator) {
     val inbox by repository.snapshot.collectAsStateWithLifecycle()
     val source = inbox.contentSource
     val manager = itemManager(repository, route.itemId)
+    // A Messages row already carries this chat's opening metadata. Capture it once so reading does not move the landing;
+    // Inbox rows and deep links keep their established lookup fallback.
+    val listed = remember(repository, source, route) {
+        larkMessagesSummary(route, repository.larkMessages.value?.state?.value?.rows)
+    }
     key(source, route, manager) {
         // Where to open (the first unread) is the item's manager's account's read state.
         val opening by produceState<Pair<LarkReadingStore?, LarkListNavigation>?>(null, source, manager) {
             val store = source?.let { repository.readingStore() }
-            val navigation = try { source?.forManager(manager)?.read { larkListNavigation(this, route.feedId) } ?: LarkListNavigation() }
+            val navigation = try {
+                listed?.let { LarkListNavigation(it.readPosition, it.unread > 0 || it.markedUnread, it.mentionPosition) }
+                    ?: source?.forManager(manager)?.read { larkListNavigation(this, route.feedId) } ?: LarkListNavigation()
+            }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { LarkListNavigation() }
             value = store to navigation
@@ -93,8 +106,75 @@ fun LarkScreen(repository: InboxRepository, route: LarkRoute, navigator: Navigat
 /** A chat's thread, read with the chat's message display settings (a pin that replies in a thread opens here too, iOS `LarkThreadView`). */
 @Composable
 internal fun LarkChatThreadSheet(root: LarkMessage, repository: InboxRepository, display: LarkMessageDisplay,
-    onDismiss: () -> Unit) {
-    CompositionLocalProvider(LocalLarkMessageDisplay provides display) { LarkThreadSheet(root, repository, onDismiss = onDismiss) }
+    mentionFeed: String? = null, conversationFeedId: String? = mentionFeed, onDismiss: () -> Unit) {
+    CompositionLocalProvider(LocalLarkMessageDisplay provides display) {
+        LarkThreadSheet(root, repository, mentionFeed = mentionFeed, conversationFeedId = conversationFeedId, onDismiss = onDismiss)
+    }
+}
+
+@Composable
+private fun LarkConversationBottomBar(
+    repository: InboxRepository,
+    route: LarkRoute,
+    title: String,
+    conversation: LarkConversation,
+    record: InboxRecord?,
+    composer: ReplyComposer,
+    composers: ReplyComposers,
+    reply: ReplyComposerState,
+    navigator: Navigator,
+    refreshing: Boolean,
+    error: String?,
+    readRetry: List<LarkMessage>?,
+    onReadRetryChange: (List<LarkMessage>?) -> Unit,
+    onDraft: () -> Unit,
+    onHandOff: () -> Unit,
+    onEditingDraftChange: (Boolean) -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val senders = rememberMessagingSenders(repository, source = "lark", conversationId = route.feedId)
+    val senderSelection = senders.selection
+    val alternateSender = persona.core.domain.answer.OutboundSenderRules.isAlternateMessagingSender(senderSelection, "lark")
+    LarkReplyComposerField(
+        repository = repository,
+        composer = composer,
+        state = reply,
+        mentionFeed = larkMentionFeed(route.feedId, conversation),
+        onSend = {
+            if (senderSelection.canSend) {
+                composer.send(
+                    context = repository.pagePins,
+                    selectedSender = senderSelection.effectiveKey.takeIf { alternateSender },
+                    outboundConversationId = route.feedId.takeIf { alternateSender },
+                    outboundSource = "lark".takeIf { alternateSender },
+                    onSenderInvalidated = senders::refreshAfterInvalidation,
+                )
+            }
+        },
+        placeholder = stringResource(R.string.inbox_lark_reply_to, title),
+        modifier = Modifier.imePadding(),
+        sendEnabled = senderSelection.canSend,
+        accessory = {
+            if (senderSelection.hasOptions || senderSelection.loading) OutboundSenderPicker(senders, enabled = reply.canEdit, compact = true)
+            // Opened in place of the item's extension page, which broke: one line with "Retry" (inbox_item, #1683).
+            InboxExtensionNotice(route.itemId, route, Modifier)
+            record?.let { InboxAiActions(onDraft = onDraft, onHandOff = onHandOff) }
+            record?.item?.summary?.let { Text(it, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            if (record != null && !record.item.isDone) AgentDraftCard(record, composers, navigator, onEditingChange = onEditingDraftChange,
+                repository = repository, onEdit = onDraft, keepComposer = true)
+            if (conversation.loading || refreshing || conversation.loadingNewer) JChip(stringResource(R.string.inbox_lark_loading_messages), status = Status.Working)
+            readRetry?.let { captured -> JNotice(stringResource(R.string.inbox_conversations_read_failed),
+                actionLabel = stringResource(R.string.inbox_retry), onAction = { scope.launch {
+                    try { if (repository.markVisible(route.feedId, captured)) onReadRetryChange(null) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { onReadRetryChange(captured) }
+                } }) }
+            (error ?: conversation.failure?.let { stringResource(it.text) } ?: conversation.error)?.let { message ->
+                JNotice(message, status = Status.NeedsYou, actionLabel = stringResource(R.string.inbox_retry), onAction = onRefresh)
+            }
+        },
+    )
 }
 
 @Composable
@@ -103,7 +183,17 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
     jumpTo: (Long) -> Unit,
 ) {
     val flow = remember(repository, route.feedId, target.around) { repository.conversation(route.feedId, target.around) }
-    val conversation by flow.collectAsStateWithLifecycle(LarkConversation(loading = true))
+    val loadedConversation by flow.collectAsStateWithLifecycle(LarkConversation(loading = true))
+    val listed = remember(repository, route) {
+        larkMessagesSummary(route, repository.larkMessages.value?.state?.value?.rows)
+    }
+    val conversation = remember(loadedConversation, listed) {
+        loadedConversation.copy(
+            title = loadedConversation.title.ifBlank { listed?.name.orEmpty() },
+            isGroup = loadedConversation.isGroup ?: listed?.isGroup,
+            isTopic = loadedConversation.isTopic || listed?.isTopic == true,
+        )
+    }
     val inbox by repository.snapshot.collectAsStateWithLifecycle()
     val record = inbox.records.inboxRecord(route.itemId)
     val feedback = persona.core.designsystem.LocalAppFeedback.current
@@ -120,7 +210,7 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
     val confirmedReads by repository.messageReads.collectAsStateWithLifecycle()
     val displayed = remember(conversation.messages, timelineVersion, timeline, confirmedReads, inbox.contentSource) {
         timeline.items(conversation.messages).map { message ->
-            if (message.position != null && InboxMessageRead(inbox.contentSource?.scope.orEmpty(), route.feedId, message.id, message.position) in confirmedReads)
+            if (message.position?.let { InboxMessageRead(inbox.contentSource?.scope.orEmpty(), route.feedId, message.id, it) in confirmedReads } == true)
                 message.copy(isRead = true) else message
         }
     }
@@ -222,7 +312,7 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
             if (atNewerEdge && latestConversation.hasNewer && !latestConversation.loadingNewer) try {
                 repository.loadNewer(route.feedId)
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { error = res.getString(R.string.inbox_lark_messages_failed) }
+            catch (_: Exception) { error = res.getString(persona.core.inbox.R.string.inbox_lark_messages_failed) }
         }
     }
     // Not keyed on the list: a change while a request is out must not cancel it (its answer would be lost and the next
@@ -270,7 +360,9 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
     // Pictures in a thread or a forwarded bundle open in the same viewer (alone when they are not the conversation's).
     val openImage: (LarkPart.Image) -> Unit = remember { { image -> viewer = larkGallery(larkImages(messages), image) } }
     thread?.let { root -> CompositionLocalProvider(LocalLarkImageOpener provides openImage) {
-        LarkChatThreadSheet(root, repository, shownDisplay, onDismiss = { thread = null })
+        LarkChatThreadSheet(root, repository, shownDisplay, mentionFeed = larkMentionFeed(route.feedId, conversation),
+            conversationFeedId = route.feedId,
+            onDismiss = { thread = null })
     } }
     profilePerson?.let { person ->
         LarkProfileSheet(person, repository, onDismiss = { profilePerson = null })
@@ -378,25 +470,25 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
                 JIconButton(PhIcons.DotsThree, stringResource(R.string.inbox_more), { more = true })
             })
     }, bottomBar = {
-        ReplyComposerField(reply, composer::update, onSend = { composer.send(context = repository.pagePins) }, stringResource(R.string.inbox_lark_reply_to, title),
-            modifier = Modifier.imePadding(), accessory = {
-                // Opened in place of the item's extension page, which broke: one line with "Retry" (inbox_item, #1683).
-                InboxExtensionNotice(route.itemId, route, Modifier)
-                record?.let { InboxAiActions(onDraft = { drafting = true }, onHandOff = { handingOff = true }) }
-                record?.item?.summary?.let { Text(it, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                if (record != null && !record.item.isDone) AgentDraftCard(record, composers, navigator, onEditingChange = { editingDraft = it },
-                    repository = repository, onEdit = { drafting = true }, keepComposer = true)
-                if (conversation.loading || refreshing || conversation.loadingNewer) JChip(stringResource(R.string.inbox_lark_loading_messages), status = Status.Working)
-                readRetry?.let { captured -> JNotice(stringResource(R.string.inbox_conversations_read_failed),
-                    actionLabel = stringResource(R.string.inbox_retry), onAction = { scope.launch {
-                        try { if (repository.markVisible(route.feedId, captured)) readRetry = null }
-                        catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { readRetry = captured }
-                    } }) }
-                (error ?: conversation.failure?.let { stringResource(it.text) } ?: conversation.error)?.let { message ->
-                    JNotice(message, status = Status.NeedsYou, actionLabel = stringResource(R.string.inbox_retry), onAction = { refreshConversation() })
-                }
-            })
+        LarkConversationBottomBar(
+            repository = repository,
+            route = route,
+            title = title,
+            conversation = conversation,
+            record = record,
+            composer = composer,
+            composers = composers,
+            reply = reply,
+            navigator = navigator,
+            refreshing = refreshing,
+            error = error,
+            readRetry = readRetry,
+            onReadRetryChange = { readRetry = it },
+            onDraft = { drafting = true },
+            onHandOff = { handingOff = true },
+            onEditingDraftChange = { editingDraft = it },
+            onRefresh = { refreshConversation() },
+        )
     }) { padding -> CompositionLocalProvider(LocalLarkMessageDisplay provides shownDisplay) {
         val density = LocalDensity.current
         val topInset = with(density) { padding.calculateTopPadding().toPx() }
@@ -661,10 +753,10 @@ internal fun LarkPartContent(
                     open?.invoke(part.text, part.source)
                 })
             } else {
-                LarkRichInlineText(part.text, source = part.source, onOpenProfile = onOpenProfile)
+                ReadingContent { LarkRichInlineText(part.text, source = part.source, onOpenProfile = onOpenProfile) }
             }
         }
-        is LarkPart.Code -> LarkCodeBlock(part.code, part.language)
+        is LarkPart.Code -> ReadingContent { LarkCodeBlock(part.code, part.language) }
         is LarkPart.Audio -> LarkVoiceView(part)
         is LarkPart.Video -> LarkVideoView(part, onPlay = { onPlayVideo?.invoke(part.ref) })
         is LarkPart.Sticker -> LarkStickerView(part)

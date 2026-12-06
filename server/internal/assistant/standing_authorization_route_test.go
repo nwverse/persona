@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -12,11 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func routeStandingGrant() StandingAuthorization {
-	return StandingAuthorization{ID: "sa_route", MachineID: "mac", Directory: "/code/app", Actions: []string{"merge"},
-		Conditions: []string{}, Quote: "Merge changes in this repository without asking again.", Source: "Main conversation", GrantedAt: time.Now().UTC(), Reversible: true}
-}
 
 func TestStandingCardPathsPunctuation(t *testing.T) {
 	for _, test := range []struct {
@@ -179,7 +176,7 @@ func TestStandingAuthorizationFailureAndRevocation(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "audit_failure":
-				e.s.store = func() Store { return failingStandingStore{database} }
+				e.s.setStore(func() Store { return failingStandingStore{database} })
 			case "revoked":
 				saveDispatchAuthorizations(t, database)
 			case "explicit_task_limit":
@@ -199,7 +196,7 @@ func TestStandingAuthorizationFailureAndRevocation(t *testing.T) {
 			}
 			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
 			if test == "local_card" {
-				p.local = func(proto.Resolution) error { t.Fatal("local side effect"); return nil }
+				p.local = func(context.Context, proto.Resolution) error { t.Fatal("local side effect"); return nil }
 			}
 			putPending(e.s, p)
 			e.s.record(ix)
@@ -327,7 +324,8 @@ func TestStandingAuthorizationConcurrentTaskDecision(t *testing.T) {
 }
 
 func TestStandingAuthorizationAuditTransactionRollsBack(t *testing.T) {
-	dsn := newDatabase(t)
+	freshDatabases(t) // adds a trigger that refuses a write
+	dsn := newMigratedDatabase(t, db.ManagerSet)
 	database, err := db.Open(t.Context(), dsn, db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)

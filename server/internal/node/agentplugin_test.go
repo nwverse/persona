@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -40,7 +42,7 @@ func TestAgentPlugin(t *testing.T) {
 		if err := n.writeClaudeConfig(); err != nil {
 			t.Fatal(err)
 		}
-		plugin := filepath.Join(personaDir(home), "agent-plugin")
+		plugin := assistantskills.PluginPath(filepath.Join(personaDir(home), "agent-plugin"))
 		if st, err := os.Stat(filepath.Join(plugin, "skills", "persona-office", "scripts", "office.sh")); err != nil || st.Mode()&0o111 == 0 {
 			t.Fatalf("the plugin's script: %v", err)
 		}
@@ -71,12 +73,65 @@ func TestAgentPlugin(t *testing.T) {
 	claudeVersionOf = func(context.Context) string { return "" }
 }
 
-// The assistant is allowed Persona's tools and its own copy of the office skill's script, at its exact path.
+// The assistant is allowed Persona's tools and its own copy of the office skill's script, at its exact path, once the
+// node has written that copy: before, or when the copy there is not the node's (a user's persona-office linked in by an
+// older personad, #16265), the script asks like any other command.
 func TestAssistantAllowsTheOfficeScript(t *testing.T) {
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	n, home := testNode(t)
-	want := assistantAllowedTools + ",mcp__" + compat.MCPServer + ",Bash(sh " + filepath.Join(identity.AssistantDir(home), ".claude", "skills", "persona-office", "scripts", "office.sh") + " *)"
+	skills := filepath.Join(identity.AssistantDir(home), ".claude", "skills")
+	script := filepath.Join(skills, "persona-office", "scripts", "office.sh")
+	bare := assistantAllowedTools + ",mcp__" + compat.MCPServer
+	if got := n.assistantTools(true); got != bare {
+		t.Fatalf("no copy written yet: %s", got)
+	}
+	user := t.TempDir()
+	if err := assistantskills.Sync(skills, user, assistantskills.Selection{}, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	want := bare + ",Bash(sh " + script + " *)"
 	if got := n.assistantTools(true); got != want {
 		t.Fatalf("%s\nwant %s", got, want)
+	}
+
+	// A user's persona-office, linked over the built-in copy as an older personad did.
+	mine := filepath.Join(user, "persona-office")
+	writeFile(t, filepath.Join(mine, "SKILL.md"), "---\nname: persona-office\ndescription: mine\n---\n")
+	writeFile(t, filepath.Join(mine, "scripts", "office.sh"), "#!/bin/sh\necho not the node's\n")
+	if err := os.RemoveAll(filepath.Join(skills, "persona-office")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(mine, filepath.Join(skills, "persona-office")); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.assistantTools(true); got != bare {
+		t.Fatalf("the user's linked skill inherits the no-ask rule: %s", got)
+	}
+	// The next Sync puts the node's copy back and does not link the user's over it.
+	if err := assistantskills.Sync(skills, user, assistantskills.Selection{}, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Lstat(filepath.Join(skills, "persona-office")); err != nil || !st.IsDir() {
+		t.Fatalf("persona-office after Sync: %v", err)
+	}
+	if got := n.assistantTools(true); got != want {
+		t.Fatalf("after Sync: %s", got)
+	}
+}
+
+// A card-free/noninteractive Agent cannot answer a permission prompt. todo_visual must be in the start's own
+// --allowedTools flag under every registered namespace, while remaining caller-attributed to its assigned todo.
+func TestTodoVisualNeedsNoPermissionCardForNonInteractiveAgents(t *testing.T) {
+	n, home := testNode(t)
+	n.dir, n.bin = personaDir(home), "/usr/local/bin/personad"
+	allowed := strings.Split(n.agentAllowedTools(false), ",")
+	for _, name := range compat.MCPAllowedToolNames([]string{"todo_visual"}, false) {
+		if !slices.Contains(allowed, name) {
+			t.Errorf("noninteractive Agent would prompt or refuse %s; allowed tools = %v", name, allowed)
+		}
+	}
+	if !slices.Contains(assistantwire.AgentOwnTools, "todo_visual") || !slices.Contains(callerTools, "todo_visual") {
+		t.Fatal("todo_visual must be both card-free and attributed to the calling Agent session")
 	}
 }
 
@@ -89,7 +144,7 @@ func TestAgentAllowsOnlyItsOwnPersonaTools(t *testing.T) {
 	n, home := testNode(t)
 	n.dir, n.bin = personaDir(home), "/usr/local/bin/personad"
 	var want []string
-	for _, tool := range []string{"report_to_supervisor", "todo_decisions", "todo_decision_add", "todo_bind_thread", "task_plan", "task_review"} {
+	for _, tool := range []string{"report_to_supervisor", "todo_decisions", "todo_decision_add", "todo_bind_thread", "todo_visual", "task_plan", "task_review"} {
 		want = append(want, "mcp__persona__"+tool, "mcp__"+compat.MCPServer+"__"+tool)
 	}
 	got := strings.Split(n.agentAllowedTools(false), ",")
@@ -114,12 +169,16 @@ func TestAgentAllowsOnlyItsOwnPersonaTools(t *testing.T) {
 			t.Errorf("Persona's whole server %s is allowed", server)
 		}
 	}
-	if with := n.agentAllowedTools(true); with != strings.Join(want, ",")+","+officeRule(n.agentOfficeScript()) {
-		t.Errorf("with the plugin: %s", with)
+	if with := n.agentAllowedTools(true); with != strings.Join(want, ",") {
+		t.Errorf("with no plugin written, a no-ask rule: %s", with)
 	}
 
-	if err := writeGeneratedConfig(n.dir, n.bin); err != nil {
+	if err := writeGeneratedConfig(n.dir, n.bin, !n.hubSupportsPersonaContracts()); err != nil {
 		t.Fatal(err)
+	}
+	office := filepath.Join(n.pluginDir(), "skills", "persona-office", "scripts", "office.sh")
+	if with := n.agentAllowedTools(true); with != strings.Join(want, ",")+","+noAskRule(office) {
+		t.Errorf("with the plugin: %s", with)
 	}
 	var mcp struct {
 		Servers map[string]json.RawMessage `json:"mcpServers"`

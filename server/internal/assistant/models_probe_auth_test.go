@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -10,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -55,9 +58,9 @@ func sentAuth(r *http.Request) string {
 	case b && k:
 		return "both"
 	case b:
-		return probeAuthBearer
+		return models.ProbeAuthBearer
 	case k:
-		return probeAuthAPIKey
+		return models.ProbeAuthAPIKey
 	}
 	return "none"
 }
@@ -71,17 +74,18 @@ func (g *authGateway) requests() []string {
 	return out
 }
 
-// An explicit method sends that header alone, to test and discover alike.
+// An explicit method sends that header alone, to test and discover alike (the model list's two pages and the
+// capability report after them).
 func TestProbeExplicitAuthSendsOneHeader(t *testing.T) {
 	_, mux := launcherTestService(t)
 	g := newAuthGateway(t, true, true)
-	for _, auth := range []string{probeAuthAPIKey, probeAuthBearer} {
+	for _, auth := range []string{models.ProbeAuthAPIKey, models.ProbeAuthBearer} {
 		out := probeResult(t, mux, "/api/v1/launchers/test", `{"base_url":"`+g.URL+`","api_key":"`+fakeKey+`","model":"m","auth":"`+auth+`"}`)
 		if sent := g.requests(); out["ok"] != true || !slices.Equal(sent, []string{auth}) || out["auth"] != nil {
 			t.Fatalf("test %s: %v sent %v", auth, out, sent)
 		}
 		out = probeResult(t, mux, "/api/v1/launchers/discover", `{"base_url":"`+g.URL+`","api_key":"`+fakeKey+`","auth":"`+auth+`"}`)
-		if sent := g.requests(); out["error"] != nil || !slices.Equal(sent, []string{auth, auth}) || out["auth"] != nil {
+		if sent := g.requests(); out["error"] != nil || !slices.Equal(sent, []string{auth, auth, auth}) || out["auth"] != nil {
 			t.Fatalf("discover %s: %v sent %v", auth, out, sent)
 		}
 	}
@@ -96,10 +100,10 @@ func TestProbeAutoFindsTheHeader(t *testing.T) {
 		sent           []string
 		auth           any
 	}{
-		"both":      {true, true, []string{probeAuthBearer}, probeAuthBearer},
-		"x-api-key": {false, true, []string{probeAuthBearer, probeAuthAPIKey}, probeAuthAPIKey},
-		"bearer":    {true, false, []string{probeAuthBearer}, probeAuthBearer},
-		"neither":   {false, false, []string{probeAuthBearer, probeAuthAPIKey}, nil},
+		"both":      {true, true, []string{models.ProbeAuthBearer}, models.ProbeAuthBearer},
+		"x-api-key": {false, true, []string{models.ProbeAuthBearer, models.ProbeAuthAPIKey}, models.ProbeAuthAPIKey},
+		"bearer":    {true, false, []string{models.ProbeAuthBearer}, models.ProbeAuthBearer},
+		"neither":   {false, false, []string{models.ProbeAuthBearer, models.ProbeAuthAPIKey}, nil},
 	} {
 		g := newAuthGateway(t, c.bearer, c.apiKey)
 		out := probeResult(t, mux, "/api/v1/launchers/test", `{"base_url":"`+g.URL+`","api_key":"`+fakeKey+`","model":"m","auth":"auto"}`)
@@ -127,7 +131,7 @@ func TestProbeAutoRetriesAForbiddenKey(t *testing.T) {
 	}))
 	defer gw.Close()
 	out := probeResult(t, mux, "/api/v1/launchers/test", `{"base_url":"`+gw.URL+`","api_key":"`+fakeKey+`","model":"m","auth":"auto"}`)
-	if out["ok"] != true || out["auth"] != probeAuthAPIKey || !slices.Equal(sent, []string{probeAuthBearer, probeAuthAPIKey}) {
+	if out["ok"] != true || out["auth"] != models.ProbeAuthAPIKey || !slices.Equal(sent, []string{models.ProbeAuthBearer, models.ProbeAuthAPIKey}) {
 		t.Fatalf("%v sent %v", out, sent)
 	}
 }
@@ -141,7 +145,7 @@ func TestProbeAutoKeepsOtherFailures(t *testing.T) {
 		body   string
 		code   any
 	}{
-		"region blocked": {http.StatusForbidden, anthropicRegionBlocked, probeCodeRegionBlocked},
+		"region blocked": {http.StatusForbidden, anthropicRegionBlocked, models.ProbeCodeRegionBlocked},
 		"not found":      {http.StatusNotFound, `{"error":{"message":"no route"}}`, "not_found"},
 		"rate limited":   {http.StatusTooManyRequests, `{"error":{"message":"slow down"}}`, nil},
 	} {
@@ -154,7 +158,7 @@ func TestProbeAutoKeepsOtherFailures(t *testing.T) {
 		}))
 		out := probeResult(t, mux, "/api/v1/launchers/test", `{"base_url":"`+gw.URL+`","api_key":"`+fakeKey+`","model":"m","auth":"auto"}`)
 		gw.Close()
-		if out["ok"] != false || out["code"] != c.code || out["auth"] != nil || !slices.Equal(sent, []string{probeAuthBearer}) {
+		if out["ok"] != false || out["code"] != c.code || out["auth"] != nil || !slices.Equal(sent, []string{models.ProbeAuthBearer}) {
 			t.Fatalf("%s: %v sent %v", name, out, sent)
 		}
 	}
@@ -172,10 +176,10 @@ func TestProbeByNameUsesTheStoredMethod(t *testing.T) {
 		}
 	}
 	launches := map[string]string{}
-	for _, l := range s.storedLaunchers(context.Background()) {
-		launch := probeAuthAPIKey
+	for _, l := range s.models().StoredLaunchers(context.Background()) {
+		launch := models.ProbeAuthAPIKey
 		if l.BearerAuth() {
-			launch = probeAuthBearer
+			launch = models.ProbeAuthBearer
 		}
 		launches[l.Name] = launch
 		out := probeResult(t, mux, "/api/v1/launchers/test", `{"name":"`+l.Name+`"}`)
@@ -183,19 +187,19 @@ func TestProbeByNameUsesTheStoredMethod(t *testing.T) {
 			t.Fatalf("%s (stored %q): %v sent %v, launch sets %s", l.Name, l.Auth, out, sent, launch)
 		}
 		out = probeResult(t, mux, "/api/v1/launchers/discover", `{"name":"`+l.Name+`"}`)
-		if sent := g.requests(); out["error"] != nil || !slices.Equal(sent, []string{launch, launch}) {
+		if sent := g.requests(); out["error"] != nil || !slices.Equal(sent, []string{launch, launch, launch}) {
 			t.Fatalf("%s discover: %v sent %v", l.Name, out, sent)
 		}
-		other := probeAuthBearer
-		if launch == probeAuthBearer {
-			other = probeAuthAPIKey
+		other := models.ProbeAuthBearer
+		if launch == models.ProbeAuthBearer {
+			other = models.ProbeAuthAPIKey
 		}
 		out = probeResult(t, mux, "/api/v1/launchers/test", `{"name":"`+l.Name+`","auth":"`+other+`"}`)
 		if sent := g.requests(); out["ok"] != true || !slices.Equal(sent, []string{other}) {
 			t.Fatalf("%s with auth %s: %v sent %v", l.Name, other, out, sent)
 		}
 	}
-	if want := map[string]string{"by-bearer": probeAuthBearer, "by-key": probeAuthAPIKey, "by-default": probeAuthAPIKey}; !maps.Equal(launches, want) {
+	if want := map[string]string{"by-bearer": models.ProbeAuthBearer, "by-key": models.ProbeAuthAPIKey, "by-default": models.ProbeAuthAPIKey}; !maps.Equal(launches, want) {
 		t.Fatalf("stored methods %v, want %v", launches, want)
 	}
 }
@@ -210,7 +214,7 @@ func TestProbeByNameKeepsBothForOtherAgents(t *testing.T) {
 			`{"name":"by-`+agent+`","agent":"`+agent+`","base_url":"`+g.URL+`","model":"m","api_key":"`+fakeKey+`","auth":"bearer"}`); code != 200 {
 			t.Fatal(raw)
 		}
-		for _, auth := range []string{"", probeAuthAPIKey, probeAuthBearer, probeAuthAuto} {
+		for _, auth := range []string{"", models.ProbeAuthAPIKey, models.ProbeAuthBearer, models.ProbeAuthAuto} {
 			out := probeResult(t, mux, "/api/v1/launchers/test", `{"name":"by-`+agent+`","auth":"`+auth+`"}`)
 			if sent := g.requests(); out["ok"] != true || out["auth"] != nil || !slices.Equal(sent, []string{"both"}) {
 				t.Fatalf("%s with auth %q: %v sent %v", agent, auth, out, sent)
@@ -237,7 +241,7 @@ func TestProbeAutoKeepsBearersForbiddenOverAMissingKey(t *testing.T) {
 	defer gw.Close()
 	out := probeResult(t, mux, "/api/v1/launchers/test", `{"base_url":"`+gw.URL+`","api_key":"`+fakeKey+`","model":"m","auth":"auto"}`)
 	if msg, _ := out["error"].(string); out["ok"] != false || out["auth"] != nil || out["code"] != "auth" ||
-		!strings.Contains(msg, "model not allowed") || !slices.Equal(sent, []string{probeAuthBearer, probeAuthAPIKey}) {
+		!strings.Contains(msg, "model not allowed") || !slices.Equal(sent, []string{models.ProbeAuthBearer, models.ProbeAuthAPIKey}) {
 		t.Fatalf("%v sent %v", out, sent)
 	}
 }
@@ -256,7 +260,7 @@ func TestProbeAutoWithoutAKeyFindsNothing(t *testing.T) {
 func TestProbePresetUsesItsMethod(t *testing.T) {
 	_, mux := launcherTestService(t)
 	g := newAuthGateway(t, true, true)
-	for preset, want := range map[string]string{"builtin/glm": probeAuthBearer, "builtin/anthropic": probeAuthAPIKey} {
+	for preset, want := range map[string]string{"builtin/glm": models.ProbeAuthBearer, "builtin/anthropic": models.ProbeAuthAPIKey} {
 		out := probeResult(t, mux, "/api/v1/launchers/test", `{"preset":"`+preset+`","base_url":"`+g.URL+`","api_key":"`+fakeKey+`"}`)
 		if sent := g.requests(); out["ok"] != true || !slices.Equal(sent, []string{want}) {
 			t.Fatalf("%s: %v sent %v", preset, out, sent)
@@ -279,10 +283,10 @@ func TestProbeResponsesAndChatSendBearer(t *testing.T) {
 	defer gw.Close()
 	ctx := i18n.With(context.Background(), i18n.En)
 	for _, api := range []string{"responses", "chat"} {
-		for _, auth := range []string{probeAuthAPIKey, probeAuthAuto, ""} {
+		for _, auth := range []string{models.ProbeAuthAPIKey, models.ProbeAuthAuto, ""} {
 			sent = nil
-			out := s.providerTest(ctx, probeInput{BaseURL: gw.URL, APIKey: fakeKey, Model: "m", API: api, Auth: auth})
-			if out["ok"] != true || out["auth"] != nil || !slices.Equal(sent, []string{probeAuthBearer}) {
+			out := s.models().ProviderTest(ctx, models.ProbeInput{BaseURL: gw.URL, APIKey: fakeKey, Model: "m", API: api, Auth: auth})
+			if out["ok"] != true || out["auth"] != nil || !slices.Equal(sent, []string{models.ProbeAuthBearer}) {
 				t.Fatalf("%s auth %q: %v sent %v", api, auth, out, sent)
 			}
 		}
@@ -295,11 +299,11 @@ func TestProbeUnknownAuth(t *testing.T) {
 	g := newAuthGateway(t, true, true)
 	ctx := i18n.With(context.Background(), i18n.En)
 	want := i18n.Localize(i18n.Err("assistant-models_launchers.err_auth"), i18n.En)
-	in := probeInput{BaseURL: g.URL, APIKey: fakeKey, Model: "m", Auth: "basic"}
-	if out := s.providerTest(ctx, in); out["ok"] != false || out["error"] != want {
+	in := models.ProbeInput{BaseURL: g.URL, APIKey: fakeKey, Model: "m", Auth: "basic"}
+	if out := s.models().ProviderTest(ctx, in); out["ok"] != false || out["error"] != want {
 		t.Fatalf("test: %v", out)
 	}
-	out := s.providerDiscover(ctx, in)
+	out := s.models().ProviderDiscover(ctx, in)
 	if models, _ := out["models"].([]proto.ProviderModel); out["error"] != want || models == nil || len(models) != 0 {
 		t.Fatalf("discover: %v", out)
 	}
@@ -308,16 +312,16 @@ func TestProbeUnknownAuth(t *testing.T) {
 	}
 }
 
-// Discover settles auto on the first page and sends only that header for the next ones. It names no method: a model
-// list may answer without looking at the key, so only the test says what a launch needs.
+// Discover settles auto on the first page and sends only that header for the next ones and the capability report. It
+// names no method: a model list may answer without looking at the key, so only the test says what a launch needs.
 func TestProbeDiscoverAutoResolvesOnTheFirstPage(t *testing.T) {
 	_, mux := launcherTestService(t)
 	for name, c := range map[string]struct {
 		bearer, apiKey bool
 		sent           []string
 	}{
-		"x-api-key": {false, true, []string{probeAuthBearer, probeAuthAPIKey, probeAuthAPIKey}},
-		"both":      {true, true, []string{probeAuthBearer, probeAuthBearer}},
+		"x-api-key": {false, true, []string{models.ProbeAuthBearer, models.ProbeAuthAPIKey, models.ProbeAuthAPIKey, models.ProbeAuthAPIKey}},
+		"both":      {true, true, []string{models.ProbeAuthBearer, models.ProbeAuthBearer, models.ProbeAuthBearer}},
 	} {
 		g := newAuthGateway(t, c.bearer, c.apiKey)
 		out := probeResult(t, mux, "/api/v1/launchers/discover", `{"base_url":"`+g.URL+`","api_key":"`+fakeKey+`","auth":"auto"}`)
@@ -329,7 +333,7 @@ func TestProbeDiscoverAutoResolvesOnTheFirstPage(t *testing.T) {
 	g := newAuthGateway(t, false, false)
 	out := probeResult(t, mux, "/api/v1/launchers/discover", `{"base_url":"`+g.URL+`","api_key":"`+fakeKey+`","auth":"auto"}`)
 	if sent := g.requests(); out["error"] == nil || out["code"] != "auth" || out["auth"] != nil ||
-		!slices.Equal(sent, []string{probeAuthBearer, probeAuthAPIKey}) {
+		!slices.Equal(sent, []string{models.ProbeAuthBearer, models.ProbeAuthAPIKey}) {
 		t.Fatalf("both refused: %v sent %v", out, sent)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -14,26 +15,28 @@ import (
 
 // Methods the hub calls.
 const (
-	MInit        = "init" // InitParams → Manifest: build the connector and start it
-	MManifest    = "manifest"
-	MStatus      = "status"
-	MLoginStep   = "login.step"
-	MLogout      = "logout"
-	MChanges     = "archive.changes"
-	MCollect     = "inbox.collect"
-	MReply       = "inbox.reply"
-	MCatalog     = "catalog.list"
-	MCatalogCall = "catalog.call"
-	MTools       = "tools.list"
-	MCall        = "tools.call"
-	MActions     = "actions.list"
-	MDescribe    = "actions.describe"
-	MDo          = "actions.do" // only once the hub's gate let it through
-	MRecall      = "recall"     // legacy recall: kept for programs and hubs before recall.can / recall.do
-	MRecallCan   = "recall.can"
-	MRecallDo    = "recall.do" // only once the user agreed on their own full device
-	MThread      = "thread.page"
-	MMedia       = "thread.media"
+	MInit            = "init" // InitParams → Manifest: build the connector and start it
+	MManifest        = "manifest"
+	MStatus          = "status"
+	MLoginStep       = "login.step"
+	MLogout          = "logout"
+	MChanges         = "archive.changes"
+	MCollect         = "inbox.collect"
+	MReply           = "inbox.reply"
+	MCatalog         = "catalog.list"
+	MCatalogCall     = "catalog.call"
+	MTools           = "tools.list"
+	MCall            = "tools.call"
+	MActions         = "actions.list"
+	MDescribe        = "actions.describe"
+	MDo              = "actions.do" // only once the hub's gate let it through
+	MRecall          = "recall"     // legacy recall: kept for programs and hubs before recall.can / recall.do
+	MRecallCan       = "recall.can"
+	MRecallDo        = "recall.do"        // only once the user agreed on their own full device
+	MOutboundPrepare = "outbound.prepare" // read-only preflight before an outbound approval card
+	MOutboundSend    = "outbound.send"    // only after explicit owner approval on the chosen option
+	MThread          = "thread.page"
+	MMedia           = "thread.media"
 	// The knowledge base's items (connector.Items) and an archived message's attachment (connector.ArchiveMedia).
 	MItems        = "items.list"
 	MDocTitle     = "items.doc_title"
@@ -143,8 +146,10 @@ type Manifest struct {
 	Unlisted     []string `json:"unlisted,omitempty"`
 	// ConfirmAlways: see connector.Manifest.
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
-	PollSeconds   int      `json:"poll_seconds,omitempty"`
-	Kinds         []string `json:"kinds,omitempty"`
+	// WritePolicies: see connector.Manifest.
+	WritePolicies []connector.WritePolicy `json:"write_policies,omitempty"`
+	PollSeconds   int                     `json:"poll_seconds,omitempty"`
+	Kinds         []string                `json:"kinds,omitempty"`
 	// ArchiveSources: connector.Manifest.ArchiveSources.
 	ArchiveSources []string `json:"archive_sources,omitempty"`
 	// MetaDescription: connector.Manifest.MetaDescription.
@@ -184,19 +189,28 @@ type (
 		Tools []proto.Tool `json:"tools,omitempty"`
 	}
 	CallParams struct {
-		Name string          `json:"name"`
-		Args json.RawMessage `json:"args,omitempty"`
+		Name             string          `json:"name"`
+		Args             json.RawMessage `json:"args,omitempty"`
+		ApprovalProtocol string          `json:"approval_protocol,omitempty"`
+		CallFrom
 	}
 	CallResult struct {
 		Text string `json:"text,omitempty"`
+		// Images are tools.call's pictures for the model, after the text (connector.ToolResult holds them to its limits);
+		// actions.do and catalog.call have none.
+		Images []connector.ToolImage `json:"images,omitempty"`
+		// Views are out-of-band declarative views from tools.call rendered inline alongside the turn; actions.do and
+		// catalog.call have none.
+		Views []wire.View `json:"views,omitempty"`
 		// MessageRef is actions.do's: the id of the message the write made on the other side
 		// (connector.DoResult.MessageRef), when the connector knows one.
 		MessageRef string `json:"message_ref,omitempty"`
 	}
 	// DescribeResult is what the card says about a write (connector.Actions.Describe).
 	DescribeResult struct {
-		Action  connector.Action `json:"action"`
-		Summary string           `json:"summary"`
+		Action      connector.Action            `json:"action"`
+		Summary     string                      `json:"summary"`
+		AutoConfirm *connector.AutoConfirmGrant `json:"auto_confirm,omitempty"`
 	}
 	ThreadParams struct {
 		Thread string `json:"thread"`
@@ -219,9 +233,12 @@ type (
 	// DoParams is a write the gate let through: the very args the card was made from, and the hub's id for this one
 	// run, the same if the hub ever sends it again (the program runs it at most once).
 	DoParams struct {
-		Name      string          `json:"name"`
-		Args      json.RawMessage `json:"args,omitempty"`
-		RequestID string          `json:"request_id"`
+		Name          string          `json:"name"`
+		Args          json.RawMessage `json:"args,omitempty"`
+		RequestID     string          `json:"request_id"`
+		ApprovalMode  string          `json:"approval_mode,omitempty"`
+		ApprovalToken string          `json:"approval_token,omitempty"`
+		CallFrom
 	}
 	// RecallParams is a message to take back (connector.Recaller): what the ledger row of the send says, none of what the
 	// message said. At is when the row was written, right after the send.
@@ -267,8 +284,12 @@ type (
 
 // The history queries go on the wire as they are (with the contribution under the plugin protocol).
 type (
-	HistoryParams        = connectorwire.HistoryQuery        // archive.history's
-	HistoryAnchorsParams = connectorwire.HistoryAnchorsQuery // history.anchors'
+	HistoryParams         = connectorwire.HistoryQuery        // archive.history's
+	HistoryAnchorsParams  = connectorwire.HistoryAnchorsQuery // history.anchors'
+	OutboundPrepareParams = connectorwire.OutboundPrepare     // outbound.prepare's
+	OutboundPrepareResult = connectorwire.OutboundPrepareResult
+	OutboundSendParams    = connectorwire.OutboundSend // outbound.send's
+	OutboundSendResult    = connectorwire.OutboundSendResult
 )
 
 // Error codes a program answers with (rpc.Error.Code), for callers that act on the kind of failure.
@@ -295,7 +316,7 @@ const (
 // ItemOf is a connector's manifest as a contribution to the connectors extension point.
 func ItemOf(m Manifest) extension.ConnectorItem {
 	return extension.ConnectorItem{ID: m.ID, Name: m.Name, Capabilities: m.Capabilities, Hosts: m.Hosts, AgentTools: m.AgentTools,
-		Unlisted: m.Unlisted, ConfirmAlways: m.ConfirmAlways, PollSeconds: m.PollSeconds, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
+		Unlisted: m.Unlisted, ConfirmAlways: m.ConfirmAlways, WritePolicies: m.WritePolicies, PollSeconds: m.PollSeconds, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
 		MetaDescription: m.MetaDescription, CLI: m.CLI}
 }
 
@@ -303,7 +324,7 @@ func ItemOf(m Manifest) extension.ConnectorItem {
 func ManifestOf(c connector.Connector) Manifest {
 	cm := c.Manifest()
 	m := Manifest{Protocol: Protocol, ID: c.ID(), Name: c.Name(), Capabilities: []string{}, Hosts: cm.Hosts, AgentTools: cm.AgentTools,
-		Unlisted: cm.Unlisted, ConfirmAlways: cm.ConfirmAlways, PollSeconds: int(cm.Poll / time.Second), Kinds: cm.Kinds,
+		Unlisted: cm.Unlisted, ConfirmAlways: cm.ConfirmAlways, WritePolicies: cm.WritePolicies, PollSeconds: int(cm.Poll / time.Second), Kinds: cm.Kinds,
 		ArchiveSources: cm.ArchiveSources, MetaDescription: cm.MetaDescription, CLI: cm.CLI}
 	for _, cp := range cm.Capabilities {
 		m.Capabilities = append(m.Capabilities, string(cp))
@@ -314,7 +335,7 @@ func ManifestOf(c connector.Connector) Manifest {
 // Of is the connector.Manifest a program sent (a proxy's: it answers for the program).
 func (m Manifest) Of() connector.Manifest {
 	out := connector.Manifest{Hosts: m.Hosts, AgentTools: m.AgentTools, Unlisted: m.Unlisted, ConfirmAlways: m.ConfirmAlways,
-		Poll: time.Duration(m.PollSeconds) * time.Second, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
+		WritePolicies: m.WritePolicies, Poll: time.Duration(m.PollSeconds) * time.Second, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
 		MetaDescription: m.MetaDescription, CLI: m.CLI, Proxy: true}
 	for _, cp := range m.Capabilities {
 		out.Capabilities = append(out.Capabilities, connector.Capability(cp))

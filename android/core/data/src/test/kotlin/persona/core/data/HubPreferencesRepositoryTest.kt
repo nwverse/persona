@@ -89,6 +89,9 @@ class HubPreferencesRepositoryTest {
         override suspend fun putMutes(value: HubPreferenceSet) = Unit
         override suspend fun seen(session: SessionKey) { sent += "seen:${session.sessionId}" }
         override suspend fun markRead(session: SessionKey) { sent += "read:${session.sessionId}" }
+        /** What the hub answers an automatic seen: false, `recorded: false` (the switch went on in the meantime). */
+        var recordsLooks = true
+        override suspend fun look(session: SessionKey): Boolean { seen(session); return recordsLooks }
         override suspend fun readSettings() = settings
         override suspend fun putReadSettings(manual: Boolean): ReadSettings {
             sent += "put:$manual"
@@ -133,6 +136,17 @@ class HubPreferencesRepositoryTest {
         hub.settings = ReadSettings(manual = true, canWrite = true) // turned on on the web; this phone was not told
         assertFalse(repository.markLooked(SessionKey("machine", "s1"), "v1"))
         assertTrue(hub.sent.isEmpty())
+        assertTrue(repository.preferences.value.read.manual)
+    }
+
+    @Test fun aLookTheHubDidNotRecordIsNotKeptAsRead() = runTest {
+        val hub = ReadHub(ReadSettings(manual = false, canWrite = true))
+        val repository = HubPreferencesRepository(hub, backgroundScope)
+        repository.refresh()
+        hub.recordsLooks = false // another device turned the switch on after the phone read it
+        assertFalse(repository.markLooked(SessionKey("machine", "s1"), "v1"))
+        assertEquals(listOf("seen:s1"), hub.sent)
+        assertNull(repository.preferences.value.seen["machine/s1"])
         assertTrue(repository.preferences.value.read.manual)
     }
 

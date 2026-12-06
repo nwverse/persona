@@ -9,9 +9,21 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Todo } from "../lib/todos";
 
+const phone = vi.hoisted(() => ({ query: "" }));
+const handoverChunk = vi.hoisted(() => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  return { requested: false, gate, release };
+});
+vi.mock("../features/todos/dialogs/HandoverDialog", async (load) => {
+  handoverChunk.requested = true;
+  await handoverChunk.gate;
+  return load();
+});
+
 vi.hoisted(() => {
   window.matchMedia = ((query: string) => ({
-    matches: false,
+    get matches() { return query === phone.query; },
     media: query,
     onchange: null,
     addEventListener() {},
@@ -28,8 +40,10 @@ vi.mock("../lib/api", async (orig) => ({
 }));
 
 const { getState } = await import("../lib/store");
+const { afterBack, onOverlayEntry } = await import("../lib/back-close");
 const { useRoute } = await import("../lib/router");
-const { TodosView } = await import("./Todos");
+const { SHEET_QUERY } = await import("../ui/overlay");
+const { HandoverDialog, TodosView } = await import("./Todos");
 const { t } = await import("../i18n");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -57,18 +71,21 @@ const mount = async (at: string) => {
   await act(async () => root.render(<Page />));
   await settle();
 };
-const row = (id: string) => host.querySelector<HTMLElement>(`[data-todo="${id}"]`)!;
+const row = (id: string) => host.querySelector<HTMLButtonElement>(`[data-todo="${id}"] [data-testid="todo-row-open"]`)!;
 const back = () => host.querySelector<HTMLElement>("[data-testid=todos-back] button");
 const key = async (el: Element, k: string) => {
   await act(async () => void el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })));
   await settle();
 };
 const openWithEnter = async (id: string) => {
-  row(id).focus();
-  await key(row(id), "Enter");
+  const trigger = row(id);
+  trigger.focus();
+  await act(async () => trigger.click());
+  await settle();
 };
 
 beforeEach(() => {
+  phone.query = "";
   localStorage.clear();
   seed({ todos, todosLoaded: true, todosError: null, sessions: {}, interactions: [], answered: {}, machines: [] });
   host = document.createElement("div");
@@ -76,7 +93,9 @@ beforeEach(() => {
   root = createRoot(host);
 });
 afterEach(async () => {
+  const sheet = onOverlayEntry() ? new Promise<boolean>((done) => afterBack(done, 3000)) : undefined;
   await act(async () => root.unmount());
+  if (sheet) await sheet;
   host.remove();
   document.body.innerHTML = "";
   history.replaceState(null, "", "/");
@@ -132,6 +151,45 @@ describe("a to-do's page at a phone's width", () => {
     await key(document.body, "Escape");
     expect(location.search).toBe("?id=b");
     dialog.remove();
+  });
+
+  it("dismisses the handover sheet with Esc or Back while its chunk is loading", async () => {
+    phone.query = SHEET_QUERY;
+    await mount("/todos");
+    await openWithEnter("b");
+    const trigger = [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.trim() === t("todos.hand_over"))!;
+    const openHandover = () => act(async () => trigger.click());
+    const popBack = () => act(async () => {
+      const popped = new Promise<boolean>((done) => afterBack(done, 3000));
+      history.back();
+      expect(await popped).toBe(true);
+    });
+
+    try {
+      await openHandover();
+      await vi.waitFor(() => expect(handoverChunk.requested).toBe(true));
+      await key(trigger, "Escape");
+      expect(location.search).toBe("?id=b");
+      await vi.waitFor(() => expect(onOverlayEntry()).toBe(false));
+
+      await openHandover();
+      await popBack();
+      expect(location.search).toBe("?id=b");
+      expect(onOverlayEntry()).toBe(false);
+    } finally {
+      await act(async () => {
+        handoverChunk.release();
+        await HandoverDialog.preload();
+      });
+    }
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    await openHandover();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Renew the passport");
+    await popBack();
+    expect(location.search).toBe("?id=b");
+    expect(onOverlayEntry()).toBe(false);
   });
 
   it("opened by a link, goes back on Esc with the focus on its row, not the page", async () => {

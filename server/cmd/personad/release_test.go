@@ -50,6 +50,24 @@ func TestReleaseCheckNextNothingServed(t *testing.T) {
 	}
 }
 
+func TestReleaseCheckNextRequiresServedPathAndFlags(t *testing.T) {
+	served := filepath.Join(t.TempDir(), "missing.json")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"check-next", "--manifest=served.json", "--build", "202001010000", "--commit", "abc"}, "usage: personad release check-next <served latest.json> --build N --commit C"},
+		{[]string{"check-next", "--commit=abc", "--build", "202001010000"}, "usage: personad release check-next <served latest.json> --build N --commit C"},
+		{[]string{"check-next", served, "--commit", "abc"}, "--build"},
+		{[]string{"check-next", served, "--build", "209901010000"}, "--commit"},
+	} {
+		var ue usageError
+		if err := runRelease(tc.args); !errors.As(err, &ue) || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%v: want usageError containing %q, got %v", tc.args, tc.want, err)
+		}
+	}
+}
+
 // An argument left after the flags is a usage mistake: flag parsing stops there and would drop the flags after it.
 func TestReleaseRefusesStrayArguments(t *testing.T) {
 	served := filepath.Join(t.TempDir(), "missing.json")
@@ -64,19 +82,60 @@ func TestReleaseRefusesStrayArguments(t *testing.T) {
 	}
 }
 
-// manifest without --dir or --out is a usage mistake naming the flag, before anything is read or written.
+// manifest without --dir, --build, --commit or --out is a usage mistake naming the flag, before anything is read or written.
 func TestReleaseManifestNeedsDirAndOut(t *testing.T) {
+	served := filepath.Join(t.TempDir(), "missing.json")
 	for _, tc := range []struct {
 		args []string
 		flag string
 	}{
 		{[]string{"manifest", "--out", "o", "--build", "209901010000", "--commit", "abc"}, "--dir"},
 		{[]string{"manifest", "--dir", "d", "--build", "209901010000", "--commit", "abc"}, "--out"},
+		{[]string{"manifest", "--dir", "d", "--out", "o", "--commit", "abc"}, "--build"},
+		{[]string{"manifest", "--dir", "d", "--out", "o", "--build", "209901010000"}, "--commit"},
+		{[]string{"manifest", "--dir", "d", "--out", "o", "--build", "209901010000", "--commit=--all"}, "--commit"},
+		{[]string{"check-next", served, "--build", "209901010000", "--commit=--all"}, "--commit"},
 	} {
 		var ue usageError
 		if err := runRelease(tc.args); !errors.As(err, &ue) || !strings.Contains(err.Error(), tc.flag) {
 			t.Fatalf("%v: want a usage error naming %s, got %v", tc.args, tc.flag, err)
 		}
+	}
+	for _, args := range [][]string{{"help", "extra"}, {"-h", "extra"}, {"--help", "extra"}} {
+		var ue usageError
+		if err := runRelease(args); !errors.As(err, &ue) {
+			t.Fatalf("release %v: want usageError, got %v", args, err)
+		}
+	}
+}
+
+func TestReleaseManifestBetaChannel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the binary is a shell script")
+	}
+	commit, err := exec.Command("git", "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Skip("not in a git checkout:", err)
+	}
+	dir := t.TempDir()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	fmt.Fprintf(zw, "#!/bin/sh\necho 0.7.0-beta.1\necho 'channel release, build 202611170910'\n")
+	zw.Close()
+	if err := os.WriteFile(filepath.Join(dir, "personad-"+runtime.GOOS+"-"+runtime.GOARCH+".gz"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "latest.json")
+	if err := runRelease([]string{"manifest", "--dir", dir, "--version", "0.7.0-beta.1", "--build", "202611170910",
+		"--commit", strings.TrimSpace(string(commit)), "--channel", "beta", "--out", out}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(out)
+	if err != nil || !strings.Contains(string(body), `"channel": "beta"`) {
+		t.Fatalf("beta manifest: %s, %v", body, err)
+	}
+	if err := runRelease([]string{"verify", "--dir", dir, "--manifest", out}); err != nil {
+		t.Fatal(err)
 	}
 }
 

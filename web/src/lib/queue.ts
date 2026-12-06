@@ -2,7 +2,8 @@
 // Claude and re-queues the others, in order (POST …/queue {keep}, node editQueue; iOS QueueStrip / editQueued).
 import { t } from "../i18n";
 import { quotePath } from "./attachments";
-import { CONTEXT_RE } from "./compatibility";
+import { replaceContextBlocks } from "./compatibility";
+import { unescapeContextBody } from "./context-body";
 import { parseUserText, tagAttrs, type AttachedFile } from "./turns";
 
 /** The order to re-queue in when message `index` moves `by` places (−1 up, +1 down; #6088): every message, that one moved.
@@ -30,19 +31,11 @@ function normalize(s: string): string {
   return s.replace(/\s+/g, " ").trim();
 }
 
-/** Two texts are the same message once normalized, or one contains the other when both are long enough
- *  (Claude adds placeholders, the phone adds notes; a short "ok" must not match anything with "ok" in it). */
-export function sameMessage(a: string, b: string): boolean {
-  const x = normalize(a),
-    y = normalize(b);
-  if (!x || !y) return false;
-  return x === y || (Math.min([...x].length, [...y].length) >= 8 && (x.includes(y) || y.includes(x)));
-}
-
 /** A queued message read apart (#3032): Claude Code's queue holds only text, so what a message carried rides in it. */
 export interface QueuedParts {
   /** What was typed, without Claude's `[Image #n]` placeholders, the tags or the stand-in words of a message with no words. */
   text: string;
+  inlineTrailer?: string;
   /** Paths, on the session's machine, of the photos it was sent with (`<attached_images>`). */
   photos: string[];
   /** Files it carries as <persona-file> tags (a video or a file sent from the phone). */
@@ -96,16 +89,16 @@ const IMAGES_BLOCK = /<attached_images>([\s\S]*?)<\/attached_images>/g;
  */
 export function parseQueued(raw: string, photosBeside = 0): QueuedParts {
   const contexts: QueuedContext[] = [];
-  let rest = raw.replace(CONTEXT_RE, (_, attrs: string, body: string) => {
-    const { kind = "context", title = "", url = "", ...extra } = tagAttrs(attrs);
+  let rest = replaceContextBlocks(raw, (block) => {
+    const { kind = "context", title = "", url = "", ...extra } = tagAttrs(block.attrs);
     if (kind === "skill-instructions") return "";
-    contexts.push({ kind, title, url, text: body.trim(), ...(Object.keys(extra).length ? { attrs: extra } : {}) });
+    contexts.push({ kind, title, url, text: unescapeContextBody(block.body).trim(), ...(Object.keys(extra).length ? { attrs: extra } : {}) });
     return "";
   });
   rest = rest.replace(IMAGES_BLOCK, (_, body: string) => `<attached_images>${body.replace(/^\s*path: ?/gm, "")}</attached_images>`);
-  const { text, files, photos } = parseUserText(rest);
+  const { text, files, photos, inlineTrailer } = parseUserText(rest);
   const carried = photosBeside + photos.length + files.length + contexts.length > 0;
-  return { text: carried && isStandIn(text) ? "" : text, photos, files, contexts };
+  return { text: carried && isStandIn(text) ? "" : text, photos, files, contexts, ...(inlineTrailer ? { inlineTrailer } : {}) };
 }
 
 function isStandIn(text: string): boolean {
@@ -113,7 +106,8 @@ function isStandIn(text: string): boolean {
   return STAND_INS.includes(s) || s === t("lib-links.see_images") || s === t("lib-links.see_context");
 }
 
-/** What a pulled-back message puts in the box: its words, then each file's path, as this composer sends a file. */
+/** What a pulled-back message puts in the box: its words, then the path of each file that did not go back to its tile
+ *  (lib/composer-files.ts restoreFiles). */
 export function queuedDraft(p: Pick<QueuedParts, "text" | "files">): string {
   return [p.text, ...p.files.map((f) => quotePath(f.path))].filter(Boolean).join(" ");
 }

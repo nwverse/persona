@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Answers health probes at addresses.invalid as hub "H" would, and at old.invalid as a server without a hub_id.
 private final class HealthProtocol: URLProtocol, @unchecked Sendable {
@@ -104,5 +105,71 @@ struct HubAddressesTests {
         let old = ServerConfig(url: URL(string: "https://old.invalid")!, token: "device")
         #expect(await !HubRoute.healthProbe(.init(config: old, hub: "h", address: 1, hubID: "H")))
         #expect(await HubRoute.healthProbe(.init(config: old, hub: "h", address: 1))) // hub_id not known yet
+    }
+}
+
+/// What the Addresses page makes of the text typed: `https://` in front of an address without a scheme, and a reason
+/// when there is nothing to add (docs/operations/network.md "Client-added candidates").
+struct HubAddressInputTests {
+    private let existing = [URL(string: "http://a.local:8080")!, URL(string: "https://b.local")!]
+
+    private func input(_ text: String) -> HubAddressInput { HubAddressInput(text, existing: existing) }
+    private func ready(_ url: String) -> HubAddressInput { .ready(URL(string: url)!) }
+
+    @Test func nothingTypedSaysNothing() {
+        #expect(input("") == .empty)
+        #expect(input("   \n") == .empty)
+    }
+
+    @Test func aBareHostGetsHTTPS() {
+        #expect(input("hub.example.com") == ready("https://hub.example.com"))
+        #expect(input("  hub.example.com/ ") == ready("https://hub.example.com"))
+        #expect(input("hub.example.com:8443") == ready("https://hub.example.com:8443"))
+        #expect(input("hub.example.com/persona") == ready("https://hub.example.com/persona"))
+    }
+
+    /// No guessing http for a local-looking address: whoever wants http writes it.
+    @Test func aBareIPOrLocalhostGetsHTTPSToo() {
+        #expect(input("192.0.2.10:18660") == ready("https://192.0.2.10:18660"))
+        #expect(input("localhost:18660") == ready("https://localhost:18660"))
+        #expect(input("[fd00::1]:18662") == ready("https://[fd00::1]:18662"))
+    }
+
+    @Test(arguments: ["localhost", "127.0.0.1", "[::1]"])
+    func aManualLoopbackAddressAcceptsHTTPSAndExplicitHTTP(host: String) {
+        let address = "\(host):18660"
+        #expect(input(address) == ready("https://\(address)"))
+        #expect(input("https://\(address)") == ready("https://\(address)"))
+        #expect(input("http://\(address)") == ready("http://\(address)"))
+    }
+
+    @Test func aTypedSchemeIsKept() {
+        #expect(input("http://hub.local:18660") == ready("http://hub.local:18660"))
+        #expect(input("http://192.0.2.10:18660") == .invalid)
+        #expect(input("https://hub.example.com") == ready("https://hub.example.com"))
+        #expect(input("HTTPS://hub.example.com") == ready("HTTPS://hub.example.com"))
+    }
+
+    @Test func otherSchemesAreRefused() {
+        #expect(input("ftp://hub.example.com") == .unsupportedScheme)
+        #expect(input("wss://hub.example.com") == .unsupportedScheme)
+    }
+
+    @Test func whatIsNoAddressSaysSo() {
+        #expect(input("https://") == .invalid)
+        #expect(input("hub example.com") == .invalid)
+        #expect(input("hub.example.com:99999") == .invalid)
+        #expect(input("hub.example.com:port") == .invalid)
+        #expect(input("://hub.example.com") == .invalid)
+    }
+
+    /// The same address written another way is still the one the hub has.
+    @Test func anAddressTheHubHasIsADuplicate() {
+        #expect(input("b.local") == .duplicate(URL(string: "https://b.local")!))
+        #expect(input("https://B.local:443/") == .duplicate(URL(string: "https://B.local:443")!))
+        #expect(input("http://a.local:8080") == .duplicate(URL(string: "http://a.local:8080")!))
+        // Another scheme or port is another address.
+        #expect(input("a.local:8080") == ready("https://a.local:8080"))
+        #expect(input("http://b.local") == ready("http://b.local"))
     }
 }

@@ -16,19 +16,22 @@ type commandWrapper struct {
 }
 
 var commandWrappers = map[string]commandWrapper{
-	"env":     {flags: "- -i --ignore-environment -0 --null -v --debug", values: "-u --unset -C --chdir --argv0", assignments: true},
-	"sudo":    {flags: "-A -b -E -H -K -k -n -P -S --askpass --background --preserve-env --set-home --reset-timestamp --non-interactive --stdin", values: "-u --user -g --group -h --host -p --prompt -C --close-from -D --chdir -R --chroot -T --command-timeout -r --role -t --type --other-user", assignments: true},
-	"nice":    {values: "-n --adjustment"},
-	"timeout": {flags: "--preserve-status --foreground -v --verbose", values: "-s --signal -k --kill-after", positional: 1},
-	"nohup":   {},
-	"command": {flags: "-p"},
-	"builtin": {},
-	"exec":    {flags: "-c -l", values: "-a"},
-	"xargs":   {flags: "-0 --null -r --no-run-if-empty -t --verbose -p --interactive -x --exit", values: "-I --replace -d --delimiter -E --eof -L --max-lines -n --max-args -P --max-procs -s --max-chars --process-slot-var"},
-	"stdbuf":  {values: "-i --input -o --output -e --error"},
-	"time":    {flags: "-p --portability -v --verbose -a --append -q --quiet", values: "-f --format -o --output"},
-	"setsid":  {flags: "-c --ctty -f --fork -w --wait"},
-	"busybox": {},
+	"env":       {flags: "- -i --ignore-environment -0 --null -v --debug", values: "-u --unset -C --chdir --argv0", assignments: true},
+	"sudo":      {flags: "-A -b -E -H -K -k -n -P -S --askpass --background --preserve-env --set-home --reset-timestamp --non-interactive --stdin", values: "-u --user -g --group -h --host -p --prompt -C --close-from -D --chdir -R --chroot -T --command-timeout -r --role -t --type --other-user", assignments: true},
+	"nice":      {values: "-n --adjustment"},
+	"timeout":   {flags: "--preserve-status --foreground -v --verbose", values: "-s --signal -k --kill-after", positional: 1},
+	"nohup":     {},
+	"command":   {flags: "-p"},
+	"builtin":   {},
+	"exec":      {flags: "-c -l", values: "-a"},
+	"xargs":     {flags: "-0 --null -r --no-run-if-empty -t --verbose -p --interactive -x --exit", values: "-I --replace -d --delimiter -E --eof -L --max-lines -n --max-args -P --max-procs -s --max-chars --process-slot-var"},
+	"stdbuf":    {values: "-i --input -o --output -e --error"},
+	"time":      {flags: "-p --portability -v --verbose -a --append -q --quiet", values: "-f --format -o --output"},
+	"setsid":    {flags: "-c --ctty -f --fork -w --wait"},
+	"busybox":   {},
+	"-":         {},
+	"noglob":    {},
+	"nocorrect": {},
 }
 
 func wrapperOption(spec commandWrapper, word string) (takes, known bool) {
@@ -161,22 +164,67 @@ func shellScriptIndex(words []string) int {
 // shell/eval code is parsed again. Thus sh -c 'echo "$HOME"' remains ordinary.
 func executionWord(word *syntax.Word) (value string, dynamic bool) {
 	var out strings.Builder
-	syntax.Walk(word, func(node syntax.Node) bool {
-		switch p := node.(type) {
-		case *syntax.Lit:
-			out.WriteString(strings.ReplaceAll(p.Value, "\\", ""))
-		case *syntax.SglQuoted:
-			out.WriteString(p.Value)
-			return false
-		case nil, *syntax.Word, *syntax.DblQuoted:
-		default:
-			dynamic = true
-			out.WriteByte('$')
-			return false
+	var walkParts func(parts []syntax.WordPart, inDblQuotes bool)
+	walkParts = func(parts []syntax.WordPart, inDblQuotes bool) {
+		for _, part := range parts {
+			switch p := part.(type) {
+			case *syntax.Lit:
+				if writeUnescapedLit(&out, p.Value, inDblQuotes) {
+					dynamic = true
+					out.WriteByte('$')
+				}
+			case *syntax.SglQuoted:
+				if p.Dollar || inDblQuotes {
+					dynamic = true
+					out.WriteByte('$')
+					continue
+				}
+				out.WriteString(p.Value)
+			case *syntax.DblQuoted:
+				if p.Dollar || inDblQuotes {
+					dynamic = true
+					out.WriteByte('$')
+					continue
+				}
+				walkParts(p.Parts, true)
+			default:
+				dynamic = true
+				out.WriteByte('$')
+			}
 		}
-		return true
-	})
+	}
+	if word != nil {
+		walkParts(word.Parts, false)
+	}
 	return out.String(), dynamic
+}
+
+// writeUnescapedLit decodes POSIX shell backslash escapes in a syntax.Lit,
+// matching shellcmd.Split: outside double quotes, every backslash escapes the
+// next byte (and \<newline> disappears); inside double quotes, backslash
+// escapes only ", \, $, `, and <newline>. A trailing bare backslash at the end
+// of a Lit (such as EOF `lark-c\li\` or an unclosed `"foo\`) is dropped and
+// reported so callers fail closed as dynamic.
+func writeUnescapedLit(out *strings.Builder, s string, inDblQuotes bool) (trailingEscape bool) {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			if i+1 >= len(s) {
+				return true
+			}
+			next := s[i+1]
+			if next == '\n' {
+				i++
+				continue
+			}
+			if !inDblQuotes || next == '"' || next == '\\' || next == '$' || next == '`' {
+				out.WriteByte(next)
+				i++
+				continue
+			}
+		}
+		out.WriteByte(s[i])
+	}
+	return false
 }
 
 // dynamicCommandName reports expansions in an executable position. The test
@@ -186,6 +234,73 @@ func dynamicCommandName(name string) bool {
 		return false
 	}
 	return strings.ContainsAny(name, "$`*?[]{}")
+}
+
+// segmentArgsHaveShellExpansion reports whether the argument words of one split
+// segment's command text contain an expansion the shell performs before the
+// interpreter runs the inline code: a parameter expansion ($VAR, ${VAR}, $5),
+// a command substitution ($(…), `…`) or a process substitution (<(…), >(…)).
+// Unlike a scan of the quote-stripped Words, the parsed AST keeps single-quoted
+// parts literal: '$' and backticks inside a single-quoted Python string are data
+// the shell passes through unchanged. The walk visits every CallExpr, so a
+// wrapper statement such as `time python3 -c "$CODE"` (a *syntax.TimeClause
+// whose inner call is not the top-level statement) is inspected too. A segment
+// the parser cannot read falls back to the quote-stripped word scan the guard
+// used before, so classification never becomes more permissive on an
+// unparseable shape.
+func segmentArgsHaveShellExpansion(segmentText string, decodedWords []string) bool {
+	tree, err := syntax.NewParser().Parse(strings.NewReader(segmentText), "")
+	if err != nil {
+		return decodedWordsContainExpansion(decodedWords)
+	}
+	found := false
+	syntax.Walk(tree, func(node syntax.Node) bool {
+		if found {
+			return false
+		}
+		call, ok := node.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		for _, word := range call.Args[1:] { // argv[0] is the command spelling
+			if wordHasShellExpansion(word) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// decodedWordsContainExpansion is the pre-AST guard scan over quote-stripped
+// splitter words (used only when the segment text does not parse).
+func decodedWordsContainExpansion(decodedWords []string) bool {
+	if len(decodedWords) <= 1 {
+		return false
+	}
+	return strings.ContainsAny(strings.Join(decodedWords[1:], " "), "$`")
+}
+
+// wordHasShellExpansion walks one parsed shell word for expansion nodes. A
+// *syntax.SglQuoted part has no expansion children: even $'…' ANSI-C quoting
+// only processes backslash escapes, never $ or backticks. $((…)) arithmetic
+// expansion is its own *syntax.ArithmExp word part (it can read/assign shell
+// variables), so it must be detected like a parameter expansion.
+func wordHasShellExpansion(word *syntax.Word) bool {
+	found := false
+	syntax.Walk(word, func(node syntax.Node) bool {
+		if found {
+			return false
+		}
+		switch node.(type) {
+		case *syntax.ParamExp, *syntax.CmdSubst, *syntax.ProcSubst, *syntax.ArithmExp:
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 // Inspect partial syntax trees too: a shell can execute complete statements before
@@ -231,7 +346,9 @@ func shellCommandUnknown(cmd string, includeCLI bool, depth int) bool {
 			}
 		}
 		if i := shellScriptIndex(rest); i >= 0 {
-			unknown = unknown || dynamic[offset+i] || shellCommandUnknown(rest[i], includeCLI, depth+1)
+			// A dynamic script is opaque here. A literal one is classified recursively by classifyLarkAt after its own
+			// assignments have been normalized; checking its expansions again here would lose those literal bindings.
+			unknown = unknown || dynamic[offset+i]
 		}
 		return !unknown
 	})

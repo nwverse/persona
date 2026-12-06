@@ -1,5 +1,6 @@
 {
   "entry_label": "Records sent as you",
+  "owner": "Assistant: {name}",
   "hint": "What Persona sent in your name, and why it was allowed",
   "intro": "What Persona sent in your name through your connectors, newest first. Select a row for the full text.",
   "filter_label": "Filter by connector",
@@ -41,7 +42,10 @@
   "d_chat": "Chat",
   "d_extension": "Extension",
   "d_message": "Message ID",
+  "d_original": "Original text",
+  "d_sent_text": "Sent text",
   "d_text": "Text",
+  "edited": "Edited",
   "copy_text": "Copy text",
   "text_cut": "The text is cut at {count} characters here. The message itself may be longer.",
   "done": "Done",

@@ -3,6 +3,7 @@ package persona.feature.inbox
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
@@ -29,15 +30,18 @@ import persona.core.designsystem.JSourceMark
 import persona.core.designsystem.JTag
 import persona.core.designsystem.MarkSize
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.ReadingContent
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.channelBrand
 import persona.core.designsystem.currentLocale
+import persona.core.designsystem.currentTextDensities
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.rowPadding
 import persona.core.designsystem.text
 import persona.core.domain.sort.AgentPreferences
 import persona.core.domain.sort.AgentSession
 import persona.core.domain.sort.stateWord
+import persona.core.inbox.*
 
 /** The shared icon meaning checked by spec/fixtures/inbox/timeline.json, independent of the platform glyph. */
 internal fun chainIconMeaning(entry: InboxChainEntry): String {
@@ -176,16 +180,12 @@ private fun ChainRow(
     val time = chainTime(entry.at, currentLocale, clock(), zone)
     val agent = chainAgentSession(entry, sessions)
     val agentState = if (showsAgentState(record.event.chain, entry, sessions)) agent?.let { it.stateWord(mutes.mutes(it)).text() } else null
-    JRow(onClick = when (target) {
-        ChainTarget.None -> null
-        ChainTarget.Inline -> ({ open = !open })
-        else -> ({ go(target) })
-    }, chevron = target !is ChainTarget.None && target !is ChainTarget.Inline) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-            if (time.isNotEmpty()) Text(time, style = PersonaTheme.type.micro, color = palette.ink3, maxLines = 1)
-            ChainIcon(entry, record)
-            if (reported) JTag(stringResource(R.string.inbox_event_assistant_says))
-            Text(words, Modifier.weight(1f, fill = false), style = PersonaTheme.type.callout,
+    val densities = currentTextDensities()
+    val readingScale = densities.readingDensity?.fontScale ?: densities.interfaceDensity.fontScale
+    val stackReportedBody = reported && open && readingScale >= ReportedLargeTextScale
+    val body: @Composable (Modifier) -> Unit = { modifier ->
+        val drawBody: @Composable () -> Unit = {
+            Text(words, modifier, style = PersonaTheme.type.callout,
                 color = if (reported) palette.ink2 else palette.ink, maxLines = if (open) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
                 onTextLayout = { layout ->
                     if (reported && !open) {
@@ -194,6 +194,34 @@ private fun ChainRow(
                         if (clipped != nowClipped) clipped = nowClipped
                     }
                 })
+        }
+        // A collapsed original is a preview; only its expanded long-form body follows the retained reading scale.
+        if (reported && open) ReadingContent { drawBody() } else drawBody()
+    }
+    JRow(onClick = when (target) {
+        ChainTarget.None -> null
+        ChainTarget.Inline -> ({ open = !open })
+        else -> ({ go(target) })
+    }, chevron = target !is ChainTarget.None && target !is ChainTarget.Inline) {
+        if (stackReportedBody) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+                    if (time.isNotEmpty()) Text(time, style = PersonaTheme.type.micro, color = palette.ink3, maxLines = 1)
+                    ChainIcon(entry, record)
+                    JTag(stringResource(R.string.inbox_event_assistant_says))
+                    Spacer(Modifier.weight(1f))
+                    agentState?.let { Text(it, style = PersonaTheme.type.micro, color = palette.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    if (target == ChainTarget.Inline) JIcon(PersonaIcons.collapse, null,
+                        size = Tokens.Space.l, tint = palette.ink3, decorative = true)
+                }
+                body(Modifier.fillMaxWidth())
+            }
+        } else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+            if (time.isNotEmpty()) Text(time, style = PersonaTheme.type.micro, color = palette.ink3, maxLines = 1)
+            ChainIcon(entry, record)
+            if (reported) JTag(stringResource(R.string.inbox_event_assistant_says))
+            body(Modifier.weight(1f, fill = false))
             agentState?.let { Text(it, style = PersonaTheme.type.micro, color = palette.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             if (target == ChainTarget.Inline) JIcon(if (open) PersonaIcons.collapse else PersonaIcons.expand, null,
                 size = Tokens.Space.l, tint = palette.ink3, decorative = true)
@@ -201,9 +229,17 @@ private fun ChainRow(
     }
     if (open && target == ChainTarget.Inline && (!reported || entry.messages.isNotEmpty())) Column(Modifier.fillMaxWidth().padding(start = rowPadding, end = rowPadding, bottom = Tokens.Space.m),
         verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-        if (!reported) entry.detail?.takeIf { it.isNotBlank() }?.let { Text(it, style = PersonaTheme.type.callout, color = palette.ink2) }
+        if (!reported) entry.detail?.takeIf { it.isNotBlank() }?.let {
+            ReadingContent { Text(it, style = PersonaTheme.type.callout, color = palette.ink2) }
+        }
         entry.messages.forEach { message ->
-            Text(stringResource(R.string.inbox_suggestion_row, message.sender, message.text), style = PersonaTheme.type.callout, color = palette.ink2)
+            ReadingContent {
+                Text(stringResource(R.string.inbox_suggestion_row, message.sender, message.text),
+                    style = PersonaTheme.type.callout, color = palette.ink2)
+            }
         }
     }
 }
+
+/** The scale at which an expanded reported original needs its own full-width line. */
+private const val ReportedLargeTextScale = 1.5f

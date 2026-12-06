@@ -191,7 +191,7 @@ func TestManualReadOnSecondaryManager(t *testing.T) {
 		t.Helper()
 		select {
 		case got := <-events:
-			if got.SessionID != session || got.Manual != manual {
+			if string(got.SessionID) != session || got.Manual != manual {
 				t.Errorf("owner received %+v, want %s manual=%v", got, session, manual)
 			}
 		case <-time.After(2 * time.Second):

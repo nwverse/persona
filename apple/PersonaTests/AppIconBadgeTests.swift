@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The number on the app's icon (#5824, `AppIconBadge`): the tab badges added up, the same rule on the iPhone and the
 /// Mac's Dock (this file runs in both test targets); nothing while signed out; the system told only when the number
@@ -25,6 +26,9 @@ struct AppIconBadgeTests {
     /// unread on none.
     @Test func itCountsWhatTheTabsCount() throws {
         let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "icon-badge-" + UUID().uuidString))
+        model.linkHooksForTests = (transport: try #require(FakeHub().client.transport), socket: { SyncSocket() })
+        model.connectOnly(.demo)
+        model.countsHello(HubHello(), group: "")
         let sessions = try [session("b", state: "needs_you"), session("c", state: "needs_you"), session("d", state: "unread"),
                             session("main", state: "needs_you", assistant: true)]
         model.applySessions(Dictionary(grouping: sessions, by: \.machineRef))

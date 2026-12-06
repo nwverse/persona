@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -20,51 +22,84 @@ import (
 // silently. A wrapper (a function that only passes a start on) is followed to its own callers instead.
 
 // startPrimitives open an assistant conversation; a call with DeviceSessionStart starts an Agent on a node.
-var startPrimitives = []string{"startOn", "start", "startConversationOn", "startConversation", "Start", "startMain", "startSignedIn"}
+var startPrimitives = []string{"startOn", "start", "startConversationOn", "startConversation", "Start", "startMain", "startMainLocked", "startSignedIn"}
 
 // startWrappers pass a start on: their callers are the entry points.
 var startWrappers = map[string]string{
 	"startTaskAgent": "a planned task's agent start (tasks_placement.go), called by runPlanTaskStart",
+	// The same supervised start into a prepared backend workspace (#11687), called only by startTaskAgent.
+	"startBackendTask": "a planned task's prepared-backend agent start (tasks_backend_launch.go), called by startTaskAgent",
+	// The owner's handoff launch moved into its own wrapper in #18554.
+	"launchOwnerContinuation": "the owner's handoff launch (todo_continuation.go), called only by executeOwnerTodoHandoff after its ensureSupervisor",
+	// The hub's automatic retry of a planned task's start after a passing failure (start_auto_retry.go), called only by
+	// runPlanTaskStart.
+	"autoRetryStart": "a planned task's automatic start retry (start_auto_retry.go), called by runPlanTaskStart",
+	// Captures the legacy authorization tuple before forwarding to the policy-authorized start below.
+	"startInboxAgent": "an inbox event's authorization-capturing wrapper, forwarding to startInboxAgentAuthorized",
+	// The app's first turn of a new conversation (#22192): the POST route runs it at once, the queued turn later, and a
+	// queued inbox handoff to a new conversation reuses it. Each caller says whose start it is.
+	"launchAppConversation": "an app's new conversation start (start.go), called by startRoutes, executeInteractiveTurn and deliverQueuedInboxHandoff",
+	// The single unified resolved launch executor (launch_catalog.go): every dispatch entry resolves via launch.Resolve and executes through it.
+	"startResolved": "unified resolved launch executor (launch_catalog.go), called by dispatch entry points",
+	// startResolved with only the custody's origin (start_host.go, #23574), which the models component reaches as
+	// Host.StartResolvedFrom: its caller, the launcher repair, is the entry.
+	"startResolvedFrom": "the resolved launch executor named by its origin (start_host.go), called by the models' launcher repair",
+	// A scheduled task's run opens its conversation through the root (schedule_wire.go, #23799), which the schedule
+	// component reaches as Host.StartTaskConversation: its caller, runTaskTracked, is the entry.
+	"startTaskConversation": "a scheduled task's conversation start (schedule_wire.go), called by the schedule's runTaskTracked",
 }
 
 // supervisedStarts are the entry points that give their work a ledger, and the function that does it: it must call
 // one of supervisionCalls (or follow a spawned conversation: the relay's Spawned).
 var supervisedStarts = map[string]string{
-	// task_plan: every task's ledger is made as its plan starts, before its agent (startPlan): the planner when it
+	// task_plan: every task's ledger is made as its plan starts, before its agent (startPlanWithReleaseOptions): the planner when it
 	// supervises (the main conversation, a leader), a task leader's agent for its workers, else the conversation that planned it.
-	"runPlanTaskStart":    "startPlan",
+	"runPlanTaskStart":    "startPlanWithReleaseOptions",
 	"toolConversationNew": "toolConversationNew", // conversation_new: followed until it reports back (spawned.go, #4669)
-	"runTool":             "quietAgentTask",      // agent_start: a quiet task of the main conversation, or of assistant.agent_tasks (#3638, #3617)
+	"runTool":             "prepareAgentTask",    // agent_start: pre-create its task and main supervision (#5732)
 	"dispatchStart":       "superviseDispatched", // dispatch_start: adopted as the main conversation's task (#3442)
 	"taskSpawn":           "taskSpawn",           // joins the caller's verified task and keeps its existing ledger
 	// a task whose agents all stopped goes on with a new agent on the same task, its ledger kept (#4754)
 	"startTaskSuccessor": "startTaskSuccessor",
+	// agent_send's resume of a stopped agent: on an open task of the caller's, or the task the send made (#8099)
+	"resumeAndSend": "resumeAndSend",
+	// a timed-out task's original session: the user's Resume keeps its existing supervision ledger
+	"continueTimedOut": "clearTimedOut",
+	// the owner's cross-provider handoff keeps the to-do's ledger, or adopts its ordinary owner first
+	"executeOwnerTodoHandoff": "executeOwnerTodoHandoff",
 }
 
 // startOptOuts are the start paths that stay unsupervised on purpose, with why. Each is the user's own conversation or
 // Agent, the supervisor itself, or work some other part of the hub already follows.
 var startOptOuts = map[string]string{
-	"botSendIn":        "a Lark message opening a conversation: the user's own conversation",
-	"channelForward":   "a channel's message opening a conversation: the user's own conversation",
-	"request":          "the hub bus's assistant.start: an app opening a conversation for the user",
-	"startRoutes":      "the apps' POST /api/v1/sessions: the user started it by hand (assistant.agent_tasks makes it a task when on)",
-	"botStartAgent":    "the Lark bot's start card: the user started the Agent by hand in the chat",
-	"justMeSend":       "a meeting's Just me turn in the main conversation: the main conversation is the supervisor",
-	"sendHandoff":      "the inbox's hand-off into the main conversation: the main conversation is the supervisor",
-	"followupSend":     "a meeting follow-up conversation: the meeting page owns it and the user reads it there",
-	"startInboxAgent":  "an inbox event's agent: its result is the draft in the inbox, which the user reviews",
-	"runTask":          "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them",
-	"runAutoReview":    "an independent reviewer of a supervised task: the review is part of that task's supervision",
-	"startRepairAgent": "a launcher repair Agent: the launcher health checks follow it (launcher_repair.go)",
-	"startBackground":  "the background supervisor's own conversation: it is the supervisor of the tasks no leader supervises (supervise_background.go)",
+	"openAside":                 "the owner's read-only side chat of an assistant chat: it may start, send or supervise nothing (aside_policy.go), so there is no work to follow",
+	"startBotRun":               "a Lark message (or the owner's /read in a group) opening a conversation: the user's own conversation",
+	"dispatchChannelTurn":       "a plugin channel's message opens the user's own conversation",
+	"request":                   "the hub bus's assistant.start: an app opening a conversation for the user",
+	"startRoutes":               "the apps' POST /api/v1/assistant/conversations: the user started it by hand (assistant.agent_tasks makes it a task when on)",
+	"executeInteractiveTurn":    "the same app start admitted with defer_start and run from the turn queue (interactive_turn.go): the user started it by hand",
+	"deliverQueuedInboxHandoff": "the owner's confirmed inbox handoff to a new conversation, queued (inbox_handoff_queue.go): before #22192 the app opened it with POST /api/v1/assistant/conversations",
+	"startChatAgent":            "the Lark bot's start card: the user started the Agent by hand in the chat",
+	"handoffMain":               "the machine handoff reserves the user's own main conversation on a fresh installation, without a turn: the main conversation is the supervisor",
+	"startInboxAgentAuthorized": "an inbox event's policy-authorized agent: its result is the draft in the inbox, which the user reviews",
+	"runTaskTracked":            "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them (schedule/schedule.go)",
+	"runAutoReview":             "an independent reviewer of a supervised task: the review is part of that task's supervision",
+	"startSessionReview":        "an explicit independent reviewer: its source session's owner asked for it and answers its result card",
+	"deliverSessionReview":      "the owner chose Send on a finished review card: an explicit message or resume of the source session",
+	"StartRepairAgent":          "a launcher repair Agent: the launcher health checks follow it (models/launcher_repair.go)",
+	"a2aLaunch":                 "the persisted A2A task follows its Agent and returns questions, failures and results to the session that started it",
+	"StartHandoffGuest":         "a proxy reply's one-tool guest: the lark module's handoff book follows it and ends it on post, decline or expiry (modules/lark/handoff.go)",
+	"StartGroupGuest":           "a group teammate's isolated guest: the lark module's guest book follows it, ends an unanswered turn and starts the next question in a fresh session (modules/lark/guest.go)",
+	"startBackground":           "the background supervisor's own conversation: it is the supervisor of the tasks no leader supervises (supervise_background.go)",
+	"startReviewConversation":   "the weekly review meeting's call conversation: the owner talks to it on the call they booked, and the call and the review's meeting record follow it (modules_weekly_review_call.go)",
+	"deliverExternalWatchWake":  "an external watch rule's own wake conversation: hits are claimed by the watch store (OriginTask / watch ID) and its turns report through notify_user (inbox_external_watch.go)",
 }
 
 // supervisionCalls make or keep a ledger.
-var supervisionCalls = []string{"superviseTodo", "updateSupervision", "adoptAgent", "adoptAgentAs", "quietAgentTask", "ensureSupervisor"}
+var supervisionCalls = []string{"superviseTodo", "supervisePlanTask", "updateSupervision", "adoptAgent", "adoptAgentAs", "quietAgentTask", "ensureSupervisor"}
 
 func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
-	funcs := parsePackageFuncs(t)
-	entries := startEntries(funcs)
+	funcs, entries := startPaths(t)
 	var missing []string
 	for _, name := range entries {
 		if _, ok := supervisedStarts[name]; ok {
@@ -77,7 +112,7 @@ func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
 	}
 	if len(missing) > 0 {
 		t.Errorf("these functions start an Agent or open a conversation but are neither supervised nor opted out: %s. "+
-			"Give the work a supervision ledger (superviseTodo / adoptAgent / quietAgentTask, or follow it like "+
+			"Give the work a supervision ledger (superviseTodo / adoptAgent / adoptAgentAs, or follow it like "+
 			"conversation_new) and add it to supervisedStarts, or add it to startOptOuts with the reason", strings.Join(missing, ", "))
 	}
 	for name, via := range supervisedStarts {
@@ -100,12 +135,37 @@ func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
 	}
 }
 
+// startPaths are the functions of the root and of the components that start on their own: the models (internal/
+// assistant/models, which starts the launcher repair Agent on a node itself, #23574) and the schedule (internal/
+// assistant/schedule, whose task runs open their conversations through its Host, #23799), and the start entries among
+// them. A start entry of a component must have a name the root has not, so each list names one function.
+func startPaths(t *testing.T) (map[string]pkgFunc, []string) {
+	t.Helper()
+	funcs := parsePackageFuncs(t, ".")
+	entries := startEntries(funcs)
+	for _, dir := range []string{"models", "schedule"} {
+		component := parsePackageFuncs(t, dir)
+		for _, name := range startEntries(component) {
+			if f, ok := funcs[name]; ok {
+				t.Fatalf("%s starts an Agent in %s and the root has a function of that name (%s): rename one", name,
+					component[name].file, f.file)
+			}
+			funcs[name] = component[name]
+			entries = append(entries, name)
+		}
+	}
+	sort.Strings(entries)
+	return funcs, entries
+}
+
 // pkgFunc is a function of the package as parsed: its file, the names it calls (the Service's methods, s.x; a local
 // function value called start is no start), and every identifier in it.
 type pkgFunc struct {
-	file   string
-	calls  map[string]bool
-	idents map[string]bool
+	file                   string
+	calls                  map[string]bool
+	idents                 map[string]bool
+	hasCall                bool
+	startOutsideComparison bool
 }
 
 func (f pkgFunc) callsAny(names []string) bool {
@@ -115,9 +175,9 @@ func (f pkgFunc) callsAny(names []string) bool {
 func (f pkgFunc) mentions(ident string) bool { return f.idents[ident] }
 
 // parsePackageFuncs reads the package's own files (no tests); a method and a function of one name are merged.
-func parsePackageFuncs(t *testing.T) map[string]pkgFunc {
+func parsePackageFuncs(t *testing.T, dir string) map[string]pkgFunc {
 	t.Helper()
-	paths, err := filepath.Glob("*.go")
+	paths, err := filepath.Glob(filepath.Join(dir, "*.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,17 +204,30 @@ func parsePackageFuncs(t *testing.T) map[string]pkgFunc {
 			if !ok {
 				f = pkgFunc{file: path, calls: map[string]bool{}, idents: map[string]bool{}}
 			}
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
+			ast.PreorderStack(fd.Body, nil, func(n ast.Node, parents []ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.CallExpr:
+					f.hasCall = true
 					switch fn := x.Fun.(type) {
 					case *ast.SelectorExpr: // the Service's own methods only (s.start, not a timer's or a process's)
 						if recv, ok := fn.X.(*ast.Ident); ok && recv.Name == "s" {
 							f.calls[fn.Sel.Name] = true
 						}
+						// A component starts through its Host (c.host.StartResolvedFrom): the Host method only
+						// forwards to the root function of that name, so the call counts as that one (#23574).
+						if sel, ok := fn.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "host" {
+							f.calls[fn.Sel.Name] = true
+							f.calls[strings.ToLower(fn.Sel.Name[:1])+fn.Sel.Name[1:]] = true
+						}
 					}
 				case *ast.Ident:
 					f.idents[x.Name] = true
+					if x.Name == "DeviceSessionStart" {
+						expr, comparison := parents[len(parents)-1].(*ast.BinaryExpr)
+						if !comparison || (expr.Op != token.EQL && expr.Op != token.NEQ) {
+							f.startOutsideComparison = true
+						}
+					}
 				}
 				return true
 			})
@@ -176,7 +249,9 @@ func startEntries(funcs map[string]pkgFunc) []string {
 		if slices.Contains(startPrimitives, name) || startWrappers[name] != "" {
 			continue // a primitive or a wrapper is no entry of its own: its callers are
 		}
-		if f.mentions("DeviceSessionStart") || f.callsAny(starts) {
+		// A pure method-name comparison (tracksNodeWrite) sends nothing. Keep a
+		// comparison followed by a dynamic call and every other use of the method.
+		if (f.mentions("DeviceSessionStart") && (f.hasCall || f.startOutsideComparison)) || f.callsAny(starts) {
 			seen[name] = true
 		}
 	}
@@ -186,4 +261,32 @@ func startEntries(funcs map[string]pkgFunc) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// A method-name classifier is not a start. Passing, forwarding, or checking a
+// method before invoking it must still expose that entry to the supervision guard.
+func TestStartPathsDistinguishMethodChecksFromWrites(t *testing.T) {
+	dir := t.TempDir()
+	const src = `package example
+func classifies(m string) bool { return m == DeviceSessionStart || m != DeviceSessionSend }
+func direct() { call(DeviceSessionStart) }
+func forwarded() string { return DeviceSessionStart }
+func checked(m string) { if m == DeviceSessionStart { call(m) } }
+func countsAsAResume(s *Service) { s.start() }
+`
+	if err := os.WriteFile(filepath.Join(dir, "starts.go"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := startEntries(parsePackageFuncs(t, dir))
+	if want := []string{"checked", "countsAsAResume", "direct", "forwarded"}; !slices.Equal(got, want) {
+		t.Errorf("start entries = %v, want %v", got, want)
+	}
+}
+
+func TestRetiredLeaderReworkUsesSupervisedResume(t *testing.T) {
+	funcs := parsePackageFuncs(t, ".")
+	if !funcs["sendTaskInput"].calls["resumeStoppedTaskAgent"] ||
+		!funcs["resumeStoppedTaskAgent"].calls["resumeAndSend"] || supervisedStarts["resumeAndSend"] != "resumeAndSend" {
+		t.Fatal("rework must resume the retired leader through the supervised agent resume")
+	}
 }

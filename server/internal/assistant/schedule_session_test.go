@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -6,31 +8,24 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// run is what runDue does for one due task: read it as it is now, then run it.
-func runNow(t *testing.T, h *Service, id string) (proto.Session, error) {
-	t.Helper()
-	task, ok := taskByID(h, id)
-	if !ok {
-		t.Fatalf("no task %s", id)
-	}
-	now := time.Date(2026, 11, 2, 1, 0, 0, 0, time.UTC)
-	return h.runTask(task, now, now, false, false)
-}
 
 // The user's ask (2026-11-01): "run the same scheduled task in the same session". The first run starts the task's own
 // conversation; later runs go into it, told the earlier runs are above instead of being given the background again.
 func TestATaskRunsInItsOwnConversation(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	setTasks(h, Task{ID: "r", Title: "早报", Prompt: "给我今天的早报", Repeat: repeatDaily, Time: "09:00", Enabled: true})
+	setTasks(h, schedule.Task{ID: "r", Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true})
 
 	first, err := runNow(t, h, "r")
 	if err != nil {
@@ -56,7 +51,7 @@ func TestATaskRunsInItsOwnConversation(t *testing.T) {
 		t.Fatalf("a continued run says so and still has the task's prompt: %q", text)
 	}
 	runs := waitRuns(t, h, 2)
-	if runs[0].SessionID != first.SessionID || runs[1].SessionID != first.SessionID || runs[1].Status != runOK {
+	if runs[0].SessionID != first.SessionID || runs[1].SessionID != first.SessionID || runs[1].Status != schedule.RunOK {
 		t.Fatalf("both runs are recorded in that conversation: %+v", runs)
 	}
 	// The hub has its node keep listing the task's conversation however quiet (the profile's keep).
@@ -72,12 +67,112 @@ func TestATaskRunsInItsOwnConversation(t *testing.T) {
 	}
 }
 
+func TestAFreshRecurringTaskStartsNewChatsWithARetainedOrigin(t *testing.T) {
+	node := newFakeHub().withMachine()
+	h := newStorelessService(t, node)
+	setSettings(t, h, func(s *Settings) { s.Main, s.MachineID = "main", "server" })
+	const origin = "old-followup-chat"
+	node.known[origin] = true
+	setTasks(h, schedule.Task{ID: "followup", Title: "Patrol", Prompt: "Check the changes.",
+		Repeat: schedule.RepeatOnce, At: time.Now().Add(time.Hour), Enabled: true, MachineID: "server", SessionID: origin})
+
+	// The task editor converts an existing follow-up to a recurring task with fresh chats.
+	update := func(fresh bool) {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{
+			"title": "Patrol", "prompt": "Check the changes.", "repeat": schedule.RepeatInterval, "every_minutes": 30,
+			"enabled": true, "session_id": origin, "fresh_each_run": fresh,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant/tasks/followup", strings.NewReader(string(body))))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("update task: %d %s", rec.Code, rec.Body)
+		}
+		saved, _ := taskByID(h, "followup")
+		if saved.Repeat != schedule.RepeatInterval || saved.FreshEachRun != fresh || saved.SessionID != origin {
+			t.Fatalf("converted follow-up lost its origin or run preference: %+v", saved)
+		}
+	}
+	update(true)
+
+	first, err := runNow(t, h, "followup")
+	if err != nil || first.SessionID == "" || first.SessionID == origin {
+		t.Fatalf("first fresh run reused the origin: %+v, %v", first, err)
+	}
+	second, err := runNow(t, h, "followup")
+	if err != nil || second.SessionID == "" || second.SessionID == origin || second.SessionID == first.SessionID {
+		t.Fatalf("second fresh run did not start a separate conversation: %+v, %v", second, err)
+	}
+	if saved, _ := taskByID(h, "followup"); saved.SessionID != origin || saved.RunSessionID != second.SessionID {
+		t.Fatalf("fresh dispatch changed the stored origin or lost the last run: %+v", saved)
+	}
+
+	update(false)
+	continued, err := runNow(t, h, "followup")
+	if err != nil || continued.SessionID != origin {
+		t.Fatalf("turning off fresh runs did not restore the origin: %+v, %v", continued, err)
+	}
+}
+
+func TestFreshEachRunOnRescheduleUsesFinalRepeat(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		at    string
+		every string
+		want  string
+	}{
+		{name: "one-off", at: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), want: schedule.RepeatOnce},
+		{name: "promoted to interval", every: "30m", want: schedule.RepeatInterval},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := readyHub()
+			node.settings = &Settings{Main: "main", Timezone: "UTC"}
+			s := newStorelessService(t, node)
+			const origin = "origin-chat"
+			node.known[origin] = true
+			const prompt = "Check the renewal"
+			setTasks(s, schedule.Task{ID: "followup", Title: "Renewal", Prompt: prompt, Repeat: schedule.RepeatOnce,
+				At: time.Now().Add(-time.Minute), MachineID: "server", SessionID: origin})
+			s.schedule().RecordRun(schedule.ScheduleRun{RefID: "followup", Status: schedule.RunOK, MachineID: "server", SessionID: origin})
+
+			args, err := json.Marshal(map[string]any{
+				"title": "Renewal", "prompt": prompt, "at": tc.at, "every": tc.every, "fresh_each_run": true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want != schedule.RepeatOnce {
+				if _, err := withConsentApproved(t, s, func() (string, error) {
+					return s.schedule().ToolScheduleFollowup(t.Context(), "server", origin, args)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := s.schedule().ToolScheduleFollowup(t.Context(), "server", origin, args); err != nil {
+				t.Fatal(err)
+			}
+			task, _ := taskByID(s, "followup")
+			if task.Repeat != tc.want || task.SessionID != origin || task.FreshEachRun != (tc.want != schedule.RepeatOnce) {
+				t.Fatalf("rescheduled task: %+v", task)
+			}
+			if tc.want == schedule.RepeatOnce {
+				sess, err := runNow(t, s, "followup")
+				if err != nil || sess.SessionID != origin {
+					t.Fatalf("one-off did not go back to its originating chat: %+v, %v", sess, err)
+				}
+			}
+		})
+	}
+}
+
 // A conversation that is gone (Claude Code cleans transcripts up after 30 days), one on another launcher, or one the
 // user reset ("New chat next time") can't be continued: the run starts a new one and that becomes the task's.
 func TestATaskStartsANewConversationWhenItsOwnCannotGoOn(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newTestService(t, n)
-	setTasks(h, Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true})
+	setTasks(h, schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
 	first, _ := runNow(t, h, "p")
 
 	n.forget(first.SessionID)
@@ -96,6 +191,7 @@ func TestATaskStartsANewConversationWhenItsOwnCannotGoOn(t *testing.T) {
 	}
 
 	// Model configuration › Main chat now runs on another launcher (a task's conversations follow it, #1570).
+	n.zshrc = map[string][]proto.Launcher{"server": {{Name: "codex", Agent: "codex"}}}
 	setModel(t, h, "assistant", ModelBinding{Provider: "launcher.codex"})
 	switched, _ := runNow(t, h, "p")
 	if switched.SessionID == gone.SessionID {
@@ -115,7 +211,7 @@ func TestATaskStartsANewConversationWhenItsOwnCannotGoOn(t *testing.T) {
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("fresh: %v %v", res, err)
 	}
-	var body struct{ Task Task }
+	var body struct{ Task schedule.Task }
 	_ = json.NewDecoder(res.Body).Decode(&body)
 	res.Body.Close()
 	if body.Task.RunSessionID != "" {
@@ -135,23 +231,23 @@ func TestATaskStartsANewConversationWhenItsOwnCannotGoOn(t *testing.T) {
 func TestATaskDueWhileItsLastRunIsGoingIsSkipped(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	setTasks(h, Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true},
-		Task{ID: "f", Prompt: "看看部署", Repeat: repeatOnce, Enabled: true})
+	setTasks(h, schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true},
+		schedule.Task{ID: "f", Prompt: "看看部署", Repeat: schedule.RepeatOnce, Enabled: true})
 	first, _ := runNow(t, h, "p")
 	n.setSessions("server", proto.Session{SessionID: first.SessionID, Status: proto.StatusWorking, State: proto.StateNeedsYou})
 	sends := n.sent()
 
-	if _, err := runNow(t, h, "p"); !errors.Is(err, errTaskBusy) {
+	if _, err := runNow(t, h, "p"); !errors.Is(err, schedule.ErrTaskBusy) {
 		t.Fatalf("err = %v", err)
 	}
 	if n.sent() != sends {
 		t.Fatal("nothing is sent into a busy conversation")
 	}
 	runs := waitRuns(t, h, 2)
-	if r := runs[1]; r.Status != runSkipped || r.Error != errTaskBusy.Error() || r.SessionID != first.SessionID {
+	if r := runs[1]; r.Status != schedule.RunSkipped || r.Error != schedule.ErrTaskBusy.Error() || r.SessionID != first.SessionID {
 		t.Fatalf("the skip is in the history: %+v", r)
 	}
-	if task, _ := taskByID(h, "p"); task.RunSessionID != first.SessionID || task.LastStatus != runSkipped {
+	if task, _ := taskByID(h, "p"); task.RunSessionID != first.SessionID || task.LastStatus != schedule.RunSkipped {
 		t.Fatalf("the task keeps its conversation: %+v", task)
 	}
 
@@ -163,24 +259,24 @@ func TestATaskDueWhileItsLastRunIsGoingIsSkipped(t *testing.T) {
 	}
 
 	// A one-off that shares the conversation (rescheduled by its own run) still goes in, after the turn.
-	sc := h.loadSchedule(context.Background())
-	sc.mu.Lock()
-	f := &sc.tasks[sc.indexLocked("f")]
+	sc := h.schedule().LoadSchedule(context.Background())
+	sc.Mu.Lock()
+	f := &sc.Tasks[sc.IndexLocked("f")]
 	f.RunMachineID, f.RunSessionID, f.RunLauncher = "server", first.SessionID, "claude"
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 	if sess, err := runNow(t, h, "f"); err != nil || sess.SessionID != first.SessionID {
 		t.Fatalf("a one-off is not skipped: %+v %v", sess, err)
 	}
 
 	// Two runs of one task at the same moment: the second one waits for nothing and is skipped.
-	if !h.sched.begin("p") {
+	if !h.schedule().SchedState().Begin("p") {
 		t.Fatal("begin")
 	}
 	n.setSessions("server")
-	if _, err := runNow(t, h, "p"); !errors.Is(err, errTaskBusy) {
+	if _, err := runNow(t, h, "p"); !errors.Is(err, schedule.ErrTaskBusy) {
 		t.Fatalf("a run while the same task is being sent: %v", err)
 	}
-	h.sched.end("p")
+	h.schedule().SchedState().End("p")
 	if _, err := runNow(t, h, "p"); err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +289,7 @@ func TestATaskDueWhileItsLastRunIsGoingIsSkipped(t *testing.T) {
 func TestASkipForALastRunWaitingOnTheUserIsPushedOnce(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	setTasks(h, Task{ID: "p", Title: "早报", Prompt: "早报", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true})
+	setTasks(h, schedule.Task{ID: "p", Title: "早报", Prompt: "早报", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
 	first, _ := runNow(t, h, "p")
 	sid := first.SessionID
 	waiting := func(since time.Time) {
@@ -202,7 +298,7 @@ func TestASkipForALastRunWaitingOnTheUserIsPushedOnce(t *testing.T) {
 	}
 	skip := func() {
 		t.Helper()
-		if _, err := runNow(t, h, "p"); !errors.Is(err, errTaskBusy) {
+		if _, err := runNow(t, h, "p"); !errors.Is(err, schedule.ErrTaskBusy) {
 			t.Fatalf("err = %v", err)
 		}
 	}
@@ -254,7 +350,7 @@ func TestASkipForALastRunWaitingOnTheUserIsPushedOnce(t *testing.T) {
 	// Run now on it: answered busy_wait in the app, no push.
 	waiting(cardA.Add(2 * time.Hour))
 	task, _ := taskByID(h, "p")
-	if _, err := h.runTask(task, time.Now(), time.Now(), true, false); !errors.Is(err, errTaskBusy) {
+	if _, err := h.schedule().RunTask(task, time.Now(), time.Now(), true, false); !errors.Is(err, schedule.ErrTaskBusy) {
 		t.Fatalf("立即运行: %v", err)
 	}
 	if p := waits(); len(p) != 3 {
@@ -271,12 +367,12 @@ func TestASkipForALastRunWaitingOnTheUserIsPushedOnce(t *testing.T) {
 	}
 
 	// Deleting the task forgets its mark.
-	if ok, err := h.deleteTask(context.Background(), "p"); err != nil || !ok {
+	if ok, err := h.schedule().DeleteTask(context.Background(), "p"); err != nil || !ok {
 		t.Fatalf("delete: %v %v", ok, err)
 	}
-	h.sched.mu.Lock()
-	_, kept := h.sched.waitTold["p"]
-	h.sched.mu.Unlock()
+	h.schedule().SchedState().Mu.Lock()
+	_, kept := h.schedule().SchedState().WaitTold["p"]
+	h.schedule().SchedState().Mu.Unlock()
 	if kept {
 		t.Fatal("a deleted task's mark is dropped")
 	}
@@ -287,7 +383,7 @@ func TestASkipForALastRunWaitingOnTheUserIsPushedOnce(t *testing.T) {
 func TestATaskFromAConversationFallsBackToItsOwn(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	setTasks(h, Task{ID: "f", Prompt: "接着看", Repeat: repeatInterval, EveryMinutes: 60, Enabled: true, MachineID: "gone", SessionID: "origin"})
+	setTasks(h, schedule.Task{ID: "f", Prompt: "接着看", Repeat: schedule.RepeatInterval, EveryMinutes: 60, Enabled: true, MachineID: "gone", SessionID: "origin"})
 	first, _ := runNow(t, h, "f")
 	if first.SessionID == "" || first.SessionID == "origin" {
 		t.Fatalf("%+v", first)
@@ -304,81 +400,142 @@ func TestATaskFromAConversationFallsBackToItsOwn(t *testing.T) {
 // scheduleMux is the routes as the hub relays them.
 func scheduleMux(h *Service) http.Handler { return h }
 
-// A run the node accepts and whose turn then ends in an API error (503 / no such model) is failed, pushed and retried
-// once — the node reports the send as accepted, so it used to stay "ok" and the user was never told.
-func TestTaskTurnEndingInAPIErrorFailsAndRetriesOnce(t *testing.T) {
-	n := newFakeHub().withMachine()
-	h := newStorelessService(t, n)
-	h.runRetry = 50 * time.Millisecond
-	h.turnPoll = 200 * time.Millisecond
-	n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: "API Error: 503 upstream attempt budget is exhausted"}}
-	setTasks(h, Task{ID: "p", Title: "值守", Prompt: "go", Repeat: repeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
-
-	// The turn runs, then ends: the watcher sees working and then idle.
-	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
-		Cwd: "/home/me/.persona/assistant"})
-	if _, err := runNow(t, h, "p"); err != nil {
-		t.Fatal(err)
-	}
-	// The turn ends after the first poll saw it working (started after the run went, so the watcher's polls line up).
-	go func() {
-		time.Sleep(3 * h.turnPoll / 2)
-		n.mu.Lock()
-		for i := range n.sessions["server"] {
-			n.sessions["server"][i].Status, n.sessions["server"][i].State = proto.StatusOffline, proto.StateIdle
-		}
-		n.mu.Unlock()
-	}()
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		sc := h.loadSchedule(context.Background())
-		sc.mu.Lock()
-		failed := len(sc.runs) > 0 && slices.ContainsFunc(sc.runs, func(r ScheduleRun) bool {
-			return r.RefID == "p" && r.Status == runFailed && strings.Contains(r.Error, "503")
-		})
-		sc.mu.Unlock()
-		if failed {
-			if p := n.pushedBy(deadline); len(p) == 0 || p[0].Title != "定时任务失败：值守" || p[0].SessionID != "s1" || p[0].DeviceID != "server" {
-				t.Fatalf("the failure is pushed: %+v", p)
+// A run the node accepts and whose turn then ends in an error is failed, pushed and retried once: an API error in the
+// transcript (503 / no such model; the node reports the send as accepted, so it used to stay "ok" and the user was
+// never told), or a TurnError the session carries with no assistant text (e.g. a Codex turn failure on the model
+// service, #2571).
+func TestTaskTurnEndingInAnErrorFailsAndRetriesOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		turnError bool
+	}{{"API error in the transcript", false}, {"session turn error", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newFakeHub().withMachine()
+			h := newStorelessService(t, n)
+			if tc.turnError {
+				h.work.switches = &TriageSwitches{TransientRetry: new(false)}
+			} else {
+				n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: "API Error: 503 upstream attempt budget is exhausted"}}
 			}
-			// and the retry went, marked as such
-			for time.Now().Before(deadline) {
-				if n.sent() >= 2 {
-					sc.mu.Lock()
-					retried := slices.ContainsFunc(sc.runs, func(r ScheduleRun) bool { return r.RefID == "p" && r.Retried })
-					sc.mu.Unlock()
-					if retried {
-						return
+			h.runRetry = 50 * time.Millisecond
+			h.schedule().SetTurnPoll(200 * time.Millisecond)
+			setTasks(h, schedule.Task{ID: "p", Title: "值守", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
+
+			// The turn runs, then ends: the watcher sees working and then idle.
+			n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
+				Cwd: "/home/me/.persona/assistant"})
+			if _, err := runNow(t, h, "p"); err != nil {
+				t.Fatal(err)
+			}
+			// The turn ends after the first poll saw it working (started after the run went, so the watcher's polls line up).
+			go func() {
+				time.Sleep(3 * h.schedule().TurnPoll() / 2)
+				n.mu.Lock()
+				for i := range n.sessions["server"] {
+					n.sessions["server"][i].Status, n.sessions["server"][i].State = proto.StatusOffline, proto.StateIdle
+					if tc.turnError {
+						n.sessions["server"][i].TurnError = "unexpected status 503 upstream attempt budget is exhausted"
+						n.sessions["server"][i].TurnErrorKind = proto.TurnErrorTransient
 					}
+				}
+				n.mu.Unlock()
+			}()
+			deadline := time.Now().Add(15 * time.Second)
+			for time.Now().Before(deadline) {
+				sc := h.schedule().LoadSchedule(context.Background())
+				sc.Mu.Lock()
+				failed := len(sc.Runs) > 0 && slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool {
+					return r.RefID == "p" && r.Status == schedule.RunFailed && strings.Contains(r.Error, "503")
+				})
+				sc.Mu.Unlock()
+				if failed {
+					if p := n.pushedBy(deadline); len(p) == 0 || p[0].Title != "定时任务失败：值守" || p[0].SessionID != "s1" || p[0].DeviceID != "server" {
+						t.Fatalf("the failure is pushed: %+v", p)
+					}
+					// and the retry went, marked as such
+					for time.Now().Before(deadline) {
+						if n.sent() >= 2 {
+							sc.Mu.Lock()
+							retried := slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool { return r.RefID == "p" && r.Retried })
+							sc.Mu.Unlock()
+							if retried {
+								return
+							}
+						}
+						time.Sleep(50 * time.Millisecond)
+					}
+					return
 				}
 				time.Sleep(50 * time.Millisecond)
 			}
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
+			t.Fatal("the failed run was not recorded")
+		})
 	}
-	t.Fatal("the failed run was not recorded")
 }
 
 // A run whose turn ends with no output at all (the model service answered 200 with nothing: no reply, no tool call,
 // no error) is failed, pushed and retried once, not left "ok" behind a push that says "done" (#3752).
+const reviewSelection = `<persona-context kind="skill" ref="review">Review</persona-context>`
+
 func TestTaskSilentTurnFailsAndRetriesOnce(t *testing.T) {
+	const body = "给我今天的早报"
+	for _, tc := range []struct {
+		name, prompt string
+		selected     bool
+	}{
+		{"plain prompt", body, false},
+		{"selected prompt", reviewSelection + "\n\n" + body, true},
+		{"reference only", reviewSelection, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testTaskSilentTurnFailsAndRetriesOnce(t, tc.prompt, tc.selected) })
+	}
+}
+
+func testTaskSilentTurnFailsAndRetriesOnce(t *testing.T, prompt string, selected bool) {
+	t.Helper()
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	h.runRetry = 50 * time.Millisecond
-	h.turnPoll = 200 * time.Millisecond
-	n.items = []proto.Item{{ID: "u1", Role: "user", Kind: proto.KindText, Text: "⏰ 早报（定时任务）\n\n给我今天的早报"},
-		{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: ""}}
-	setTasks(h, Task{ID: "p", Title: "早报", Prompt: "给我今天的早报", Repeat: repeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
+	h.schedule().SetTurnPoll(200 * time.Millisecond)
+	setTasks(h)
+	requestBody := map[string]any{"title": "早报", "repeat": "interval", "every_minutes": 30, "enabled": true}
+	if selected {
+		requestBody["structured_prompt"] = prompt
+		n.answerNode("assistant.directory", func(string, json.RawMessage) (any, error) {
+			return map[string]string{"cwd": "/home/me/.persona/assistant"}, nil
+		})
+		n.answerNode("assistant.content", func(string, json.RawMessage) (any, error) {
+			return map[string]bool{"valid": true}, nil
+		})
+		n.answerNode("skills.list", func(string, json.RawMessage) (any, error) {
+			return assistantskills.Catalog{Version: 1, Complete: true, Skills: []assistantskills.Entry{{ID: "review", Name: "Review"}}}, nil
+		})
+	} else {
+		requestBody["prompt"] = prompt
+	}
+	payload, _ := json.Marshal(requestBody)
+	got := request(h, "POST", "/api/v1/assistant/tasks", string(payload))
+	var saved struct{ Task schedule.Task }
+	if err := json.Unmarshal(got.Body.Bytes(), &saved); got.Code != 200 || err != nil || saved.Task.ID == "" ||
+		saved.Task.Prompt != prompt || saved.Task.PromptSelections != selected {
+		t.Fatalf("save: %d %s (%v)", got.Code, got.Body, err)
+	}
 
 	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
 		Cwd: "/home/me/.persona/assistant"})
-	if _, err := runNow(t, h, "p"); err != nil {
+	if _, err := runNow(t, h, saved.Task.ID); err != nil {
 		t.Fatal(err)
 	}
+	sent, _ := n.lastSend(t)["text"].(string)
+	if !strings.Contains(sent, "早报") || selected && !strings.Contains(sent, reviewSelection) ||
+		!selected && !strings.Contains(sent, prompt) {
+		t.Fatalf("the task prompt was not sent: %q", sent)
+	}
+	n.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: sent},
+		proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText})
 	// The turn ends after the first poll saw it working (started after the run went, so the watcher's polls line up).
 	go func() {
-		time.Sleep(3 * h.turnPoll / 2)
+		time.Sleep(3 * h.schedule().TurnPoll() / 2)
 		n.mu.Lock()
 		for i := range n.sessions["server"] {
 			n.sessions["server"][i].Status, n.sessions["server"][i].State = proto.StatusOffline, proto.StateIdle
@@ -388,10 +545,12 @@ func TestTaskSilentTurnFailsAndRetriesOnce(t *testing.T) {
 	want := silentTurnErrorIn(h.lang(context.Background()))
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		sc := h.loadSchedule(context.Background())
-		sc.mu.Lock()
-		failed := slices.ContainsFunc(sc.runs, func(r ScheduleRun) bool { return r.RefID == "p" && r.Status == runFailed && r.Error == want })
-		sc.mu.Unlock()
+		sc := h.schedule().LoadSchedule(context.Background())
+		sc.Mu.Lock()
+		failed := slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool {
+			return r.RefID == saved.Task.ID && r.Status == schedule.RunFailed && r.Error == want
+		})
+		sc.Mu.Unlock()
 		if failed {
 			if p := n.pushedBy(deadline); len(p) == 0 || p[0].Title != "定时任务失败：早报" || p[0].SessionID != "s1" {
 				t.Fatalf("the failure is pushed: %+v", p)
@@ -404,10 +563,13 @@ func TestTaskSilentTurnFailsAndRetriesOnce(t *testing.T) {
 			}
 			for time.Now().Before(deadline) {
 				if n.sent() >= 2 {
-					sc.mu.Lock()
-					retried := slices.ContainsFunc(sc.runs, func(r ScheduleRun) bool { return r.RefID == "p" && r.Retried })
-					sc.mu.Unlock()
+					sc.Mu.Lock()
+					retried := slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool { return r.RefID == saved.Task.ID && r.Retried })
+					sc.Mu.Unlock()
 					if retried {
+						if prompt == reviewSelection {
+							verifyReferenceOnlyRetryStops(t, h, n, saved.Task.ID, sent, want)
+						}
 						return
 					}
 				}
@@ -420,6 +582,46 @@ func TestTaskSilentTurnFailsAndRetriesOnce(t *testing.T) {
 	t.Fatal("the silent run was not recorded as failed")
 }
 
+func verifyReferenceOnlyRetryStops(t *testing.T, h *Service, n *fakeHub, taskID, first, want string) {
+	t.Helper()
+	retry := n.lastSend(t)["text"].(string)
+	source := func(text string) *proto.MessageSource {
+		return prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text})
+	}
+	initial, repeated := source(first), source(retry)
+	if initial == nil || repeated == nil || initial.ScheduleRunID == "" || repeated.ScheduleRunID == "" || initial.ScheduleRunID == repeated.ScheduleRunID {
+		t.Fatalf("scheduled retry did not have a new identity: initial %+v, retry %+v", initial, repeated)
+	}
+	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
+		Cwd: "/home/me/.persona/assistant"})
+	n.setItems(proto.Item{ID: "u2", Role: "user", Kind: proto.KindText, Text: retry},
+		proto.Item{ID: "a2", Role: "assistant", Kind: proto.KindText})
+	// The retry's watcher must see its turn working before it ends (waitTurnEnd), or the end reads as a start that
+	// failed at once: wait for its poll after the change.
+	from := n.callCount()
+	var watcher string
+	waitFor(t, "the retry's watcher to read its turn working", func() bool {
+		watcher = n.watcherReadAfter(from, "s1")
+		return watcher != ""
+	})
+	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusOffline, State: proto.StateIdle, Assistant: true,
+		Cwd: "/home/me/.persona/assistant"})
+	waitFor(t, "the retry's silent failure", func() bool {
+		sc := h.schedule().LoadSchedule(t.Context())
+		sc.Mu.Lock()
+		defer sc.Mu.Unlock()
+		return slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool {
+			return r.RefID == taskID && r.ID == repeated.ScheduleRunID && r.Retried && r.Status == schedule.RunFailed && r.Error == want
+		})
+	})
+	// A failed retry is not tried again: its watcher returns where it would otherwise wait runRetry and send the next
+	// prompt itself (watchScheduledRun). Once that goroutine has ended, no prompt can follow.
+	waitFor(t, "the retry's watcher to end", func() bool { return goroutineGone(watcher) })
+	if n.sent() != 2 {
+		t.Fatalf("two silent completed attempts sent %d prompts", n.sent())
+	}
+}
+
 // The session's state lags: it is never seen working, and the last item changed only because the prompt landed. The
 // turn read holds the prompt alone: that is no turn known to have ended, so the run is not failed, not pushed as a
 // failure and not run again (review of #3777: a wrong verdict ran the whole morning briefing twice).
@@ -427,22 +629,22 @@ func TestTaskPromptOnlyTurnIsNotJudgedSilent(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	h.runRetry = 50 * time.Millisecond
-	h.turnPoll = 200 * time.Millisecond
-	setTasks(h, Task{ID: "p", Title: "早报", Prompt: "给我今天的早报", Repeat: repeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
+	h.schedule().SetTurnPoll(200 * time.Millisecond)
+	setTasks(h, schedule.Task{ID: "p", Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusIdle, State: proto.StateIdle, Assistant: true,
 		Cwd: "/home/me/.persona/assistant"})
 	if _, err := runNow(t, h, "p"); err != nil {
 		t.Fatal(err)
 	}
 	go func() {
-		time.Sleep(h.turnPoll / 2) // before the first poll
+		time.Sleep(h.schedule().TurnPoll() / 2) // before the first poll
 		n.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "⏰ 早报（定时任务）\n\n给我今天的早报"})
 	}()
-	time.Sleep(6 * h.turnPoll) // the watcher has seen the changed item and read the turn
-	sc := h.loadSchedule(context.Background())
-	sc.mu.Lock()
-	failed := slices.ContainsFunc(sc.runs, func(r ScheduleRun) bool { return r.RefID == "p" && r.Status == runFailed })
-	sc.mu.Unlock()
+	time.Sleep(6 * h.schedule().TurnPoll()) // the watcher has seen the changed item and read the turn
+	sc := h.schedule().LoadSchedule(context.Background())
+	sc.Mu.Lock()
+	failed := slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool { return r.RefID == "p" && r.Status == schedule.RunFailed })
+	sc.Mu.Unlock()
 	if failed {
 		t.Fatal("a turn that holds only its prompt was failed as silent")
 	}
@@ -461,10 +663,10 @@ func TestTaskFlapMidTurnIsNotJudgedSilent(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	h.runRetry = 50 * time.Millisecond
-	h.turnPoll = 200 * time.Millisecond
+	h.schedule().SetTurnPoll(200 * time.Millisecond)
 	// No items yet when the run is sent: the watcher's "before" is the empty conversation, so the prompt landing
 	// changes the last item, which is what made the old order end the wait on the first idle poll.
-	setTasks(h, Task{ID: "p", Title: "早报", Prompt: "给我今天的早报", Repeat: repeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
+	setTasks(h, schedule.Task{ID: "p", Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 	working := proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true, Cwd: "/home/me/.persona/assistant"}
 	idle := working
 	idle.Status, idle.State = proto.StatusIdle, proto.StateIdle
@@ -473,18 +675,18 @@ func TestTaskFlapMidTurnIsNotJudgedSilent(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() {
-		time.Sleep(3 * h.turnPoll / 2) // after the first poll saw it working: the prompt and thinking land, and it flaps idle
+		time.Sleep(3 * h.schedule().TurnPoll() / 2) // after the first poll saw it working: the prompt and thinking land, and it flaps idle
 		n.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "⏰ 早报（定时任务）\n\n给我今天的早报"},
 			proto.Item{ID: "t1", Role: "assistant", Kind: proto.KindThinking, Text: "先看日历"})
 		n.setSessions("server", idle)
-		time.Sleep(h.turnPoll) // one poll reads it idle
+		time.Sleep(h.schedule().TurnPoll()) // one poll reads it idle
 		n.setSessions("server", working)
 	}()
-	time.Sleep(10 * h.turnPoll)
-	sc := h.loadSchedule(context.Background())
-	sc.mu.Lock()
-	failed := slices.ContainsFunc(sc.runs, func(r ScheduleRun) bool { return r.RefID == "p" && r.Status == runFailed })
-	sc.mu.Unlock()
+	time.Sleep(10 * h.schedule().TurnPoll())
+	sc := h.schedule().LoadSchedule(context.Background())
+	sc.Mu.Lock()
+	failed := slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool { return r.RefID == "p" && r.Status == schedule.RunFailed })
+	sc.Mu.Unlock()
 	if failed {
 		t.Fatal("a turn that flapped idle once mid-turn was failed as silent")
 	}
@@ -496,93 +698,6 @@ func TestTaskFlapMidTurnIsNotJudgedSilent(t *testing.T) {
 	}
 }
 
-// silentRun only fails a turn known to be the run's and to have ended.
-func TestSilentRun(t *testing.T) {
-	task := Task{Prompt: "给我今天的早报"}
-	prompt := proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "⏰ 早报（定时任务）\n\n给我今天的早报"}
-	empty := proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: ""}
-	end := proto.Item{ID: "e1", Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{DurationMS: 900}}
-	other := proto.Item{ID: "u2", Role: "user", Kind: proto.KindText, Text: "顺便看下明天的会"}
-	reply := proto.Item{ID: "a2", Role: "assistant", Kind: proto.KindText, Text: "今天三个会"}
-	for _, c := range []struct {
-		name  string
-		items []proto.Item
-		ran   bool
-		want  bool
-	}{
-		{"seen working, then no output", []proto.Item{prompt}, true, true},
-		{"an empty assistant item, not seen working", []proto.Item{prompt, empty}, false, false},
-		{"thinking, the model still going", []proto.Item{prompt, {ID: "t1", Role: "assistant", Kind: proto.KindThinking, Text: "想一想"}}, false, false},
-		{"an empty assistant item, seen working", []proto.Item{prompt, empty}, true, true},
-		{"the user mentions the task", []proto.Item{{ID: "u3", Role: "user", Kind: proto.KindText, Text: "给我今天的早报呢？"}}, true, false},
-		{"the end marker", []proto.Item{prompt, end}, false, true},
-		{"the prompt alone, state lagging", []proto.Item{prompt}, false, false},
-		{"the user's own next turn", []proto.Item{other, empty}, true, false},
-		{"it answered", []proto.Item{prompt, reply}, true, false},
-	} {
-		if got := silentRun(c.items, task, c.ran); got != c.want {
-			t.Errorf("%s: silentRun = %v, want %v", c.name, got, c.want)
-		}
-	}
-}
-
-// A run where the turn ends and the session carries a TurnError (e.g. a Codex turn failure on the model service)
-// is failed, pushed and retried once (#2571).
-func TestTaskTurnEndingInSessionTurnErrorFailsAndRetriesOnce(t *testing.T) {
-	n := newFakeHub().withMachine()
-	h := newStorelessService(t, n)
-	h.runRetry = 50 * time.Millisecond
-	h.turnPoll = 200 * time.Millisecond
-	setTasks(h, Task{ID: "p", Title: "值守", Prompt: "go", Repeat: repeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
-
-	// The turn runs, then ends: the session carries TurnError and no assistant text item.
-	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
-		Cwd: "/home/me/.persona/assistant"})
-	if _, err := runNow(t, h, "p"); err != nil {
-		t.Fatal(err)
-	}
-	// The turn ends after the first poll saw it working (started after the run went, so the watcher's polls line up).
-	go func() {
-		time.Sleep(3 * h.turnPoll / 2)
-		n.mu.Lock()
-		for i := range n.sessions["server"] {
-			n.sessions["server"][i].Status, n.sessions["server"][i].State = proto.StatusOffline, proto.StateIdle
-			n.sessions["server"][i].TurnError = "unexpected status 503 upstream attempt budget is exhausted"
-			n.sessions["server"][i].TurnErrorKind = proto.TurnErrorTransient
-		}
-		n.mu.Unlock()
-	}()
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		sc := h.loadSchedule(context.Background())
-		sc.mu.Lock()
-		failed := len(sc.runs) > 0 && slices.ContainsFunc(sc.runs, func(r ScheduleRun) bool {
-			return r.RefID == "p" && r.Status == runFailed && strings.Contains(r.Error, "503")
-		})
-		sc.mu.Unlock()
-		if failed {
-			if p := n.pushedBy(deadline); len(p) == 0 || p[0].Title != "定时任务失败：值守" || p[0].SessionID != "s1" || p[0].DeviceID != "server" {
-				t.Fatalf("the failure is pushed: %+v", p)
-			}
-			// and the retry went, marked as such
-			for time.Now().Before(deadline) {
-				if n.sent() >= 2 {
-					sc.mu.Lock()
-					retried := slices.ContainsFunc(sc.runs, func(r ScheduleRun) bool { return r.RefID == "p" && r.Retried })
-					sc.mu.Unlock()
-					if retried {
-						return
-					}
-				}
-				time.Sleep(50 * time.Millisecond)
-			}
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Fatal("the failed run was not recorded")
-}
-
 // The failure push sends the user to the task's page. A task switched off or deleted while the retry waited must not
 // run again: the retry used the copy the run started with, so it went anyway, with the old prompt, and silently (a
 // retry that fails is not pushed).
@@ -592,17 +707,17 @@ func TestTaskSwitchedOffOrDeletedAfterFailureIsNotRetried(t *testing.T) {
 		undo func(t *testing.T, h *Service)
 	}{
 		{"switched off", func(t *testing.T, h *Service) {
-			sc := h.loadSchedule(context.Background())
-			sc.mu.Lock()
-			defer sc.mu.Unlock()
-			i := sc.indexLocked("p")
+			sc := h.schedule().LoadSchedule(context.Background())
+			sc.Mu.Lock()
+			defer sc.Mu.Unlock()
+			i := sc.IndexLocked("p")
 			if i < 0 {
 				t.Fatal("no task p")
 			}
-			sc.tasks[i].Enabled = false
+			sc.Tasks[i].Enabled = false
 		}},
 		{"deleted", func(t *testing.T, h *Service) {
-			if ok, err := h.deleteTask(context.Background(), "p"); err != nil || !ok {
+			if ok, err := h.schedule().DeleteTask(context.Background(), "p"); err != nil || !ok {
 				t.Fatalf("delete: %v %v", ok, err)
 			}
 		}},
@@ -611,9 +726,9 @@ func TestTaskSwitchedOffOrDeletedAfterFailureIsNotRetried(t *testing.T) {
 			n := newFakeHub().withMachine()
 			h := newStorelessService(t, n)
 			h.runRetry = 50 * time.Millisecond
-			h.turnPoll = 200 * time.Millisecond
+			h.schedule().SetTurnPoll(200 * time.Millisecond)
 			n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: "API Error: 503 upstream attempt budget is exhausted"}}
-			setTasks(h, Task{ID: "p", Title: "值守", Prompt: "go", Repeat: repeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
+			setTasks(h, schedule.Task{ID: "p", Title: "值守", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 			n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
 				Cwd: "/home/me/.persona/assistant"})
 			if _, err := runNow(t, h, "p"); err != nil {
@@ -621,7 +736,7 @@ func TestTaskSwitchedOffOrDeletedAfterFailureIsNotRetried(t *testing.T) {
 			}
 			tc.undo(t, h) // while the turn still runs: before the watcher can retry
 			// The turn ends: the watcher sees working, then idle.
-			time.Sleep(3 * h.turnPoll / 2)
+			time.Sleep(3 * h.schedule().TurnPoll() / 2)
 			n.mu.Lock()
 			for i := range n.sessions["server"] {
 				n.sessions["server"][i].Status, n.sessions["server"][i].State = proto.StatusOffline, proto.StateIdle
@@ -644,10 +759,10 @@ func TestTaskSwitchedOffOrDeletedAfterFailureIsNotRetried(t *testing.T) {
 			if got := n.sent(); got != 1 {
 				t.Fatalf("sent %d times, want the first run only", got)
 			}
-			sc := h.loadSchedule(context.Background())
-			sc.mu.Lock()
-			retried := slices.ContainsFunc(sc.runs, func(r ScheduleRun) bool { return r.RefID == "p" && r.Retried })
-			sc.mu.Unlock()
+			sc := h.schedule().LoadSchedule(context.Background())
+			sc.Mu.Lock()
+			retried := slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool { return r.RefID == "p" && r.Retried })
+			sc.Mu.Unlock()
 			if retried {
 				t.Fatal("a retry was recorded")
 			}
@@ -661,8 +776,8 @@ func TestTaskFailingBeforeTheWatcherSeesItWorking(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
 	h.runRetry = 50 * time.Millisecond
-	h.turnPoll = 200 * time.Millisecond
-	setTasks(h, Task{ID: "p", Title: "值守", Prompt: "go", Repeat: repeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
+	h.schedule().SetTurnPoll(200 * time.Millisecond)
+	setTasks(h, schedule.Task{ID: "p", Title: "值守", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 	n.items = []proto.Item{{ID: "before", Role: "assistant", Kind: "text", Text: "old"}}
 	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusOffline, State: proto.StateIdle, Assistant: true,
 		Cwd: "/home/me/.persona/assistant"})
@@ -682,10 +797,10 @@ func TestTaskFailingBeforeTheWatcherSeesItWorking(t *testing.T) {
 	}()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		sc := h.loadSchedule(context.Background())
-		sc.mu.Lock()
-		failed := slices.ContainsFunc(sc.runs, func(r ScheduleRun) bool { return r.RefID == "p" && r.Status == runFailed })
-		sc.mu.Unlock()
+		sc := h.schedule().LoadSchedule(context.Background())
+		sc.Mu.Lock()
+		failed := slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool { return r.RefID == "p" && r.Status == schedule.RunFailed })
+		sc.Mu.Unlock()
 		if failed {
 			return
 		}
@@ -700,11 +815,11 @@ func TestDailyRunHintNamesTheKnowledgeDir(t *testing.T) {
 	n := newFakeHub().withMachine()
 	n.hello.KB = &KBSettings{}
 	h := newKBService(t, n)
-	dir := h.kb.dir
+	dir := h.knowledge.Dir()
 	if dir == "" || strings.Contains(dir, ".persona") {
 		t.Fatalf("the test needs a custom knowledge directory: %q", dir)
 	}
-	setTasks(h, Task{ID: "r", Title: "早报", Prompt: "给我今天的早报", Repeat: repeatDaily, Time: "09:00", Enabled: true})
+	setTasks(h, schedule.Task{ID: "r", Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true})
 	if _, err := runNow(t, h, "r"); err != nil {
 		t.Fatal(err)
 	}
@@ -714,5 +829,17 @@ func TestDailyRunHintNamesTheKnowledgeDir(t *testing.T) {
 	}
 	if strings.Contains(text, "~/.persona/data") || !strings.Contains(text, "（知识库 "+dir+"：") {
 		t.Fatalf("the hint should name %s: %q", dir, text)
+	}
+}
+
+// goroutineGone reports whether goroutine id ("goroutine N") has ended.
+func goroutineGone(id string) bool {
+	buf := make([]byte, 1<<16)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return !strings.Contains("\n\n"+string(buf[:n]), "\n\n"+id+" [")
+		}
+		buf = make([]byte, 2*len(buf))
 	}
 }

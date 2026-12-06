@@ -2,6 +2,7 @@ package extension
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -16,6 +17,8 @@ type dependencyGraph struct {
 	ctx      context.Context
 	nodes    map[string]*Extension
 	missing  map[string][]string
+	// err is the first error reading a secret: the answers that needed it are not known (LeaseReadiness).
+	err error
 }
 
 func (r *Registry) dependencyGraph(ctx context.Context) *dependencyGraph {
@@ -53,10 +56,17 @@ func (g *dependencyGraph) localMissing(p *Extension) []string {
 	if p.ReadOnly() {
 		return out
 	}
-	if len(p.Manifest.Secrets) > 0 || p.Manifest.Runtime != nil {
+	activeEntries := activeEntrySecrets(p)
+	if len(p.Manifest.Secrets) > 0 || len(activeEntries) > 0 || p.Manifest.Runtime != nil {
 		secrets, err := g.registry.Secrets(g.ctx, p.Record.ID)
 		if err != nil {
 			out = append(out, StatusErrorText(l, err))
+			// A message of the registry's own (a secret that does not open) is an answer; anything else (the
+			// database) leaves the answer unknown.
+			var own *i18n.Message
+			if g.err == nil && !errors.As(err, &own) {
+				g.err = err
+			}
 		}
 		set := map[string]bool{}
 		for name, value := range secrets {
@@ -72,6 +82,24 @@ func (g *dependencyGraph) localMissing(p *Extension) []string {
 				if !g.supplies(scheme) {
 					out = append(out, i18n.T(l, "extension-status.missing_secret_provider",
 						i18n.Args{"title": p.L10n.Secret(l, secret).Title, "scheme": scheme + "://"}))
+				}
+			}
+		}
+		for _, id := range sortedKeys(activeEntries) {
+			binding := activeEntries[id]
+			secret := *binding.List.Secret
+			title := p.L10n.Secret(l, secret).Title
+			if label := entryLabel(binding); label != "" {
+				title += " (" + label + ")"
+			}
+			if secret.Required && !set[id] {
+				out = append(out, i18n.T(l, "extension-status.missing_secret", i18n.Args{"title": title}))
+			}
+			if ref, ok := ReferenceOf(secrets[id]); ok {
+				scheme, _ := ReferenceScheme(ref)
+				if !g.supplies(scheme) {
+					out = append(out, i18n.T(l, "extension-status.missing_secret_provider",
+						i18n.Args{"title": title, "scheme": scheme + "://"}))
 				}
 			}
 		}

@@ -1,4 +1,6 @@
 {
+  "answer_delivery_failed": "发给 {session} 的问题卡片 {card} 回答未能确认送达：{error}。回答未被标记为已送达。请先核实投递再决定是否重发，不能把回答视为已送达 Agent。",
+  "question_timed_out": "{minutes} 分钟内无人回答，已让 Agent 按自己的最佳判断继续，并说明所做的假设。",
   "tool_loop_question": "这个 Agent 似乎陷入了循环。",
   "tool_loop_interrupt": "中断",
   "tool_loop_continue": "继续运行",
@@ -16,6 +18,16 @@
   "answer_not_now": "先不",
   "answer_ok": "好，按你说的做",
   "transient_retrying": "模型服务暂时出错，自动重试",
+  "rate_limit_retrying": "请求过于频繁，正在自动重试。",
+  "rate_limit_stopped": "请求过于频繁，已停止自动重试。",
+  "rate_limit_switch_launcher": "因请求受限而停止。切换启动器后可继续。",
+  "rate_limit_recovery": "请选择可用的启动器。如果当前默认的编程启动器不同且可用，也可以选择它。",
+  "upstream_unavailable_retrying": "上游模型服务暂不可用（仍在重试）：{error}",
+  "upstream_unavailable_stopped": "上游模型服务暂不可用（已停下）：{error}",
+  "runtime_step_desync_retrying": "Agent 运行时取消了自己的工具步骤，自动续一次",
+  "runtime_step_desync_stopped": "Agent 运行时又取消了自己的工具步骤，已停下：{error}",
+  "upstream_unavailable_streak_retrying": "上游模型服务持续不可用（连续 {n} 轮失败，仍在重试）：{error}",
+  "upstream_unavailable_streak_stopped": "上游模型服务持续不可用（连续 {n} 轮失败，已停下）：{error}",
   "model_error": "模型服务出错：{error}",
   "model_error_ask": "模型服务出错，需要你处理：{error}",
   "header_model": "模型服务",
@@ -51,5 +63,6 @@
   "relay_why_expired": "\n（链接已经过期，让它重新生成一个）",
   "relay_why_not_in_session": "\n（这个链接不是它自己的命令打印出来的，Persona 不替你授权）",
   "relay_why_failed": "\n（Persona 试着替你授权，没有成功）",
-  "relay_why_done": "\n（Persona 已经替你授权了，但没能告诉它：点「已授权，继续」）"
+  "relay_why_done": "\n（Persona 已经替你授权了，但没能告诉它：点「已授权，继续」）",
+  "conversation_invalid": "此会话已失效：压缩上下文属于另一个账号。请换新会话接着做。"
 }

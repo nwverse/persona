@@ -7,22 +7,22 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { t } from "../../i18n";
 import { effortColor, effortColorAt } from "../../lib/model-panel";
+import { effortTitle } from "../../lib/session-actions";
 import { cx } from "../atoms";
 
 const MOVE = "var(--effort-move) var(--effort-ease)";
 const RESIZE = "var(--effort-resize) var(--effort-ease)";
 
-export function EffortSlider({ stops, value, recommended, labelOf, unsetLabel, onChange, disabled = false }: {
+export function EffortSlider({ stops, value, recommended, unsetLabel, onChange, disabled = false }: {
   /** The levels, weakest first; two at least (one level is no choice: the flyout draws no slider). */
   stops: string[];
   /** The level now; one not among the stops sits at the first, or with `unsetLabel` "" is none at all. */
   value: string;
-  /** What no level set is called ("Model default"): the bar has no fill and the thumb is a hollow ring at the start
-   *  until a level is chosen. */
+  /** What no level set is called ("Launcher or model default"): the bar has no fill and the thumb is a hollow ring at
+   *  the start until a level is chosen. */
   unsetLabel?: string;
   /** The model's default level: its bubble says "Recommended". */
   recommended?: string;
-  labelOf: (effort: string) => string;
   onChange: (effort: string) => void;
   disabled?: boolean;
 }) {
@@ -38,6 +38,7 @@ export function EffortSlider({ stops, value, recommended, labelOf, unsetLabel, o
   const unset = Boolean(unsetLabel) && !value && drag === null;
   const index = drag === null ? valueIndex : Math.round(drag);
   const level = stops[Math.min(last, Math.max(0, index))] ?? stops[0] ?? "";
+  const label = unset ? unsetLabel : effortTitle(level);
   const percent = unset ? 0 : last > 0 ? ((drag ?? valueIndex) / last) * 100 : 0;
   const color = unset ? "var(--line-strong)" : drag === null ? effortColor(level) : effortColorAt(stops, drag);
 
@@ -113,7 +114,7 @@ export function EffortSlider({ stops, value, recommended, labelOf, unsetLabel, o
         aria-valuemin={0}
         aria-valuemax={last}
         aria-valuenow={unset ? undefined : index}
-        aria-valuetext={unset ? unsetLabel : labelOf(level)}
+        aria-valuetext={label}
         aria-disabled={disabled || undefined}
         data-dragging={dragging || undefined}
         onPointerDown={down}
@@ -138,20 +139,24 @@ export function EffortSlider({ stops, value, recommended, labelOf, unsetLabel, o
             transition: `${live ? "" : `left ${MOVE}, background-color ${MOVE}, `}width ${RESIZE}, height ${RESIZE}, box-shadow ${RESIZE}`,
           }}
         >
+          {/* anchored as far along itself as the thumb is along the track: at the start it reads rightward, at the end
+              leftward, so a long name ("Launcher or model default" with no level set) is not cut off at an edge */}
           <div
+            data-effort-bubble
             className={cx(
-              "pointer-events-none absolute bottom-[calc(100%-2px)] left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-[7px] bg-tooltip-bg px-2.5 py-1 text-[11px] whitespace-nowrap text-tooltip-fg opacity-0 transition-opacity duration-100",
-              "group-hover/effort:opacity-100 group-has-[:focus-visible]/effort:opacity-100",
+              "pointer-events-none absolute bottom-[calc(100%-2px)] left-1/2 flex items-center gap-1.5 rounded-[7px] bg-tooltip-bg px-2.5 py-1 text-[11px] whitespace-nowrap text-tooltip-fg opacity-0 transition-opacity duration-100",
+              "group-hover/effort:opacity-100 group-has-[:focus-visible]/effort:opacity-100 [@media(hover:none)]:opacity-100",
               dragging && "opacity-100",
             )}
+            style={{ transform: `translateX(-${percent}%)`, transition: `opacity 100ms${live ? "" : `, transform ${MOVE}`}` }}
           >
             {!unset && <span aria-hidden className="size-1.5 shrink-0 rounded-full" style={{ backgroundColor: effortColor(level) }} />}
-            <span>{unset ? unsetLabel : labelOf(level)}</span>
+            <span>{label}</span>
             {!unset && recommended && level === recommended && <span className="opacity-70">· {t("ui-modelpanel.recommended")}</span>}
           </div>
         </div>
       </div>
-      <div aria-hidden className={cx("pointer-events-none absolute inset-x-1 -bottom-0.5 flex justify-between text-[10px] text-ink-3 transition-opacity duration-150", dragging ? "opacity-100" : "opacity-0")}>
+      <div aria-hidden className={cx("pointer-events-none absolute inset-x-1 -bottom-0.5 flex justify-between text-[10px] text-ink-3 transition-opacity duration-150", dragging ? "opacity-100" : "opacity-0 [@media(hover:none)]:opacity-100")}>
         <span>{t("ui-modelpanel.faster")}</span>
         <span>{t("ui-modelpanel.smarter")}</span>
       </div>

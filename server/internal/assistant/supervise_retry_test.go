@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -45,7 +47,7 @@ func TestDigestWaitsForTheMainConversation(t *testing.T) {
 // urgent is tried again in the urgent gap, not a full gap after the attempt that failed.
 func TestDigestKeptWhenRelayUnreadable(t *testing.T) {
 	st := &memStore{}
-	st.failKey(relayKey, errors.New("database hiccup"))
+	st.FailKey(relayKey, errors.New("database hiccup"))
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes.every = time.Hour // a review is not urgent: only the urgent gap brings it back within the test
 	ctx := context.Background()
@@ -78,13 +80,13 @@ func TestDigestKeptWhenRelayUnreadable(t *testing.T) {
 		t.Fatalf("sent into a busy conversation: %q", n)
 	}
 
-	st.failKey(relayKey, nil)
+	st.FailKey(relayKey, nil)
 	waitFor(t, "the message queued once the queue reads", func() bool { return s.queuedFor("conv1") == 1 })
 	idle := busy
 	idle.Status = proto.StatusIdle
 	f.setSessions("server", idle)
 	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 })
+	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 && s.queuedFor("conv1") == 0 })
 	if n := f.notices()[0]; !strings.Contains(n, "任务「甲」") {
 		t.Fatalf("message:\n%s", n)
 	}
@@ -103,7 +105,7 @@ func TestDigestKeptWhenRelayUnreadable(t *testing.T) {
 // report joins them, so neither question is lost. A message that went out meanwhile stays the last one.
 func TestDigestUnqueuedKeepsNewerSignals(t *testing.T) {
 	st := &memStore{}
-	st.failKey(relayKey, errors.New("database hiccup"))
+	st.FailKey(relayKey, errors.New("database hiccup"))
 	s, _ := newQuietServiceOn(t, st)
 	s.superviseTimes.urgent = time.Hour // the retry stays off while the test looks
 	stalled := superviseSignal{Todo: "a", Kind: sigStalled, Key: "1", Minutes: 25}

@@ -66,7 +66,7 @@ func UpdateFields(u Update) []string {
 		"name": u.Name != "", "project_kind": u.Kind != "", "status": u.Status != "", "goal": u.Goal != "", "my_role": u.MyRole != "", "note": u.Note != "", "summary": u.Summary != "",
 		"importance": u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "dirs": len(u.Dirs) > 0,
 		"aliases": len(u.Aliases)+len(u.RemoveAliases) > 0, "chats": len(u.Chats)+len(u.RemoveChats) > 0, "people": len(u.People)+len(u.RemovePeople) > 0, "projects": len(u.Projects)+len(u.RemoveProjects) > 0,
-		"pinned": u.Pinned != nil,
+		"pinned": u.Pinned != nil, "communication_style": u.CommunicationStyle != nil,
 	} {
 		if set {
 			fields = append(fields, key)
@@ -77,7 +77,7 @@ func UpdateFields(u Update) []string {
 }
 
 // lockableFields are the fields an extension may name in unlock.
-var lockableFields = []string{"aliases", "chats", "dirs", "goal", "importance", "items", "my_role", "name", "note", "people",
+var lockableFields = []string{"aliases", "chats", "communication_style", "dirs", "goal", "importance", "items", "my_role", "name", "note", "people",
 	"pinned", "project_kind", "projects", "relevance", "status", "summary", "tags"}
 
 // LockableField reports whether field can be held (and so handed back).
@@ -97,7 +97,7 @@ func (r fieldRef) key(target fieldRef) string {
 
 // heldBy is who holds field of an entity's tagging: "" when nobody (the pipeline may write it).
 func heldBy(t *Tagging, field string) string {
-	locked := t.fieldLocked(field)
+	locked := taggingFieldLocked(t, field)
 	if field == "pinned" {
 		locked = t.Pinned != ""
 	}
@@ -284,9 +284,17 @@ func (e *Engine) ApplyExtension(kind, id string, u Update, w ExtensionWrite) (Ex
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	if kind == KindProject {
+		if err := e.projectSourceUpdate(id, &UserUpdate{Update: u}); err != nil {
+			return ExtensionResult{}, err
+		}
 		u = e.projectUpdate(u)
 	}
 	target := fieldRef{kind: kind, id: e.resolve(kind, id)}
+	if target.id != "" {
+		var removed []IgnoredField
+		u, removed = e.withoutRemoved(kind, target.id, u) // links the user removed are theirs to make again
+		ignored = append(ignored, removed...)
+	}
 	var refs []fieldRef
 	if u.MergeInto != "" {
 		// Folding a project away rewrites all of it: nothing on it may be held by someone else.
@@ -316,7 +324,7 @@ func (e *Engine) ApplyExtension(kind, id string, u Update, w ExtensionWrite) (Ex
 	if u.Source == "" && u.Log != "" {
 		u.Source = w.Extension
 	}
-	out, err := e.apply(kind, id, u)
+	out, err := e.apply(kind, id, UserUpdate{Update: u}, extensionEdit(u), by)
 	if err != nil || u.MergeInto != "" {
 		return ExtensionResult{ID: out, Before: before, Ignored: ignored}, err
 	}
@@ -471,6 +479,7 @@ func (s *Store) editTagging(kind, id string, edit func(*Tagging) bool) (err erro
 	set("pinned", t.Pinned, t.Pinned == "")
 	set("locked_fields", t.LockedFields, len(t.LockedFields) == 0)
 	set("provenance", t.Provenance, len(t.Provenance) == 0)
+	set("excluded", t.Excluded, len(t.Excluded) == 0)
 	before, _ := json.Marshal(current)
 	after, _ := json.Marshal(next)
 	changed = !bytes.Equal(before, after)

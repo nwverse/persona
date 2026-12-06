@@ -83,13 +83,17 @@ All three use `.shellTopBarScaled()`, so the font stops growing at `Theme.Shell.
   no more `onChange`. `.mail` pushes Inbox and returns to the assistant page; `.settings` opens the settings sheet and sets the tab back to the page in front. Compact iPhone navigation always belongs to the shell.
 - **The strip follows page**: `ShellPager.slide(to:)` remembers where it's going (`goal`), and the same target again does nothing; a slide that hasn't started is replaced by the new one, and one in progress turns around;
   when there's no displacement to animate it stops right away (so it never stays `moving` waiting for an animation that won't end). While dragging, the finger is in charge; whichever page the release settles on gets `select`ed.
+  If the recognizer never ends the drag, the window's last-touch watcher cancels it on the next run loop, after an ordinary release has chosen its goal. The drag's starting page takes the next tap while selection and position settle back together; the destination page stays out of reach during cancellation, and a late cancel cannot undo a newer slide.
 - **The switcher reads only page**: the selected state is page; a segment is a Menu (tap again for options) only when the strip is at rest on that page, and both segments are plain buttons during a slide.
   A tap calls `select` directly, not through a Binding. The switcher on the stand-in `ShellMovingBar` during a slide also takes taps: taps during the animation aren't lost, and the last one wins.
   If the strip stops while a finger is down (the tap lands just as the animation ends), `ShellMovingBar` stays until that finger lifts (`ShellPager.lingering`; a `Watcher` on the window reports finger down / up).
+  A completed spring does not mean the destination's own bar has laid out at its resting offset. The stand-in stays for two main-queue turns (`ShellPager.restAfterPageLayout`) so that transparent bar can commit its layout before taking taps; a new slide invalidates the pending handoff. This keeps a return tap on the fixed switch during a cold Assistant's first build instead of losing it or delivering it to New Chat (#10227). Immediate routes finish without those turns; the settle fallback uses the same protected handoff whether completion was lost or arrived just before it.
+  Under iPhone Duo's side bars it also stays until the tab bar's lens has glided (`ShellPager.standsIn`, #10270): the strip rests about 0.55 s into the lens's 0.65 s, and putting the pages' own rails back then held up a frame of the lens's fade.
   Before, it was removed as soon as the strip stopped and the press on its switcher went nowhere; animations are slower under BeautifulUI, and `testQuickTapsEndOnTheLast` hit this almost every time (the third tap was lost).
 - **The page not in front**: a page takes touches and is read by VoiceOver only when "the strip is at rest on it and page is this page"; `tabIsActive` follows page (half a drag isn't a page change).
   Only the front page's top bar is drawn; during a slide there's only the shell's.
 - **The drawer's places** keep their stacks and switch under the open drawer before it closes; tasks open over the drawer (`ShellPlaces`, `docs/design/sidebar-navigation.md`, #6599).
+  On iPhone a place's root shows only ☰ (`ShellPlaceRoot`), never ☰ beside Back; its sub-pages show only Back (#7799). The leading edge's swipe still pops the place root to the conversation (the existing pop-gesture delegate allows it with Back hidden); a sub-page's goes to its root. The drawer's pan yields these pushed pages to that gesture, so opening the drawer from a sub-page starts with Back to its root, then ☰. Place roots have at most one top-trailing control on iPhone: the affected Inbox, Knowledge, Lark chat, Inbox item and Browser Sign-ins actions join ⋯ menus. iPad and Mac keep their existing toolbar layouts.
 - **Navigation stacks and the drawer** stay in their own pages: each page's `path` has its own rules (search results collapse the search before pushing, the space page's depth table…). The shell only needs "is the current page at root",
   and `ShellState.atRoot` picks it by page. That value arrives via SwiftUI state and occasionally lags: swiping right from the left edge inside a chat pushed on Agents, the strip took the gesture
   and flipped to the assistant while the chat was still pushed (3 of 24 runs in the matrix). So the strip's and drawer's drags ask UIKit again when they start: if the navigation stack under the finger has a pushed page, they yield to its back gesture
@@ -127,7 +131,15 @@ As long as room is made through the window's safe area, it can't be fixed cleanl
 - **Appears immediately**: nothing moves, so there's no need to wait for the finger to lift; as soon as `ConnectionStatus.shown` is set it goes to `ShellNotices` (`onShown`), without relying on a view redraw.
 - **One-off results are toasts**: the result of something just done (archived, deleted, pinned, copied, submitted, send failed, deploy failed…, i.e. every `AppModel.toast`),
   short (info / success 2.5 s, error 4 s), one at a time, the new one replacing the old. It looks like the design system's `ToastCapsule`; connection status is `ShellLinkPill` (the same capsule:
-  Liquid Glass, or the raised capsule under the BeautifulUI style). The keyboard is at the bottom and these are at the top, so they're never covered.
+  Liquid Glass, or the raised capsule under the BeautifulUI style). The keyboard is at the bottom and these are at the top, so they're never covered (on the Inbox list the toast sits above it, below).
+- **At the bottom on the Inbox list** (#19082): under the top bar a toast lay on the Inbox's section bar and source chips, the next thing to tap after
+  Done or its Undo. While the Inbox list is in front (`.toastsAtBottom()`), the toast sits at the bottom of the list's column instead, just above its
+  search field (or the selection bar, or the keyboard), over that column alone on an iPad with an item beside it; the connection pill stays at the top.
+  The list says where its column ends through a zero-height probe at the foot of its safe area (`ToastDock`), measured after layout and again when a
+  push or pop ends (at its start the list may still stand where it slides in from). A toast takes the dock there is as it comes; a dock that comes or
+  moves while it shows takes it (the list back from an item's page closed with Done, the keyboard); one that goes leaves it where it is, so it never jumps
+  up the screen (`ToastPlace`). Nothing while a sheet or cover is up over the list: the toast is then the sheet's, at the top, where its keyboard can't cover it.
+  Every other page keeps the toast under the top bar.
 - **Said once**: while a page whose own title shows connection status is in front (an agent's conversation, a subagent's included; Inbox and Machines pushed in the shell, `ConnectionTitle`),
   it registers with `.titleSaysLink()` and the shell's pill stays away (`ShellNotices.pill`), so "Connecting…" is not said again under the title; back on a page whose title doesn't show it (Assistant, the Agents list) the pill shows as before.
 - iPad and iPhone Duo at regular width: the toast floats in a toast window of the same kind (`ToastWindowHook` on `RootTabs`, no connection pill; nothing to tap but its button),
@@ -167,11 +179,12 @@ on the test side, `shellPage` / `shellValue` / `shellRoom` / `shellTrace` in `Sh
 
 | Test | Scenario |
 | --- | --- |
-| `ShellRaceTests` | The user's flow this time: go back after viewing an Agent's chat (button / swipe right, tap after 0–1 s), leave while streaming, fast repeated taps, drag right after a tap, route in from an empty chat's "Needs You" and then switch |
+| `ShellRaceTests` | The user's flow this time: go back after viewing an Agent's chat (button / swipe right, tap after 0–1 s), leave while streaming, fast repeated taps, drag right after a tap, route in from an empty chat's "Needs You" and then switch; launch cold on Agents, reveal search and scroll far, then return to Agents 0.3–1.2 s after leaving for Assistant's first build (#10227) |
 | `ShellInboxAgentTests` | Tap into an Agent chat from "Needs You" in Inbox (pushed on the assistant) → back → switch to the assistant (still Inbox, with its own navigation bar) → back → switch to Agents again: probe consistent at every step, the switcher isn't on the pushed page, Inbox can scroll and be tapped, no `settle lost` |
-| `ShellSwitchTests` | #182 etc.: switching after pages from the drawer (knowledge base, Inbox, scheduled tasks, machines) are pushed and popped, with coordinate taps |
+| `ShellSwitchTests` | #182 etc.: switching after pages from the drawer (knowledge base, Inbox, scheduled tasks, machines) are pushed and left (☰ → the conversation's row, or the edge swipe; a place's root has no Back, #7799), with coordinate taps |
 | `ShellSearchTests` | #174: search giving way, switching after cancel |
 | `ShellPagerTests` | #190 swiping left / right to flip pages, swiping right on the filter bar to flip back after 56b2ead |
+| `ShellPagerTests` composer interruption cases, `ShellStateTests` | #9961: an abandoned drag restores the visible composer's first-tap keyboard input, an urgent-call cancellation keeps it, ordinary releases and a newer slide keep their targets |
 | `ShellAvatarTests` | #203: the avatar and drawer on both pages, switching between them with coordinate taps |
 | `ShellTests` | Default compact-width shell, switching, drawer |
 | `ShellLaunchTests` | Launching into a chat (`-openSession`, restoring the last one, connected to a hub, while the connection notice opens / closes) and launching on the assistant: only the front chat appears, exactly once |

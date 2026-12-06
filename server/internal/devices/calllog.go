@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -40,13 +42,15 @@ func callResult(err error) string {
 	switch {
 	case err == nil:
 		return callOK
+	case errors.Is(err, apierr.ErrReconnecting):
+		return callClosed
 	case errors.Is(err, context.DeadlineExceeded):
 		return callDeadline
 	case errors.Is(err, context.Canceled):
 		return callCanceled
 	case errors.Is(err, errOffline):
 		return callOffline
-	case errors.Is(err, rpc.ErrClosed), errors.Is(err, rpc.ErrSuspended):
+	case errors.Is(err, rpc.ErrClosed), errors.Is(err, rpc.ErrSuspended), isTransportError(err):
 		return callClosed
 	case errors.As(err, &re) && re.Code == "" && re.Message == context.DeadlineExceeded.Error():
 		return callDeadline // a hub or connector further on relayed its own wait running out
@@ -101,9 +105,11 @@ func (m *Machine) logCall(method string, err error, took time.Duration, tries in
 		fmt.Fprintf(&b, " via=%s", via) // the connection now: a call cut off by a reconnect shows the new one's
 	}
 	switch {
-	case errors.Is(err, rpc.ErrDropped): // out on the connection when it closed: the node may have done it
+	case errors.Is(err, rpc.ErrNotSent), errors.Is(err, apierr.ErrReconnecting), errors.Is(err, rpc.ErrSuspended): // never written
+		b.WriteString(" sent=false")
+	case errors.Is(err, rpc.ErrDropped), isTransportError(err): // out on the connection when it closed: the node may have done it
 		b.WriteString(" sent=true")
-	case errors.Is(err, rpc.ErrClosed), errors.Is(err, rpc.ErrSuspended): // never written
+	case errors.Is(err, rpc.ErrClosed): // never written
 		b.WriteString(" sent=false")
 	}
 	if suppressed > 0 {
@@ -115,6 +121,15 @@ func (m *Machine) logCall(method string, err error, took time.Duration, tries in
 	var re *rpc.Error
 	if errors.As(err, &re) && re.Code != "" {
 		fmt.Fprintf(&b, " code=%s", re.Code)
+	}
+	if took >= callSlow || result == callDeadline {
+		// What the connection's writer held then: a slow call behind bulk shows its queue (rpc.LaneStats).
+		m.mu.Lock()
+		peer := m.peer
+		m.mu.Unlock()
+		if peer != nil && peer.Framed() {
+			fmt.Fprintf(&b, " %s", peer.LaneStats())
+		}
 	}
 	if err != nil {
 		fmt.Fprintf(&b, " err=%q", oneLineErr(err))
@@ -141,7 +156,11 @@ func (m *Machine) logCutOff(via string, err error, inflight []string) {
 func oneLineErr(err error) string {
 	s := strings.Join(strings.Fields(err.Error()), " ")
 	if len(s) > 300 {
-		s = s[:300] + "…"
+		cut := 300
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "…"
 	}
 	return s
 }

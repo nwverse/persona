@@ -14,10 +14,13 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 
+	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -34,10 +37,11 @@ import (
 // and preview; opening the mail finds the whole translation there (storedMailTranslation).
 
 const (
-	translateBatch    = 30    // texts in one request
-	translateText     = 2000  // characters of one short text
-	translateMailText = 12000 // characters of a mail body translated
-	translateCacheMax = 4000
+	translateBatch       = 30    // texts in one request
+	translateText        = 2000  // characters of one short text
+	translateMailText    = 12000 // characters of a mail body translated
+	translateMessageText = 32000 // a complete reply; longer messages are refused, never silently clipped
+	translateCacheMax    = 4000
 )
 
 type translateCache struct {
@@ -69,11 +73,15 @@ func translateKey(parts ...string) string {
 // translateFingerprint names the translation model now (models_resolve.go): a changed model does not answer from
 // the cache.
 func (s *Service) translateFingerprint(ctx context.Context) (string, error) {
-	return s.modelFingerprint(ctx, purposeTranslate)
+	return s.models().ModelFingerprint(ctx, models.PurposeTranslate)
 }
 
 // translateTexts translates short texts, keeping their order; cached ones are not sent again.
 func (s *Service) translateTexts(ctx context.Context, texts []string, target string) ([]string, error) {
+	return s.translateTextsLimit(ctx, texts, target, translateText)
+}
+
+func (s *Service) translateTextsLimit(ctx context.Context, texts []string, target string, limit int) ([]string, error) {
 	lang, ok := assistantwire.TranslateLanguages[target]
 	if !ok {
 		return nil, i18n.ErrEnglish("inbox-errors.translation_target", i18n.Args{"target": strconv.Quote(target)})
@@ -84,13 +92,18 @@ func (s *Service) translateTexts(ctx context.Context, texts []string, target str
 	}
 	b := &s.inbox
 	out := make([]string, len(texts))
+	source := make([]string, len(texts))
 	var todo []int
 	for i, t := range texts {
-		t = strings.TrimSpace(t)
-		if t == "" {
+		// A reply's leading indentation can be Markdown code, unlike a normalized short text.
+		if limit == translateText {
+			t = strings.TrimSpace(t)
+		}
+		source[i] = t
+		if strings.TrimSpace(t) == "" {
 			continue
 		}
-		if v, ok := b.translations.get(translateKey("t", fingerprint, target, t)); ok {
+		if v, ok := b.translations.get(translateKey("t", strconv.Itoa(limit), fingerprint, target, t)); ok {
 			out[i] = v
 		} else {
 			todo = append(todo, i)
@@ -102,7 +115,7 @@ func (s *Service) translateTexts(ctx context.Context, texts []string, target str
 	in := make([]string, len(todo))
 	total := 0
 	for j, i := range todo {
-		in[j] = clip(strings.TrimSpace(texts[i]), translateText)
+		in[j] = clip(source[i], limit)
 		total += len([]rune(in[j]))
 	}
 	body, _ := json.Marshal(map[string]any{"texts": in})
@@ -112,17 +125,20 @@ func (s *Service) translateTexts(ctx context.Context, texts []string, target str
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	// A reasoning model spends hidden tokens first (docs/lessons/agents.md): leave plenty.
-	if err := s.inboxModelJSON(cctx, purposeTranslate, prompts.RenderTranslateTexts(lang), string(body), min(4000+total*3, 32000), &res); err != nil {
+	if err := s.inboxModelJSON(cctx, models.PurposeTranslate, prompts.RenderTranslateTexts(prompts.Translation{Language: answerLanguage(s.hello(ctx).Locale), Target: lang}), string(body), min(4000+total*3, 32000), &res); err != nil {
 		return nil, err
 	}
 	if len(res.Texts) != len(in) {
 		return nil, i18n.ErrEnglish("inbox-errors.translation_count", i18n.Args{"actual": len(res.Texts), "expected": len(in)})
 	}
 	for j, i := range todo {
-		v := strings.TrimSpace(res.Texts[j])
+		v := res.Texts[j]
+		if limit == translateText {
+			v = strings.TrimSpace(v)
+		}
 		out[i] = v
-		if v != "" {
-			b.translations.put(translateKey("t", fingerprint, target, strings.TrimSpace(texts[i])), v)
+		if strings.TrimSpace(v) != "" {
+			b.translations.put(translateKey("t", strconv.Itoa(limit), fingerprint, target, source[i]), v)
 		}
 	}
 	return out, nil
@@ -159,7 +175,11 @@ func (s *Service) translateMailFresh(ctx context.Context, ref assistantwire.Inbo
 		return mailTranslation{}, i18n.ErrEnglish("inbox-errors.translation_target", i18n.Args{"target": strconv.Quote(target)})
 	}
 	b := &s.inbox
-	key := translateKey("m", fingerprint, ref.AccountID, ref.Mailbox, fmt.Sprint(ref.UID), target)
+	folder := assistantwire.MailFolderKey(ref.AccountID, ref.Mailbox)
+	b.mu.Lock()
+	generation := b.mailBaselines[folder+"#e"]
+	b.mu.Unlock()
+	key := translateKey("m", fingerprint, folder, fmt.Sprint(generation), fmt.Sprint(ref.UID), target)
 	if v, ok := b.translations.get(key); ok {
 		var t mailTranslation
 		if json.Unmarshal([]byte(v), &t) == nil {
@@ -178,8 +198,9 @@ func (s *Service) translateMailFresh(ctx context.Context, ref assistantwire.Inbo
 	}
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	in := prompts.RenderTranslateMailInput(m.Subject, text)
-	if err := s.inboxModelJSON(cctx, purposeTranslate, prompts.RenderTranslateMail(lang), in, min(4000+len([]rune(in))*3, 48000), &t); err != nil {
+	language := answerLanguage(s.hello(ctx).Locale)
+	in := prompts.RenderTranslateMailInput(language, m.Subject, text)
+	if err := s.inboxModelJSON(cctx, models.PurposeTranslate, prompts.RenderTranslateMail(prompts.Translation{Language: language, Target: lang}), in, min(4000+len([]rune(in))*3, 48000), &t); err != nil {
 		return mailTranslation{}, err
 	}
 	t.Subject, t.Text = strings.TrimSpace(t.Subject), strings.TrimSpace(t.Text)
@@ -192,22 +213,108 @@ func (s *Service) translateMailFresh(ctx context.Context, ref assistantwire.Inbo
 	return t, nil
 }
 
-// writeTranslateError preserves expected service failures; other translation failures remain upstream errors.
-func writeTranslateError(w http.ResponseWriter, err error) {
-	var failure interface {
-		error
-		Code() string
-		HTTPStatus() int
+// codeModelQuota: the translation model's account has no quota left (HTTP 429). The call may have been sent (a
+// launcher's CLI answered with its limit) or put off (the connection is held for a used-up quota).
+const codeModelQuota = "model_quota"
+
+// codeModelBusy: the translation model's connection is held for a busy answer (its account at its concurrency limit,
+// the upstream overloaded; ai.ReasonBusy): HTTP 429 with Retry-After, the seconds left of the pause.
+const codeModelBusy = "model_busy"
+
+// translateBusyWait is the longest busy pause a translation someone is waiting for sits out in its request
+// (translateWaitingOut).
+const translateBusyWait = 10 * time.Second
+
+// busyPause is the busy pause err is, nil for any other error (a used-up quota included).
+func busyPause(err error) *ai.PausedError {
+	var p *ai.PausedError
+	if errors.As(err, &p) && p.Reason == ai.ReasonBusy {
+		return p
 	}
-	if errors.As(err, &failure) {
-		apierr.WriteCode(w, failure.HTTPStatus(), failure.Code(), failure)
+	return nil
+}
+
+// translateWaitingOut runs a translation someone is waiting for (the routes; the Inbox's background pass leaves a
+// paused one for its next pass). A busy answer holds the model's connection for a few seconds (ai/limit.go: five
+// the first time), and the reader used to get a gateway error for a pause they would hardly have noticed: a pause
+// of translateBusyWait or less is sat out until it ends, inside ctx's deadline, and the translation is sent once
+// more. A longer pause, a deadline that comes first, or a second busy answer is the caller's error (model_busy).
+func translateWaitingOut[T any](ctx context.Context, s *Service, route string, run func() (T, error)) (T, error) {
+	out, err := run()
+	p := busyPause(err)
+	if p == nil {
+		return out, err
+	}
+	wait := time.Until(p.Until)
+	if wait > translateBusyWait {
+		return out, err
+	}
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(p.Until) {
+		return out, err
+	}
+	s.logf("translate: %s: %s: %v; sent again when the pause ends", route, codeModelBusy, err)
+	if wait > 0 {
+		ends := time.NewTimer(wait)
+		defer ends.Stop()
+		select {
+		case <-ctx.Done():
+			return out, err
+		case <-ends.C:
+		}
+	}
+	if ctx.Err() != nil {
+		return out, err
+	}
+	return run()
+}
+
+// writeTranslateError answers a failed translation of route and logs why. Expected service failures keep their own
+// code and status. A model that declined the text (ai.ErrRefused) and a used-up quota are the reader's to act on, so
+// they get a code and a sentence of their own instead of the gateway error clients word as "try again later" (#18444):
+// the same text is declined again, and a quota comes back only when it resets. A connection still held for a busy
+// answer (translateWaitingOut sat out a short pause already) is 429 model_busy with Retry-After, the pause left: a
+// client may ask once more then (#20110). Anything else stays 502. The manager's answer reaches the client as bytes,
+// so the hub's request log never says why it failed: this line does. It holds the error's words, never the text to
+// translate.
+func (s *Service) writeTranslateError(w http.ResponseWriter, route string, err error) {
+	f := translateFailureOf(err)
+	if f.gateway {
+		s.logf("translate: %s: %v", route, err)
+		apierr.Write(w, http.StatusBadGateway, err)
 		return
 	}
-	apierr.Write(w, http.StatusBadGateway, err)
+	s.logf("translate: %s: %s: %v", route, f.code, err)
+	if f.retryAfter > 0 { // still busy after translateWaitingOut: when to ask again, not a gateway error
+		w.Header().Set("Retry-After", strconv.Itoa(f.retryAfter))
+	}
+	apierr.WriteCode(w, f.status, f.code, f.words)
 }
 
 // translateRoutes are the translation's routes (InboxRoutes).
 func (s *Service) translateRoutes() {
+	s.handle("POST /api/v1/translate/message", func(w http.ResponseWriter, r *http.Request) {
+		var in translateRequest
+		err := json.NewDecoder(r.Body).Decode(&in)
+		if err == nil && s.serveTranslateStream(w, r, in) { // block by block (inbox_translate_stream.go)
+			return
+		}
+		if err != nil || strings.TrimSpace(in.Text) == "" || utf8.RuneCountInString(in.Text) > translateMessageText {
+			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.translation_message_size", i18n.Args{"max": translateMessageText}))
+			return
+		}
+		out, err := translateWaitingOut(r.Context(), s, "message", func() ([]string, error) {
+			return s.translateTextsLimit(r.Context(), []string{in.Text}, in.Target, translateMessageText)
+		})
+		if err != nil {
+			s.writeTranslateError(w, "message", err)
+			return
+		}
+		if strings.TrimSpace(out[0]) == "" {
+			s.writeTranslateError(w, "message", i18n.ErrEnglish("inbox-errors.translation_empty"))
+			return
+		}
+		apierr.WriteJSON(w, map[string]string{"text": out[0]})
+	})
 	s.handle("POST /api/v1/translate", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Texts  []string `json:"texts"`
@@ -217,9 +324,11 @@ func (s *Service) translateRoutes() {
 			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.translation_batch", i18n.Args{"max": translateBatch}))
 			return
 		}
-		out, err := s.translateTexts(r.Context(), in.Texts, in.Target)
+		out, err := translateWaitingOut(r.Context(), s, "texts", func() ([]string, error) {
+			return s.translateTexts(r.Context(), in.Texts, in.Target)
+		})
 		if err != nil {
-			writeTranslateError(w, err)
+			s.writeTranslateError(w, "texts", err)
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"texts": out})
@@ -238,24 +347,17 @@ func (s *Service) translateRoutes() {
 		if in.Mailbox == "" {
 			in.Mailbox = "INBOX"
 		}
-		t, err := s.translateMail(r.Context(), assistantwire.InboxMailRef{AccountID: in.AccountID, UID: in.UID, Mailbox: in.Mailbox}, in.Target)
+		ref := assistantwire.InboxMailRef{AccountID: in.AccountID, UID: in.UID, Mailbox: in.Mailbox}
+		t, err := translateWaitingOut(r.Context(), s, "mail", func() (mailTranslation, error) { return s.translateMail(r.Context(), ref, in.Target) })
 		if err != nil {
-			writeTranslateError(w, err)
+			s.writeTranslateError(w, "mail", err)
 			return
 		}
 		apierr.WriteJSON(w, t)
 	})
 }
 
-// InboxTranslation is one item's translation into one language.
-type InboxTranslation struct {
-	Subject          string `json:"subject"`
-	Preview          string `json:"preview"`
-	Text             string `json:"text,omitempty"` // the whole body; not in the list
-	Clipped          bool   `json:"clipped,omitempty"`
-	ModelFingerprint string `json:"model_fingerprint,omitempty"`
-	Of               string `json:"of,omitempty"` // the item's Last it translates
-}
+type InboxTranslation = assistantwire.InboxTranslation
 
 // foreignScript reports whether text is in another writing system than target's. Scripts, not languages: English
 // mail is translated for a Chinese target, French is not for an English one (both Latin). Too little text says no.
@@ -348,6 +450,14 @@ func (s *Service) translateInbox(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			allowed, visibilityErr := s.inboxVisibilityModelAllowed(ctx, j.it)
+			if visibilityErr != nil {
+				s.logf("inbox: translate %s: chat visibility: %v", j.it.ID, visibilityErr)
+				return
+			}
+			if !allowed {
+				continue
+			}
 			t, err := s.translateMailFresh(ctx, assistantwire.InboxMailRef{AccountID: j.account, UID: j.uid, Mailbox: j.mailbox}, j.target, fingerprint)
 			if err != nil {
 				if paused, _ := modelPaused(err); paused { // the rest wait for the next pass
@@ -383,9 +493,10 @@ func (s *Service) storedMailTranslation(ctx context.Context, ref assistantwire.I
 	b := &s.inbox
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	folder := assistantwire.MailFolderKey(ref.AccountID, ref.Mailbox)
 	for _, it := range b.items {
 		m := it.Mail
-		if m == nil || m.AccountID != ref.AccountID || len(m.UIDs) == 0 || m.UIDs[len(m.UIDs)-1] != ref.UID || (ref.Mailbox != "" && m.Mailbox != ref.Mailbox) {
+		if m == nil || m.folderKey() != folder || len(m.UIDs) == 0 || m.UIDs[len(m.UIDs)-1] != ref.UID {
 			continue
 		}
 		if t := it.Translations[target]; t != nil && t.Of == it.Last && t.Text != "" && t.ModelFingerprint == fingerprint {

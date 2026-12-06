@@ -29,6 +29,10 @@ nonisolated struct LarkOutgoing: Identifiable, Equatable, Sendable {
     var prepared: String? = nil
     /// When it was first written, once a Resend has moved `at` on (nil until then).
     var firstAt: Date? = nil
+    /// Chosen outbound sender key when sending via an explicit sender identity (`selected_sender`).
+    var selectedSender: String? = nil
+    /// True when the chosen sender routes through `POST /api/v1/messaging/{source}/conversations/{id}/outbound`.
+    var usesOutboundEndpoint = false
     /// When it was written: where it stands among the chat's messages (LarkChatRows), whatever Resend did since.
     var written: Date { firstAt ?? at }
 
@@ -50,7 +54,7 @@ nonisolated struct LarkOutgoing: Identifiable, Equatable, Sendable {
     /// Drawn like my other messages: my name and avatar from the last one I sent here.
     func message(like mine: LarkMessage?) -> LarkMessage {
         var message = LarkMessage(id: rowID, position: "", senderID: mine?.senderID, senderName: mine?.senderName ?? String(localized: "Me"),
-                    senderAvatar: mine?.senderAvatar, senderType: mine?.senderType, isMine: true, type: "TEXT", text: text,
+                    senderAvatar: mine?.senderAvatar, senderAvatarURL: mine?.senderAvatarURL, senderType: mine?.senderType, isMine: true, type: "TEXT", text: text,
                     createdAt: at, recalled: false, replyCount: 0, replyTo: thread ? nil : replyTo)
         if let encrypted {
             message.olk = LarkEncryption(version: 1, state: "decrypted",
@@ -78,6 +82,12 @@ enum LarkOutbox {
         if let attachment = o.attachment {
             return try await api.larkSendAttachment(feed, attachment: attachment, clientID: o.clientID,
                                                     replyTo: o.replyTo?.id, thread: o.thread, threadRoot: o.threadRoot)
+        }
+        if o.usesOutboundEndpoint, let selectedSender = o.selectedSender, !selectedSender.isEmpty {
+            let source = api.messagingSource ?? "lark"
+            return try await api.messagingOutbound(source, feed, selectedSender: selectedSender, text: o.text,
+                                                   clientID: o.clientID, mentions: o.mentions,
+                                                   replyTo: o.replyTo?.id, thread: o.thread)
         }
         if o.mode != nil, api.messagingSource == nil {
             throw APIError(status: 409, message: String(localized: "The message source is unavailable right now. This message wasn't sent."), fields: ["code": "lark_mode_unavailable"])

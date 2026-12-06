@@ -1,5 +1,7 @@
 package persona.feature.chat
 
+import persona.core.domain.tasks.TrayDraft
+import persona.core.domain.tasks.trayDrafts
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import androidx.compose.foundation.background
@@ -379,8 +381,17 @@ class AssistantTraysShotsTest {
                 // the release task's agent asks; the web task runs; the crash-log Agent was opened by hand
                 style = s; dark = d; fixture.requests.value = listOf(planRequest, question); fixture.drafts.value = listOf(inboxDraft); settle()
                 rule.onNodeWithTag("assistant-tray-needs").assertDoesNotExist()
-                for (entry in listOf("needs", "running"))
-                    assertEquals(JChipTokens.height, rule.onNodeWithTag("assistant-entry-$entry").getUnclippedBoundsInRoot().height)
+                for (entry in listOf("needs", "running")) {
+                    val height = rule.onNodeWithTag("assistant-entry-$entry").getUnclippedBoundsInRoot().height
+                    if (s == AppStyle.Glass) {
+                        assertTrue("Glass DockCapsule height ($height <= ${JChipTokens.height})", height <= JChipTokens.height)
+                    } else {
+                        assertTrue(
+                            "$s tray entry height ($height) stays compact (${AssistantTrayTokens.entryMinimumHeight}..<${JChipTokens.height})",
+                            height >= AssistantTrayTokens.entryMinimumHeight && height < JChipTokens.height,
+                        )
+                    }
+                }
                 rule.onNodeWithTag("assistant-entry-agents").assertDoesNotExist()
                 val suffix = "${s.name.lowercase()}-${if (d) "dark" else "light"}"
                 corners += shot("collapsed-$suffix")
@@ -420,6 +431,74 @@ class AssistantTraysShotsTest {
         rule.onNodeWithTag("assistant-tray-bar").assertDoesNotExist()
     }
 
+    /**
+     * Finished (#10922): the conversation's tasks that finished in the last 24 hours, newest first, seen or not, after In
+     * progress and counted by its rows. The unseen one says Just finished in Unread's green, the seen one Done; the task
+     * that finished weeks ago is the board's alone. Every style, light and dark.
+     */
+    @Test fun finishedListsNewAndSeenTasksInEveryStyle() = finishedShots("finished", "Just finished", "Done", AppStyle.entries)
+
+    /** The same in Chinese: 已完成 on the entry, 刚做完待看 on the new row. */
+    @Test @Config(qualifiers = "zh-w400dp-h900dp-xhdpi")
+    fun finishedListsNewAndSeenTasksInChinese() = finishedShots("finished-zh", "刚做完待看", "完成", listOf(AppStyle.Glass))
+
+    private fun finishedShots(name: String, newLabel: String, seenLabel: String, styles: List<AppStyle>) {
+        val fixture = Fixture()
+        val now = Instant.now()
+        fun ago(hours: Long) = now.minusSeconds(hours * 3600).toString()
+        fixture.returnedTodos = todoRows +
+            Todo("task-new", "Rename the settings tab", origin = "main", createdAt = ago(4), updatedAt = ago(1), doneAt = ago(1),
+                doneReason = "Renamed the tab and updated its tests") +
+            Todo("task-seen", "Fix the export button", origin = "main", createdAt = ago(6), updatedAt = ago(3), doneAt = ago(3),
+                seenAt = ago(2), doneReason = "The export works again")
+        fixture.tasks.reloadTodos()
+        fixture.requests.value = emptyList(); fixture.drafts.value = emptyList()
+        var style by mutableStateOf(AppStyle.Glass)
+        var dark by mutableStateOf(false)
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            val configuration = Configuration(LocalConfiguration.current).apply {
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                    if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+            }
+            CompositionLocalProvider(LocalConfiguration provides configuration) {
+                PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
+                    Column(Modifier.fillMaxSize().background(PersonaTheme.palette.background).testTag("assistant-page-shot")) {
+                        ChatScreen(main, fixture.chats, fixture.sender, fixture.interactions, fixture.sessions, {},
+                            chrome = ChatChromeBindings(tasks = fixture.tasks, assistantManagement = fixture.management, inboxTrays = fixture.inbox,
+                                inboxScope = "fixture", onOpenSession = { fixture.opened += it }),
+                            renderStyle = ChatRenderStyle.Assistant, embedded = true, showTopBar = false)
+                    }
+                }
+            }
+        }
+        settle()
+        rule.waitUntil(10_000) { rule.onAllNodesWithTag("assistant-entry-finished").fetchSemanticsNodes().isNotEmpty() }
+        // after In progress, as tall as the other entries
+        assertTrue(rule.onNodeWithTag("assistant-entry-running").getUnclippedBoundsInRoot().left <
+            rule.onNodeWithTag("assistant-entry-finished").getUnclippedBoundsInRoot().left)
+        assertEquals(rule.onNodeWithTag("assistant-entry-running").getUnclippedBoundsInRoot().height,
+            rule.onNodeWithTag("assistant-entry-finished").getUnclippedBoundsInRoot().height)
+        rule.onNodeWithTag("assistant-entry-finished").performClick(); settle()
+        // the open entry shows whole: the row scrolls for it, as the web's does
+        val bar = rule.onNodeWithTag("assistant-tray-bar").getUnclippedBoundsInRoot()
+        val chip = rule.onNodeWithTag("assistant-entry-finished").getUnclippedBoundsInRoot()
+        assertTrue("$chip in $bar", chip.left >= bar.left && chip.right <= bar.right)
+        for (s in styles) for (d in listOf(false, true)) {
+            style = s; dark = d; settle()
+            rule.onNodeWithTag("assistant-tray-finished").assertIsDisplayed()
+            val inFinished = hasAnyAncestor(hasTestTag("assistant-tray-finished"))
+            rule.onNodeWithTag("assistant-finished-row-new").assert(hasText(newLabel)).assert(hasText("Renamed the tab and updated its tests"))
+            rule.onNodeWithTag("assistant-finished-row").assert(hasText(seenLabel)).assert(hasText("The export works again"))
+            // newest finished first
+            assertTrue(rule.onNodeWithTag("assistant-finished-row-new").getUnclippedBoundsInRoot().top <
+                rule.onNodeWithTag("assistant-finished-row").getUnclippedBoundsInRoot().top)
+            rule.onNode(hasText(unread.title) and inFinished).assertDoesNotExist()
+            rule.onNodeWithTag("assistant-task-board").assertExists()
+            shot("$name-${s.name.lowercase()}-${if (d) "dark" else "light"}")
+        }
+    }
+
     /** A task whose agent stopped while the hub's completion check found it waiting (#3180): its Progress row says why it is
      *  not done, in every style, light and dark. */
     @Test fun aStoppedTaskSaysWhyItIsNotDoneInEveryStyle() =
@@ -435,9 +514,12 @@ class AssistantTraysShotsTest {
         val stopped = Session("computer-a", "stopped", title = "Ship the settings page", state = "idle", status = "done",
             lastText = "Pushed the branch and opened the PR")
         fixture.sessionRows.value = fixture.sessionRows.value + stopped
+        // Draft PR with recent activity stays In progress (a fresh open non-draft PR routes to the separate Parked tray).
         fixture.returnedTodos = todoRows + Todo("task-d", stopped.title, origin = "main", agents = listOf(TodoAgent(stopped.machineId, stopped.sessionId)),
             prUrl = "https://github.com/example/project/pull/57",
-            check = TodoCheck("waiting", "Waiting for CI to finish", "2026-11-01T10:00:00Z", "2026-11-01T09:00:00Z"))
+            prStatus = TodoPRStatus(url = "https://github.com/example/project/pull/57", state = "open", draft = true, checkedAt = Instant.now().toString()),
+            check = TodoCheck("waiting", "Waiting for CI to finish", "2026-11-01T10:00:00Z", "2026-11-01T09:00:00Z"),
+            updatedAt = Instant.now().toString())
         fixture.tasks.reloadTodos()
         fixture.requests.value = emptyList(); fixture.drafts.value = emptyList()
         var style by mutableStateOf(AppStyle.Glass)
@@ -624,7 +706,7 @@ class AssistantTraysShotsTest {
                         ReplacedTallEntry("Progress", 2, AssistantTrayTone.Progress)
                         ReplacedTallEntry("Agents", 3, AssistantTrayTone.Agents)
                     }
-                    androidx.compose.material3.Text("Now: Needs you / In progress as JChip", style = caption, color = PersonaTheme.palette.ink3)
+                    androidx.compose.material3.Text("Now: compact AssistantTrayEntry", style = caption, color = PersonaTheme.palette.ink3)
                     Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                         AssistantTrayEntry("Needs you", 4, AssistantTrayTone.Pending, false, "", {}, Modifier.testTag("entry-needs"))
                         AssistantTrayEntry("In progress", 2, AssistantTrayTone.Progress, true, "", {}, Modifier.testTag("entry-running"))
@@ -641,8 +723,17 @@ class AssistantTraysShotsTest {
             val historical = rule.onNodeWithTag("historical-all").getUnclippedBoundsInRoot().height
             assertEquals(JChipTokens.height, historical)
             assertEquals(historical, rule.onNodeWithTag("historical-task").getUnclippedBoundsInRoot().height)
-            for (tag in listOf("entry-needs", "entry-running", "entry-empty"))
-                assertEquals(tag, historical, rule.onNodeWithTag(tag).getUnclippedBoundsInRoot().height)
+            for (tag in listOf("entry-needs", "entry-running", "entry-empty")) {
+                val height = rule.onNodeWithTag(tag).getUnclippedBoundsInRoot().height
+                if (s == AppStyle.Glass) {
+                    assertTrue("$tag on Glass uses compact DockCapsule height ($height <= $historical)", height <= historical)
+                } else {
+                    assertTrue(
+                        "$tag on $s stays compact (${AssistantTrayTokens.entryMinimumHeight}..<$historical, got $height)",
+                        height >= AssistantTrayTokens.entryMinimumHeight && height < historical,
+                    )
+                }
+            }
             assertEquals(44.dp, rule.onNodeWithTag("replaced-entry").getUnclippedBoundsInRoot().height)
             shot("height-comparison-${s.name.lowercase()}-${if (d) "dark" else "light"}")
         }
@@ -835,7 +926,11 @@ class AssistantTraysShotsTest {
     private fun completedConclusion(outcome: String) {
         val fixture = Fixture()
         val ask = TodoAsk(outcome = outcome, verdict = "Please acknowledge the completed conclusion.", askedAt = "2026-11-01T09:00:00Z")
-        fixture.returnedTodos = listOf(todoRows.first().copy(ask = ask, doneAt = "2026-11-01T09:00:00Z"))
+        // The work is delivered but not accepted yet, so the task stays open. A done_at row belongs in Finished
+        // and never carries a review action (#12977), so this scenario must not mark it completed prematurely.
+        fixture.returnedTodos = listOf(todoRows.first().copy(ask = ask))
+        // This decision, not a different task's permission, owns the row under test.
+        fixture.requests.value = listOf(planRequest, question)
         fixture.tasks.reloadTodos()
         rule.mainClock.autoAdvance = false
         rule.setContent { PersonaTheme(reduceMotion = true) {
@@ -844,6 +939,7 @@ class AssistantTraysShotsTest {
         } }
         settle()
         rule.onNodeWithTag("assistant-entry-needs").performClick(); settle()
+        rule.waitUntil(15_000) { rule.onAllNodesWithTag("assistant-review-todo:task-a", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         rule.onNodeWithTag("assistant-review-todo:task-a").performScrollTo().performClick(); settle()
         rule.mainClock.advanceTimeBy(1_500); settle()
         rule.onNode(hasText(ask.verdict) and hasAnyAncestor(isDialog())).assertIsDisplayed()
@@ -926,5 +1022,68 @@ class AssistantTraysShotsTest {
         assertNull(trayApproval(permission.copy(fields = listOf(InteractionField("password", "Password", secret = true))), running))
         assertNull(trayApproval(question, blocked))
         assertEquals(Resolution(approve = true, mode = "acceptEdits"), trayApproval(planRequest, blocked))
+    }
+
+    @Test fun runningTrayOmitsQuietSchedulesAndShowsEmptyStateAcrossStyles() {
+        val nextRunIso = "2026-11-23T09:00:00+08:00"
+        val fixture = Fixture().apply {
+            requests.value = emptyList(); drafts.value = emptyList()
+            returnedTodos = emptyList(); tasks.reloadTodos()
+            sessionRows.value = listOf(Session(main.machineId, main.sessionId, title = "Persona", assistant = true, state = "idle", status = "idle"))
+        }
+        var tasksReads = 0
+        val customManagement = object : AssistantManagement by fixture.management {
+            override suspend fun tasks(): List<ScheduledTask> {
+                tasksReads++
+                return listOf(
+                    ScheduledTask("morning", "Morning briefing", prompt = "Summarize overnight updates.",
+                        repeats = ScheduledTask.DAILY, enabled = true, nextRun = nextRunIso, lastStatus = "ok"),
+                    ScheduledTask("patrol", "Routine supervision", prompt = "Inspect quiet patrol items.",
+                        repeats = ScheduledTask.INTERVAL, everyMinutes = 30, enabled = true, lastStatus = "ok"),
+                )
+            }
+        }
+        var style by mutableStateOf(AppStyle.Glass)
+        var dark by mutableStateOf(false)
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            val configuration = Configuration(LocalConfiguration.current).apply {
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                    if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+            }
+            CompositionLocalProvider(LocalConfiguration provides configuration) {
+                PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
+                    Column(Modifier.fillMaxSize().background(PersonaTheme.palette.background).testTag("assistant-page-shot")) {
+                        ChatScreen(main, fixture.chats, fixture.sender, fixture.interactions, fixture.sessions, {},
+                            chrome = ChatChromeBindings(tasks = fixture.tasks, assistantManagement = customManagement, inboxTrays = fixture.inbox,
+                                inboxScope = "fixture", onOpenSession = { fixture.opened += it }),
+                            renderStyle = ChatRenderStyle.Assistant, embedded = true, showTopBar = false)
+                    }
+                }
+            }
+        }
+        settle()
+        rule.waitUntil(10_000) { rule.onAllNodesWithTag("assistant-tray-bar").fetchSemanticsNodes().isNotEmpty() }
+        // In progress entry remains visible with zero badge count even when quiet schedules exist on the hub.
+        rule.onNodeWithTag("assistant-entry-running").assertIsDisplayed()
+        rule.onAllNodes(hasText("2") and hasAnyAncestor(hasTestTag("assistant-entry-running")), useUnmergedTree = true)
+            .assertCountEquals(0)
+        rule.onNodeWithTag("assistant-entry-running").performClick(); settle()
+        for (s in AppStyle.entries) for (d in listOf(false, true)) {
+            style = s; dark = d; settle()
+            rule.onNodeWithTag("assistant-tray-running").assertIsDisplayed()
+            rule.onNodeWithText("0 items", useUnmergedTree = true).assertIsDisplayed()
+            rule.onNodeWithText("No tasks in progress", useUnmergedTree = true).assertIsDisplayed()
+            rule.onNode(hasText("Supervision and schedules", substring = true)).assertDoesNotExist()
+            rule.onNodeWithText("Morning briefing").assertDoesNotExist()
+            rule.onNodeWithText("Routine supervision").assertDoesNotExist()
+            rule.onNode(hasText("Next run:", substring = true)).assertDoesNotExist()
+        }
+        // Overview mode shows the same clean empty state without listing schedules.
+        rule.onNodeWithText("Overview", useUnmergedTree = true).performClick(); settle()
+        rule.onNodeWithText("No tasks in progress", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Morning briefing").assertDoesNotExist()
+        rule.onNodeWithText("Routine supervision").assertDoesNotExist()
+        assertEquals("Opening the In progress tray must not fetch scheduled tasks", 0, tasksReads)
     }
 }

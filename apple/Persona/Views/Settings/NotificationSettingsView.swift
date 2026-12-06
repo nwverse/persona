@@ -15,11 +15,27 @@ struct NotificationSettingsView: View {
     #if os(iOS)
     @State private var activitiesAllowed = ActivityAuthorizationInfo().areActivitiesEnabled
     #endif
-    @State private var debugIsland = false
     /// The quiet-hours request in flight: an older one's answer does not undo a newer choice.
     @State private var quietRequest = 0
+    /// The hub's low-distraction switch (#8157, `LowDistractionModel`): no section until the hub answers, or on a hub without it.
+    @State private var lowDistraction: LowDistractionModel?
+    /// `-openIslandSettings YES` / `-openUrgentCallSettings YES` (DEBUG): the page opened for screenshots.
+    @State private var debugPage: DebugPage?
+    private enum DebugPage: Hashable { case island, urgentCalls }
+
+    #if os(iOS)
+    /// Urgent calls need LiveCommunicationKit, whose Mac build lacks symbols the iPhone app uses (#9948).
+    static func offersUrgentCalls(isiOSAppOnMac: Bool = CallPlatform.isiOSAppOnMac) -> Bool {
+        !isiOSAppOnMac
+    }
+    #endif
 
     var body: some View {
+        ScrollViewReader { proxy in content(proxy) }
+    }
+
+    /// The page; `proxy` scrolls it to a section (DEBUG launch arguments).
+    private func content(_ proxy: ScrollViewProxy) -> some View {
         SettingsForm {
             if let error = page?.error {
                 Section {
@@ -54,11 +70,7 @@ struct NotificationSettingsView: View {
                                   isOn: binding(\.input))
                 .disabled(prefs == nil)
             } footer: {
-                #if os(macOS)
-                Text("On permission and plan notifications you can Allow/Approve or Deny/Reject directly (hover over the notification and click Options).")
-                #else
                 Text("On permission and plan notifications you can Allow/Approve (after unlocking) or Deny/Reject directly.")
-                #endif
             }
 
             Section {
@@ -69,11 +81,7 @@ struct NotificationSettingsView: View {
                 } label: {
                     Label("When an Agent Finishes", systemImage: Theme.Icon.success)
                 }
-                #if os(macOS)
-                .pickerStyle(.radioGroup) // a Mac form's one-of-several (#1221)
-                #else
                 .pickerStyle(.inline)
-                #endif
                 .labelsHidden() // the section header says it
                 .disabled(prefs == nil)
             } header: {
@@ -125,29 +133,55 @@ struct NotificationSettingsView: View {
             }
             #endif
 
-            // The Mac had the button twice while notifications were off (#1224 A5): the warning above has it then.
-            #if os(macOS)
-            if !systemOff { systemSettingsSection }
-            #else
-            systemSettingsSection
+            // Urgent calls (docs/assistant/urgent-call.md): the assistant may ring this iPhone; off by default.
+            #if os(iOS)
+            if Self.offersUrgentCalls() {
+                Section {
+                    NavigationLink {
+                        UrgentCallSettingsView()
+                    } label: {
+                        Label("Urgent Calls", systemImage: Theme.Icon.voiceChannel)
+                    }
+                    .accessibilityIdentifier("notify.urgentCalls")
+                } footer: {
+                    Text("When something can't wait, Persona can ring this iPhone like a phone call.")
+                }
+            }
             #endif
+
+            // The hub's switch, for every device (#8157): after this device's own rows.
+            if let on = lowDistraction?.enabled { lowDistractionSection(on) }
+
+            systemSettingsSection
         }
         .themedPage()
         .detailTitle(String(localized: "Notifications"))
         .navigationBarTitleDisplayMode(.inline)
         .overlay { if page?.spinning != false { ProgressView() } }
         .task { await load() }
+        .task { await loadLowDistraction() }
         .task { await refreshPush() } // the hub's way to this device now, not the one kept since launch (#1859)
         .onChange(of: model.isLive) { _, live in
             if live { Task { await page?.reloadIfNeeded() } } // the hub is back: read what failed
         }
         #if DEBUG && os(iOS)
         // `-openIslandSettings YES` (with `-openNotificationSettings YES -tab settings`): Dynamic Island.
-        .navigationDestination(isPresented: $debugIsland) { IslandSettingsView(island: binding(\.island)) }
+        // One destination for both: a second navigationDestination(isPresented:) on the same view never opened.
+        .navigationDestination(item: $debugPage) { page in
+            switch page {
+            case .island: IslandSettingsView(island: binding(\.island))
+            case .urgentCalls:
+                if Self.offersUrgentCalls() { UrgentCallSettingsView() }
+            }
+        }
         .task {
-            if UserDefaults.standard.bool(forKey: "openIslandSettings") {
+            // `-openUrgentCallSettings YES` (with `-openNotificationSettings YES -tab settings`): Urgent Calls.
+            let d = UserDefaults.standard
+            let urgentCalls = d.bool(forKey: "openUrgentCallSettings") && Self.offersUrgentCalls()
+            let page: DebugPage? = d.bool(forKey: "openIslandSettings") ? .island : urgentCalls ? .urgentCalls : nil
+            if let page {
                 try? await Task.sleep(for: .milliseconds(600))
-                debugIsland = true
+                debugPage = page
             }
         }
         #endif
@@ -161,15 +195,20 @@ struct NotificationSettingsView: View {
             activitiesAllowed = ActivityAuthorizationInfo().areActivitiesEnabled
             #endif
         }
+        #if DEBUG
+        // `-showLowDistraction YES` (with `-openNotificationSettings YES -tab settings`): scrolled to the push grading
+        // section once the hub answered, for screenshots.
+        .task(id: lowDistraction?.enabled != nil) {
+            guard lowDistraction?.enabled != nil, UserDefaults.standard.bool(forKey: "showLowDistraction") else { return }
+            try? await Task.sleep(for: .milliseconds(600))
+            proxy.scrollTo(Self.lowDistractionAnchor, anchor: .center)
+        }
+        #endif
     }
 
     /// Allowed for a while (App Clips): iOS only.
     private static func ephemeral(_ status: UNAuthorizationStatus) -> Bool {
-        #if os(iOS) || os(visionOS)
         status == .ephemeral
-        #else
-        false
-        #endif
     }
 
     /// Notifications are not allowed for the app (the system's switch): the page says so first.
@@ -208,6 +247,53 @@ struct NotificationSettingsView: View {
         let delay = NotifyPrefs.duration(prefs?.doneDelaySeconds)
         let long = NotifyPrefs.duration(prefs?.longTurnSeconds)
         return String(localized: "After finishing, Persona waits \(delay) and skips the notification if you've already looked on your computer or in the app. It notifies once, after background tasks and subagents are all done. A “long task” is a turn that ran \(long) or longer; quick answers are best read where you asked.")
+    }
+
+    /// The push grading footer: for every device, on by default (#22449), and what still notifies; the web's words.
+    static let lowDistractionFooter: LocalizedStringResource = "For all your devices (on by default). Questions, approvals, decisions only you can make, reminders you asked for and urgent alerts notify you; routine progress, task results and “Please verify” requests wait for the briefing and Notifications, and finished agents stay silent in Notifications."
+
+    /// Low-distraction mode (#8157): the hub's push grading switch (docs/server/server.md "Push grading"), the same one
+    /// persona_settings `notifications.low_distraction` changes after a card. It is the hub's, not this device's: the
+    /// footer says so, that it is on by default, and what still comes.
+    private func lowDistractionSection(_ on: Bool) -> some View {
+        Section {
+            SettingsSwitchRow(title: String(localized: "Low-Distraction Mode"),
+                              detail: String(localized: "Only what needs you notifies you; the rest waits for the briefing"),
+                              symbol: Theme.Icon.muted, tint: Theme.Hue.orange, iconColor: Theme.Hue.orange,
+                              accessibilityID: "notify.lowDistraction",
+                              isOn: Binding { on } set: { lowDistraction?.set($0) })
+                .id(Self.lowDistractionAnchor)
+        } footer: {
+            Text(Self.lowDistractionFooter)
+        }
+    }
+
+    /// Where `-showLowDistraction YES` (DEBUG) scrolls the page to.
+    private static let lowDistractionAnchor = "notify.lowDistraction.section"
+
+    /// Reads the switch: the hub's answer is shown, and until it answers (or when it has none) no section is.
+    private func loadLowDistraction() async {
+        guard model.api != nil, !model.isDemo else { return }
+        if lowDistraction == nil {
+            let api = { [model] in model.api }
+            lowDistraction = LowDistractionModel(deps: .init(
+                read: {
+                    guard let api = api() else { throw APIError(status: 0, message: String(localized: "Not connected to the hub yet")) }
+                    return try await api.pushLnMode()
+                },
+                write: { on in
+                    guard let api = api() else { throw APIError(status: 0, message: String(localized: "Not connected to the hub yet")) }
+                    return try await api.setPushLnMode(on)
+                },
+                saved: { on in
+                    #if os(iOS)
+                    AssistantNotificationsStore.shared.handlePushGradingChanged(enabled: on)
+                    #endif
+                    Haptics.success()
+                },
+                failed: { [model] in model.show($0) }))
+        }
+        await lowDistraction?.load()
     }
 
     @ViewBuilder private func quietHoursSection(_ quiet: QuietHours) -> some View {

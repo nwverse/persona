@@ -11,9 +11,10 @@ import { managerOf, useRoster } from "../../lib/managers";
 import { otherManager, useChosenManager } from "../../lib/manager-choice";
 import { useLarkOn } from "../../lib/store";
 import { LANGUAGES, larkChatChoices, setTranslatePrefs, useTranslatePrefs, type TranslateChat } from "../../lib/translate";
+import { defaultReplyMode, setDefaultReplyMode, type ReplyTranslationMode } from "../../lib/reply-translation-mode";
 import { Button, cx, Dialog, IconButton, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { Monogram } from "../inbox/InboxParts";
+import { LarkAvatar } from "../inbox/InboxParts";
 import { Group, Row, Switch } from "./SettingsParts";
 
 const controlClass = "h-8 rounded-control bg-field px-2.5 text-[12.5px] text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]";
@@ -22,6 +23,7 @@ export function TranslationSettings({ onConfigure }: { onConfigure: () => void }
   const prefs = useTranslatePrefs();
   const [model, setModel] = useState<ModelPurposeBody | null>(null);
   const [picking, setPicking] = useState(false);
+  const [replyMode, setReplyMode] = useState(defaultReplyMode);
   const lark = useLarkOn();
   // The model shown is the default assistant's (the request names none). Its row opens Models, which edits the current
   // assistant's: with another assistant current the row doesn't go there, and says whose model it is.
@@ -41,6 +43,23 @@ export function TranslationSettings({ onConfigure }: { onConfigure: () => void }
           <Switch on={prefs.enabled} onChange={(on) => setTranslatePrefs({ enabled: on })} label={t("settings-translationsettings.auto")} />
         </Row>
         <Row label={t("settings-translationsettings.model")} anchor="translate-model" hint={model ? modelSummary(model.purpose, model.providers) : undefined} onClick={other ? undefined : onConfigure} />
+      </Group>
+      <Group title={t("settings-translationsettings.reply_group")} footer={t("settings-translationsettings.reply_footer")}>
+        <Row label={t("settings-translationsettings.reply_display")} anchor="translate-reply-display">
+          <select
+            value={replyMode}
+            onChange={(e) => {
+              const mode = e.target.value as ReplyTranslationMode;
+              setDefaultReplyMode(mode);
+              setReplyMode(mode);
+            }}
+            className={cx(controlClass, "min-w-[140px]")}
+            aria-label={t("settings-translationsettings.reply_display")}
+          >
+            <option value="bilingual">{t("chat-messageactions.translation_bilingual")}</option>
+            <option value="translation">{t("chat-messageactions.translation_only")}</option>
+          </select>
+        </Row>
       </Group>
       {prefs.enabled && (
         <>
@@ -84,7 +103,7 @@ export function TranslationSettings({ onConfigure }: { onConfigure: () => void }
  * the pinned and recent ones, searchable by name. */
 function ChatPicker({ selected, onClose, onSave }: { selected: TranslateChat[]; onClose: () => void; onSave: (chats: TranslateChat[]) => void }) {
   const [picked, setPicked] = useState(selected);
-  const [choices, setChoices] = useState<{ id: string; name: string; avatar?: string; is_group?: boolean }[] | null>(null);
+  const [choices, setChoices] = useState<Awaited<ReturnType<typeof larkChatChoices>> | null>(null);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
 
@@ -155,7 +174,7 @@ function ChatPicker({ selected, onClose, onSave }: { selected: TranslateChat[]; 
                 onClick={() => toggle(c)}
                 className="flex w-full items-center gap-3 rounded-[8px] px-2 py-1.5 text-left transition-colors hover:bg-hover"
               >
-                <Monogram name={c.name} size={28} square={conv?.is_group ?? true} src={conv?.avatar} />
+                <LarkAvatar name={c.name} size={28} avatarURL={conv?.avatar_url} avatar={conv?.avatar} />
                 <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{c.name}</span>
                 <span className={cx("flex size-[18px] shrink-0 items-center justify-center rounded-full", on ? "bg-accent text-white" : "shadow-[inset_0_0_0_1.5px_var(--line-strong)]")}>
                   {on && <Icon name="check" size={11} stroke={3} />}

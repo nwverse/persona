@@ -8,7 +8,7 @@
 //     {{template "shared/user_rules" .}}.
 //   - The file's last newline is not part of the prompt (editors add one). A prompt that ends with a newline
 //     has an empty last line.
-//   - mcp/<scene>/<tool>.md are the MCP tools' descriptions and input schemas, read as they are (mcp.go).
+//   - mcp/<scene>/<tool>.md are the MCP tools' descriptions and input schemas, rendered with MCPData (mcp.go).
 package prompts
 
 import (
@@ -116,11 +116,16 @@ var funcs = template.FuncMap{
 	"attr": func(s string) string {
 		return strings.NewReplacer("&", "&amp;", `"`, "&quot;", "<", "&lt;", ">", "&gt;").Replace(s)
 	},
-	"join": strings.Join,
+	"join":      strings.Join,
+	"hasPrefix": strings.HasPrefix,
 	// ctx is text for inside a context block, unable to close it (ContextBody).
 	"ctx": ContextBody,
+	// quote is untrusted one-line text as a JSON string with no '<', '>' or line break left in it (QuoteUntrusted).
+	"quote": QuoteUntrusted,
 	// output is an agent's words for inside an <agent_output> block, unable to open or close one (AgentOutput).
 	"output": AgentOutput,
+	// styleSample makes an untrusted owner style sample safe inside an isolated delimiter block (StyleSampleBody).
+	"styleSample": func(tag, s string) string { return StyleSampleBody(s, tag) },
 	// indent puts by before every line and ends with one newline.
 	"indent": func(by, s string) string {
 		lines := strings.Split(strings.TrimRight(s, "\n"), "\n")

@@ -1,12 +1,11 @@
 import Foundation
 import Observation
-#if os(iOS) || os(visionOS)
+import PersonaWire
 import UIKit
-#endif
 
 // Whether a conversation's page offers Voice Chat (docs/assistant/voice.md 6.1「显示条件」, 3.1「版本协商」), and the voice
-// extension's own read-only endpoints the app asks: /info, /models, /voices. Pure apart from the client calls; the Mac
-// compiles it and is told "not here"; Apple Vision Pro has the phone's call audio.
+// extension's own read-only endpoints the app asks: /info, /models, /voices. Pure apart from the client calls; Apple
+// Vision Pro has the phone's call audio.
 
 /// The extension's `GET /info` (docs/assistant/voice.md 5.6): which protocol it speaks and what it still needs.
 nonisolated struct VoiceInfo: Decodable, Equatable, Sendable {
@@ -110,17 +109,15 @@ nonisolated enum VoicePlatform: Equatable, Sendable {
     case other
 
     static var current: VoicePlatform {
-        #if os(iOS) || os(visionOS)
         .phone
-        #else
-        .other
-        #endif
     }
 }
 
 /// Whether Voice Chat is offered on a conversation, and if not, why (the 「+」 menu says the why).
 nonisolated enum VoiceAvailability: Equatable, Sendable {
-    case available(extensionID: String)
+    /// `manager`: the manager the extension runs on, which every request to it names (`manager(of:defaultID:)`); nil for
+    /// the default manager's.
+    case available(extensionID: String, manager: String? = nil)
     /// Not on this platform (the Mac).
     case unsupported
     /// No conversation to bind (the assistant's home before there is one).
@@ -151,19 +148,43 @@ nonisolated enum VoiceAvailability: Equatable, Sendable {
         extensions.first { $0.kind == "voice" && $0.status == "running" && validID($0.id) }
     }
 
+    /// The manager the requests to `voice` name (docs/protocol/protocol.md "Per-manager routing"): the merged list stamps
+    /// each item with its manager, and a request that names none goes to the default manager, which answers 404 for an
+    /// extension that runs on another (#21994). nil for the default's (`defaultID`; the hub's own assistant until the
+    /// roster is read, as `ManagerRoster.pushed` has it) and for an unstamped one (a hub from before managers): those
+    /// requests name none, as before.
+    static func manager(of voice: HubExtension, defaultID: String?) -> String? {
+        manager(named: voice.manager, defaultID: defaultID)
+    }
+
+    /// The same rule for a manager id the app already holds: the copy a Settings page shows (`ExtensionDetailView`), a
+    /// speech contribution's extension. nil for the default's and for none.
+    static func manager(named stamp: String?, defaultID: String?) -> String? {
+        let id = stamp.flatMap { $0.isEmpty ? nil : $0 } ?? ManagerRoster.assistant
+        return id == (defaultID.flatMap { $0.isEmpty ? nil : $0 } ?? ManagerRoster.assistant) ? nil : id
+    }
+
     /// Extension ids are a-z, 0-9, `_` and `-` (docs/extensions/extensions.md): anything else must not become a path.
     static func validID(_ id: String) -> Bool {
         !id.isEmpty && id.allSatisfy { ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "_" || $0 == "-" }
     }
 
-    /// `extensions`: the group's (`GET /api/v1/extensions`); nil while not known. `info`: the picked extension's /info.
-    static func evaluate(platform: VoicePlatform, session: Session?, extensions: [HubExtension]?, info: VoiceInfoState?) -> VoiceAvailability {
+    /// `extensions`: the group's (`GET /api/v1/extensions`); nil while not known. `info`: the picked extension's /info,
+    /// asked of `manager` (`manager(of:defaultID:)`), which an available one carries.
+    static func evaluate(platform: VoicePlatform, session: Session?, extensions: [HubExtension]?, info: VoiceInfoState?,
+                         manager: String? = nil) -> VoiceAvailability {
         guard platform == .phone else { return .unsupported }
         guard let session else { return .noConversation }
         guard session.origin != Self.meetingOrigin else { return .meetingRoom }
         // The composer's own rule: a call hands things over only where typing could. A conversation with no source
         // (herdr) takes messages without capabilities; a source has to say it does.
         guard session.canSend else { return .readOnly }
+        return evaluateExtension(extensions: extensions, info: info, manager: manager)
+    }
+
+    /// The hub's side alone: a voice extension that runs, speaks protocol 2 and is set up. A call to Persona (#9290) asks
+    /// only this when the app does not have the main conversation yet (a redial from Recents as the app launches).
+    static func evaluateExtension(extensions: [HubExtension]?, info: VoiceInfoState?, manager: String? = nil) -> VoiceAvailability {
         guard let extensions else { return .unknown }
         guard let voice = pick(extensions) else {
             if let waiting = extensions.first(where: { $0.kind == "voice" && $0.status == "needs_setup" }) {
@@ -178,7 +199,7 @@ nonisolated enum VoiceAvailability: Equatable, Sendable {
         case .info(let i)?:
             guard i.protocolVersion >= 2 else { return .outdated }
             guard i.setup.isEmpty else { return .needsSetup(i.setup) }
-            return .available(extensionID: voice.id)
+            return .available(extensionID: voice.id, manager: manager)
         }
     }
 }
@@ -278,6 +299,12 @@ nonisolated enum VoiceModelPick: Equatable, Sendable {
 }
 
 extension APIClient {
+    /// This client for the voice extension of `manager` (`VoiceAvailability.manager(of:defaultID:)`): every request names
+    /// that manager. nil, the default's: the client as it is, so its requests name none, as before.
+    func voiceManager(_ manager: String?) -> APIClient {
+        manager.map { self.manager($0) } ?? self
+    }
+
     /// `GET /api/v1/extensions/<id>/info`: the extension's protocol, or why it cannot be asked.
     func voiceInfo(_ extensionID: String) async -> VoiceInfoState {
         do {
@@ -330,11 +357,27 @@ extension APIClient {
 /// the voice extension's /info. Asked again after that and back in the foreground (the last answer stays until the new
 /// one comes, so the entry does not blink), and forgotten when a setting changed (the settings page calls `forget`).
 @MainActor @Observable final class VoiceSupport {
-    static let shared = VoiceSupport(watchesApp: true)
+    static let shared = VoiceSupport(watchesApp: true, defaultManager: { AppModel.shared.managerRosters[$0]?.defaultID })
 
     struct Probe: Equatable {
         var extensions: [HubExtension]
         var info: VoiceInfoState?
+        /// The roster's default manager when it was asked (nil: not read, or a hub without one).
+        var defaultID: String? = nil
+        /// The speech service the hub recommends while no voice extension can take a call (#23457, `calls.offer` of
+        /// GET /api/v1/extensions/-/speech-setup); nil when it can, when it offers none, and on a hub older than it.
+        var callsOffer: SpeechSetupOffer? = nil
+
+        /// The manager the picked voice extension runs on, which `info` was asked of and every request to it names;
+        /// nil for the default's.
+        var manager: String? {
+            VoiceAvailability.pick(extensions).flatMap(manager(of:))
+        }
+
+        /// The manager the requests to `ext` (one of `extensions`) name: nil for the default's.
+        func manager(of ext: HubExtension) -> String? {
+            VoiceAvailability.manager(of: ext, defaultID: defaultID)
+        }
     }
 
     static let ttl: TimeInterval = 60
@@ -342,34 +385,78 @@ extension APIClient {
     private(set) var probes: [String: Probe] = [:]
     /// When each group was last asked: kept apart from `probes`, so asking again and hearing the same does not redraw.
     @ObservationIgnored private var askedAt: [String: Date] = [:]
-    @ObservationIgnored private var asking: Set<String> = []
+    /// Each group's ask on its way: a second asker waits for it instead of reading a probe that is not there yet.
+    @ObservationIgnored private var asking: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    /// Each group's default manager as its roster says (nil until it is read): whose voice extension names none.
+    @ObservationIgnored private let defaultManager: @MainActor (String) -> String?
 
-    /// `watchesApp`: ask again when the app comes back to the foreground (the shared one).
-    init(watchesApp: Bool = false) {
-        #if os(iOS) || os(visionOS)
+    /// `watchesApp`: ask again when the app comes back to the foreground (the shared one). `defaultManager`: the group's
+    /// default manager (the app's rosters for the shared one).
+    init(watchesApp: Bool = false, defaultManager: @escaping @MainActor (String) -> String? = { _ in nil }) {
+        self.defaultManager = defaultManager
         guard watchesApp else { return }
         observers.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil,
                                                                 queue: .main) { @Sendable [weak self] _ in
             MainActor.assumeIsolated { self?.expire() }
         })
-        #endif
     }
 
     /// Whether `session`'s page offers a call, from what the group's hub said last.
     func availability(for session: Session?, group: String, platform: VoicePlatform = .current) -> VoiceAvailability {
         let probe = probes[group]
-        return VoiceAvailability.evaluate(platform: platform, session: session, extensions: probe?.extensions, info: probe?.info)
+        return VoiceAvailability.evaluate(platform: platform, session: session, extensions: probe?.extensions, info: probe?.info,
+                                          manager: probe?.manager)
     }
 
-    /// Asks the group's hub unless its answer is younger than a minute. Not on platforms without calls.
+    /// The speech service the group's hub recommends for calls while it can take none (#23457), as it said last.
+    func callsOffer(group: String) -> SpeechSetupOffer? { probes[group]?.callsOffer }
+
+    /// The hub's calls offer where `availability` misses only the hub's side (no voice extension, or one not set up):
+    /// its steps open instead of the refusal, from the composer's phone icon (#23457) and a call placed from Siri or
+    /// Recents (#23926). Nil for any other refusal, and while the hub offers nothing (an older hub, one that takes calls).
+    func callsSetupOffer(_ availability: VoiceAvailability, group: String) -> SpeechSetupOffer? {
+        switch availability {
+        case .noExtension, .needsSetup: callsOffer(group: group)
+        default: nil
+        }
+    }
+
+    /// What the calls offer's button does (#23457): posts `key` (nil: an offer that asks none) to the hub's calls setup
+    /// route, where the hub turns the service and voice on, checks and saves the key, and throws its words when it
+    /// refuses; then asks the hub again, so the next call goes through.
+    func setUpCalls(key: String?, api: APIClient) async throws {
+        let _: SpeechSetup = try await api.post("/api/v1/extensions/-/speech-setup/calls", body: CallsSetUp(key: key))
+        forget(group: api.group)
+        await refresh(group: api.group, api: api)
+    }
+
+    private nonisolated struct CallsSetUp: Encodable {
+        var key: String?
+    }
+
+    /// Whether the group's hub takes a call at all (its voice extension), whatever the conversation.
+    func extensionAvailability(group: String) -> VoiceAvailability {
+        let probe = probes[group]
+        return VoiceAvailability.evaluateExtension(extensions: probe?.extensions, info: probe?.info, manager: probe?.manager)
+    }
+
+    /// Asks the group's hub unless its answer is younger than a minute, and returns once the answer is in. Asked already
+    /// (the chat's page on a cold launch, then a call from Recents): it waits for that ask. Not on platforms without calls.
     func refresh(group: String, api: APIClient, now: Date = .now, platform: VoicePlatform = .current) async {
-        guard platform == .phone, !asking.contains(group) else { return }
+        guard platform == .phone else { return }
+        if let ask = asking[group] { return await ask.value }
         if let probe = probes[group], let at = askedAt[group], now.timeIntervalSince(at) < Self.ttl {
             if case .failed? = probe.info {} else { return }
         }
-        asking.insert(group)
-        defer { asking.remove(group) }
+        // On a task of its own: an asker that goes away (its page) leaves the answer to the ones still waiting.
+        let ask = Task { await self.ask(group: group, api: api, now: now) }
+        asking[group] = ask
+        await ask.value
+        asking[group] = nil
+    }
+
+    private func ask(group: String, api: APIClient, now: Date) async {
         let extensions: [HubExtension]
         do {
             extensions = try await api.plugins()
@@ -378,9 +465,11 @@ extension APIClient {
         } catch {
             return
         }
-        var info: VoiceInfoState?
-        if let voice = VoiceAvailability.pick(extensions) { info = await api.voiceInfo(voice.id) }
-        let probe = Probe(extensions: extensions, info: info)
+        var probe = Probe(extensions: extensions, info: nil, defaultID: defaultManager(group))
+        if let voice = VoiceAvailability.pick(extensions) { probe.info = await api.voiceManager(probe.manager).voiceInfo(voice.id) }
+        // A hub without the speech setup (older than #23457) answers 404: no offer, as before.
+        let setup: SpeechSetup? = try? await api.get("/api/v1/extensions/-/speech-setup")
+        probe.callsOffer = setup?.calls.ready == false ? setup?.calls.offer : nil
         askedAt[group] = now
         if probes[group] != probe { probes[group] = probe }
     }

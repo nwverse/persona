@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,8 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,6 +31,19 @@ type selfSetting struct {
 	set               func(ctx context.Context, v json.RawMessage) (*selfChange, error)
 	add               func(ctx context.Context, v json.RawMessage) (*selfChange, error)
 	remove            func(ctx context.Context, id string) (*selfChange, error)
+}
+
+func (s selfSetting) catalogEntry() assistantwire.Setting {
+	return assistantwire.Setting{Key: s.key, Title: s.title, About: s.about, Value: s.value, Actions: s.actions()}
+}
+
+// selfCatalog is the hub's own settings as persona_settings lists them.
+func (h *Hub) selfCatalog() []assistantwire.Setting {
+	list := []assistantwire.Setting{}
+	for _, s := range h.selfSettings() {
+		list = append(list, s.catalogEntry())
+	}
+	return list
 }
 
 // selfChange is a change waiting for the phone: what the card says, what it asks for, and how it is made.
@@ -58,6 +73,9 @@ func (h *Hub) selfSettings() []selfSetting {
 	var out []selfSetting
 	if h.store != nil {
 		out = append(out, h.blockedClaudeDirsSetting())
+	}
+	if h.push != nil && h.push.store != nil { // the switch lives in hub_settings
+		out = append(out, h.pushGradingSelfSetting())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].key < out[j].key })
 	return out
@@ -90,46 +108,67 @@ func (h *Hub) toolPersonaSettings(ctx context.Context, from string, m *Machine, 
 		}
 		return "", fmt.Errorf("no setting %q (action list shows them)", a.Key)
 	}
-	var change *selfChange
-	var err error
-	switch {
-	case a.Action == "get":
-		return s.get(ctx)
-	case a.Action == "set" && s.set != nil:
-		change, err = s.set(ctx, a.Value)
-	case a.Action == "add" && s.add != nil:
-		change, err = s.add(ctx, a.Value)
-	case a.Action == "remove" && s.remove != nil:
-		change, err = s.remove(ctx, a.ID)
-	default:
-		return "", fmt.Errorf("%s does not take %q (it takes %s)", s.key, a.Action, strings.Join(s.actions(), ", "))
+	build := func(ctx context.Context) (*selfChange, error) {
+		switch {
+		case a.Action == "set" && s.set != nil:
+			return s.set(ctx, a.Value)
+		case a.Action == "add" && s.add != nil:
+			return s.add(ctx, a.Value)
+		case a.Action == "remove" && s.remove != nil:
+			return s.remove(ctx, a.ID)
+		default:
+			return nil, fmt.Errorf("%s does not take %q (it takes %s)", s.key, a.Action, strings.Join(s.actions(), ", "))
+		}
 	}
+	if a.Action == "get" {
+		return s.get(ctx)
+	}
+	change, err := build(ctx)
 	if err != nil {
 		return "", err
 	}
 	if change.apply == nil {
 		return change.summary, nil // nothing to change
 	}
-	shown, _ := json.Marshal(map[string]string{"setting": s.title, "action": a.Action})
+	sensitive := proto.SecretKey(s.key)
+	for _, f := range change.fields {
+		if f.Secret {
+			sensitive = true
+			break
+		}
+	}
+	payload := map[string]any{"setting": s.title, "key": s.key, "action": a.Action}
+	if sensitive {
+		payload["redacted"] = true
+	} else if len(bytes.TrimSpace(a.Value)) > 0 {
+		if redacted := proto.RedactArgs(a.Value); redacted != "" {
+			payload["value"] = json.RawMessage(redacted)
+		}
+	} else if a.Action == "remove" && strings.TrimSpace(a.ID) != "" {
+		payload["id"] = a.ID
+	}
+	shown, _ := json.Marshal(payload)
 	ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: m.cfg.ID, SessionID: sessionID, Kind: proto.IxPermission,
 		ToolName: "persona_settings", Summary: change.summary, ToolInput: shown, Fields: change.fields, SessionTitle: "Persona",
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC()}
-	r, err := h.waitMCPApproval(ctx, ix, report)
-	if err != nil {
-		return "", err
-	}
-	if !r.UserAllowed() { // only the user's own answer counts: an expired card, or one answered for them, is no decline (#3722)
-		if r.UserDenied() {
-			return "The user declined the change: nothing changed.", nil
-		}
-		return prompts.RenderSettingUnanswered(), nil
-	}
-	for _, f := range change.fields {
-		if !f.Optional && strings.TrimSpace(r.Values[f.Key]) == "" {
-			return "", fmt.Errorf("%s was left empty on the phone: nothing changed", f.Label)
-		}
-	}
-	return change.apply(ctx, r.Values)
+		DecisionClass: proto.SettingDecisionClass(s.key, a.Action, len(change.fields) > 0),
+		CreatedAt:     time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC()}
+	original := *change
+	out, err := h.waitPreparedSetting(ctx, from, ix, m.cfg.ID+"\x00"+sessionID+"\x00"+s.key,
+		func(ctx context.Context, r proto.Resolution) (string, error) {
+			// Rebuild from current state and execute only that fresh operation. The
+			// closure shown before a question may have captured a stale before/after.
+			fresh, err := build(ctx)
+			if err != nil || fresh == nil || fresh.apply == nil || fresh.summary != original.summary {
+				return "", approval.ErrStale
+			}
+			for _, f := range fresh.fields {
+				if !f.Optional && strings.TrimSpace(r.Values[f.Key]) == "" {
+					return "", fmt.Errorf("%s was left empty on the phone: nothing changed", f.Label)
+				}
+			}
+			return fresh.apply(ctx, r.Values)
+		}, report)
+	return out.Text, err
 }
 
 func orNone(s string) string {
@@ -146,18 +185,14 @@ func orNone(s string) string {
 // (#5907). When the caller stops waiting, so does the manager, which withdraws its card (serveBus's Cancels). Reading
 // (get) shows no card and keeps the two minutes.
 func (h *Hub) managerSettingsTool(ctx context.Context, id, action string, params any) (string, error) {
-	raw, err := json.Marshal(params)
-	if err != nil {
-		return "", err
-	}
-	call := h.callBus
+	c := h.managerCaller(id)
 	if action != "get" {
-		call = h.callBusAsIs
+		c.call = h.callBusAsIs
 	}
 	var res struct {
 		Text string `json:"text"`
 	}
-	if err := call(ctx, id, extwire.MethodHubCall, extwire.HubCall{Method: extwire.HubSettingsTool, Params: raw}, &res); err != nil {
+	if err := callExtensionManager(ctx, c, extwire.HubSettingsTool, params, &res); err != nil {
 		return "", err
 	}
 	return res.Text, nil

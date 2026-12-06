@@ -6,7 +6,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +30,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.res.stringResource
@@ -254,6 +257,8 @@ fun JGroupItem(
     separate: Boolean = false,
     holder: Status? = null,
     grouped: Boolean = false,
+    dividerInset: Dp? = null,
+    showTopDivider: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = PersonaTheme.palette
@@ -275,14 +280,14 @@ fun JGroupItem(
                     .then(if (separate) Modifier.border(1.dp, Brush.verticalGradient(listOf(palette.strokeTop, palette.strokeBottom)), shape) else Modifier)
                     .drawBehind {
                         if (!separate && position.first) drawLine(palette.strokeTop.copy(alpha = 0.6f), Offset(radius.toPx(), 0f), Offset(size.width - radius.toPx(), 0f), 1.dp.toPx())
-                        if (!separate && !position.first) drawLine(palette.line, Offset(16.dp.toPx(), 0f), Offset(size.width - 16.dp.toPx(), 0f), 1.dp.toPx())
+                        if (!separate && !position.first && showTopDivider) drawLine(palette.line, Offset((dividerInset ?: 16.dp).toPx(), 0f), Offset(size.width - 16.dp.toPx(), 0f), 1.dp.toPx())
                     },
                 content = content,
             )
             AppStyle.Brief -> Column(
                 Modifier.fillMaxWidth()
                     .then(if (separate) Modifier.clip(shape).background(palette.surface) else Modifier)
-                    .drawBehind { if (!separate && !position.first) drawLine(palette.line, Offset(0f, 0f), Offset(size.width, 0f), 1.dp.toPx()) },
+                    .drawBehind { if (!separate && !position.first && showTopDivider) drawLine(palette.line, Offset(dividerInset?.toPx() ?: 0f, 0f), Offset(size.width, 0f), 1.dp.toPx()) },
                 content = content,
             )
             AppStyle.Board -> if (separate) Column(
@@ -297,7 +302,7 @@ fun JGroupItem(
                         drawLine(palette.line, Offset(0f, 0f), Offset(0f, size.height), w)
                         drawLine(palette.line, Offset(size.width - w, 0f), Offset(size.width - w, size.height), w)
                         if (position.first) drawLine(palette.line, Offset(0f, w / 2), Offset(size.width, w / 2), w)
-                        else drawLine(palette.line, Offset(14.dp.toPx(), 0f), Offset(size.width, 0f), w)
+                        else if (showTopDivider) drawLine(palette.line, Offset((dividerInset ?: 14.dp).toPx(), 0f), Offset(size.width, 0f), w)
                         if (position.last) drawLine(palette.line, Offset(0f, size.height - w / 2), Offset(size.width, size.height - w / 2), w)
                     },
                 content = content,
@@ -357,6 +362,10 @@ fun JRow(
     leadingIconTint: Color? = null,
     /** The start of the title in the quiet ink, drawn before [title]: a hub conversation title's day and kind ("1101 | Fix | "), so its topic is what the eye finds (iOS `ConversationTitle`). */
     titleLead: String? = null,
+    /** A subtitle with part of it marked (a search match). Drawn instead of [subtitle] when set, on one line. */
+    subtitleMark: AnnotatedString? = null,
+    /** Lines the title may take before it ends in an ellipsis; rows whose labels must remain readable pass more than one. */
+    titleLines: Int = 1,
 ) {
     val palette = PersonaTheme.palette
     RowFrame(modifier, onClick, onLongClick, null, enabled, selected, value, trailing, chevron, changingValue, role) {
@@ -368,16 +377,20 @@ fun JRow(
         Column(Modifier.weight(1f)) {
             val titleText: @Composable (Modifier) -> Unit = { m ->
                 val ink = if (destructive) palette.danger.text else palette.ink
-                if (titleLead == null) Text(title, m, style = PersonaTheme.type.body, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (titleLead == null) Text(title, m, style = PersonaTheme.type.body, color = ink, maxLines = titleLines, overflow = TextOverflow.Ellipsis)
                 else Text(buildAnnotatedString { withStyle(SpanStyle(color = palette.ink3)) { append(titleLead) }; append(title) }, m,
-                    style = PersonaTheme.type.body, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    style = PersonaTheme.type.body, color = ink, maxLines = titleLines, overflow = TextOverflow.Ellipsis)
             }
             if (titleAccessory == null) titleText(Modifier)
             else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                 titleText(Modifier.weight(1f, fill = false))
                 titleAccessory()
             }
-            subtitle?.let { Text(it, style = PersonaTheme.type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink2, maxLines = subtitleLines, overflow = TextOverflow.Ellipsis) }
+            val caption = PersonaTheme.type.caption.copy(fontWeight = FontWeight.Normal)
+            when {
+                subtitleMark != null -> Text(subtitleMark, style = caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                subtitle != null -> Text(subtitle, style = caption, color = palette.ink2, maxLines = subtitleLines, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }
@@ -429,6 +442,7 @@ private fun RowFrame(
     Row(
         modifier.fillMaxWidth().heightIn(min = if (drawer) HomeTokens.drawerRowHeight else 56.dp)
             .then(if (drawer) Modifier.clip(RoundedCornerShape(Tokens.Radius.control)).background(if (selected) palette.sunken else Color.Transparent) else Modifier.selectedRow(selected))
+            .then(if (drawer && selected) Modifier.semantics { this.selected = true } else Modifier)
             .onSecondaryClick(onLongClick)
             .then(if (onClick != null || onLongClick != null) Modifier.combinedClickable(enabled = enabled, role = role, onClickLabel = onClickLabel, onClick = onClick ?: {}, onLongClick = onLongClick) else Modifier)
             .stableAlpha(if (enabled) 1f else 0.45f).padding(horizontal = if (drawer) Tokens.Space.m else rowPadding, vertical = if (drawer) Tokens.Space.xs else 10.dp.dense),
@@ -457,8 +471,10 @@ fun JSwitchRow(
     enabled: Boolean = true,
     /** Lines the subtitle may take before it ends in an ellipsis; a line that must be read in full passes [Int.MAX_VALUE]. */
     subtitleLines: Int = 2,
+    /** Lines the title may take before it ends in an ellipsis; labels that must remain readable pass more than one. */
+    titleLines: Int = 1,
 ) = JRow(title, modifier, subtitle, leadingIcon, value = null, onClick = { onCheckedChange(!checked) }, chevron = false, enabled = enabled,
-    subtitleLines = subtitleLines, trailing = { JSwitch(checked, null, enabled = enabled) }, role = Role.Switch)
+    subtitleLines = subtitleLines, titleLines = titleLines, trailing = { JSwitch(checked, null, enabled = enabled) }, role = Role.Switch)
 
 /**
  * A card: a frosted panel, a wash card, or a bordered strip. [status] tints the glass edge and gives board
@@ -663,26 +679,114 @@ fun JCodeBlock(
     modifier: Modifier = Modifier,
     maxLines: Int = Int.MAX_VALUE,
     small: Boolean = false,
+    scrollHorizontally: Boolean = false,
     onTextLayout: (androidx.compose.ui.text.TextLayoutResult) -> Unit = {},
     header: (@Composable () -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
-    val shape = RoundedCornerShape(if (PersonaTheme.style == AppStyle.Board) 6.dp.corner else 14.dp.corner)
-    val box = Modifier.fillMaxWidth().clip(shape).background(if (PersonaTheme.style == AppStyle.Brief) palette.background else palette.sunken)
-        .then(if (PersonaTheme.style == AppStyle.Brief) Modifier.border(1.dp, palette.line, shape) else Modifier)
+    val shape = RoundedCornerShape(when (PersonaTheme.style) {
+        AppStyle.Board -> 6.dp.corner
+        AppStyle.Brief -> RichTextTokens.briefCodeRadius.corner
+        AppStyle.Glass -> 14.dp.corner
+    })
+    val box = Modifier.fillMaxWidth().clip(shape).background(palette.codeSurface)
+        .then(if (palette.codeBorder.alpha > 0f) Modifier.border(RichTextTokens.codeBorder, palette.codeBorder, shape) else Modifier)
     val inset = 14.dp.dense
+    val scroll = if (scrollHorizontally) Modifier.horizontalScroll(androidx.compose.foundation.rememberScrollState()) else Modifier
     val text: @Composable (Modifier) -> Unit = { m ->
         SelectableOnItsOwn {
             Text(
-                code, style = if (small) PersonaTheme.type.codeSmall else PersonaTheme.type.code, color = palette.ink, maxLines = maxLines, overflow = TextOverflow.Ellipsis,
-                onTextLayout = onTextLayout, modifier = m.padding(inset),
+                code, style = if (small) PersonaTheme.type.codeSmall else PersonaTheme.type.code, color = palette.ink,
+                maxLines = maxLines, softWrap = !scrollHorizontally, overflow = TextOverflow.Ellipsis,
+                onTextLayout = onTextLayout, modifier = m.then(scroll).padding(inset),
             )
         }
     }
     if (header == null) text(modifier.then(box))
     else Column(modifier.then(box)) {
         // the title bar is not code: a selection of the message leaves its language and Copy out
-        DisableSelection { header() }
+        DisableSelection { InterfaceContent { header() } }
         text(Modifier.fillMaxWidth())
+    }
+}
+
+/**
+ * What a page that loads is in (iOS `Loadable`, with the two cases a phone also needs): [Loading] before anything has
+ * arrived, [Loaded] with the value (kept while it reloads or when the reload failed, so a cache is never shown as a fresh
+ * or empty answer), and [Failed] when there is nothing to show. Drawn by [jLoadableContent].
+ */
+sealed interface JLoadable<out T> {
+    /** First load, or a retry after [Failed]: a spinner. */
+    data object Loading : JLoadable<Nothing>
+
+    /**
+     * [value] is on screen. [refreshing] is a reload under way (the page's pull indicator, the content stays). [failure] is why
+     * the last reload failed over it: said above the content with Retry, and over an empty [value] it replaces the empty
+     * state (a failed read is not "nothing here").
+     */
+    data class Loaded<out T>(val value: T, val refreshing: Boolean = false, val failure: String? = null) : JLoadable<T>
+
+    /** Nothing to show and why; [title] heads the reason when the page has a name for what failed. */
+    data class Failed(val message: String, val title: String? = null) : JLoadable<Nothing>
+}
+
+/** A reload is under way over content: feed it to [JListPage]'s `refreshing`. */
+val JLoadable<*>.isRefreshing: Boolean get() = this is JLoadable.Loaded<*> && refreshing
+
+/** Which of the four things a [JLoadable] draws (the choice [jLoadableContent] makes, apart from drawing). */
+internal enum class LoadableSlot { Loading, Failure, Empty, Content }
+
+internal fun <T> loadableSlot(state: JLoadable<T>, isEmpty: (T) -> Boolean, hasEmpty: Boolean): LoadableSlot = when (state) {
+    JLoadable.Loading -> LoadableSlot.Loading
+    is JLoadable.Failed -> LoadableSlot.Failure
+    is JLoadable.Loaded -> when {
+        !hasEmpty || !isEmpty(state.value) -> LoadableSlot.Content
+        state.failure != null -> LoadableSlot.Failure
+        else -> LoadableSlot.Empty
+    }
+}
+
+/** The list item keys [jLoadableContent] uses, for scrolling and tests. */
+object LoadableKeys {
+    const val Loading = "loadable-loading"
+    const val Failure = "loadable-failure"
+    const val Reload = "loadable-reload-failure"
+}
+
+/**
+ * A [JLoadable] drawn the one way inside a [JListPage]: a centered spinner ([loadingText] under it), the [content], or the
+ * failure with Retry ([onRetry] null: no Retry). Over loaded content a failed reload is a line above it, not a page error.
+ * [empty] is the page's own empty state, drawn when [isEmpty] says the loaded value has nothing; without it [content]
+ * gets the value as it is.
+ */
+fun <T> LazyListScope.jLoadableContent(
+    state: JLoadable<T>,
+    onRetry: (() -> Unit)? = null,
+    loadingText: String? = null,
+    isEmpty: (T) -> Boolean = { false },
+    empty: (LazyListScope.() -> Unit)? = null,
+    content: LazyListScope.(T) -> Unit,
+) {
+    when (loadableSlot(state, isEmpty, hasEmpty = empty != null)) {
+        LoadableSlot.Loading -> item(LoadableKeys.Loading) { JLoading(text = loadingText) }
+        LoadableSlot.Failure -> {
+            val title = (state as? JLoadable.Failed)?.title
+            val message = (state as? JLoadable.Failed)?.message ?: (state as JLoadable.Loaded<T>).failure.orEmpty()
+            item(LoadableKeys.Failure) {
+                JNotice(message, Modifier.padding(top = Tokens.Space.m), title = title, status = Status.NeedsYou,
+                    actionLabel = onRetry?.let { stringResource(R.string.designsystem_retry) }, onAction = onRetry)
+            }
+        }
+        LoadableSlot.Empty -> requireNotNull(empty)()
+        LoadableSlot.Content -> {
+            val loaded = state as JLoadable.Loaded<T>
+            loaded.failure?.let { why ->
+                item(LoadableKeys.Reload) {
+                    JNotice(why, Modifier.padding(top = Tokens.Space.m), status = Status.NeedsYou,
+                        actionLabel = onRetry?.let { stringResource(R.string.designsystem_retry) }, onAction = onRetry, inlineAction = true)
+                }
+            }
+            content(loaded.value)
+        }
     }
 }

@@ -48,7 +48,7 @@ func (s *Service) toolAgentAutoname(ctx context.Context, machine, self string, a
 	now := time.Now().UTC()
 	ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission, ToolName: "agent_autoname",
 		Summary: i18n.T(l, "assistant-tools.autoname_card", i18n.Args{"agent": agentLabel(c), "machine": am.Name}), ToolInput: args,
-		SessionTitle: "Persona", CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute)}
+		SessionTitle: "Persona", DecisionClass: proto.DecisionOwnerKnows, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute)}
 	if conv, ok := s.session(ctx, machine, self); ok {
 		ix.Cwd = conv.Cwd
 	}
@@ -60,7 +60,7 @@ func (s *Service) toolAgentAutoname(ctx context.Context, machine, self string, a
 		return "", err
 	}
 	if r.Allow == nil || !*r.Allow {
-		return "The user declined on the phone (or did not answer): nothing was renamed.", nil
+		return outboundNotDone(r.Outcome(), "The user declined on the phone: nothing was renamed.", "nothing was renamed"), nil
 	}
 	res, err := s.requestAgentName(ctx, am.ID, c.SessionID)
 	if err != nil {

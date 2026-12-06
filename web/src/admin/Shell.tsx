@@ -2,6 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { t } from "../i18n";
 import { glideStyle } from "../lib/glide";
+import { useMacChromeMode } from "../lib/mac-chrome";
 import { Button, cx, Dialog, EASE, toast } from "../ui/atoms";
 import { BUSY_MOTION, spinStyle } from "../lib/busy-motion";
 import { setTheme, useTheme, type Theme } from "../views/theme";
@@ -19,12 +20,16 @@ import { Machines } from "./pages/Machines";
 import { Network } from "./pages/Network";
 import { OverviewPage } from "./pages/Overview";
 import { Peers } from "./pages/Peers";
+import { Sharing } from "./pages/Sharing";
 import { UsageSourcesPage } from "./pages/UsageSources";
 
 export function Shell({ hubName, onLogout }: { hubName: string; onLogout: () => void }) {
   const page = usePage();
   const shared = useShared();
   const name = shared.hubName || hubName;
+  // Under the desktop's macOS unified titlebar the window controls sit over the sidebar's top: it keeps the main app's
+  // inset and drag strip there (styles.css, #16992). Full screen has no controls to clear.
+  const chromeMode = useMacChromeMode();
 
   // The banner and TLS state are needed on every page: one overview fetch when the shell opens.
   useEffect(() => {
@@ -53,8 +58,8 @@ export function Shell({ hubName, onLogout }: { hubName: string; onLogout: () => 
   };
 
   return (
-    <div className="flex h-full flex-col bg-page lg:flex-row">
-      <aside className="hidden w-[232px] shrink-0 flex-col border-r border-line bg-canvas lg:flex">
+    <div data-admin-shell data-mac-chrome={chromeMode} className="flex h-full flex-col bg-page lg:flex-row">
+      <aside data-admin-sidebar className="hidden w-[232px] shrink-0 flex-col border-r border-line bg-canvas lg:flex">
         <Brand name={name} />
         <SideNav page={page} />
         <div className="mt-auto border-t border-line p-2.5">
@@ -103,6 +108,7 @@ export function Shell({ hubName, onLogout }: { hubName: string; onLogout: () => 
             {page === "machines" && <Machines />}
             {page === "peers" && <Peers />}
             {page === "devices" && <Devices />}
+            {page === "sharing" && <Sharing />}
             {page === "extensions" && <Extensions />}
             {page === "assistant" && <Assistant />}
             {page === "usage" && <UsageSourcesPage />}
@@ -197,7 +203,7 @@ function ThemeSwitch({ compact }: { compact?: boolean }) {
           title={o.label}
           onClick={() => setTheme(o.t)}
           className={cx(
-            "flex h-7 items-center justify-center rounded-[7px] transition-[background-color,color] duration-150",
+            "flex h-7 items-center justify-center rounded-[6px] transition-[background-color,color] duration-150",
             compact ? "w-7" : "flex-1",
             theme === o.t ? "bg-surface text-ink shadow-btn" : "text-ink-3 hover:text-ink-2",
           )}

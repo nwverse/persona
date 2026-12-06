@@ -1,4 +1,5 @@
 import SwiftUI
+import PersonaWire
 
 /// Settings › Extensions › Extension Market (docs/extensions/extensions.md「Extension marketplace」): the plugins of every market the hub has, searched and filtered by
 /// market; a row each with its name, version, what it does, its tags and how it stands on this hub. The markets
@@ -12,12 +13,8 @@ struct ExtensionMarketView: View {
             // Laid out as Knowledge's kind chips under its search field: a compact section whose row has no inset of its own,
             // so the chips sit right under the search field and line up with the cards below.
             if page.markets.count > 1 {
-                #if os(macOS)
-                marketChips
-                #else
                 Section { marketChips }
                     .listSectionSpacing(.compact)
-                #endif
             }
             ForEach(page.markets.filter { $0.error?.isEmpty == false }) { m in
                 Section {
@@ -76,18 +73,6 @@ struct ExtensionMarketView: View {
                     Button { Task { await page.load() } } label: { Text("Retry [Components b8784c]").lineLimit(1) }
                 }
             }
-            #if os(macOS)
-            // In the page, as the Mac's settings panes have their buttons (#1223): the window's toolbar put it over the
-            // settings list's column.
-            if !page.markets.isEmpty {
-                Section {
-                    NavigationLink(value: SettingsPage.pluginMarkets) {
-                        Label { Text("Manage Markets").lineLimit(1) } icon: { ThemedIcon(Theme.Icon.pluginMarket) }
-                    }
-                    .accessibilityIdentifier("market-manage")
-                }
-            }
-            #endif
         }
         .themedPage()
         #if os(iOS) || os(visionOS)
@@ -168,11 +153,19 @@ private struct MarketExtensionRow: View {
             if let d = item.description, !d.isEmpty {
                 Text(d).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(2)
             }
-            let tags = (showsMarket ? [item.marketName ?? ""] : []) + (item.tags ?? [])
-            if tags.contains(where: { !$0.isEmpty }) {
+            let clientSupport = ExtensionClientSupportPresentation(clients: item.clients)
+            let marketLabel = showsMarket ? item.marketName?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            let tagList = (item.tags ?? []).filter { !$0.isEmpty }
+            if marketLabel?.isEmpty == false || clientSupport.badgeText != nil || !tagList.isEmpty {
                 FlowLayoutRow {
-                    ForEach(Array(tags.filter { !$0.isEmpty }.enumerated()), id: \.offset) { i, t in
-                        Chip(text: t, symbol: showsMarket && i == 0 ? Theme.Icon.pluginMarket : nil, look: showsMarket && i == 0 ? .outline : .neutral)
+                    if let marketLabel, !marketLabel.isEmpty {
+                        Chip(text: marketLabel, symbol: Theme.Icon.pluginMarket, look: .outline)
+                    }
+                    if clientSupport.badgeText != nil {
+                        ExtensionClientSupportView(presentation: clientSupport, compact: true)
+                    }
+                    ForEach(Array(tagList.enumerated()), id: \.offset) { _, tag in
+                        Chip(text: tag, look: .neutral)
                     }
                 }
             }
@@ -258,9 +251,9 @@ struct MarketExtensionDetailView: View {
         .overlay { if page.item == nil && page.error == nil { ProgressView() } }
         .detailTitle(page.item?.name ?? String(localized: "Extensions"))
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("Turn Off Dependent Extensions and Uninstall?", isPresented: Binding(
+        .accessibleConfirmationDialog("Turn Off Dependent Extensions and Uninstall?", isPresented: Binding(
             get: { page.uninstallConfirmation != nil }, set: { if !$0 { page.uninstallConfirmation = nil } }),
-            titleVisibility: .visible) {
+            titleVisibility: .visible, hasCancel: true) {
             Button(role: .destructive) {
                 Task {
                     if await page.uninstall(cascade: true, members: page.removingMembers) { done(.uninstall) }
@@ -336,6 +329,10 @@ struct MarketExtensionDetailView: View {
             }
             .padding(.vertical, Theme.Space.xs)
             if let d = p.description, !d.isEmpty { Text(d).font(Theme.Font.secondary).foregroundStyle(.secondary) }
+            let clientSupport = ExtensionClientSupportPresentation(clients: p.clients)
+            if clientSupport.hasContent {
+                ExtensionClientSupportView(presentation: clientSupport)
+            }
             if let tags = p.tags, !tags.isEmpty {
                 FlowLayoutRow { ForEach(tags, id: \.self) { Chip(text: $0) } }
             }
@@ -371,7 +368,7 @@ struct MarketExtensionDetailView: View {
                 .tint(Theme.danger) // a Mac form draws a button in the accent whatever its role (#1512)
                 .disabled(page.working)
                 .accessibilityIdentifier("market-uninstall")
-                .confirmationDialog("Uninstall “\(p.name)”?", isPresented: $confirmRemove, titleVisibility: .visible) {
+                .accessibleConfirmationDialog("Uninstall “\(p.name)”?", isPresented: $confirmRemove, titleVisibility: .visible, hasCancel: true) {
                     Button(role: .destructive) {
                         Task { if await page.uninstall() { done(.uninstall) } }
                     } label: { Text(page.isPack ? String(localized: "Pack Only") : String(localized: "Uninstall")).lineLimit(1) }
@@ -503,6 +500,10 @@ struct ExtensionInstallSheet: View {
                     LabeledContent(upgrade ? String(localized: "Update [Extension Market Views 94996c]") : String(localized: "Version"),
                                    value: upgrade ? "\(preview.from ?? "") → \(preview.manifest.version ?? "")" : preview.manifest.version ?? "")
                     if let d = preview.manifest.description, !d.isEmpty { Text(d).font(Theme.Font.secondary).foregroundStyle(.secondary) }
+                    let clientSupport = ExtensionClientSupportPresentation(clients: preview.manifest.clients)
+                    if clientSupport.hasContent {
+                        ExtensionClientSupportView(presentation: clientSupport)
+                    }
                 }
                 if let dependencies = preview.depends, !dependencies.isEmpty {
                     Section {
@@ -601,9 +602,6 @@ struct ExtensionInstallSheet: View {
                 }
             }
         }
-        #if os(macOS)
-        .macSheet()
-        #endif
     }
 }
 
@@ -650,15 +648,6 @@ struct ExtensionMarketsView: View {
             if let e = page.error {
                 Section { LoadProblem(text: e) }
             }
-            #if os(macOS)
-            Section {
-                HStack {
-                    Spacer(minLength: 0)
-                    Button("Add Market…") { adding = true }.lineLimit(1).formButton()
-                        .accessibilityIdentifier("market-add")
-                }
-            }
-            #endif
         }
         .themedPage()
         .overlay { if page.markets.isEmpty && page.loading { ProgressView() } }
@@ -743,7 +732,7 @@ private struct MarketRow: View {
             .buttonStyle(.borderless)
             .foregroundStyle(Theme.danger) // a Mac borderless button draws its role in the accent
             .accessibilityIdentifier("market-remove-\(market.id)")
-            .confirmationDialog("Delete market “\(market.title)”?", isPresented: $confirmRemove, titleVisibility: .visible) {
+            .accessibleConfirmationDialog("Delete market “\(market.title)”?", isPresented: $confirmRemove, titleVisibility: .visible, hasCancel: true) {
                 Button(role: .destructive) { act(.remove) } label: { Text("Delete").lineLimit(1) }
                     .accessibilityIdentifier("market-remove-confirm")
                 Button("Cancel", role: .cancel) {}
@@ -796,17 +785,11 @@ private struct ExtensionRemovalNoticeSheet: View {
             .navigationTitle(notice.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(action: done) { Text("OK [Recordings Section de32e2]").lineLimit(1) }
-                        .accessibilityIdentifier("market-removal-done")
-                }
+                SheetClose(id: "market-removal-close", action: done)
             }
         }
         .interactiveDismissDisabled()
         .presentationDetents([.medium, .large])
-        #if os(macOS)
-        .macSheet()
-        #endif
     }
 }
 
@@ -879,19 +862,12 @@ private struct MarketTokenSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .sheetCancel(unsaved: !spec.isEmpty || !token.isEmpty) { dismiss() }
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button { submit(clearing: false) } label: {
-                        if busy { ProgressView() } else { Text(asksSpec ? String(localized: "Add [Beautiful U I Bridge 7a8a11]") : String(localized: "Save")).lineLimit(1) }
-                    }
-                    .disabled(busy || (asksSpec ? spec.trimmingCharacters(in: .whitespaces).isEmpty : token.trimmingCharacters(in: .whitespaces).isEmpty))
-                    .accessibilityIdentifier("market-save")
-                }
+                SheetConfirm(id: "market-save",
+                             disabled: asksSpec ? spec.trimmingCharacters(in: .whitespaces).isEmpty : token.trimmingCharacters(in: .whitespaces).isEmpty,
+                             busy: busy) { submit(clearing: false) }
             }
         }
         .presentationDetents([.medium, .large])
-        #if os(macOS)
-        .macSheet()
-        #endif
     }
 
     private func submit(clearing: Bool) {

@@ -3,6 +3,7 @@ package persona.core.domain.sort
 import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
 import persona.core.contracts.Session
+import persona.core.contracts.countsAsNeedsYou
 import persona.core.contracts.SessionKey
 import persona.core.contracts.parseTime
 import java.time.Instant
@@ -18,13 +19,26 @@ data class NeedsYouRow(val key: SessionKey, val cards: List<Interaction>, val si
         get() = cards.singleOrNull()?.takeIf { it.sessionId.isEmpty() }?.let { "card:${it.id}" } ?: "agent:${key.path}"
 }
 
-/** The cards the Agents tab lists: none of the Persona tab's own conversations. */
+/** A hidden session or its hidden home cannot add a pending card to a visible list or count. */
+fun Interaction.isDirectoryVisible(sessions: Map<SessionKey, Session>): Boolean =
+    sessions[sessionKey]?.hiddenByDirectory != true && sessions[homeKey]?.hiddenByDirectory != true
+
+/** Hidden rows and rows folded under them contribute no waiting state. */
+fun directoryVisibleSessions(sessions: List<Session>): List<Session> {
+    val hidden = sessions.filter(Session::hiddenByDirectory).mapTo(HashSet(), Session::key)
+    if (hidden.isEmpty()) return sessions
+    return sessions.filterNot { it.hiddenByDirectory || it.foldedUnderKey?.let(hidden::contains) == true }
+}
+
+/** The Agents tab lists one authoritative card per request from visible agents outside the Persona tab. */
 fun needsYouCards(cards: List<Interaction>, sessions: Map<SessionKey, Session>): List<Interaction> =
-    cards.filter { sessions[it.sessionKey]?.assistant != true }
+    cards.filter {
+        !it.isDisplayMirror && it.isDirectoryVisible(sessions) && (sessions[it.homeKey] ?: sessions[it.sessionKey])?.assistant != true
+    }
 
 /** The sessions that wait for the user whether or not a card was read; never the Persona tab's own conversations. */
 fun needsYouWaiting(sessions: List<Session>): List<Session> =
-    sessions.filter { !it.assistant && it.agentState == AgentState.NeedsYou }
+    foldedSessions(directoryVisibleSessions(sessions)).filter { !it.assistant && it.agentState == AgentState.NeedsYou }
 
 /**
  * The rows for [cards] (pending) and [waiting] (sessions in Needs you): a session's cards under it, oldest first, the
@@ -35,21 +49,22 @@ fun needsYouWaiting(sessions: List<Session>): List<Session> =
 fun needsYouRows(cards: List<Interaction>, waiting: List<Session>): List<NeedsYouRow> {
     val rows = ArrayList<NeedsYouRow>()
     val at = HashMap<SessionKey, Int>()
-    cards.sortedBy { parseTime(it.createdAt) ?: Instant.MIN }.forEach { card ->
-        val i = at[card.sessionKey]
+    cards.distinctBy { it.id }.sortedBy { parseTime(it.createdAt) ?: Instant.MIN }.forEach { card ->
+        val i = at[card.homeKey]
         when {
             card.sessionId.isEmpty() -> rows += NeedsYouRow(card.sessionKey, listOf(card), parseTime(card.createdAt))
             i != null -> rows[i] = rows[i].copy(cards = rows[i].cards + card)
             else -> {
-                at[card.sessionKey] = rows.size
-                rows += NeedsYouRow(card.sessionKey, listOf(card), parseTime(card.createdAt))
+                at[card.homeKey] = rows.size
+                rows += NeedsYouRow(card.homeKey, listOf(card), parseTime(card.createdAt))
             }
         }
     }
     waiting.forEach { session ->
-        if (session.key !in at) {
-            at[session.key] = rows.size
-            rows += NeedsYouRow(session.key, emptyList(), parseTime(session.stateSince ?: session.updatedAt))
+        val home = session.foldedUnderKey ?: session.key
+        if (home !in at) {
+            at[home] = rows.size
+            rows += NeedsYouRow(home, emptyList(), parseTime(session.stateSince ?: session.updatedAt))
         }
     }
     // Stable: rows that started waiting at the same moment keep the order they came in.
@@ -57,14 +72,14 @@ fun needsYouRows(cards: List<Interaction>, waiting: List<Session>): List<NeedsYo
 }
 
 /**
- * The rows the Agents tab's badge counts: [rows] less the ones that are not the tab's to announce, a quiet task's agents
- * (the main conversation tells about them) and the muted agents and spaces ([mutes]), as the assistant's count leaves
- * them out. The blank page's Needs you lists these too (#4339 C17), so it counts what the badge counts.
+ * The rows the Agents tab's badge counts: a session's row when its manager counts it (`view.counted`, #15397: not a
+ * quiet task's, a muted one's or one whose cards its supervisor holds), and a card on no listed session unless [mutes]
+ * mute where it was asked. The blank page's Needs you lists these too (#4339 C17), so it counts what the badge counts.
  */
 fun needsYouBadgeRows(rows: List<NeedsYouRow>, sessions: Map<SessionKey, Session>, mutes: AgentPreferences): List<NeedsYouRow> =
     rows.filter { row ->
         val session = sessions[row.key]
-        session?.quiet != true && !mutes.mutes(row.key.path, session?.spaceName?.let { "${row.key.machineId}/$it" })
+        session?.countsAsNeedsYou ?: !mutes.mutes(row.key.path, null)
     }
 
 /** The Agents tab's badge: how many [needsYouBadgeRows] there are. */

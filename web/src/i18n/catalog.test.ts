@@ -2,11 +2,15 @@
 // The catalogs and the code agree (docs/web/web.md "Internationalization"): the three languages have the same namespaces, keys and
 // placeholders; every t("literal") key exists and gets a value for each placeholder its text uses; every key is used; and no interface text is written into the code in Chinese. That last
 // one is a ratchet while the strings move into catalogs: a file may only lose hard-coded strings, never gain them
-// (hardcoded-baseline.json; a file that reaches zero leaves it). Comments and tests don't count; a line that has to
-// keep CJK text (it matches what someone else writes, like a hub's output) says `i18n-ignore` in a comment.
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+// (hardcoded-baseline.json; a file that reaches zero leaves it). Only a gain fails: a file under its record is noted,
+// and lowering the record is tidying anyone can do (docs/operations/testing.md, "Count ratchets"). Comments and tests
+// don't count; a line that has to keep CJK text (it matches what someone else writes, like a hub's output) says
+// `i18n-ignore` in a comment.
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, relative } from "node:path";
 import ts from "typescript";
+import { catalogFiles } from "../../i18n-catalogs";
 import { describe, expect, it } from "vitest";
 import { adminCatalog } from "../admin/catalog";
 import { FALLBACK_LANG, LANG_NAMES, LANGS, SOURCE_LANG } from "./index";
@@ -24,6 +28,7 @@ const admins: Record<string, Record<string, string>> = Object.fromEntries(
 const SRC = join(__dirname, "..");
 const LOCALES = join(__dirname, "locales");
 const BASELINE = join(__dirname, "hardcoded-baseline.json");
+const PLURAL_FORMS = ["zero", "one", "two", "few", "many", "other"] as const;
 const PLURAL = /_(zero|one|two|few|many|other)$/;
 const CJK = /[　-〿぀-ヿ㐀-䶿一-鿿！-｠]/;
 
@@ -33,8 +38,9 @@ function catalogs(): Record<string, Record<string, Catalog>> {
   const out: Record<string, Record<string, Catalog>> = {};
   for (const lang of LANGS) {
     out[lang] = {};
-    for (const f of readdirSync(join(LOCALES, lang)).filter((f) => f.endsWith(".json") && !f.startsWith("_")).sort()) {
-      out[lang][f.replace(/\.json$/, "")] = JSON.parse(readFileSync(join(LOCALES, lang, f), "utf8"));
+    const meta = join(LOCALES, lang, "_meta.json");
+    for (const f of [...catalogFiles(meta, "client"), ...catalogFiles(meta, "admin")]) {
+      out[lang][basename(f, ".json")] = JSON.parse(readFileSync(f, "utf8"));
     }
   }
   return out;
@@ -45,6 +51,33 @@ function catalogs(): Record<string, Record<string, Catalog>> {
 const CATALOGS = catalogs();
 
 const placeholders = (s: string) => [...new Set([...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]))].sort();
+
+// The runtime considers suffixes only when count may be numeric. A key that
+// ends in "_other" can also be the exact name of a string.
+function callTexts(cat: Catalog, key: string, vars?: string[]): string[] {
+  const names = vars === undefined || vars.includes("count")
+    ? [key, ...PLURAL_FORMS.map((form) => `${key}_${form}`)]
+    : [key];
+  return names.filter((name) => Object.hasOwn(cat, name)).map((name) => cat[name]);
+}
+
+describe("literal calls", () => {
+  const sample = {
+    sign_in_other: "Sign in to {provider}.",
+    saved_one: "{count} item",
+    saved_other: "{count} items in {group}",
+  };
+
+  it("keeps the exact name and placeholders of a singular key ending in _other", () => {
+    expect(callTexts(sample, "sign_in_other", ["provider"])).toEqual(["Sign in to {provider}."]);
+  });
+
+  it("checks the possible plural forms when count can be provided", () => {
+    expect(callTexts(sample, "saved", ["count", "group"])).toEqual(["{count} item", "{count} items in {group}"]);
+    expect(callTexts(sample, "saved")).toEqual(["{count} item", "{count} items in {group}"]);
+    expect(callTexts(sample, "saved", [])).toEqual([]);
+  });
+});
 
 /** key without its plural suffix → the placeholders of all its forms */
 function shape(cat: Catalog): Map<string, string[]> {
@@ -95,12 +128,21 @@ function varNames(arg: ts.Expression | undefined): string[] | undefined {
   return names;
 }
 
-/** The strings an expression can be when it is written out: a literal, or either side of `cond ? "a" : "b"`. */
+/**
+ * The strings an expression can be when it is written out: a literal, either side of `cond ? "a" : "b"`, either side
+ * of `a || "b"` / `a ?? "b"` / `a && "b"`, through parentheses, `as` / `satisfies` / `!` and the comma operator's last
+ * value. Whatever is computed at run time contributes nothing.
+ */
 function literalsOf(e: ts.Expression | undefined): string[] {
   if (!e) return [];
   if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return [e.text];
-  if (ts.isParenthesizedExpression(e)) return literalsOf(e.expression);
+  if (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isNonNullExpression(e) || ts.isTypeAssertionExpression(e)) return literalsOf(e.expression);
   if (ts.isConditionalExpression(e)) return [...literalsOf(e.whenTrue), ...literalsOf(e.whenFalse)];
+  if (ts.isBinaryExpression(e)) {
+    const op = e.operatorToken.kind;
+    if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) return [...literalsOf(e.left), ...literalsOf(e.right)];
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.CommaToken) return literalsOf(e.right);
+  }
   return [];
 }
 
@@ -162,7 +204,8 @@ function scan(file: string): Scan {
     }
     if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && ours.has(n.expression.text)) {
       const a = n.arguments[0];
-      if (a && (ts.isStringLiteral(a) || ts.isNoSubstitutionTemplateLiteral(a))) out.keys.push({ line: lineOf(n) + 1, key: a.text, vars: varNames(n.arguments[1]) });
+      // Every key the first argument can be when it is written out, `t(cond ? "a" : "b")` and `t(x ?? "a")` included.
+      for (const key of literalsOf(a)) out.keys.push({ line: lineOf(n) + 1, key, vars: varNames(n.arguments[1]) });
     }
     ts.forEachChild(n, visit);
   };
@@ -210,6 +253,16 @@ describe("catalogs", () => {
         expect([...got.keys()].sort(), `${lang}/${ns}.json keys`).toEqual([...want.keys()].sort());
         for (const [k, ps] of want) expect(got.get(k), `${lang}/${ns}.json "${k}" placeholders`).toEqual(ps);
       }
+    }
+  });
+
+  it("keeps workspace template tokens literal in field hints across languages", () => {
+    for (const lang of LANGS) {
+      const hints = all[lang]["workspace-naming"];
+      const tokens = (key: string) => hints[key].match(/\{[\w-]+\}/g)?.sort();
+      expect(tokens("help_base_directory")).toEqual(["{home}"]);
+      expect(tokens("help_task_directory_template")).toEqual(["{mmdd}", "{task-id}", "{task-slug}", "{yyyy}"]);
+      expect(tokens("help_branch_template")).toEqual(["{base-branch}", "{repo}"]);
     }
   });
 
@@ -271,6 +324,12 @@ describe("code", () => {
   // The independent viewer is a real resource consumer too, but never imports the authenticated translator.
   const files = [...sourceFiles(SRC), ...sourceFiles(join(SRC, "..", "public-share"))];
   const scans = new Map(files.map((f) => [relative(SRC, f), scan(f)]));
+  const sourceCatalog = CATALOGS[SOURCE_LANG];
+  const texts = ({ key, vars }: Scan["keys"][number]) => {
+    const dot = key.indexOf(".");
+    const cat = sourceCatalog[key.slice(0, dot)];
+    return cat ? callTexts(cat, key.slice(dot + 1), vars) : [];
+  };
 
   it("uses admin-* keys only in the admin UI, whose page is the only one that loads them", () => {
     const outside = [...scans]
@@ -279,10 +338,34 @@ describe("code", () => {
     expect(outside).toEqual([]);
   });
 
+  // A key written inside an expression is as real as a bare one: t(uncertain ? "common.close" : "common.cancel") once
+  // reached the page as the raw text `common.close` because only bare literals were collected.
+  it("collects the keys an expression spells out, not only bare literals", () => {
+    const dir = mkdtempSync(join(tmpdir(), "catalog-scan-"));
+    const file = join(dir, "probe.tsx");
+    writeFileSync(file, [
+      'import { t } from "../i18n";',
+      'export const a = (x: boolean, y?: string) => [',
+      '  t(x ? "common.no_such_key_a" : "common.cancel"),',
+      '  t((x) ? ("common.no_such_key_b") : "common.cancel"),',
+      '  t(y || "common.no_such_key_c"), t(y ?? "common.no_such_key_d"), t("common.no_such_key_e" as string),',
+      '  t(`common.${y}`), t(y!),',
+      '];',
+    ].join("\n"));
+    try {
+      const found = scan(file).keys.map((k) => k.key);
+      expect(found).toEqual(["common.no_such_key_a", "common.cancel", "common.no_such_key_b", "common.cancel",
+        "common.no_such_key_c", "common.no_such_key_d", "common.no_such_key_e"]);
+      // and the gate below reports each written-out key that has no text
+      expect(scan(file).keys.filter((call) => !texts(call).length).map((k) => k.key)).toEqual(
+        ["common.no_such_key_a", "common.no_such_key_b", "common.no_such_key_c", "common.no_such_key_d", "common.no_such_key_e"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("only uses keys that exist", () => {
-    const flat = new Set<string>();
-    for (const [ns, cat] of Object.entries(CATALOGS[SOURCE_LANG])) for (const k of Object.keys(cat)) flat.add(`${ns}.${k.replace(PLURAL, "")}`);
-    const missing = [...scans].flatMap(([f, s]) => s.keys.filter((k) => !flat.has(k.key)).map((k) => `${f}:${k.line} ${k.key}`));
+    const missing = [...scans].flatMap(([f, s]) => s.keys.filter((call) => !texts(call).length).map((k) => `${f}:${k.line} ${k.key}`));
     expect(missing).toEqual([]);
   });
 
@@ -304,12 +387,11 @@ describe("code", () => {
 
   // interpolate() and tRich() leave a placeholder with no value as a literal `{name}` on the page
   it("passes every placeholder a key's text uses", () => {
-    const want = new Map<string, string[]>();
-    for (const [ns, cat] of Object.entries(CATALOGS[SOURCE_LANG])) for (const [k, ps] of shape(cat)) want.set(`${ns}.${k}`, ps);
     const missing = [...scans].flatMap(([f, s]) =>
-      s.keys.flatMap(({ line, key, vars }) => {
+      s.keys.flatMap((call) => {
+        const { line, key, vars } = call;
         if (!vars) return [];
-        const lacks = (want.get(key) ?? []).filter((p) => !vars.includes(p));
+        const lacks = [...new Set(texts(call).flatMap(placeholders))].filter((p) => !vars.includes(p));
         return lacks.length ? [`${f}:${line} ${key} lacks ${lacks.join(", ")}`] : [];
       }),
     );
@@ -319,16 +401,25 @@ describe("code", () => {
   it("writes no more interface text in Chinese than before", () => {
     const counts: Record<string, number> = {};
     for (const [f, s] of scans) if (s.hardcoded.length) counts[f] = s.hardcoded.length;
-    if (process.env.UPDATE_I18N_BASELINE) {
-      writeFileSync(BASELINE, JSON.stringify(counts, null, 2) + "\n");
-      return;
-    }
     const baseline: Record<string, number> = JSON.parse(readFileSync(BASELINE, "utf8"));
+    if (process.env.UPDATE_I18N_BASELINE) {
+      // Only lower: a file above its record (or new) keeps what the record allows, and still fails below.
+      const lowered = Object.fromEntries(
+        Object.entries(baseline)
+          .map(([f, n]) => [f, Math.min(n, counts[f] ?? 0)] as const)
+          .filter(([, n]) => n > 0),
+      );
+      writeFileSync(BASELINE, JSON.stringify(lowered, null, 2) + "\n");
+    }
     const grew = Object.entries(counts)
       .filter(([f, n]) => n > (baseline[f] ?? 0))
       .map(([f, n]) => `${f}: ${n} (baseline ${baseline[f] ?? 0})\n` + scans.get(f)!.hardcoded.map((h) => `  ${f}:${h.line} ${h.text}`).join("\n"));
     expect(grew, "move these into src/i18n/locales (or mark data with i18n-ignore)").toEqual([]);
     const stale = Object.entries(baseline).filter(([f, n]) => (counts[f] ?? 0) < n).map(([f]) => f);
-    expect(stale, "fewer hard-coded strings now: run UPDATE_I18N_BASELINE=1 npx vitest run src/i18n/catalog.test.ts").toEqual([]);
+    if (stale.length && !process.env.UPDATE_I18N_BASELINE)
+      console.info(
+        `fewer hard-coded strings now in ${stale.join(", ")}; lowering the baseline is tidying anyone can do: ` +
+          "python3 scripts/ci/lower_baselines.py, or UPDATE_I18N_BASELINE=1 npx vitest run src/i18n/catalog.test.ts",
+      );
   });
 });

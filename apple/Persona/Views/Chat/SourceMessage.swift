@@ -41,7 +41,7 @@ struct SourceMessage: View, Equatable {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, Theme.Space.xxl)
             .chatPinned(pinKey)
-            .messageActionBar(id: item.id, text: text, isUser: false, date: item.ts, from: source.mention)
+            .messageActionBar(id: item.id, text: text, isUser: false, date: item.ts, from: source.mention, starItem: item)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("message-source-" + item.id)
             .task(id: open) {
@@ -69,7 +69,7 @@ struct SourceMessage: View, Equatable {
                     .accessibilityIdentifier("message-source-label")
             }
             let refs = ContextRef.parse(rawText).refs
-            if !refs.isEmpty { ContextGroup(refs: refs, key: pinKey) }
+            if !refs.isEmpty { ContextGroup(refs: refs, key: pinKey, alignment: .leading) }
             if folds && !open {
                 Text(text)
                     .font(source.automated ? Theme.Font.secondary : Theme.Font.body)
@@ -84,9 +84,6 @@ struct SourceMessage: View, Equatable {
                     .markdownTheme(.persona)
                     .readingContent()
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    #if os(macOS)
-                    .textSelection(.enabled)
-                    #endif
                     .accessibilityIdentifier("message-source-body")
             }
             if open, item.fullSize != nil, fullText == nil {
@@ -97,16 +94,9 @@ struct SourceMessage: View, Equatable {
                 }
             }
             if folds {
-                Button {
+                DisclosureButton(kind: .full, open: open, identifier: "message-source-toggle-" + item.id) {
                     toggleInPlace(pin, pinKey, animation: Theme.Motion.state, closing: open) { open.toggle() }
-                } label: {
-                    Text(open ? String(localized: "Collapse") : String(localized: "Expand"))
-                        .font(Theme.Font.captionStrong)
-                        .lineLimit(1)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(Theme.accent)
-                .accessibilityIdentifier("message-source-toggle-" + item.id)
             }
         }
         .padding(Theme.Space.m)

@@ -61,7 +61,7 @@ type extensionSandboxes struct {
 
 // SandboxView is an installed extension's sandbox as the apps and the admin UI show it.
 type SandboxView struct {
-	// Enabled: it runs in a sandbox (or would, when the machine has none: Active false, Why says why).
+	// Enabled: isolation is required. When unavailable, startup is refused (Active false, Why says why).
 	Enabled bool `json:"enabled"`
 	// Default is what it would be without the owner's choice; Chosen whether there is one.
 	Default bool   `json:"default"`
@@ -157,13 +157,9 @@ func (ps *extensions) sandboxOf(ctx context.Context, p *extension.Extension) san
 		st.Active = sup.Available()
 		if !st.Active {
 			l := ps.h.contextLang(ctx)
-			why, detail := i18n.ExtensionFailureText(l, sup.Why, "extension-status.sandbox_unavailable")
+			_, detail := i18n.ExtensionFailureText(l, sup.Why, "extension-status.sandbox_unavailable")
 			st.Detail = detail
-			if detail == "" {
-				st.Why = i18n.T(l, "hub-extension_sandbox.unavailable", i18n.Args{"why": why})
-			} else {
-				st.Why = why
-			}
+			st.Why = i18n.T(l, "hub-extension_sandbox.start_blocked", i18n.Args{"why": i18n.ExtensionStatusText(l, sup.Why)})
 		}
 	}
 	if px := ps.sandboxes.proxyIfStarted(); px != nil {
@@ -279,31 +275,27 @@ func (ps *extensions) forgetSandbox(ctx context.Context, id string) {
 		_ = os.RemoveAll(filepath.Join(ps.root, "run", id)) // its sockets
 	}
 	sb := &ps.sandboxes
+	sb.save.Lock()
 	sb.mu.Lock()
 	_, ok := sb.settings.On[id]
+	var out sandboxSettings
+	hasStore := ok && ps.h != nil && ps.h.store != nil
 	if ok {
 		delete(sb.settings.On, id)
+		if hasStore {
+			out = sb.settings
+			out.On = maps.Clone(sb.settings.On)
+		}
 	}
 	sb.mu.Unlock()
-	if ok && ps.h != nil && ps.h.store != nil {
-		if err := ps.saveSandboxes(ctx); err != nil {
+	if hasStore {
+		if err := ps.h.store.PutSetting(ctx, extensionSandboxKey, out); err != nil {
 			ps.logf("extensions: sandbox settings: %v", err)
 		}
 	}
+	sb.save.Unlock()
 	ps.forgetOwnerHosts(ctx, id)
-}
-
-// saveSandboxes writes the owner's choices as they are now. The copy is taken after the previous write, under the
-// lock: it has every choice so far, and its map is not the one the next choice writes to while it is encoded.
-func (ps *extensions) saveSandboxes(ctx context.Context) error {
-	sb := &ps.sandboxes
-	sb.save.Lock()
-	defer sb.save.Unlock()
-	sb.mu.Lock()
-	settings := sb.settings
-	settings.On = maps.Clone(settings.On)
-	sb.mu.Unlock()
-	return ps.h.store.PutSetting(ctx, extensionSandboxKey, settings)
+	ps.forgetEventGrants(ctx, id)
 }
 
 // setSandbox records the owner's choice (nil: back to the default) and restarts it.
@@ -317,35 +309,42 @@ func (ps *extensions) setSandbox(ctx context.Context, p *extension.Extension, on
 	if ps.h == nil || ps.h.store == nil {
 		return i18n.Err("hub-extension_sandbox.no_database")
 	}
+	key := p.Record.StorageKey()
 	sb := &ps.sandboxes
+	sb.save.Lock()
 	sb.mu.Lock()
-	if sb.settings.On == nil {
-		sb.settings.On = map[string]bool{}
+	candidate := sb.settings
+	candidate.On = maps.Clone(sb.settings.On)
+	if candidate.On == nil {
+		candidate.On = map[string]bool{}
 	}
 	if on == nil {
-		delete(sb.settings.On, p.Record.StorageKey())
+		delete(candidate.On, key)
 	} else {
-		sb.settings.On[p.Record.StorageKey()] = *on
+		candidate.On[key] = *on
 	}
-	sb.settings.Seeded = true
+	candidate.Seeded = true
+	out := candidate
+	out.On = maps.Clone(candidate.On)
 	sb.mu.Unlock()
-	if err := ps.saveSandboxes(ctx); err != nil {
+	if err := ps.h.store.PutSetting(ctx, extensionSandboxKey, out); err != nil {
+		sb.save.Unlock()
 		return err
 	}
+	sb.mu.Lock()
+	sb.settings = candidate
+	sb.mu.Unlock()
+	sb.save.Unlock()
 	st := ps.sandboxOf(ctx, p)
 	ps.reg.Audit(ctx, p.Record.ID, "sandbox", who, map[string]any{"enabled": st.Enabled, "chosen": st.Chosen})
 	ps.logf("extension %s: sandbox %v (by %s)", p.Record.ID, st.Enabled, who)
-	run := ps.ctx // its program lives as long as the extensions do, not as long as this request
-	if run == nil {
-		run = context.Background()
-	}
-	ps.apply(run, p.Record.ID)
+	ps.apply(ps.runtimeContext(ctx), p.Record.ID)
 	return nil
 }
 
 // confine puts the sandbox and the egress proxy around s, the way p's program runs: in a sandbox, its HTTP socket
 // moves to its run directory, the hub's API is HubHost through the proxy, and the program runs inside; with a sandbox
-// on but none on this machine, it is at least pointed at the proxy.
+// on but unavailable on this machine, startup is refused before any program or proxy is started.
 func (ps *extensions) confine(ctx context.Context, p *extension.Extension, hp *hubExtension, s *host.Spec) error {
 	if p.Manifest.Runtime.IsDeno() {
 		return ps.confineSource(ctx, p, s)
@@ -353,6 +352,9 @@ func (ps *extensions) confine(ctx context.Context, p *extension.Extension, hp *h
 	st := ps.sandboxOf(ctx, p)
 	if !st.applies || !st.Enabled {
 		return nil
+	}
+	if !st.Active {
+		return errors.New(st.Why)
 	}
 	px, err := ps.egress()
 	if err != nil {
@@ -365,17 +367,7 @@ func (ps *extensions) confine(ctx context.Context, p *extension.Extension, hp *h
 		return egress.Rule{Hosts: slices.Clone(g.Network), Hub: g.FullHub() || len(g.Hub) > 0, Targets: ps.settingsTargets(id),
 			Owner: ps.ownerTargets(p.Record.StorageKey())}
 	}
-	if !st.Active {
-		start := s.StartEnv
-		s.StartEnv = func() []string {
-			var env []string
-			if start != nil {
-				env = start()
-			}
-			return append(env, sandbox.ProxyEnv(px.Register(id, ruleNow()))...)
-		}
-		return nil
-	}
+
 	run := filepath.Join(ps.root, "run", p.Record.StorageKey())
 	// An agent runtime (permissions.agent_runtimes) reaches this machine's node through a socket of its own that leads
 	// to the node's runtime.sock and nowhere else (#5413): the node's is in the home directory, which the sandbox hides.
@@ -405,6 +397,9 @@ func (ps *extensions) confine(ctx context.Context, p *extension.Extension, hp *h
 	}
 	hubURL := "http://" + egress.HubHost
 	s.Env = identity.Environment(s.Env, "PERSONA_HUB_URL="+hubURL)
+	// A permitted loopback address in its settings is LocalHost in the sandbox (`127.0.0.1` there is the sandbox
+	// itself, #13540).
+	s.Env = setEnv(s.Env, "PERSONA_PLUGIN_CONFIG", string(extension.SandboxConfig(p.Manifest, ps.reg.Config(p), ruleNow())))
 	if start := s.StartEnv; start != nil {
 		s.StartEnv = func() []string { return identity.Environment(start(), "PERSONA_HUB_URL="+hubURL) }
 	}
@@ -414,6 +409,7 @@ func (ps *extensions) confine(ctx context.Context, p *extension.Extension, hp *h
 			if params.Hub.URL != "" {
 				params.Hub.URL = hubURL
 			}
+			params.Config = extension.SandboxConfig(p.Manifest, params.Config, ruleNow())
 			return params, err
 		}
 	}
@@ -432,7 +428,7 @@ func (ps *extensions) confine(ctx context.Context, p *extension.Extension, hp *h
 			}
 		}
 		plan := sandbox.Plan{ID: id, Command: command, Args: args, Pkg: pkg, Data: data, Run: run, Tools: tools,
-			MemoryMB: limits.MemoryMB, CPUPercent: limits.CPUPercent, Scope: sup.Scope, Env: os.Environ()}
+			MemoryMB: limits.MemoryMB, CPUPercent: limits.CPUPercent, OOMScoreAdj: s.OOMScoreAdj, Scope: sup.Scope, Env: os.Environ()}
 		if runtime.GOOS == "darwin" {
 			plan.ProxyURL = proxyURL
 			name, a, env := sandbox.Darwin(plan)
@@ -481,7 +477,7 @@ func (h *Manager) putSandbox(w http.ResponseWriter, r *http.Request, who string)
 	ps := h.extensions
 	var p *extension.Extension
 	if ps != nil {
-		p = ps.reg.Get(r.PathValue("id"))
+		p = ps.reg.Snapshot(r.PathValue("id"))
 	}
 	if p == nil {
 		writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such extension"))
@@ -497,5 +493,10 @@ func (h *Manager) putSandbox(w http.ResponseWriter, r *http.Request, who string)
 		writeErrCode(w, http.StatusConflict, "no_sandbox", err)
 		return
 	}
-	writeJSON(w, detailOut(r, ps.detail(r.Context(), ps.reg.Get(p.Record.ID))))
+	d, ok := ps.detailSnapshot(r.Context(), p.Record.ID)
+	if !ok {
+		writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such extension"))
+		return
+	}
+	writeJSON(w, detailOut(r, d))
 }

@@ -31,9 +31,9 @@ Domains are examples; replace with your configuration. HTTP addresses should be 
 
 | Field | Default and behavior |
 | --- | --- |
-| `listen` | HTTP default `:18660`, retained for LAN / VPN. `hub pair` also requires IPv4 loopback access |
+| `listen` | HTTP default `:18660`, retained for LAN / VPN. The hub's own commands on its machine (`hub pair`, `hub admin`, `hub peer`, `hub setup`, `hub doctor`, `personad extension`) call it from loopback, where it takes their master token: on `127.0.0.1` when it listens on every address or `listen` names a host, at the address `listen` names when that is loopback or one of this machine's. An address the machine doesn't have (a DHCP lease that moved on) is never called, so the token stays on the machine |
 | `public_url` | Primary pairing URL (see the [local app QR exception](../protocol/protocol.md#temporary-pairing)), also added to candidates; keep an address old clients can reach |
-| `public.tls_listen` | Empty string disables TLS; setting it adds separate HTTPS / WSS listening |
+| `public.tls_listen` | Empty string disables TLS; setting it adds separate HTTPS / WSS listening. An IPv4 host, `0.0.0.0` included, binds IPv4 only; use an empty host (`:18662`) to listen on every address |
 | `public.cert_file` / `public.key_file` | Both empty means managed self-signed certificates; custom certificates require both file paths, preferably absolute |
 | `public.advertise` | Additional candidates; full HTTPS URLs recommended, also accepts domains, IPs, or hosts with ports. Missing scheme / port is filled from current listener. Advertising does not start listeners, open firewalls, or update DNS |
 | `public.advertise_ipv6` | Unset or `true` automatically advertises local global IPv6 candidates |
@@ -115,6 +115,30 @@ openssl x509 -req -in hub.csr -CA <ca>.crt -CAkey <ca>.key -CAcreateserial -days
 
 On iOS, install the CA as a profile, then turn it on under Settings › General › About › Certificate Trust Settings. Then set `public_url` to the `https://` address so that new pairings and links use it. Pair each Apple device again, and remove its old device so that its old token stops working. The hub does not renew a custom certificate, so reissue it before it expires. Persona Link pins the key, which does not change.
 
+## Office network mode
+
+Use this when an organization runs the hub for its own people: the hub, its computers and the phones work only inside the organization's network, and phones join it through the organization's VPN. Set `security.private_network_only: true` in hub.json and restart the hub (`server/internal/hub/private_network.go`):
+
+```json
+{
+  "public_url": "https://<internal hub name>:18662",
+  "public": { "tls_listen": ":18662", "advertise": ["https://<internal hub name>:18662"] },
+  "security": { "private_network_only": true, "plaintext_loopback_only": true },
+  "update": { "url": "file:///<internal release mirror>" }
+}
+```
+
+What the switch does:
+
+- **No answer to the internet.** Every request from a public source gets `403 private_network_only` on both listeners, health and pairing included, whatever the firewall lets through. Loopback, private and on-link addresses and `security.trusted_cidrs` (the VPN's range) reach the routes as before; see [source classification](#source-classification-and-reverse-proxies).
+- **Refused settings.** The hub does not start, and `personad hub doctor` names each one, while hub.json has `public.ddns`, `public.advertise_ipv6: true`, a public IP literal in `public_url` or `public.advertise`, `security.allow_public_plaintext`, `sharing.public_origin`, `update.development`, or a machine of kind `tailcat` or with `tailcat_addr`. Names are not resolved: the organization's DNS answers for them.
+- **No global IPv6 candidates.** Without `public.advertise_ipv6`, the hub hands out no global IPv6 address it finds on its interfaces.
+- **Updates only from the organization.** The build's own update source is not used: the hub checks for releases, and offers the Android app, only from `update.url`; without it there are no update checks. Node builds follow the same source unless `node_packages.url` names one.
+- **Pushes with the hub's own key, content-free.** The publisher's [push relay](push-relay.md) is never used, so a hub without `~/.persona/apns.json` sends no Apple pushes. With the key, every alert to Apple is content-free: title "Persona" and a localized "New message"; the phone shows the details once the app opens over the organization's network. When the phone has registered a push key with the hub (the app sends it with a relay grant), the payload also travels sealed to that key in `e`, and the notification service extension shows the full notification; background pushes and urgent calls need that key and are not sent without it. Apple sees which device is pushed and when, never the content. Live Activities are not pushed, because iOS reads their content in the clear.
+- **No tailcat.** The manager never dials tailcat, and every node it connects stops its tailcat endpoint (`node.configure private_network`). Delete `~/.persona/tailcat.json` on those computers so the endpoint does not start again before the hub connects. Connect computers with Persona Link instead ([link.md](link.md)).
+
+Not covered: what the manager reaches because the administrator turned it on (model providers, mail, Lark, GitHub and other connectors, extension markets, Web Push to browsers). Allow those destinations in the firewall's outbound rules; allow `api.push.apple.com:443` for pushes.
+
 ## Candidate addresses and DDNS
 
 Candidates sort `ipv6`, `name`, `lan`, `ipv4`, HTTPS first within each type. Linux reads flags and lifetimes through netlink, normally excluding temporary, deprecated, tentative, DAD-failed, and expired global IPv6, virtual interfaces, link-local, and documentation prefixes. ULA is `lan`. Public IPv4 is advertised only by explicit configuration; no automatic NAT discovery or inbound public-IPv4 verification currently.
@@ -123,7 +147,13 @@ On non-Linux platforms without flags, or ordinary interface enumeration after ne
 
 Address-change notifications trigger rescans, with periodic fallback. Candidates mean an address was found locally or configured, **not that it is publicly reachable**. `seen_at` is collection time, not connectivity-test time. Clients obtain lists through authenticated `/api/v1/endpoints` and WS `hello`; only connections declaring `endpoints` receive address-change events.
 
-Broadband reconnection may change IPv6 prefixes, invalidating existing connections / literal addresses. Recover with a domain: `public.ddns` makes hub update DNS (see [configuration](config.md#ddnspublicddns)), or use an external DDNS tool for AAAA records. Either way, add the HTTPS domain URL with TLS port to `public.advertise` so the app receives it; `advertise` alone does not update DNS.
+An app pairing code can carry one additional LAN address alongside up to two public HTTPS alternatives. The Hub
+prefers a private address on its TLS listener. If that listener has no LAN address and plaintext LAN access is
+enabled, it uses a private IPv4 address on the HTTP listener, preferring the macOS Bonjour name on a wildcard bind
+when available. It uses discovered addresses on the Hub's listeners and skips automatic LAN alternatives in
+containers, where a bridge address may be unreachable from the host's LAN.
+
+Broadband reconnection may change IPv6 prefixes, invalidating existing connections / literal addresses. Recover with a domain: `public.ddns` makes hub update DNS (see [configuration](config.md#ddnspublicddns)), including optional `ipv4_interfaces` for tracking a specific local or VPN interface's IPv4 in priority order, or use an external DDNS tool for AAAA/A records. Either way, add the HTTPS domain URL with TLS port to `public.advertise` so the app receives it; `advertise` alone does not update DNS.
 
 ### Client-added candidates
 
@@ -138,14 +168,42 @@ Android implementation: [android.md](../android/android.md#连接地址设置--�
 
 iOS implementation (#4670): Settings › hub › Addresses keeps a paired hub's other addresses on the device, in the pairing (`PairedHub.addresses`, `apple/Shared/Hubs.swift`); pairings saved before this have none and work as before. The paired address always comes first; added ones can be removed and reordered.
 
-- Each added address may carry its own Cloudflare Access service token, sent only to that address's origin (see [Behind Cloudflare Access](#behind-cloudflare-access)). The pairing's own token stays with the paired address.
+- A pairing link with `alt` probes the paired URL and its alternates, preferring the paired URL if it answers within the usual grace. After pairing, the other direct addresses are saved alongside existing manual addresses, even if they could not be reached on the network used for pairing (#24110).
+- Each address may carry its own Cloudflare Access service token, sent only to that address's origin (see [Behind Cloudflare Access](#behind-cloudflare-access)).
 - `HubRoute` probes every address of the hub at once, together with the group's other candidates, on connect, reconnect and network change (another Wi-Fi, a VPN switched on or off). It takes the first address in the user's order that answers; a later one only when every earlier one failed, or none answered within `HubRoute.centerGrace` of the first answer. Nothing answering: the paired address, for the socket's own retries.
 - On a later address, the app asks the earlier ones again on every network change and every `HubRoute.centerRecheck`, and moves back once one answers.
-- An added address must answer the health probe with the paired hub's `hub_id` (once the app knows it). An answer without a `hub_id` fails the probe, and a hello from another hub on an added address changes nothing in the pairing. HTTPS uses system trust and hostname verification; there is no fingerprint pinning on iOS yet.
-- Known gap against the spec above: iOS does not hold plain HTTP to the LAN or check the peer address. An `http://` address works as the paired one does, on any host, and the device token goes over it unencrypted. Add `http://` addresses only for networks you trust (a VPN overlay, the LAN).
+- An added address must answer the health probe with the paired hub's `hub_id` once the app knows it. A hello from another hub on an added address changes nothing in the pairing. During multi-address pairing, direct HTTPS candidates with an IP literal or a matching `tls` port use the link's `fp` when present. The pin stays with the address for future connections. Other HTTPS addresses, including `via` relays, use system trust and hostname verification.
+- Plaintext addresses must name a private LAN IP or a `.local` host. Manual entries also support loopback, with HTTPS as the default scheme when omitted. Release builds reject loopback alternates and relays from pairing codes. iOS checks the URL's host at entry. It does not verify the resolved peer address before using HTTP.
+- Typing an address without a scheme adds `https://`. The line under the field shows the full address **Add Address** will add. Invalid and duplicate addresses leave Add off. Scheme and host casing, the default port, and a trailing slash do not distinguish addresses (`HubAddressInput`, `apple/Shared/Hubs.swift`).
 - Settings › hub shows the address in use under the hub's name, and the Addresses page marks it **In Use**.
+- **What each try came to** (#11390, `HubOutcome`, `apple/Shared/HubOutcome.swift`): the probe gives each address one outcome instead of yes or no. Only
+  **Answers** passes, so which address is taken, the order, the grace, the probe's 3-second timeout and the retries are as above.
+  - **Answers**: a healthy hub answer (`ok`), with the paired hub's `hub_id` on an added address.
+  - **Certificate not trusted**: TLS failed the system's trust (an unknown root such as the managed self-signed certificate above, a wrong host name, an
+    expired certificate). Kept apart from the rest: without pinning the phone can't tell the hub's own self-signed certificate from someone else's.
+    Checked on an iOS 27.0 simulator against local endpoints: a self-signed certificate, an unknown root, a wrong host name and an expired certificate
+    all fail as `NSURLErrorServerCertificateUntrusted` (-1202), the request and the socket alike; a server that hangs up during the handshake, or a
+    plain HTTP port asked for HTTPS, fails as `NSURLErrorSecureConnectionFailed` (-1200) without the server's trust, which counts as Couldn't connect.
+  - **Not your hub**: an added address answered with another `hub_id`. On a private address (loopback, LAN IPv4, link-local, ULA, `localhost`, `.local`;
+    `HubAddressScope`) it counts as Couldn't connect, since there it only says another device has that address on this network, unless every address
+    the attempt tries is private, as Android does (`HubRouteSelector.worst`). The paired address is not checked here: another `hub_id` there is left to the hello.
+  - **Couldn't connect**: refused, timed out, host not found, connection lost, a TLS handshake cut short, or not a healthy hub answer (another status, no
+    `hub_id` where one is expected, `ok` not true, Cloudflare Access answering, the socket turned down with 401).
+  - **Unknown**: the probe was cut short: another address won and the rest were cancelled, a newer attempt replaced this one (Retry Now, the network
+    coming back, a renewed credential), a restored SSH tunnel came up first (the race in "Connecting to hub through SSH (fallback when direct access
+    fails)"), or the app went to the background before it finished (so does a later probe of the same recheck asked while the app was away; one asked
+    after the app came back says what it came to). The line keeps Unknown until the address is tried again: within about 3 s after a replaced attempt,
+    but after a restored tunnel won, at the tunnel's check of the direct way 2 minutes later, or sooner if the socket reconnects meanwhile (away from
+    home with an SSH tunnel, the home address can show Unknown that long after each return to the front).
+  - A group with one address and no tunnel is never probed: its outcome comes from the socket's own attempt, classified the same way. Otherwise the
+    probe says, and the socket replaces only an Answers that the same attempt's own probe found at the address it then failed to open, so each attempt
+    counts once per address. Through a tunnel no probe hands the socket an address: a tunnel set to be used every time asks none, and when the restore
+    race's tunnel wins, an address that answered meanwhile keeps its Answers (the socket's failure is the tunnel's); a pick that was cancelled or
+    replaced keeps what its probes came to and hands the socket nothing. Connection Details lists the addresses with their outcomes
+    (`docs/apple/ios.md`, "Connection status (slow / offline networks)"); Developing Persona counts opens by them weekly
+    (`docs/operations/developing-persona.md`, "Connection tally (iOS)").
 - Not yet: the hub's own list (`/api/v1/endpoints`) does not feed this list, and the watch, widgets and other extensions keep the paired address.
-- DEBUG builds: `-seedHubAddresses <base64 of a [HubAddress] JSON>` sets the first hub's added addresses, and `-tab settings -openHubAddresses YES` opens its page (screenshots).
+- DEBUG builds: `-seedHubAddresses <base64 of a [HubAddress] JSON>` sets the first hub's added addresses, `-tab settings -openHubAddresses YES` opens its page, and `-showHubAddressDraft <text>` starts its field with that text (screenshots).
 
 ## Allowing IPv6 ingress
 
@@ -174,6 +232,15 @@ Hub trusts only connection source and local receiving addresses, **not `X-Forwar
 
 Local TLS-terminating reverse proxies make source loopback; remote ones make it the proxy address. This affects public plaintext / main-token restrictions, health redaction, and rate limits. Forwarded headers cannot restore these checks. A reverse proxy must handle public TLS, access control, rate limiting, and prevent public access through it to local-only pairing-code endpoints. Prefer hub's own TLS listener. TCP-only forwarding without TLS termination (port forwarding, tunneling, nginx `stream` SNI passthrough to TLS port) can use PROXY protocol to convey real sources.
 
+### Wildcard preview origins
+
+To let the web app render dev servers inside an isolated-origin `<iframe>` instead of streaming headless-browser frames ([preview.md](../web/preview.md) "Isolated preview origin"), point wildcard DNS `*.<preview.domain>` at your hub (for example `*.preview.example.com`) and set `preview.domain` in `hub.json` ([config.md](config.md)). Using a domain separate from the hub's registrable domain (or at least a dedicated subdomain with `preview.domain` distinct from `public_url`) strengthens site isolation; `preview.domain` must never overlap `public_url`, `public.advertise`, or `sharing.public_origin`. Two TLS deployments are supported:
+
+1. **Hub's own TLS listener (`public.tls_listen`) with SNI selection**: configure `preview.cert_file` and `preview.key_file` with a wildcard certificate covering `*.<preview.domain>`. On TLS handshakes whose SNI is a single-level `<label>.<preview.domain>`, the hub serves the preview certificate; all other handshakes (empty SNI, the hub hostname, Persona Link, phones, bare `<preview.domain>`, nested subdomains) keep serving the hub's identity certificate unchanged, so Persona Link and app SPKI pinning (`fp`) are completely unaffected. The preview certificate is checked and reloaded on the hub's 2-minute TLS refresh timer and, unlike the hub's pinned identity key, may rotate its private key on renewal. When `preview.port` is omitted, preview URLs use `public.tls_listen`'s port.
+2. **TLS-terminating reverse proxy in front of the hub**: omit `preview.cert_file` and `preview.key_file`, terminate TLS for `*.<preview.domain>` at the reverse proxy (Caddy, nginx, Cloudflare, etc.), and forward HTTP and WebSocket upgrades (`Upgrade` / `Connection`) to the hub's `listen` port with the original `Host` header preserved. Set `preview.port` only if the proxy serves HTTPS on a port other than `443`. As described above, the hub still classifies sources strictly by socket peer address and never trusts `X-Forwarded-For` or `X-Forwarded-Proto`; plaintext preview requests arriving directly from a public peer are rejected with `403 tls_required` (and `security.private_network_only` / `security.plaintext_loopback_only` apply identically). The preview session cookie is always emitted with `Secure`.
+
+Requests matching `<preview.domain>` or `*.<preview.domain>` are intercepted before hub routes and never reach `/api/v1/*`, `/admin`, `/s/*`, or the web app (`/api` and `/api/*` on preview hosts always return `404`). Hub APIs remain Bearer-only with no CORS headers allowing preview origins.
+
 ### PROXY protocol
 
 **Risk**: with a **same-machine** TCP-forwarding layer (for example, a public tunnel to localhost, then nginx `stream` SNI passthrough to hub TLS), every public connection appears from `127.0.0.1` and is treated as local:
@@ -200,16 +267,20 @@ TLS passthrough cannot add HTTP headers, and forwarding headers must not grant a
 | --- | --- | --- |
 | `from` | Required | Trusted upstream CIDRs or single addresses, as seen by hub (typically `127.0.0.1/32` for same-machine). Include only the proxy itself; `0.0.0.0/0` / `::/0` rejected |
 | `listeners` | `["tls"]` | Applies to `tls` (`public.tls_listen`) / `http` (`listen`). If `from` includes loopback, `http` is forbidden: local `personad hub pair`, `hub admin`, and plugins use plaintext loopback without headers and would be rejected |
+| `public` | `false` | Treats every relayed client as public, including private, ULA, and `security.trusted_cidrs` addresses. Direct connections outside `from` keep their usual classification |
+
+Set `"public": true` if the proxy serves a network you do not control, such as a shared VPN. The hub refuses the main token, counts failed API authentication by the reported client address, redacts health responses, and applies its public plaintext rules. The admin UI requires either `admin.access: any` over TLS or an explicit `admin.access: cidrs` match. The reported client address still applies to rate limits and CIDR checks. To restore address-based classification, remove `public` or set it to `false`, then restart.
 
 Without `proxy_protocol`, hub reads no PROXY headers and behaves exactly as before. Invalid configuration (empty / nonaddress `from`, unknown `listeners`, HTTP with loopback) prevents startup; `personad hub doctor` identifies the field. TLS-only without `public.tls_listen` logs a notice. Restart after changing.
 
 **Rules** (`server/internal/proxyproto`):
 
-- **Connections from `from` require valid headers**; header source becomes the peer for source classification, admin access, main-token restrictions, rate limits, and logs. Missing, invalid, or timed-out headers close without response; otherwise bypassing the proxy (or a misconfigured proxy without PROXY support) would again become loopback.
+- **Connections from `from` require valid headers**. Missing, invalid, or timed-out headers close without response. The reported client address is used for rate limits, admin address checks, logs, and, by default, source classification.
+- **Public relay mode** also rejects v2 `LOCAL` and IPv4 or IPv6 loopback sources, including IPv4-mapped IPv6. Configure upstream health checks to send a valid client address or use a separate listener.
 - **PROXY headers from other sources are not accepted**: hub does not read them; bytes remain the connection prefix, causing TLS failure or HTTP 400. Existing clients unaffected; sources outside `from` cannot impersonate addresses.
-- **v2 `LOCAL`** (proxy-originated connections, such as health checks) uses the socket's source, the upstream address, per specification.
+- **v2 `LOCAL`** (proxy-originated connections, such as health checks) uses the socket's source when `public` is off.
 - **v1 `UNKNOWN`, v2 `PROXY` with `UNSPEC` family** (upstream does not know the source, e.g. received over Unix socket) are rejected. Although the specification permits socket-address fallback, that would use upstream loopback and trust forwarded traffic as local. v2 UDP / Unix families also rejected.
-- **Loopback header source with nonloopback upstream** (another machine forwarding its local programs) uses the upstream address; that machine's "local" is not hub-local.
+- **Loopback header source with nonloopback upstream** (another machine forwarding its local programs) uses the upstream address when `public` is off.
 - **Timeout / size**: complete header within 5 seconds (unmeasured policy default); v1 at most 107 bytes (spec limit), v2 address + TLV at most 4096 bytes, TLVs discarded after reading. Read on the connection's own goroutine at first read / write / peer lookup, never in Accept, so slow / silent connections do not block others.
 - **Local address remains the socket's**, not header destination, which belongs to the upstream (proxy listener, possibly another machine). Hub uses local address to determine entry through a local VPN interface (`100.64.0.0/10` classification). Proxied shared-space sources are therefore public—stricter, never looser; add `trusted_cidrs` if needed.
 - Apply equally to systemd `personad.socket` listeners and hub-created listeners.
@@ -238,8 +309,8 @@ See the previous layer's docs for enabling PROXY (often "proxy protocol" / "send
 
 1. Restart hub; logs include `hub: PROXY protocol on the TLS listener, from 127.0.0.1/32`; `security.proxy_protocol` is "OK" in `personad hub doctor`.
 2. Connect publicly on phone cellular. Authentication-failure / admin-login source logs should no longer be `127.0.0.0/24`. With `admin.access: cidrs`, public `/admin` opens the ordinary web app.
-3. `proxy protocol: refused a connection from …` logs (at most one per minute, cumulative count) mean an upstream sent no header. Check `proxy_protocol on;` took effect, or other programs bypass the proxy to TLS.
-4. `passed on a connection from loopback` (logged once) means source remains loopback: previous hop failed to pass it through. Fix the full chain above.
+3. `proxy protocol: refused a connection from …` logs (at most one per minute, cumulative count) include the reason for refusal. If the header is missing, check `proxy_protocol on;` or whether other programs bypass the proxy to TLS.
+4. `passed on a connection from loopback` (logged once with `public` off) means a previous hop failed to preserve the source. With `public` on, the hub refuses that connection. Fix the full chain above.
 
 **Important**: once enabled, every connection from `from` to this port needs a header. Other local programs connecting directly to TLS (`https://127.0.0.1:<TLS-port>`) are rejected; use plaintext or a LAN address. In Docker with userspace docker-proxy port mapping, every mapped connection may appear from the gateway. Adding that gateway to `from` means this port is proxy-only.
 
@@ -296,11 +367,11 @@ App ──HTTP / WebSocket──▶ 127.0.0.1:<random-port> (inside app process)
 - **In-process implementation** (`apple/Packages/PersonaSSH`, swift-nio-ssh + Network.framework), not system ssh. The TestFlight Mac app is sandboxed, unable to call `/usr/bin/ssh` or read `~/.ssh`. Listen on a local loopback port (prefer the same next time), opening one `direct-tcpip` channel per incoming connection for HTTP / WebSocket; one SSH connection per hub.
 - **Addresses unchanged inside the app**: pairing, candidates, and comparisons still use hub addresses. Only outbound requests (`APIClient`, WebSocket, port forwarding, the Feishu video and voice player) are rewritten to loopback by `HubTransport`.
 - **Keys**: app-generated Ed25519, one per device; private key only in that device's keychain (`ThisDeviceOnly`: no sync, restore to other devices, or logs).
-- **Routing**: each (re)connect tries existing direct routes first (pairing address / group candidates, `GET /api/v1/health`, 3 seconds), using SSH only if all fail. While tunneled, retry direct every 2 minutes; switch back and close the tunnel once reachable. "Always use SSH" prefers the tunnel, falling back to direct if it cannot start.
+- **Routing**: new connections try existing direct routes first (pairing address / group candidates, `GET /api/v1/health`, 3 seconds), using SSH only if all fail. On Apple, restoring a closed SSH tunnel used last time races that tunnel against the direct addresses: the first successful way restores service without waiting for the other timeout (#11671). An already-routed tunnel keeps direct-first selection. While tunneled, retry direct every 2 minutes; switch back and close the tunnel once reachable. "Always use SSH" prefers the tunnel, falling back to direct if it cannot start.
 - **Disconnects**: next request redials a broken SSH connection; failures back off 1, 2, 4… up to 30 seconds, with requests failing immediately during backoff (socket has its own backoff too). TCP keepalive (after 20 seconds idle, every 5 seconds, 3 probes) detects silent loss; network-unavailable signals immediately close / redial. A channel failing to open within 10 seconds marks SSH dead.
 - **Disconnect / unpair** (#2379): disconnecting a group closes all its hub tunnels before registry changes; removing one hub closes only its tunnel; unpair calls `closeAll`, also clearing `HubTransport` routes. Otherwise local listeners, routes, and 120-second `watchDirect` remain (on Mac until quit), rewriting later direct re-pair requests to an old tunnel.
 - **Pairing tunnels**: initially dial under ID `pairing`, then `adopt` under the new hub ID after success. State updates resolve the tunnel object's current ID (`SSHTunnels.key(of:in:)`), exposing failures in connection details and **Settings › SSH tunnels**.
-- **iOS backgrounding**: close tunnels with socket; foreground reselects routes / rebuilds (about 1 second measured in simulator). Silent-push wakeups build tunnels on demand too.
+- **iOS backgrounding**: close tunnels with the socket, including unfinished SSH dials; foreground reselects routes and rebuilds. Requests from a `HubLink` client wait for its current route selection before constructing their URL and authorization, including conditional reads, uploads and downloads; they do not wait for a WebSocket hello or for another group. Backgrounding or replacing the attempt cancels its waiting requests. Each SSH start and in-app relay lease has its own identity, so an old completion cannot clear or close a replacement. Standalone clients (including Siri / Shortcuts) keep their existing behavior. Recovery time depends on the network; the earlier approximately one-second observation was from a simulator, not a phone guarantee. Silent-push wakeups build tunnels on demand too.
   So do buttons pressed outside the app (#3142): a notification's Allow / Deny / Approve / Reject or Reply, and the Live Activity's buttons, for a group with tunnels (any kind: SSH, local proxy, in-app). With the group's socket connected they go to the hub it is on; otherwise (closed for the background, or just woken and not there yet) they pick the group's way the same way (`AppModel.outside`), send their one request to the hub the chosen tunnel reaches, and close that group's tunnels again once its last button is done, if its socket is still closed (the app going to the background meanwhile leaves them to it). iOS gives a button about 30 seconds: a way not found within 20 seconds (an in-app tunnel that needs a fresh sign-in or MFA) ends as a timeout, said in a notification. Siri / Shortcuts intents still go straight to the paired address.
 - **Through the in-app tunnel** (iOS): when the SSH server is reachable only inside a private network the in-app tunnel reaches ([below](#connecting-to-hub-through-an-in-app-tunnel)), the SSH tunnel can dial it through that tunnel instead of the device's own network, so no system VPN has to displace another one (Tailscale, for example). The app first brings up the core's tunnel and a loopback forward to `<SSH host>:<SSH port>`, then the SSH tunnel dials `127.0.0.1:<that port>`:
 

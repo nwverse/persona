@@ -28,11 +28,42 @@ interface TerminalPanes {
      * yet, `{kind, cwd: "~", new_space: true}` opens one in the home directory instead.
      */
     suspend fun newTab(machineId: String, workspaceId: String, kind: String? = null, cwd: String? = null): NewPaneTab
+
+    /** User-confirmed close of one pane, including a plain terminal. */
+    suspend fun close(machineId: String, pane: String): Unit = error("Closing panes is unavailable")
+
+    /** Full devices only. Preview first, then send only the pane ids that the user confirmed. */
+    suspend fun closeFinished(machineId: String, preview: Boolean = false, panes: List<String> = emptyList()): FinishedPanes =
+        error("Closing finished terminals is unavailable")
 }
 
 /** What `GET /api/v1/machines/{mid}/panes` answers (server proto.PanesResponse); ids are the host's own. */
 @Serializable
 data class PanesResponse(val hosts: List<PaneHost> = emptyList())
+
+/**
+ * What the node's menu methods (docs/integrations/terminal.md "Node menus") do on one terminal host
+ * (`server/internal/proto/panes.go` `PaneAbilities`, #17053), read from what the host implements so clients gate
+ * actions on reported capabilities instead of hardcoding engine names.
+ *
+ * When a node sends `abilities`, omitted fields decode as `false`. An older node omits `abilities` (`null` on
+ * [PaneHost]), and clients fall back to the legacy host table in `core:domain`.
+ */
+@Serializable
+data class PaneAbilities(
+    /** Workspaces and tabs can be renamed (`spaces/{wid}/rename`, `tabs/rename`; `host.Organizer`). */
+    val rename: Boolean = false,
+    /** One pane can be closed (`panes/close`; `host.Organizer`). */
+    @SerialName("close_pane") val closePane: Boolean = false,
+    /** A pane can be split (`panes/split`; `host.Splitter`). */
+    val split: Boolean = false,
+    /** A whole tab can be closed (`tabs/close`; `host.SlotCloser`). */
+    @SerialName("close_tab") val closeTab: Boolean = false,
+    /** Git Pull / Push / Fetch run in its panes' and workspaces' folders (`panes/git`). */
+    val git: Boolean = false,
+    /** "Run agent here" starts an agent in one of its plain shell panes (`panes/agent`). */
+    @SerialName("run_here") val runHere: Boolean = false,
+)
 
 /** One terminal host (herdr, herdr-core, Orca…) of the machine and what it can do with a pane. */
 @Serializable
@@ -47,6 +78,13 @@ data class PaneHost(
     val workspaces: List<PaneSpace> = emptyList(),
     val tabs: List<PaneTab> = emptyList(),
     val panes: List<PaneItem> = emptyList(),
+    /** The host can make a Git worktree of a workspace's repository and open it as a workspace (`worktree.create`). */
+    val worktree: Boolean = false,
+    /**
+     * What else the node's menu methods do on this host (`proto.PaneAbilities`, #17053); null from an older node
+     * that predates `abilities`, in which case clients use the legacy host fallback table.
+     */
+    val abilities: PaneAbilities? = null,
 )
 
 @Serializable
@@ -83,6 +121,22 @@ data class PaneItem(
     val title: String? = null,
     val cwd: String? = null,
     @SerialName("session_id") val sessionId: String? = null,
+    /** The foreground program of a plain terminal, without reading its screen. */
+    val foreground: String? = null,
+    /** The stopped Agent whose terminal this was; not an Agent currently running in it. */
+    @SerialName("agent_session") val agentSession: String? = null,
+)
+
+@Serializable
+data class FinishedPanes(val closed: List<FinishedPane> = emptyList(), val kept: List<FinishedPane> = emptyList())
+
+@Serializable
+data class FinishedPane(
+    val pane: String,
+    @SerialName("session_id") val sessionId: String = "",
+    @SerialName("tab_id") val tabId: String = "",
+    @SerialName("workspace_id") val workspaceId: String = "",
+    val why: String = "",
 )
 
 /** What `POST …/panes` opened: the new tab's pane and its terminal address. */

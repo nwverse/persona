@@ -3,6 +3,12 @@ import { currentLanguage, formatList, formatLocale, hasKey, i18nRest, LANG_MATCH
 import { flatten } from "./locales/flatten";
 import startupNamespaces from "./startup-namespaces.json";
 import { startupMatcher } from "./startup-keys";
+import enAgentFilter from "./locales/en/lib-agent-filter.json";
+import jaAgentFilter from "./locales/ja/lib-agent-filter.json";
+import zhAgentFilter from "./locales/zh-Hans/lib-agent-filter.json";
+import enAssistantSettings from "./locales/en/settings-assistantsettings.json";
+import jaAssistantSettings from "./locales/ja/settings-assistantsettings.json";
+import zhAssistantSettings from "./locales/zh-Hans/settings-assistantsettings.json";
 
 // First in the file: en's rest is not loaded yet here (the setup loads zh-Hans), so it is still on its way when
 // startI18n resolves.
@@ -24,6 +30,7 @@ describe("startI18n", { timeout: 30_000 }, () => {
     const rest = i18nRest();
     expect(rest).toBeInstanceOf(Promise);
     expect(t("common.cancel")).toBe("Cancel");
+    expect(() => t("agents-archives.restore")).toThrow(/startup-namespaces\.json/);
     for (const name of ["stopped", "busy", "load_failed", "no_progress", "page_cap", "not_found", "origin_changed", "return", "menu"]) {
       const primary = `chat-chatview.search_${name}`;
       expect(hasKey(primary)).toBe(true);
@@ -36,6 +43,7 @@ describe("startI18n", { timeout: 30_000 }, () => {
     expect(t(kept)).not.toBe(kept);
     expect(() => t(deferred)).toThrow(/startup-namespaces\.json/);
     await rest;
+    expect(t("agents-archives.restore")).toBe("Restore");
     expect(t(deferred)).not.toBe(deferred);
     expect(i18nRest()).toBeUndefined();
     expect(t(key)).not.toBe(key);
@@ -74,6 +82,20 @@ describe("t", { timeout: 30_000 }, () => {
 
   it("leaves a placeholder with no value visible", () => {
     expect(interpolate("{a} and {b}", { a: 1 })).toBe("1 and {b}");
+  });
+
+  // A whole sentence filled into a longer one (a hub refusal as the reason) keeps one full stop, not "。），" (#6822).
+  it("drops a filled-in sentence's full stop before the text's own punctuation", () => {
+    const refusal = "这个会话正在 Claude 桌面版里开着。这次没有发送。";
+    expect(interpolate("这条没发出去（{error}），字还在输入框里", { error: refusal })).toBe("这条没发出去（这个会话正在 Claude 桌面版里开着。这次没有发送），字还在输入框里");
+    expect(interpolate("不能开始：{error}。重试", { error: "电脑没连上。 " })).toBe("不能开始：电脑没连上。重试");
+    expect(interpolate("Not sent ({error}).", { error: "Nothing was sent." })).toBe("Not sent (Nothing was sent).");
+    // kept: before plain text, at the end, an ellipsis, and any other mark
+    expect(interpolate("{a} 再试", { a: "没连上。" })).toBe("没连上。 再试");
+    expect(interpolate("没发出去：{error}", { error: "这次没有发送。" })).toBe("没发出去：这次没有发送。");
+    expect(interpolate("（{a}）", { a: "等一下..." })).toBe("（等一下...）");
+    expect(interpolate("（{a}）", { a: "真的吗？" })).toBe("（真的吗？）");
+    expect(interpolate("（{a}）", { a: 1.5 })).toBe("（1.5）");
   });
 
   // formatList keeps the system's region when the system is in the interface language, and Node's navigator reports the
@@ -128,5 +150,21 @@ describe("resource-driven languages", () => {
     await initI18n("xx");
     expect(currentLanguage()).toBe("en");
     expect(t("common.cancel")).toBe("Cancel");
+  });
+});
+
+describe("plain Agents filter and terminal-only copy (#18027)", () => {
+  const copies = [
+    ["en", enAgentFilter, enAssistantSettings, "Agent tool", "only its terminal-backed tab"],
+    ["zh-Hans", zhAgentFilter, zhAssistantSettings, "Agent 工具", "仅关闭承接该 Agent 的终端标签页"],
+    ["ja", jaAgentFilter, jaAssistantSettings, "Agent ツール", "ターミナルタブだけ"],
+  ] as const;
+
+  it.each(copies)("%s names the Agent tool without Harness jargon", (_lang, filters, _settings, label) => {
+    expect(filters.filter_harness).toBe(label);
+  });
+
+  it.each(copies)("%s limits close_ended_terminals to terminal tabs", (_lang, _filters, settings, _label, terminalOnly) => {
+    expect(settings.close_ended_terminals_hint).toContain(terminalOnly);
   });
 });

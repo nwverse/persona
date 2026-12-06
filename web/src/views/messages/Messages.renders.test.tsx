@@ -5,7 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { LarkConversation } from "../../lib/lark-chats";
+import type { LarkConversation } from "./legacy-lark-chats";
 
 type Listener = (msg: Record<string, unknown>) => void;
 const hub = vi.hoisted(() => ({ listeners: new Map<string, Set<(msg: Record<string, unknown>) => void>>(), rowRenders: 0 }));
@@ -18,8 +18,8 @@ vi.mock("../../lib/store", async (original) => ({
   },
 }));
 // Only ChatRow builds a chat's second line, once per render: the count of those calls is the count of row renders.
-vi.mock("../../lib/lark-chats", async (original) => {
-  const real = await original<typeof import("../../lib/lark-chats")>();
+vi.mock("./legacy-lark-chats", async (original) => {
+  const real = await original<typeof import("./legacy-lark-chats")>();
   return {
     ...real,
     conversationPreview: (...args: Parameters<typeof real.conversationPreview>) => {
@@ -29,7 +29,7 @@ vi.mock("../../lib/lark-chats", async (original) => {
   };
 });
 import { t } from "../../i18n";
-import { setLarkHome } from "../../lib/lark-chats";
+import { setMessagesHome } from "../../lib/messages-home";
 import { Messages } from "./Messages";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -67,7 +67,7 @@ beforeEach(async () => {
   hub.rowRenders = 0;
   chats = Array.from({ length: ROWS }, (_, i) => chat(i + 1));
   localStorage.clear();
-  setLarkHome(true);
+  setMessagesHome(true);
   // Every read answers with fresh objects, as the hub's JSON does.
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
     let body: unknown = { error: "not found" };
@@ -101,6 +101,16 @@ afterEach(() => {
 });
 
 describe("Messages chat list renders", () => {
+  it("uses the owning Feishu account’s avatar route on a real conversation row", async () => {
+    chats = chats.map((c) => c.id === "oc_7" ? { ...c, avatar: "/agent/v1/media/old-chat", avatar_url: "/api/v1/avatars/lark/Y2hhdA?lark_account=2" } : c);
+    await push();
+    const face = host.querySelector<HTMLImageElement>("a[data-chat='oc_7'] img");
+    expect(face).not.toBeNull();
+    const url = new URL(face!.src);
+    expect(url.pathname).toBe("/api/v1/avatars/lark/Y2hhdA");
+    expect([url.searchParams.get("size"), url.searchParams.get("lark_account")]).toEqual(["40", "2"]);
+  });
+
   it("draws no row again for a push that changed nothing", async () => {
     await push();
     expect(hub.rowRenders).toBe(0);

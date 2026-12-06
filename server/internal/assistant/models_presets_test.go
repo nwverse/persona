@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -5,20 +7,19 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/extension"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The built-in providers (presets_builtin.json, docs/assistant/onboarding.md 4.3 / 5.4): what each declares, how they merge with
 // the plugins', the names a provider added from one gets, and assign.
 
-func presetsIn(t *testing.T, s *Service, lang string) []LauncherPreset {
+func presetsIn(t *testing.T, s *Service, lang string) []models.LauncherPreset {
 	t.Helper()
 	r := httptest.NewRequest("GET", "/api/v1/launchers/presets", nil)
 	r.Header.Set("Accept-Language", lang)
@@ -28,7 +29,7 @@ func presetsIn(t *testing.T, s *Service, lang string) []LauncherPreset {
 		t.Fatalf("presets: %d %s", w.Code, w.Body.String())
 	}
 	var out struct {
-		Presets []LauncherPreset `json:"presets"`
+		Presets []models.LauncherPreset `json:"presets"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
@@ -36,7 +37,7 @@ func presetsIn(t *testing.T, s *Service, lang string) []LauncherPreset {
 	return out.Presets
 }
 
-func presetIDs(list []LauncherPreset) []string {
+func presetIDs(list []models.LauncherPreset) []string {
 	ids := make([]string, len(list))
 	for i, p := range list {
 		ids[i] = p.ID
@@ -56,94 +57,13 @@ func postLauncher(t *testing.T, s *Service, lang, body string) (int, map[string]
 	return w.Code, out
 }
 
-func TestBuiltinPresetsAreComplete(t *testing.T) {
-	if len(builtinPresets()) == 0 {
-		t.Fatal("no built-in presets")
-	}
-	seen := map[string]bool{}
-	for _, b := range builtinPresets() {
-		p := b.LauncherPreset
-		if !strings.HasPrefix(p.ID, builtinPlugin+"/") || seen[p.ID] {
-			t.Errorf("%q: the id is builtin/<vendor> and unique", p.ID)
-		}
-		seen[p.ID] = true
-		if p.Extension != "" {
-			t.Errorf("%s: plugin is set when served, not in the file", p.ID)
-		}
-		if p.Name == "" {
-			t.Errorf("%s: no name", p.ID)
-		}
-		switch p.Kind {
-		case "launcher": // Claude Code runs on it: an Anthropic-compatible endpoint, with a small model
-			if p.API != "messages" || p.SmallModel == "" {
-				t.Errorf("%s: a launcher is on Messages with a small model: %+v", p.ID, p)
-			}
-		case "api": // the manager calls it directly (a vendor without a Messages endpoint): Bearer, no small model
-			if p.API != "responses" || p.Auth != "bearer" || p.SmallModel != "" {
-				t.Errorf("%s: a direct API is on Responses, Bearer, without a small model: %+v", p.ID, p)
-			}
-		default:
-			t.Errorf("%s: kind %q", p.ID, p.Kind)
-		}
-		if err := checkGateway(p.BaseURL); err != nil || !strings.HasPrefix(p.BaseURL, "https://") || strings.HasSuffix(p.BaseURL, "/") {
-			t.Errorf("%s: base_url %q is an https root without a trailing slash (%v)", p.ID, p.BaseURL, err)
-		}
-		if p.Auth != "api_key" && p.Auth != "bearer" {
-			t.Errorf("%s: auth %q", p.ID, p.Auth)
-		}
-		if p.Model == "" || len(p.Models) == 0 {
-			t.Errorf("%s: model and the model list", p.ID)
-		}
-		for _, m := range []string{p.Model, p.SmallModel} {
-			if m == "" {
-				continue
-			}
-			if !slices.ContainsFunc(p.Models, func(x extension.ProviderModel) bool { return x.ID == m }) {
-				t.Errorf("%s: %s is not in its model list", p.ID, m)
-			}
-		}
-		for _, m := range p.Models {
-			if m.ID == "" || m.Name == "" {
-				t.Errorf("%s: a model without an id or a name: %+v", p.ID, m)
-			}
-		}
-		if u, err := url.Parse(p.SignupURL); err != nil || u.Scheme != "https" || u.Host == "" {
-			t.Errorf("%s: signup_url %q", p.ID, p.SignupURL)
-		}
-		if !slices.Contains([]string{"cn", "global", "both"}, b.Region) {
-			t.Errorf("%s: region %q", p.ID, b.Region)
-		}
-		if p.KeyHint != "" || p.Description != "" || p.DisplayName != "" {
-			t.Errorf("%s: texts come from the catalog (assistant-models_presets)", p.ID)
-		}
-		key := strings.ReplaceAll(presetSlug(p.ID), "-", "_")
-		for _, l := range i18n.Langs {
-			for _, k := range []string{"name_" + key, "desc_" + key} {
-				full := "assistant-models_presets." + k
-				if v := i18n.T(l, full); v == full || v == "" {
-					t.Errorf("%s: %s has no %s text", p.ID, l, k)
-				}
-			}
-		}
-	}
-	// Every built-in can be added with only a key: what presetFill gives passes the launcher check.
-	for _, p := range builtinLauncherPresets(i18n.ZhHans) {
-		in := launcherInput{Name: "x", Preset: p.ID}
-		in.Kind, in.API, in.BaseURL, in.Auth, in.Model, in.SmallModel = p.Kind, p.API, p.BaseURL, p.Auth, presetModel(p), p.SmallModel
-		in.DisplayName = &p.DisplayName
-		if err := in.check(); err != nil {
-			t.Errorf("%s: %v", p.ID, err)
-		}
-	}
-}
-
 func TestOpenAIPresetSavesAndProbesResponses(t *testing.T) {
 	s, _, _ := modelService(t)
 	code, out := postLauncher(t, s, "en", `{"preset":"builtin/openai","api_key":"sk-test"}`)
 	if code != http.StatusOK {
 		t.Fatalf("save: %d %s", code, out)
 	}
-	var saved LauncherView
+	var saved models.LauncherView
 	if err := json.Unmarshal(out["launcher"], &saved); err != nil {
 		t.Fatal(err)
 	}
@@ -162,21 +82,69 @@ func TestOpenAIPresetSavesAndProbesResponses(t *testing.T) {
 	}))
 	defer gw.Close()
 	// Override only the endpoint to keep this test local; protocol, key and model still come from the preset.
-	result := s.providerTest(context.Background(), probeInput{Preset: "builtin/openai", APIKey: fakeKey, BaseURL: gw.URL + "/v1"})
+	result := s.models().ProviderTest(context.Background(), models.ProbeInput{Preset: "builtin/openai", APIKey: fakeKey, BaseURL: gw.URL + "/v1"})
 	if result["ok"] != true || path != "/v1/responses" || auth != "Bearer "+fakeKey || payload["model"] != "gpt-5.4" || payload["stream"] != true || payload["store"] != false {
 		t.Fatalf("Responses probe: result=%v path=%s body=%v", result, path, payload)
 	}
 }
 
+func TestOpenAIFixedEffortsArePublishedWithModelProviders(t *testing.T) {
+	s, _, _ := modelService(t)
+	if status, out := postLauncher(t, s, "en", `{"preset":"builtin/openai","api_key":"sk-test"}`); status != http.StatusOK {
+		t.Fatalf("save: %d %s", status, out)
+	}
+	ctx := t.Context()
+	providers := s.models().ModelProviders(ctx)
+	index := slices.IndexFunc(providers, func(p models.ModelProvider) bool { return p.ID == "launcher.openai" })
+	if index < 0 || !slices.Equal(providers[index].ModelEfforts["chat-latest"], []string{"medium"}) {
+		t.Fatalf("official provider has no exact chat-latest capability")
+	}
+	cfg, err := s.models().ApiConfig(ctx, ModelBinding{Provider: "launcher.openai", Model: "chat-latest", Effort: "off"})
+	if err != nil || cfg.ReasoningEffort != "" {
+		t.Errorf("effective effort = %q, err = %v, want provider default", cfg.ReasoningEffort, err)
+	}
+}
+
+func TestResponsesProbeRetriesRejectedOff(t *testing.T) {
+	s, _, _ := modelService(t)
+	calls := make(chan string, 3)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Reasoning *struct{ Effort string } `json:"reasoning"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		if payload.Reasoning != nil {
+			calls <- payload.Reasoning.Effort
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"unsupported_value","param":"reasoning.effort","message":"Unsupported value: 'none'. Supported values are: 'medium'."}}`))
+			return
+		}
+		calls <- ""
+		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\"}\n\n"))
+	}))
+	t.Cleanup(gw.Close)
+	off := "off"
+	result := s.models().ProviderTest(t.Context(), models.ProbeInput{API: "responses", BaseURL: gw.URL, APIKey: fakeKey, Model: "unknown-model", Effort: &off})
+	var efforts []string
+	for len(calls) > 0 {
+		efforts = append(efforts, <-calls)
+	}
+	if result["ok"] != true || result["effort"] != "" || !slices.Equal(efforts, []string{"none", ""}) {
+		t.Errorf("Responses probe = %v, efforts = %v, want successful probe with empty effort echo", result, efforts)
+	}
+}
+
 func TestPresetsMergeBuiltinAndPluginsInTheRequestLanguage(t *testing.T) {
 	s, f, _ := modelService(t)
-	f.presets = []LauncherPreset{
+	f.presets = []models.LauncherPreset{
 		{ID: "builtin/deepseek", Extension: "team", Name: "Team DeepSeek", Kind: "launcher", BaseURL: "https://gw.example.com"},
 		{ID: "team/relay", Extension: "team", Name: "Relay", Kind: "launcher", BaseURL: "https://relay.example.com"},
 	}
 	zh := presetsIn(t, s, "zh-CN")
 	en := presetsIn(t, s, "en-US")
-	if len(zh) != len(builtinPresets())+1 || len(en) != len(zh) {
+	if len(zh) != len(models.BuiltinPresets())+1 || len(en) != len(zh) {
 		t.Fatalf("built-in plus the plugin's new one: %v / %v", presetIDs(zh), presetIDs(en))
 	}
 	if en[0].ID != "builtin/anthropic" {
@@ -191,7 +159,7 @@ func TestPresetsMergeBuiltinAndPluginsInTheRequestLanguage(t *testing.T) {
 	if presetIDs(zh)[len(zh)-1] != "team/relay" || presetIDs(en)[len(en)-1] != "team/relay" {
 		t.Fatal("the plugins' come after the built-in ones")
 	}
-	for _, list := range [][]LauncherPreset{zh, en} {
+	for _, list := range [][]models.LauncherPreset{zh, en} {
 		i := slices.Index(presetIDs(list), "builtin/deepseek")
 		if list[i].Extension != "team" || list[i].BaseURL != "https://gw.example.com" || list[i].SignupURL != "" {
 			t.Fatalf("a plugin's preset with a built-in's id takes its place: %+v", list[i])
@@ -206,41 +174,13 @@ func TestPresetsMergeBuiltinAndPluginsInTheRequestLanguage(t *testing.T) {
 	}
 }
 
-func TestLauncherNameFor(t *testing.T) {
-	none := func(string) bool { return false }
-	for _, c := range []struct {
-		preset, want string
-		n            int
-	}{
-		{"builtin/deepseek", "deepseek", 1},
-		{"builtin/kimi-intl", "kimi-intl", 1},
-		{"team/My Gateway", "my-gateway", 1},
-		{"team/My -- Gateway", "my-gateway", 1}, // a run of others is one -
-		{"team/9router", "p-9router", 1},
-		{"team/智谱", "provider", 1},
-		{"team/test", "test-2", 2}, // reserved: a /api/v1/launchers/<word> route
-	} {
-		got, n := launcherNameFor(c.preset, none)
-		if got != c.want || n != c.n {
-			t.Errorf("%s: %q %d, want %q %d", c.preset, got, n, c.want, c.n)
-		}
-		if !managedLauncherName.MatchString(got) {
-			t.Errorf("%s: %q breaks the name rule", c.preset, got)
-		}
-	}
-	taken := map[string]bool{"glm": true, "glm-2": true}
-	if got, n := launcherNameFor("builtin/glm", func(n string) bool { return taken[n] }); got != "glm-3" || n != 3 {
-		t.Fatalf("taken names count up: %q %d", got, n)
-	}
-}
-
 func TestAddFromABuiltinPresetWithOnlyTheKey(t *testing.T) {
 	s, _, _ := modelService(t)
 	code, out := postLauncher(t, s, "zh-Hans", `{"preset":"builtin/glm","name":"","display_name":"","api_key":"sk-test"}`)
 	if code != 200 {
 		t.Fatalf("%d %s", code, out)
 	}
-	var v LauncherView
+	var v models.LauncherView
 	if err := json.Unmarshal(out["launcher"], &v); err != nil {
 		t.Fatal(err)
 	}
@@ -266,8 +206,8 @@ func TestAddFromABuiltinPresetWithOnlyTheKey(t *testing.T) {
 	if code, _ := postLauncher(t, s, "zh-Hans", `{"preset":"builtin/glm","display_name":"a\nb"}`); code != 400 {
 		t.Fatalf("a display name with a line break: %d", code)
 	}
-	providers := s.modelProviders(context.Background())
-	if i := slices.IndexFunc(providers, func(p ModelProvider) bool { return p.ID == "launcher.glm" }); i < 0 || providers[i].Name != "智谱 GLM" {
+	providers := s.models().ModelProviders(context.Background())
+	if i := slices.IndexFunc(providers, func(p models.ModelProvider) bool { return p.ID == "launcher.glm" }); i < 0 || providers[i].Name != "智谱 GLM" {
 		t.Fatalf("模型配置 shows the display name: %+v", providers)
 	}
 }
@@ -283,7 +223,7 @@ func TestAddFromABuiltinDirectAPIPreset(t *testing.T) {
 	}))
 	defer gw.Close()
 	tested := 0
-	for _, b := range builtinPresets() {
+	for _, b := range models.BuiltinPresets() {
 		p := b.LauncherPreset
 		if p.Kind != "api" {
 			continue
@@ -294,17 +234,17 @@ func TestAddFromABuiltinDirectAPIPreset(t *testing.T) {
 		if code != 200 {
 			t.Fatalf("%s: %d %s", p.ID, code, out)
 		}
-		var v LauncherView
+		var v models.LauncherView
 		if err := json.Unmarshal(out["launcher"], &v); err != nil {
 			t.Fatal(err)
 		}
-		if v.Name != presetSlug(p.ID) || !v.HasKey || v.Kind != "api" || v.API != p.API || v.BaseURL != p.BaseURL ||
-			v.Model != presetModel(p) || v.SmallModel != "" {
+		if v.Name != models.PresetSlug(p.ID) || !v.HasKey || v.Kind != "api" || v.API != p.API || v.BaseURL != p.BaseURL ||
+			v.Model != models.PresetModel(p) || v.SmallModel != "" {
 			t.Fatalf("%s: filled in from the preset: %+v", p.ID, v)
 		}
 		path = ""
 		res := probeResult(t, s, "/api/v1/launchers/test", `{"preset":"`+p.ID+`","base_url":"`+gw.URL+`","api_key":"`+fakeKey+`"}`)
-		if res["ok"] != true || res["model"] != presetModel(p) || path != "/v1/"+p.API {
+		if res["ok"] != true || res["model"] != models.PresetModel(p) || path != "/v1/"+p.API {
 			t.Fatalf("%s: the key test on its protocol: %v (%s)", p.ID, res, path)
 		}
 	}
@@ -316,7 +256,7 @@ func TestAddFromABuiltinDirectAPIPreset(t *testing.T) {
 // Two providers the hub names from one preset tell apart in Model configuration; one the user named keeps that name.
 func TestProvidersFromOnePresetKeepDistinctNames(t *testing.T) {
 	s, f, _ := modelService(t)
-	f.presets = []LauncherPreset{{ID: "team/gw", Extension: "team", Name: "Team Gateway", Kind: "launcher",
+	f.presets = []models.LauncherPreset{{ID: "team/gw", Extension: "team", Name: "Team Gateway", Kind: "launcher",
 		BaseURL: "https://gw.example.com", Models: []extension.ProviderModel{{ID: "gw-large"}}}}
 	for _, body := range []string{
 		`{"preset":"builtin/glm","api_key":"sk-test"}`,
@@ -329,7 +269,7 @@ func TestProvidersFromOnePresetKeepDistinctNames(t *testing.T) {
 		}
 	}
 	names := map[string]string{}
-	for _, p := range s.modelProviders(context.Background()) {
+	for _, p := range s.models().ModelProviders(context.Background()) {
 		names[p.ID] = p.Name
 	}
 	for id, want := range map[string]string{
@@ -344,37 +284,289 @@ func TestProvidersFromOnePresetKeepDistinctNames(t *testing.T) {
 	}
 }
 
-// A launcher that only happens to point at a vendor's public endpoint does not get the built-in preset's models; one
-// added from the preset does.
-func TestBuiltinPresetsMatchLaunchersOnlyByID(t *testing.T) {
-	builtin := builtinLauncherPresets(i18n.Lang("zh-Hans"))
-	i := slices.IndexFunc(builtin, func(p LauncherPreset) bool { return p.ID == "builtin/glm" })
-	if i < 0 {
-		t.Fatal("no builtin/glm")
+func TestManagedCodexPresetModels(t *testing.T) {
+	s, f, _ := modelService(t)
+	const name, gateway = "codex-relay", "https://gw.example.com"
+	f.presets = []models.LauncherPreset{{
+		ID: "team/gw", Extension: "team", Kind: "launcher", BaseURL: gateway,
+		Models: []extension.ProviderModel{{ID: "claude-preset-model"}},
+	}}
+	putLaunchers(t, s, models.StoredLauncher{
+		Preset: "team/gw", DisplayName: "Relay",
+		ManagedLauncher: proto.ManagedLauncher{
+			Name: name, Agent: "codex", BaseURL: gateway,
+			Models: []proto.ProviderModel{
+				{ID: "cli-model"},
+				{ID: "hub-model", Name: "Hub model", Efforts: []string{"low", "high"}, DefaultEffort: "high"},
+			},
+		},
+	})
+	f.agentModels = map[string][]proto.AgentModel{name: {{ID: "cli-model", Name: "CLI model"}}}
+
+	res, err := s.models().AskLauncherModels(t.Context(), "server", name, false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	glm := builtin[i]
-	if _, ok := presetFor(builtin, "", glm.BaseURL); ok {
-		t.Fatal("a built-in preset matched by address")
+	var ids []string
+	for _, m := range res.Models {
+		ids = append(ids, m.ID)
 	}
-	pr, ok := presetFor(builtin, "builtin/glm", glm.BaseURL)
-	if !ok || pr.ID != "builtin/glm" {
-		t.Fatalf("by id: %+v %v", pr, ok)
+	if res.Agent != "codex" || !slices.Equal(ids, []string{"cli-model", "hub-model"}) {
+		t.Fatalf("%s models = %v, want the CLI and Hub models in order", res.Agent, ids)
 	}
-	res := withPresetModels(proto.LauncherModels{}, pr)
-	if len(res.Models) == 0 || res.Models[0].Description != pr.DisplayName || pr.DisplayName == pr.Name {
-		t.Fatalf("models labelled with the localized name: %+v (%q / %q)", res.Models, pr.DisplayName, pr.Name)
+	if m := res.Models[0]; m.Name != "CLI model" {
+		t.Fatalf("CLI model metadata = %+v", m)
 	}
-	// A plugin's preset on the same gateway still matches by address.
-	plugin := append(slices.Clone(builtin), LauncherPreset{ID: "team/gw", Extension: "team", Kind: "launcher", BaseURL: "https://gw.example.com/"})
-	if pr, ok := presetFor(plugin, "", "https://GW.example.com"); !ok || pr.ID != "team/gw" {
-		t.Fatalf("plugin preset by address: %+v %v", pr, ok)
+	if m := res.Models[1]; m.Name != "Hub model" || m.Description != "Relay" || m.DefaultEffort != "high" || !slices.Equal(m.Efforts, []string{"low", "high"}) {
+		t.Fatalf("Hub model metadata = %+v", m)
 	}
 }
 
-func keptOf(t *testing.T, out map[string]json.RawMessage) ([]string, []keptPurpose) {
+func TestConversationPickerListsSavedMessagesModels(t *testing.T) {
+	for _, tc := range []struct {
+		name, api, launcher string
+		wantSaved           bool
+	}{
+		{name: "Messages", api: "messages", launcher: "relay", wantSaved: true},
+		{name: "legacy Messages", launcher: "relay", wantSaved: true},
+		{name: "Responses", api: "responses", launcher: "relay"},
+		{name: "Chat Completions", api: "chat", launcher: "relay"},
+		{name: "another runtime", api: "messages", launcher: "codex-relay"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, _ := modelService(t)
+			const gateway = "https://gateway.example.com"
+			f.presets = []models.LauncherPreset{{ID: "team/gateway", Extension: "team", Kind: "launcher", BaseURL: gateway,
+				Models: []extension.ProviderModel{{ID: "preset-only"}}}}
+			putLaunchers(t, s, models.StoredLauncher{DisplayName: "Relay", ManagedLauncher: proto.ManagedLauncher{
+				Name: tc.launcher, Kind: "api", API: tc.api, BaseURL: gateway, Model: "relay-default",
+				Models: []proto.ProviderModel{
+					{ID: "relay-default", Name: "Relay Default", Efforts: []string{"low", "medium"}, DefaultEffort: "medium"},
+					{ID: "relay-large", Efforts: []string{"low", "high"}, DefaultEffort: "high"},
+					{ID: "relay-small", Name: "Relay Small", Efforts: []string{"low"}, DefaultEffort: "low"},
+				},
+			}})
+			f.agentModels = map[string][]proto.AgentModel{tc.launcher: {
+				{ID: "default", Name: "Default", Default: true, Resolved: "relay-default"},
+				{ID: "opus", Name: "Opus", Resolved: "relay-large"},
+			}}
+			r := request(s, http.MethodGet, "/api/v1/machines/server/launchers/"+tc.launcher+"/models?purpose=assistant", "")
+			var got proto.LauncherModels
+			if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil || r.Code != http.StatusOK {
+				t.Fatalf("model list: %d %s", r.Code, r.Body.String())
+			}
+			wantIDs := []string{"default", "opus"}
+			if tc.wantSaved {
+				wantIDs = append(wantIDs, "relay-default", "relay-small")
+			}
+			var ids []string
+			for _, row := range got.Models {
+				ids = append(ids, row.ID)
+			}
+			if !slices.Equal(ids, wantIDs) {
+				t.Fatalf("model IDs = %v, want %v", ids, wantIDs)
+			}
+			if row := got.Models[0]; !row.Default || row.Resolved != "relay-default" || len(row.Efforts) != 0 || row.DefaultEffort != "" {
+				t.Errorf("Default row changed: %+v", row)
+			}
+			alias := got.Models[1]
+			if !tc.wantSaved {
+				if len(alias.Efforts) != 0 || alias.DefaultEffort != "" {
+					t.Errorf("model metadata was merged for %s: %+v", tc.name, alias)
+				}
+				return
+			}
+			if alias.Name != "Opus" || alias.Resolved != "relay-large" || !slices.Equal(alias.Efforts, []string{"low", "high"}) || alias.DefaultEffort != "high" {
+				t.Errorf("alias metadata: %+v", alias)
+			}
+			if row := got.Models[2]; row.Default || row.DefaultEffort != "medium" || !slices.Equal(row.Efforts, []string{"low", "medium"}) {
+				t.Errorf("explicit model behind Default: %+v", row)
+			}
+			if row := got.Models[3]; row.Name != "Relay Small" || row.Description != "Relay" || row.DefaultEffort != "low" || !slices.Equal(row.Efforts, []string{"low"}) {
+				t.Errorf("appended saved model: %+v", row)
+			}
+			if id, ok := s.models().ResolveLauncherModel(t.Context(), "server", tc.launcher, "relay-small"); !ok || id != "relay-small" {
+				t.Errorf("resolveLauncherModel for the saved pick = %q, %v", id, ok)
+			}
+		})
+	}
+}
+
+// A Claude Code row no one gave levels (a Claude Code that does not know the model yet, a gateway's /v1/models row) on
+// a provider set up only through its env takes the catalog's for its model, whatever its spelling; levels Claude Code
+// gave stay, and a model the catalog knows none for, another family's and another agent's rows get none. The
+// catalog's verdicts read the rows the list cached, so the provider's Opus 5.5 is offered at every level there too.
+func TestClaudeCodeRowsWithoutLevelsTakeTheCatalogs(t *testing.T) {
+	s, f, _ := modelService(t)
+	putLaunchers(t, s, models.StoredLauncher{DisplayName: "Gateway", ManagedLauncher: proto.ManagedLauncher{Name: "gw"}})
+	f.agentModels = map[string][]proto.AgentModel{
+		"gw": {
+			{ID: "default", Name: "Default", Default: true, Resolved: "claude-opus-5-5[1m]"},
+			{ID: "vendor/claude-opus-5-5", Name: "Opus 5.5 (vendor)", Description: "From gateway"},
+			{ID: "claude-opus-5-5-20261101", Description: "From gateway"},
+			{ID: "claude-sonnet-5", Efforts: []string{"low", "high"}},
+			{ID: "claude-haiku-4-5"},
+			{ID: "glm-5.2", Description: "From gateway"},
+		},
+		"codex-gw": {{ID: "claude-opus-5-5"}},
+	}
+	levels := func(launcher string) map[string][]string {
+		t.Helper()
+		r := request(s, http.MethodGet, "/api/v1/machines/server/launchers/"+launcher+"/models?purpose=assistant", "")
+		var got proto.LauncherModels
+		if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil || r.Code != http.StatusOK {
+			t.Fatalf("%s model list: %d %s", launcher, r.Code, r.Body.String())
+		}
+		out := map[string][]string{}
+		for _, m := range got.Models {
+			out[m.ID] = m.Efforts
+		}
+		return out
+	}
+	all := []string{"low", "medium", "high", "xhigh", "max"}
+	rows := levels("gw")
+	for id, want := range map[string][]string{
+		"default":                  all,
+		"vendor/claude-opus-5-5":   all,
+		"claude-opus-5-5-20261101": all,
+		"claude-sonnet-5":          {"low", "high"},
+		"claude-haiku-4-5":         nil,
+		"glm-5.2":                  nil,
+	} {
+		if !slices.Equal(rows[id], want) {
+			t.Errorf("gw %s: levels %v, want %v", id, rows[id], want)
+		}
+	}
+	if got := levels("codex-gw")["claude-opus-5-5"]; len(got) != 0 {
+		t.Errorf("a Codex row took the catalog's Claude levels: %v", got)
+	}
+
+	code, body := launcherCall(t, s, "GET", "/api/v1/execution/catalog?machine=server&purpose=assistant", "")
+	var cat proto.ExecutionCatalog
+	if err := json.Unmarshal([]byte(body), &cat); err != nil || code != http.StatusOK {
+		t.Fatalf("catalog: %d %s", code, body)
+	}
+	var efforts []string
+	for _, v := range cat.Verdicts {
+		if v.Spec.Channel == "gw" && v.Spec.Model == "claude-opus-5-5[1m]" {
+			efforts = append(efforts, v.Spec.Effort)
+		}
+	}
+	if !slices.Equal(efforts, all) {
+		t.Errorf("catalog verdicts for the provider's default model: efforts %q, want %q", efforts, all)
+	}
+}
+
+// A Claude provider model explicitly declared without thinking levels (ProviderModel.NoEffort or a channel model's
+// EffortWire{Via: EffortNone}) keeps empty Efforts in the launcher model list and a single empty-effort verdict in the
+// execution catalog, instead of being overwritten by the built-in catalog's levels.
+func TestClaudeCodeRowsHonorSavedNoEffort(t *testing.T) {
+	s, f, _ := modelService(t)
+	putLaunchers(t, s, models.StoredLauncher{
+		DisplayName: "NoEffort Gateway",
+		ManagedLauncher: proto.ManagedLauncher{
+			Name:    "gw",
+			BaseURL: "https://gw.example.com",
+			Model:   "claude-opus-5-5",
+			Models: []proto.ProviderModel{
+				{ID: "claude-opus-5-5", NoEffort: true},
+				{ID: "claude-sonnet-5[1m]", NoEffort: true},
+				{ID: "claude-sonnet-5", Efforts: []string{"low", "high"}},
+				{ID: "claude-opus-5"},
+				{ID: "vendor/claude-opus-5-5", NoEffort: true},
+			},
+		},
+	})
+	chanBody := `{"base_url":"https://ch.example.com","api_key":"` + fakeKey + `",
+		"endpoints":["anthropic_messages"],
+		"models":[{"canonical":"claude-opus-5-5","effort_wire":{"via":"none"}}],
+		"bindings":[{"runtime":"claude","alias":"ch-claude"}]}`
+	if code, raw := launcherCall(t, s, http.MethodPut, "/api/v1/execution/channels/ch", chanBody); code != http.StatusOK {
+		t.Fatalf("PUT channel: %d %s", code, raw)
+	}
+	f.agentModels = map[string][]proto.AgentModel{
+		"gw": {
+			{ID: "default", Name: "Default", Default: true, Resolved: "claude-opus-5-5[1m]"},
+			{ID: "claude-opus-5-5", Description: "From gateway"},
+			{ID: "claude-opus-5-5[1m]", Description: "From gateway"},
+			{ID: "claude-sonnet-5[1m]", Description: "From gateway"},
+			{ID: "claude-sonnet-5", Description: "From gateway"},
+			{ID: "claude-opus-5", Description: "From gateway"},
+		},
+		"ch-claude": {
+			{ID: "default", Name: "Default", Default: true, Resolved: "claude-opus-5-5"},
+			{ID: "claude-opus-5-5", Description: "From channel"},
+		},
+	}
+
+	levels := func(launcher string) map[string][]string {
+		t.Helper()
+		r := request(s, http.MethodGet, "/api/v1/machines/server/launchers/"+launcher+"/models?purpose=assistant", "")
+		var got proto.LauncherModels
+		if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil || r.Code != http.StatusOK {
+			t.Fatalf("%s model list: %d %s", launcher, r.Code, r.Body.String())
+		}
+		out := map[string][]string{}
+		for _, m := range got.Models {
+			out[m.ID] = m.Efforts
+		}
+		return out
+	}
+
+	all := []string{"low", "medium", "high", "xhigh", "max"}
+	gwRows := levels("gw")
+	for id, want := range map[string][]string{
+		"default":                nil,
+		"claude-opus-5-5":        nil,
+		"claude-opus-5-5[1m]":    nil,
+		"claude-sonnet-5[1m]":    nil,
+		"vendor/claude-opus-5-5": nil,
+		"claude-sonnet-5":        {"low", "high"},
+		"claude-opus-5":          all,
+	} {
+		if !slices.Equal(gwRows[id], want) {
+			t.Errorf("gw %s: levels %v, want %v", id, gwRows[id], want)
+		}
+	}
+
+	chRows := levels("ch-claude")
+	for id, want := range map[string][]string{
+		"default":         nil,
+		"claude-opus-5-5": nil,
+	} {
+		if !slices.Equal(chRows[id], want) {
+			t.Errorf("ch-claude %s: levels %v, want %v", id, chRows[id], want)
+		}
+	}
+
+	code, body := launcherCall(t, s, http.MethodGet, "/api/v1/execution/catalog?machine=server&purpose=assistant", "")
+	var cat proto.ExecutionCatalog
+	if err := json.Unmarshal([]byte(body), &cat); err != nil || code != http.StatusOK {
+		t.Fatalf("catalog: %d %s", code, body)
+	}
+	verdictEfforts := map[string][]string{}
+	for _, v := range cat.Verdicts {
+		key := v.Spec.Channel + " " + v.Spec.Model
+		verdictEfforts[key] = append(verdictEfforts[key], v.Spec.Effort)
+	}
+	for key, want := range map[string][]string{
+		"gw claude-opus-5-5":        {""},
+		"gw claude-sonnet-5[1m]":    {""},
+		"gw vendor/claude-opus-5-5": {""},
+		"gw claude-sonnet-5":        {"low", "high"},
+		"gw claude-opus-5":          all,
+		"ch claude-opus-5-5":        {""},
+	} {
+		if !slices.Equal(verdictEfforts[key], want) {
+			t.Errorf("catalog verdict %s: efforts %q, want %q", key, verdictEfforts[key], want)
+		}
+	}
+}
+
+func keptOf(t *testing.T, out map[string]json.RawMessage) ([]string, []models.KeptPurpose) {
 	t.Helper()
 	var assigned []string
-	var kept []keptPurpose
+	var kept []models.KeptPurpose
 	if err := json.Unmarshal(out["assigned"], &assigned); err != nil {
 		t.Fatalf("assigned: %v %s", err, out["assigned"])
 	}
@@ -396,7 +588,7 @@ func TestAssignOnlyChangesCategoriesStillAtTheirDefault(t *testing.T) {
 		t.Fatalf("a fresh hub: %v %v", assigned, kept)
 	}
 	for _, id := range []string{"assistant", "agent.new"} {
-		if b, err := s.resolveModel(ctx, id); err != nil || b.Provider != "launcher.deepseek" || b.Model != "" {
+		if b, err := s.models().ResolveModel(ctx, id); err != nil || b.Provider != "launcher.deepseek" || b.Model != "" {
 			t.Fatalf("%s: %+v %v", id, b, err)
 		}
 	}
@@ -406,10 +598,10 @@ func TestAssignOnlyChangesCategoriesStillAtTheirDefault(t *testing.T) {
 		t.Fatalf("%d %s", code, out)
 	}
 	assigned, kept = keptOf(t, out)
-	if len(assigned) != 0 || !slices.Equal(kept, []keptPurpose{{"assistant", keptCustomized}, {"agent.new", keptCustomized}}) {
+	if len(assigned) != 0 || !slices.Equal(kept, []models.KeptPurpose{{Purpose: "assistant", Reason: models.KeptCustomized}, {Purpose: "agent.new", Reason: models.KeptCustomized}}) {
 		t.Fatalf("chosen ones are kept: %v %v", assigned, kept)
 	}
-	if b, _ := s.resolveModel(ctx, "assistant"); b.Provider != "launcher.deepseek" {
+	if b, _ := s.models().ResolveModel(ctx, "assistant"); b.Provider != "launcher.deepseek" {
 		t.Fatalf("主对话 moved: %+v", b)
 	}
 
@@ -423,28 +615,28 @@ func TestAssignOnlyChangesCategoriesStillAtTheirDefault(t *testing.T) {
 		t.Fatalf("%d %s", code, out)
 	}
 	assigned, kept = keptOf(t, out)
-	if !slices.Equal(assigned, []string{"assistant"}) || !slices.Equal(kept, []keptPurpose{{"agent.new", keptCustomized}}) {
+	if !slices.Equal(assigned, []string{"assistant"}) || !slices.Equal(kept, []models.KeptPurpose{{Purpose: "agent.new", Reason: models.KeptCustomized}}) {
 		t.Fatalf("%v %v", assigned, kept)
 	}
-	if b, _ := s.resolveModel(ctx, "agent.new"); b.Provider != "launcher.claude" || b.Model != "claude-opus-5-5" {
+	if b, _ := s.models().ResolveModel(ctx, "agent.new"); b.Provider != "launcher.claude" || b.Model != "claude-opus-5-5" {
 		t.Fatalf("Agents' choice kept: %+v", b)
 	}
 
 	// A direct API on Responses cannot run the main chat or Agents: both stay where they were (an older client may
 	// still ask).
 	s, f, _ = modelService(t)
-	f.presets = []LauncherPreset{{ID: "team/responses", Extension: "team", Name: "Responses", Kind: "api", API: "responses",
+	f.presets = []models.LauncherPreset{{ID: "team/responses", Extension: "team", Name: "Responses", Kind: "api", API: "responses",
 		BaseURL: "https://api.example.com", Model: "r-large"}}
 	code, out = postLauncher(t, s, "zh-Hans", `{"preset":"team/responses","api_key":"sk-test","assign":["assistant","agent.new"]}`)
 	if code != 200 {
 		t.Fatalf("%d %s", code, out)
 	}
 	assigned, kept = keptOf(t, out)
-	if len(assigned) != 0 || !slices.Equal(kept, []keptPurpose{{"assistant", keptIncompatible}, {"agent.new", keptIncompatible}}) {
+	if len(assigned) != 0 || !slices.Equal(kept, []models.KeptPurpose{{Purpose: "assistant", Reason: models.KeptIncompatible}, {Purpose: "agent.new", Reason: models.KeptIncompatible}}) {
 		t.Fatalf("a direct API is not assigned: %v %v", assigned, kept)
 	}
 	for _, id := range []string{"assistant", "agent.new"} {
-		if b, _ := s.resolveModel(ctx, id); b.Provider == "launcher.responses" {
+		if b, _ := s.models().ResolveModel(ctx, id); b.Provider == "launcher.responses" {
 			t.Fatalf("%s moved to a direct API: %+v", id, b)
 		}
 	}
@@ -456,7 +648,7 @@ func TestAssignOnlyChangesCategoriesStillAtTheirDefault(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("%d %s", code, out)
 	}
-	if assigned, kept = keptOf(t, out); len(assigned) != 0 || !slices.Equal(kept, []keptPurpose{{"assistant", keptCustomized}}) {
+	if assigned, kept = keptOf(t, out); len(assigned) != 0 || !slices.Equal(kept, []models.KeptPurpose{{Purpose: "assistant", Reason: models.KeptCustomized}}) {
 		t.Fatalf("%v %v", assigned, kept)
 	}
 
@@ -468,7 +660,7 @@ func TestAssignOnlyChangesCategoriesStillAtTheirDefault(t *testing.T) {
 	if code, _ := postLauncher(t, s, "zh-Hans", `{"preset":"builtin/minimax","api_key":"sk-test","assign":["kb"]}`); code != 400 {
 		t.Fatalf("assign kb: %d", code)
 	}
-	if slices.ContainsFunc(s.storedLaunchers(ctx), func(l storedLauncher) bool { return l.Name == "minimax" }) {
+	if slices.ContainsFunc(s.models().StoredLaunchers(ctx), func(l models.StoredLauncher) bool { return l.Name == "minimax" }) {
 		t.Fatal("a refused request stored the provider")
 	}
 }
@@ -485,7 +677,7 @@ func TestProviderTestWithAPresetUsesItsDefaultModel(t *testing.T) {
 		_, _ = w.Write([]byte(`{"type":"message","content":[]}`))
 	}))
 	defer gw.Close()
-	f.presets = []LauncherPreset{{ID: "team/gw", Extension: "team", Name: "GW", Kind: "launcher", BaseURL: gw.URL,
+	f.presets = []models.LauncherPreset{{ID: "team/gw", Extension: "team", Name: "GW", Kind: "launcher", BaseURL: gw.URL,
 		Models: []extension.ProviderModel{{ID: "gw-large"}, {ID: "gw-small"}}}}
 	out := probeResult(t, s, "/api/v1/launchers/test", `{"preset":"team/gw","api_key":"`+fakeKey+`"}`)
 	// The preset names no auth, so a provider saved from it launches with x-api-key, and the probe sends that alone.
@@ -515,7 +707,7 @@ func TestProviderTestWithAPresetUsesItsDefaultModel(t *testing.T) {
 	presetGW, otherGW := modelsGW("from-preset"), modelsGW("from-base-url")
 	defer presetGW.Close()
 	defer otherGW.Close()
-	f.presets = []LauncherPreset{{ID: "team/gw", Extension: "team", Name: "GW", Kind: "launcher", BaseURL: presetGW.URL,
+	f.presets = []models.LauncherPreset{{ID: "team/gw", Extension: "team", Name: "GW", Kind: "launcher", BaseURL: presetGW.URL,
 		Models: []extension.ProviderModel{{ID: "gw-large"}}}}
 	out = probeResult(t, s, "/api/v1/launchers/discover", `{"preset":"team/gw","api_key":"`+fakeKey+`"}`)
 	if out["error"] != nil || listed != "from-preset" {
@@ -526,8 +718,8 @@ func TestProviderTestWithAPresetUsesItsDefaultModel(t *testing.T) {
 		t.Fatalf("a base_url given beats the preset's: %v (listed %q)", out, listed)
 	}
 	// The built-in ones resolve the same way.
-	pr, ok := s.presetByID(context.Background(), "builtin/deepseek")
-	if !ok || presetModel(pr) != "deepseek-v4-pro" {
+	pr, ok := s.models().PresetByID(context.Background(), "builtin/deepseek")
+	if !ok || models.PresetModel(pr) != "deepseek-v4-pro" {
 		t.Fatalf("%+v %v", pr, ok)
 	}
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -10,55 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/channel"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// channelPushService has two connected extension channels and one completed main-chat or scheduled-task turn.
-func channelPushService(t *testing.T, main bool) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.ownModels = true // These tests use no model or HTTP transport.
-	f.hello.Locale = "en"
-	f.settings = &Settings{MachineID: "server", Main: "s1"}
-	if !main {
-		f.settings.Main = "main"
-	}
-	f.setSessions("server", proto.Session{SessionID: "s1", Assistant: true})
-	f.setItems(proto.Item{ID: "q1", Role: "user", Kind: proto.KindText, Text: "Check status"},
-		proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "The full answer"})
-	f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
-		var views []channel.View
-		for _, id := range []string{"examplechat", "otherchat"} {
-			views = append(views, channel.View{ID: id, Name: id, Source: channel.SourcePlugin, Kind: channel.KindIM,
-				Installed: true, Enabled: true, State: channel.StateConnected, Capabilities: channel.Capabilities{Push: true}})
-		}
-		return map[string]any{"channels": views}, nil
-	})
-	f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) { return FeishuStatus{}, nil })
-	s := newTestService(t, f)
-	s.chans.mu.Lock()
-	s.loadChannelsLocked(context.Background())
-	for _, id := range []string{"examplechat", "otherchat"} {
-		s.channelPrefLocked(id).Features = map[string]bool{channel.FeaturePushes: true, channel.FeatureSync: true}
-	}
-	s.chans.mu.Unlock()
-	if !main {
-		setTasks(s, Task{ID: "task1", Title: "Status report", RunMachineID: "server", RunSessionID: "s1"})
-	}
-	return s, f
-}
-
-func enableChannelPushFeishu(f *fakeHub) {
-	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
-		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_owner", PairedAt: time.Unix(100, 0),
-			Features: FeishuFeatures{Pushes: true, Sync: true}}, nil
-	})
-	f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
-		return map[string]any{"message_id": "om_push"}, nil
-	})
-}
 
 func TestExtensionPushSkipsItsTurnEndMirror(t *testing.T) {
 	for _, main := range []bool{true, false} {
@@ -122,6 +77,7 @@ func TestExtensionPushMarksOnlyAfterAllPiecesSucceed(t *testing.T) {
 }
 
 func TestFailedExtensionPushKeepsItsMirrorAfterOtherChannelsSucceed(t *testing.T) {
+	needsLarkLayer(t) // the chat is the lark module's
 	for _, main := range []bool{true, false} {
 		name := "scheduled task"
 		if main {
@@ -154,26 +110,37 @@ func TestFailedExtensionPushKeepsItsMirrorAfterOtherChannelsSucceed(t *testing.T
 }
 
 func TestExtensionPushDoesNotSuppressFeishuMirrorOrRetry(t *testing.T) {
-	s, f := channelPushService(t, true)
-	enableChannelPushFeishu(f)
-	s.channelPush("server", "s1", "Status", "The notification")
-	ctx := context.Background()
-	m := &mirrorSend{target: botTarget{MachineID: "server", SessionID: "s1"}, main: true, answer: "The full answer", turn: "a1"}
-	if !s.mirrorStillDue(ctx, m) {
-		t.Fatal("a successful extension push suppressed a Lark mirror retry")
-	}
-	s.feishuMirror(ctx, "server", "s1")
-	if got := f.appParams(AppFeishu, FeishuPost); len(got) != 1 {
-		t.Fatalf("a successful extension push suppressed the Lark mirror: %v", got)
-	}
-	s.feishuPush("server", "s1", "Status", "The notification")
-	if s.mirrorStillDue(ctx, m) {
-		t.Fatal("a delivered Lark push must suppress its own mirror retry")
-	}
-	s.feishuMirror(ctx, "server", "s1")
-	if got := f.appParams(AppFeishu, FeishuPost); len(got) != 2 {
-		t.Fatalf("Lark mirrored a turn after its own successful notification: %v", got)
-	}
+	needsLarkLayer(t) // the chat is the lark module's
+	synctest.Test(t, func(t *testing.T) {
+		s, f := channelPushService(t, true)
+		enableChannelPushFeishu(f)
+		mirrors := 0
+		f.answerApp(AppFeishu, FeishuPost, func(raw json.RawMessage) (any, error) {
+			var p struct{ UUID string }
+			_ = json.Unmarshal(raw, &p)
+			if strings.HasPrefix(p.UUID, "m") {
+				mirrors++
+				if mirrors != 2 {
+					return nil, errLost
+				}
+			}
+			return map[string]any{"message_id": "om_push"}, nil
+		})
+		ctx := context.Background()
+		s.channelPush("server", "s1", "Status", "The notification")
+		s.feishuMirror(ctx, "server", "s1")
+		time.Sleep(2 * feishuMirrorRetry) // sleep-ok: advance only the synctest mirror's retry timer
+		if got := f.appParams(AppFeishu, FeishuPost); len(got) != 2 || got[0]["uuid"] == "" || got[0]["uuid"] != got[1]["uuid"] {
+			t.Fatalf("an extension push should leave the Lark mirror and its keyed retry due: %v", got)
+		}
+		s.feishuMirror(ctx, "server", "s1") // the first attempt fails again
+		s.feishuPush("server", "s1", "Status", "The notification")
+		s.feishuMirror(ctx, "server", "s1")
+		time.Sleep(2 * feishuMirrorRetry) // sleep-ok: advance only the synctest mirror's retry timer
+		if got := f.appParams(AppFeishu, FeishuPost); len(got) != 4 {
+			t.Fatalf("a delivered Lark push should suppress its own mirror and retry: %v", got)
+		}
+	})
 }
 
 func TestExtensionSyncStillRunsWithPushesDisabled(t *testing.T) {
@@ -235,7 +202,7 @@ func TestExtensionPushMarksOnlyAfterSuccessfulSend(t *testing.T) {
 }
 
 func TestChannelPushMarksAreIsolatedAndExpire(t *testing.T) {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	now := time.Unix(100, 0)
 	s.chans.now = func() time.Time { return now }
 	s.markPushed("examplechat", "server", "s1")

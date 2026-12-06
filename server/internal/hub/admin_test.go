@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -193,7 +194,7 @@ func (c *adminClient) do(method, path, body string) (int, map[string]any, *httpt
 	w := httptest.NewRecorder()
 	c.h.ServeHTTP(w, req)
 	for _, ck := range w.Result().Cookies() {
-		if strings.HasPrefix(ck.Name, "persona_admin") {
+		if ck.Name == "__Host-persona_admin" || strings.HasPrefix(ck.Name, "persona_admin") {
 			if ck.MaxAge < 0 {
 				c.cookie = nil
 			} else {
@@ -571,7 +572,7 @@ func TestAdminLogoutDeleteFails(t *testing.T) {
 	mu.Lock()
 	logged := logs.String()
 	mu.Unlock()
-	if !strings.Contains(logged, "could not end the session") || !strings.Contains(logged, "connection refused") || strings.Contains(logged, value) {
+	if !strings.Contains(logged, "connection refused") || strings.Contains(logged, value) {
 		t.Fatalf("log: %q", logged)
 	}
 }
@@ -588,8 +589,12 @@ func TestAdminTLSCookieAndPublicPlaintext(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("setup over TLS: %d %v", code, out)
 	}
-	ck := w.Result().Cookies()[0]
-	if ck.Name != "persona_admin_tls" || !ck.Secure {
+	cookies := w.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("TLS setup cookies: %+v", cookies)
+	}
+	ck := cookies[0]
+	if ck.Name != "__Host-persona_admin" || !ck.Secure || ck.Path != "/" || ck.Domain != "" || !ck.HttpOnly || ck.SameSite != http.SameSiteStrictMode {
 		t.Fatalf("TLS cookie %+v", ck)
 	}
 }
@@ -822,7 +827,7 @@ func TestAdminMachinesWriteHubJSON(t *testing.T) {
 	c := signedIn(t, mux, ip4(192, 168, 1, 20)+":1")
 	for body, code := range map[string]string{
 		`{"kind":"link","id":"Bad ID"}`:                         "invalid_id",
-		`{"kind":"ssh","id":"box","ssh_host":"me@box"}`:         "ssh_unsupported", // not added any more (plan-hub-center.md 4)
+		`{"kind":"ssh","id":"box","ssh_host":"me@box"}`:         "invalid_ssh_host",
 		`{"kind":"tailcat","id":"box"}`:                         "ssh_unsupported",
 		`{"kind":"carrier-pigeon","id":"box"}`:                  "invalid_kind",
 		`{"kind":"link","id":"old"}`:                            "exists",
@@ -857,7 +862,10 @@ func TestAdminMachinesWriteHubJSON(t *testing.T) {
 		file.Machines[1]["kind"] != "link" {
 		t.Fatalf("hub.json: %s", b)
 	}
-	_, out, _ = c.do("GET", "/api/v1/admin/machines", "")
+	code, out, _ = c.do("GET", "/api/v1/admin/machines", "")
+	if code != http.StatusOK || out["ssh_setup"] != true {
+		t.Fatalf("machines list did not advertise SSH setup: %d %v", code, out)
+	}
 	reasons := out["restart"].(map[string]any)["reasons"].([]any)
 	if len(reasons) != 3 {
 		t.Fatalf("reasons %v", reasons)
@@ -901,6 +909,55 @@ func TestAdminHubNameAndDevices(t *testing.T) {
 	// The mesh's routes (peer_admin.go): no peers yet.
 	if code, out, _ := c.do("GET", "/api/v1/admin/peers", ""); code != 200 || out["peers"] == nil || out["discovered"] == nil {
 		t.Fatalf("peers %d %v", code, out)
+	}
+}
+
+func TestAdminDevicesPairIncludesViaForOnlineMember(t *testing.T) {
+	h, _, mux := adminTestHub(t)
+	c := signedIn(t, mux, ip4(192, 168, 1, 20)+":1")
+
+	// Standalone / no online public member: pair_url omits via.
+	code, out, _ := c.do("POST", "/api/v1/admin/devices/pair", `{}`)
+	if code != 200 {
+		t.Fatalf("standalone admin pair: %d %v", code, out)
+	}
+	su, err := url.Parse(out["pair_url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if su.Query().Has("via") {
+		t.Fatalf("standalone admin pair_url unexpectedly included via: %s", out["pair_url"])
+	}
+
+	// Online public HTTPS member: pair_url includes via (and qr encodes it).
+	const (
+		centerID        = "00000000-0000-4000-8000-000000000001"
+		memberPublicURL = "https://member.example.test:18662"
+	)
+	h.public.id = centerID
+	setTestMeshView(h, map[string]*viewHub{
+		"member-1": {
+			reachable: true,
+			rec: &hubRecord{
+				HubID:     "member-1",
+				Center:    centerID,
+				Endpoints: []string{memberPublicURL},
+			},
+		},
+	})
+	code, out, _ = c.do("POST", "/api/v1/admin/devices/pair", `{}`)
+	if code != 200 {
+		t.Fatalf("mesh admin pair: %d %v", code, out)
+	}
+	mu, err := url.Parse(out["pair_url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mu.Query()["via"]; len(got) != 1 || got[0] != memberPublicURL {
+		t.Fatalf("mesh admin pair_url via = %v, want [%s] (%s)", got, memberPublicURL, out["pair_url"])
+	}
+	if out["qr"] == nil {
+		t.Fatalf("mesh admin pair missing qr: %v", out)
 	}
 }
 

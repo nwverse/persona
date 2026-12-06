@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError } from "./api";
-import { exactSession, SessionDetailLoader, UnsupportedSessionLookup, useRuntimeSession, type DetailState } from "./runtime-session";
+import { AGENT_ARCHIVES_FEATURE, archivedNow, noteArchived, noteArchivedList } from "./agent-archives";
+import { exactSession, MISSING_RETRIES, SessionDetailLoader, UnsupportedSessionLookup, useRuntimeSession, type DetailState } from "./runtime-session";
 import { getState, reset, upsertSession } from "./store";
 import type { Session } from "./types";
 import { t } from "../i18n";
@@ -15,8 +16,15 @@ const deferred = <T,>() => { let resolve!: (value: T) => void; const promise = n
 const tick = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 let states: DetailState[];
 let commit: ReturnType<typeof vi.fn<(row: Session) => void>>;
-const loader = (lookup = true, cached: Session | null = row()) => new SessionDetailLoader("demo", "row/with/slashes", () => lookup, () => cached ?? undefined, commit, (state) => states.push(state));
+// every loader a test makes stops after it, so no quiet retry it scheduled reads during a later test
+const made: SessionDetailLoader[] = [];
+const loader = (lookup = true, cached: Session | null = row()) => {
+  const model = new SessionDetailLoader("demo", "row/with/slashes", () => lookup, () => cached ?? undefined, commit, (state) => states.push(state));
+  made.push(model);
+  return model;
+};
 beforeEach(() => { vi.clearAllMocks(); states = []; commit = vi.fn(); vi.mocked(api).mockResolvedValue(page()); });
+afterEach(() => { made.splice(0).forEach((model) => model.stop()); });
 
 describe("exact full-session query", () => {
   it("uses exact machine/session identity and full projection without cursor/since", async () => {
@@ -24,6 +32,68 @@ describe("exact full-session query", () => {
     expect(full).toEqual(row());
     const params = new URL(vi.mocked(api).mock.calls[0][0], "http://demo").searchParams;
     expect(Object.fromEntries(params)).toEqual({ summary: "0", limit: "50", machine_id: "demo", session_id: "row/with/slashes" });
+  });
+  it("reads the exact archived row directly via include_archived=1 and falls back to /info on older hubs", async () => {
+    Object.assign(getState(), { features: [AGENT_ARCHIVES_FEATURE] });
+    const archived = { ...row("Archived Codex"), archived: true, agent: "codex", read_only_reason: "Archived", capabilities: { read: true } };
+    vi.mocked(api).mockResolvedValueOnce(page([archived]));
+    try {
+      expect(await exactSession("demo", "row/with/slashes")).toEqual(archived);
+      expect(vi.mocked(api).mock.calls.map(([path]) => path)).toEqual([
+        "/sessions?summary=0&limit=50&machine_id=demo&session_id=row%2Fwith%2Fslashes&include_archived=1",
+      ]);
+      vi.mocked(api).mockClear();
+      vi.mocked(api).mockResolvedValueOnce(page([])).mockResolvedValueOnce(archived);
+      expect(await exactSession("demo", "row/with/slashes")).toEqual(archived);
+      expect(vi.mocked(api).mock.calls.map(([path]) => path)).toEqual([
+        "/sessions?summary=0&limit=50&machine_id=demo&session_id=row%2Fwith%2Fslashes&include_archived=1",
+        "/sessions/demo/row%2Fwith%2Fslashes/info",
+      ]);
+    } finally { vi.mocked(api).mockReset(); noteArchivedList([]); reset(); }
+  });
+  it("resolves a short-prefix link to a unique archived session", async () => {
+    Object.assign(getState(), { features: [AGENT_ARCHIVES_FEATURE] });
+    const fullId = "abcd1234-5678-90ab-cdef-1234567890ab";
+    const archived = { ...row("Archived prefix"), session_id: fullId, archived: true, agent: "codex" };
+    vi.mocked(api)
+      .mockResolvedValueOnce(page([]))
+      .mockRejectedValueOnce(new ApiError(404, "Not found", {}))
+      .mockResolvedValueOnce({ sessions: [archived] });
+    try {
+      expect(await exactSession("demo", "abcd1234")).toEqual(archived);
+      expect(vi.mocked(api).mock.calls.map(([path]) => path)).toEqual([
+        "/sessions?summary=0&limit=50&machine_id=demo&session_id=abcd1234&include_archived=1",
+        "/sessions/demo/abcd1234/info",
+        "/sessions/archived?machine_id=demo",
+      ]);
+      expect(archivedNow("demo", fullId)).toBe(true);
+    } finally { vi.mocked(api).mockReset(); noteArchivedList([]); reset(); }
+  });
+  it("uses the neutral Agent identity for an archived row without identity metadata", async () => {
+    Object.assign(getState(), { features: [AGENT_ARCHIVES_FEATURE] });
+    vi.mocked(api).mockResolvedValueOnce(page([])).mockResolvedValueOnce({ ...row("Archived unknown"), archived: true, agent: undefined, agent_label: undefined, source_kind: undefined, launcher: undefined });
+    try { expect((await exactSession("demo", "row/with/slashes"))?.agent).toBe("Agent"); }
+    finally { vi.mocked(api).mockReset(); reset(); }
+  });
+  it("loads archived metadata as a present read-only session instead of a missing chat", async () => {
+    Object.assign(getState(), { features: [AGENT_ARCHIVES_FEATURE] });
+    const archived = { ...row("Archived Codex"), archived: true, agent: "codex", read_only_reason: "Archived", capabilities: { read: true } };
+    vi.mocked(api).mockResolvedValueOnce(page([])).mockResolvedValueOnce(archived);
+    const model = loader(true, null);
+    try {
+      await model.load();
+      expect(commit).toHaveBeenCalledWith(archived);
+      expect(states.at(-1)).toMatchObject({ loading: false, error: "", missing: false, ready: true, snapshot: { row: archived } });
+      noteArchived(archived, true);
+      upsertSession(archived);
+      expect(archivedNow("demo", "row/with/slashes")).toBe(true);
+    } finally { vi.mocked(api).mockReset(); noteArchivedList([]); reset(); }
+  });
+  it("keeps the ordinary missing result when this hub cannot read archives", async () => {
+    Object.assign(getState(), { features: [AGENT_ARCHIVES_FEATURE] });
+    vi.mocked(api).mockResolvedValueOnce(page([])).mockRejectedValueOnce(new ApiError(501, "Unsupported", { code: "agent_archives_unsupported" }));
+    try { expect(await exactSession("demo", "row/with/slashes")).toBeUndefined(); }
+    finally { vi.mocked(api).mockReset(); reset(); }
   });
   it("returns missing without substituting an unrelated row", async () => {
     vi.mocked(api).mockResolvedValueOnce(page([]));
@@ -73,6 +143,58 @@ describe("a failed background read", () => {
       await model.load();
       model.stop();
       await vi.advanceTimersByTimeAsync(120_000);
+      expect(api).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+// A runtime reconnecting or restarting (#11237) lists none of its sessions for a moment: the lookup finds no row.
+describe("a lookup that finds no row", () => {
+  it("asks again with backoff a few times, then waits for a hint or Retry", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(api).mockResolvedValue(page([]));
+      const model = loader(true, null);
+      await model.load();
+      expect(states.at(-1)).toMatchObject({ loading: false, missing: true, ready: false, snapshot: { revision: "checkpoint", row: undefined } });
+      expect(api).toHaveBeenCalledTimes(1);
+      let wait = 2_000;
+      for (let i = 1; i <= MISSING_RETRIES; i++) {
+        await vi.advanceTimersByTimeAsync(wait);
+        expect(api).toHaveBeenCalledTimes(1 + i);
+        wait *= 2;
+      }
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(api).toHaveBeenCalledTimes(1 + MISSING_RETRIES);
+      // the person's Retry reads now and re-arms the quiet retries
+      await model.retry();
+      expect(api).toHaveBeenCalledTimes(2 + MISSING_RETRIES);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(api).toHaveBeenCalledTimes(3 + MISSING_RETRIES);
+    } finally { vi.useRealTimers(); }
+  });
+  it("recovers by itself when the row is back", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(api).mockResolvedValueOnce(page([])).mockResolvedValueOnce(page([]));
+      const model = loader(true, null);
+      await model.load();
+      expect(states.at(-1)).toMatchObject({ missing: true });
+      await vi.advanceTimersByTimeAsync(2_000 + 4_000);
+      expect(commit).toHaveBeenLastCalledWith(row());
+      expect(states.at(-1)).toMatchObject({ loading: false, missing: false, error: "", ready: true, snapshot: { revision: "checkpoint", row: row() } });
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(api).toHaveBeenCalledTimes(3);
+    } finally { vi.useRealTimers(); }
+  });
+  it("stops asking when the chat goes away", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(api).mockResolvedValue(page([]));
+      const model = loader(true, null);
+      await model.load();
+      model.stop();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
       expect(api).toHaveBeenCalledTimes(1);
     } finally { vi.useRealTimers(); }
   });

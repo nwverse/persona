@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -239,6 +241,21 @@ func TestPairAndSSHCommands(t *testing.T) {
 	if err := json.Unmarshal(f.out.Bytes(), &testRep); err != nil || !testRep.OK || testRep.Target != "127.0.0.1:"+port {
 		t.Fatalf("ssh test json = %+v (%v)", testRep, err)
 	}
+	if want := "经 SSH 连上了 127.0.0.1:" + port + " 上的 hub。"; testRep.Message != want {
+		t.Fatalf("canonical SSH message = %q, want %q", testRep.Message, want)
+	}
+	successJSON := append([]byte(nil), f.out.Bytes()...)
+	for _, language := range []string{"en", "ja", "fr"} {
+		t.Setenv("PERSONA_LANG", language)
+		f.out.Reset()
+		if err := sshCmd(f.env, []string{"--test", "--json"}); err != nil {
+			t.Fatalf("sshCmd --test --json (%s): %v", language, err)
+		}
+		if !bytes.Equal(f.out.Bytes(), successJSON) {
+			t.Fatalf("%s changed machine JSON:\n%s\nwant:\n%s", language, f.out, successJSON)
+		}
+	}
+	t.Setenv("PERSONA_LANG", "zh-Hans")
 
 	// Failing `persona-link ssh --test --json` reports the failure code and exits 1.
 	t.Setenv("PERSONA_CMD_TEST_SSH_MODE", "host_key")
@@ -312,5 +329,42 @@ func TestStatusReportsSSHRouteAndErrors(t *testing.T) {
 	}
 	if rep.SSH == nil || rep.SSH.Server != "user@example.com" || rep.Link == nil || rep.Link.Kind != link.KindSSH {
 		t.Fatalf("status json = %+v", rep)
+	}
+}
+
+func TestSSHAndRouteFlagsRejectDuplicateOrConflictingFlags(t *testing.T) {
+	f := newFakeEnv(t)
+	f.pairHere(t)
+	for _, args := range [][]string{
+		{"user@example.com", "--always", "--no-always"},
+		{"user@example.com", "--no-always", "--always"},
+		{"user@example.com", "--always", "--always"},
+		{"user@example.com", "--no-always", "--no-always"},
+		{"user@example.com", "--target", "127.0.0.1:18662", "--target", "127.0.0.1:18663"},
+		{"--test", "user@example.com", "--link", "persona://link?token=a", "--link", "persona://link?token=b"},
+	} {
+		if err := sshCmd(f.env, args); !errors.Is(err, errUsage) {
+			t.Errorf("ssh %v = %v, want errUsage", args, err)
+		}
+		if c, err := link.Read(f.configPath()); err != nil || c.SSH != nil {
+			t.Fatalf("rejected ssh %v modified SSH config: %+v (%v)", args, c, err)
+		}
+	}
+
+	f2 := newFakeEnv(t)
+	for _, args := range [][]string{
+		{"--ssh", "user@a.example", "--ssh", "user@b.example", "persona://link?token=jp_x"},
+		{"--ssh", "user@a.example", "--ssh-target", "127.0.0.1:1", "--ssh-target", "127.0.0.1:2", "persona://link?token=jp_x"},
+		{"--ssh", "user@a.example", "--ssh-always", "--no-ssh-always", "persona://link?token=jp_x"},
+		{"--ssh", "user@a.example", "--no-ssh-always", "--ssh-always", "persona://link?token=jp_x"},
+		{"--ssh", "user@a.example", "--ssh-always", "--ssh-always", "persona://link?token=jp_x"},
+	} {
+		if err := pairCmd(f2.env, args); !errors.Is(err, errUsage) {
+			t.Errorf("pair %v = %v, want errUsage", args, err)
+		}
+		installArgs := append([]string{"--pair", args[len(args)-1]}, args[:len(args)-1]...)
+		if err := install(f2.env, installArgs); !errors.Is(err, errUsage) {
+			t.Errorf("install %v = %v, want errUsage", installArgs, err)
+		}
 	}
 }

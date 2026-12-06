@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -92,7 +93,7 @@ func TestAPushOnlyAboutItsOwn(t *testing.T) {
 		}
 	}
 	tell(a, proto.Interaction{ID: "ix_a", MachineID: "ma", SessionID: "s3", Kind: proto.IxPermission, Summary: "A's summary"})
-	tell(b, proto.Interaction{ID: "ix_b", Kind: proto.IxPermission, Summary: "B's summary"})
+	tell(b, proto.Interaction{ID: "ix_b", MachineID: "mb", SessionID: "b1", Kind: proto.IxPermission, Summary: "B's summary"})
 	eventually(t, 5*time.Second, "both cards", func() bool { return h.interactionOwner("ix_a") != "" && h.interactionOwner("ix_b") != "" })
 
 	// B: A's card, a card it never reported, and its own card claiming A's session; a turn of A's session.
@@ -340,7 +341,7 @@ func TestTheHubAsksTheMachinesManager(t *testing.T) {
 		strings.Contains(a.log(), "claude-dirs") {
 		t.Fatalf("mb's claude dirs: %v", got)
 	}
-	h.cfg.Machines = append(h.cfg.Machines, MachineConfig{ID: "svc", Name: "svc", Kind: kindService})
+	addCfgMachines(h, MachineConfig{ID: "svc", Name: "svc", Kind: kindService})
 	if _, err := h.moveMachine(context.Background(), "svc", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
@@ -457,4 +458,91 @@ func TestEachManagersHelloPlacesItOnItsOwnMachines(t *testing.T) {
 	}
 	check(assistantwire.AssistantID, []string{"ma", "mb"}, "ma")
 	check("m-0b0b0b", []string{}, "")
+}
+
+// ownsRef and every path gated by it must still reject the built-in manager referencing another manager's
+// kept-machine session or conversation (with an empty machine_id) even when hub.json has no d.assign entries.
+func TestOwnsRefRejectsOtherManagersKeptMachineAndConversationWithoutAssign(t *testing.T) {
+	h := newTestHub(t)
+	h.bus.idents = &memIdents{}
+	h.cfg.Machines = []MachineConfig{{ID: "ma", Name: "ma", Kind: "local"}}
+	h.devices.mu.Lock()
+	h.devices.kept = map[string]string{"mb": "m-0b0b0b"}
+	h.devices.keptRead = true
+	h.devices.mu.Unlock()
+	srv := httptest.NewServer(h.routes())
+	t.Cleanup(srv.Close)
+
+	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, quiet)
+	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", quiet)
+	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
+	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
+	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
+	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: []proto.Session{{MachineID: "ma", SessionID: "s3", Title: "A's work"}}})
+	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "b1", Title: "B's work"}}})
+
+	// Register a conversation owned by B on its kept machine mb (not listed in mb.sessions) so both the
+	// conversation lookup and the machine-session scan are exercised with len(d.assign) == 0.
+	bState := h.assistantOf("m-0b0b0b")
+	bState.mu.Lock()
+	bState.sessions = map[string]assistantwire.SessionView{"conv-b": {MachineID: "mb"}}
+	bState.mu.Unlock()
+
+	h.devices.mu.Lock()
+	assignLen := len(h.devices.assign)
+	h.devices.mu.Unlock()
+	if assignLen != 0 {
+		t.Fatalf("expected empty d.assign, got %d entries", assignLen)
+	}
+
+	if h.ownsRef(devicesOwner, "", "b1") {
+		t.Fatal("ownsRef allowed built-in manager to reference another manager's kept-machine session without d.assign")
+	}
+	if h.ownsRef(devicesOwner, "", "conv-b") {
+		t.Fatal("ownsRef allowed built-in manager to reference another manager's conversation without d.assign")
+	}
+	if h.cardAllowed(devicesOwner, proto.Interaction{ID: "ix_forged", SessionID: "b1", Kind: proto.IxPermission}) {
+		t.Fatal("cardAllowed accepted a built-in manager card naming another manager's kept-machine session")
+	}
+	if !h.ownsRef(devicesOwner, "", "s3") || !h.ownsRef(devicesOwner, "", "") {
+		t.Fatal("ownsRef rejected built-in manager's own session or empty reference")
+	}
+	if !h.ownsRef("m-0b0b0b", "", "b1") || !h.ownsRef("m-0b0b0b", "", "conv-b") {
+		t.Fatal("ownsRef rejected secondary manager's own kept-machine session or conversation")
+	}
+
+	// End-to-end checks over the bus: notify.request and hub.push_localized from A targeting B's session/conversation
+	// without a machine_id must be refused with CodeNoDevice.
+	if err := a.call(t, assistantwire.MethodNotify, assistantwire.NotifyRequest{
+		Notification: assistantwire.Notification{ID: "n_forged", Kind: assistantwire.NotifyReply, SessionID: "b1", Title: "forged"},
+	}, nil); rpcCode(err) != devicewire.CodeNoDevice {
+		t.Fatalf("A notify.request for B's kept-machine session: %v, want %s", err, devicewire.CodeNoDevice)
+	}
+	for _, sid := range []string{"b1", "conv-b"} {
+		params, _ := json.Marshal(map[string]any{"payloads": map[string]any{"en": map[string]any{"session_id": sid}}})
+		if err := a.call(t, assistantwire.MethodApp, assistantwire.AppCall{
+			AppID: extwire.AppHub, Method: extwire.HubPushLocalized, Params: params,
+		}, nil); rpcCode(err) != devicewire.CodeNoDevice {
+			t.Fatalf("A hub.push_localized for B's %q: %v, want %s", sid, err, devicewire.CodeNoDevice)
+		}
+	}
+
+	// ws.broadcast from A naming B's conversation_id must be dropped instead of broadcast to connected apps.
+	app := &client{role: roleFull, out: make(chan []byte, 16)}
+	h.mu.Lock()
+	h.clients[app] = struct{}{}
+	h.mu.Unlock()
+	t.Cleanup(func() {
+		h.mu.Lock()
+		delete(h.clients, app)
+		h.mu.Unlock()
+	})
+	if err := a.peer.Notify(assistantwire.EventBroadcast, map[string]any{
+		"message": map[string]any{"type": "assistant_reply", "conversation_id": "conv-b", "text": "forged"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := appGot(app, 200*time.Millisecond); strings.Contains(got, "conv-b") {
+		t.Fatalf("ws.broadcast from A targeting B's conversation reached app: %s", got)
+	}
 }

@@ -43,6 +43,16 @@ func startMachine(t *testing.T, h *Hub, answer func(p map[string]any) (any, erro
 func TestAppStartThatTheTerminalCannotRunCountsForLauncherHealth(t *testing.T) {
 	h := newTestHub(t)
 	h.store = newMemStore()
+	astStore := &modelTestStore{values: map[string]json.RawMessage{}}
+	if err := astStore.PutSetting(context.Background(), "execution.discovered_opt_in", map[string]any{
+		"version":     1,
+		"initialized": true,
+		"enabled": []map[string]any{
+			{"machine": "box", "launcher": "work", "enabled": true},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var mu sync.Mutex
 	fail := true
 	startMachine(t, h, func(p map[string]any) (any, error) {
@@ -55,11 +65,11 @@ func TestAppStartThatTheTerminalCannotRunCountsForLauncherHealth(t *testing.T) {
 			"where": "terminal", "pane_shell": "bash", "launcher_shell": "zsh", "rc_file": "~/.zshrc", "line": "bash: work: command not found"})
 		return nil, &rpc.Error{Code: proto.CodeLauncherMissing, Message: `the new tab's shell (bash) has no command work: it printed "bash: work: command not found"`, Data: data}
 	})
-	connectAssistant(t, h)
+	connectAssistant(t, h, astStore)
 	mux := h.routes()
 	code, out := call(t, mux, "POST", "/api/v1/sessions", h.cfg.Token, `{"machine_id":"box","cwd":"/code","launcher":"work","prompt":"x"}`)
 	text, _ := out["error"].(string)
-	if code != 409 || out["code"] != proto.CodeLauncherMissing || out["action"] != "connect_model" || out["where"] != "terminal" ||
+	if code != 409 || out["code"] != proto.CodeLauncherMissing || out["action"] != "switch_launcher" || out["where"] != "terminal" ||
 		!strings.Contains(text, "示例电脑 上新开的终端标签页（bash）里没有「work」") || !strings.Contains(text, "zsh（~/.zshrc）") ||
 		!strings.Contains(out["detail"].(string), "bash: work: command not found") {
 		t.Fatalf("start: %d %v", code, out)
@@ -104,11 +114,11 @@ func TestRowKeepsTheUsageLimitReset(t *testing.T) {
 	reset := time.Date(2026, 9, 25, 8, 20, 0, 0, time.UTC)
 	row := runtimeSummary(proto.Session{TurnError: "You've hit your session limit", TurnErrorKind: proto.TurnErrorUsageLimit,
 		TurnErrorResetsAt: &reset, TurnErrorResumes: true,
-		Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: &reset}})
+		Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: reset}})
 	if row.TurnErrorResetsAt == nil || !row.TurnErrorResetsAt.Equal(reset) || !row.TurnErrorResumes {
 		t.Errorf("turn error: %+v %v", row.TurnErrorResetsAt, row.TurnErrorResumes)
 	}
-	if row.Work == nil || row.Work.ResetsAt == nil || !row.Work.ResetsAt.Equal(reset) {
+	if row.Work == nil || row.Work.ResetsAt.IsZero() || !row.Work.ResetsAt.Equal(reset) {
 		t.Errorf("work: %+v", row.Work)
 	}
 }

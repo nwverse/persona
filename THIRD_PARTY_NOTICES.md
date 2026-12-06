@@ -1,5 +1,12 @@
 # Third-party notices
 
+## Container security profiles
+
+`deploy/docker/extension-seccomp.json` and `deploy/docker/persona-hub.apparmor` derive from `moby/profiles` at
+`9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae` (Apache-2.0), with additional
+namespace and mount setup rules for non-root bubblewrap. Its license is in
+`deploy/docker/MOBY-LICENSE`.
+
 ## Password login WebAssembly client
 
 `web/public/pake/client.wasm` uses `github.com/bytemare/opaque` v0.18.0 (MIT),
@@ -9,6 +16,8 @@ The build collects their full license texts in a generated
 `/pake/THIRD_PARTY_NOTICES.txt`. The generated notices must accompany binary distributions.
 
 ## Brand marks
+
+The Harmony phone resources named `machine_os_*.svg` reuse the operating-system marks from the iOS brand catalog and the Apple mark from Simple Icons 15.0.0. Simple Icons provides the SVG paths under CC0. The marks remain subject to their owners’ brand terms.
 
 `apple/Persona/Resources/Assets.xcassets/Brands` and `apple/PersonaWatch/Assets.xcassets/Brands` hold other products' marks
 (`web/src/views/inbox/lark.svg` is a copy of `brand-lark` for the web inbox, and
@@ -26,20 +35,64 @@ redrawn.
 | `brand-lark` | 飞书 / Lark | github.com/larksuite/lark-samples, `public/svg/icon.svg` (viewBox cropped to the mark) | Lark user agreement; no public logo guidelines found |
 | `brand-google` | Google G | developers.google.com/identity/branding-guidelines, `signin-assets.zip` (the G matted from the light and dark buttons) | Google Sign-In branding guidelines |
 | `brand-gmail` | Gmail | gstatic.com Google product icon `gmail_2020q4_512dp.png` | Google brand terms |
-| `brand-github` | GitHub mark | github.com/primer/octicons `mark-github` (MIT for the file) | GitHub's logo usage terms |
+| `brand-github` | GitHub mark, also at the right of the iPhone's screenshot banner (#10172) | github.com/primer/octicons `icons/mark-github-24.svg` as published, a one-color template that takes the color of the words beside it (MIT for the file, license under "Primer Octicons" below) | GitHub's logo usage terms |
 | `brand-microsoft` | Microsoft logo | The four-square logo of Microsoft's sign-in branding guidelines (learn.microsoft.com, Microsoft identity platform), written as four squares in its colors | Microsoft Trademark and Brand Guidelines |
 | `brand-telegram` | Telegram | telegram.org/img/t_logo.svg | Telegram's trademark |
 | `ios-app-*` | Apple 通讯录、日历、提醒事项、健康、照片、地图 app icons | App Store artwork of each app (iTunes lookup `artworkUrl512`, fetched at 240×240), shown next to the data Persona reads from that app | Apple trademarks; Apple's terms for its marks |
-| `web/src/ui/brands/claude.svg` | Claude (Anthropic), agent mark in the web client | Same file as `brand-claude` | Anthropic's brand guidelines |
-| `web/src/ui/brands/codex.svg` | OpenAI Blossom, the Codex agent mark in the web client | Same file as `brand-openai` | openai.com/brand |
-| `web/src/ui/brands/opencode.svg` | OpenCode, agent mark in the web client | Simple Icons 16.36.0 `opencode.svg` (CC0 for the file; viewBox cropped to the mark); upstream github.com/anomalyco/opencode `packages/identity/mark.svg` (the project is MIT) | OpenCode's trademark |
-| `web/src/ui/brands/cursor.svg` | Cursor, agent mark in the web client | Simple Icons 16.36.0 `cursor.svg` (CC0 for the file; viewBox cropped to the mark); upstream cursor.com/brand | Cursor's brand page |
-| `web/src/ui/brands/gemini.svg` | Google Gemini, agent mark in the web client | Simple Icons 16.36.0 `googlegemini.svg` (CC0 for the file); upstream gemini.google.com, no brand kit found | Google brand terms |
-| `web/src/ui/brands/pi.svg` | Pi, agent mark in the web client | Simple Icons 16.36.0 `pi.svg` (CC0 for the file); upstream pi.dev/favicon.svg, no licence text found | Pi's trademark |
-| `web/src/ui/brands/trae.svg` | TRAE, agent mark in the web client | Same file as `brand-trae` | TRAE's trademark |
+| `web/src/ui/brands/claude.svg` | Claude (Anthropic), agent mark in the web client; also beside a Claude Duet account in the personal Agents list by account (#16248) | Same file as `brand-claude` | Anthropic's brand guidelines |
+| `web/src/ui/brands/codex.svg` | OpenAI Blossom, the Codex agent mark in the web client; also beside a Dots (ChatGPT) account in the personal Agents list by account (#16248) | Same file as `brand-openai` | openai.com/brand |
+| `web/src/ui/brands/opencode.svg`, `brand-opencode` | OpenCode, agent mark | Simple Icons 16.36.0 `opencode.svg` (CC0 for the file; viewBox cropped to the mark); upstream github.com/anomalyco/opencode `packages/identity/mark.svg` (the project is MIT) | OpenCode's trademark |
+| `web/src/ui/brands/cursor.svg`, `brand-cursor` | Cursor, agent mark | Simple Icons 16.36.0 `cursor.svg` (CC0 for the file; viewBox cropped to the mark); upstream cursor.com/brand | Cursor's brand page |
+| `web/src/ui/brands/gemini.svg`, `brand-gemini`, `brand_gemini.xml` | Google Gemini, agent mark; on the web also beside a Gemini tasks account in the personal Agents list by account (#16248) | Lobe Icons `gemini-color.svg` (MIT license below); upstream gemini.google.com | Google brand terms |
+| `web/src/ui/brands/pi.svg`, `brand-pi` | Pi, agent mark | Simple Icons 16.36.0 `pi.svg` (CC0 for the file); upstream pi.dev/favicon.svg, no licence text found | Pi's trademark |
+| `grok.svg` and `brand-grok` | Grok, agent mark; on the web also beside a Grok Bot account in the personal Agents list by account (#16248) | Lobe Icons 1.104.0 `grok.svg` (MIT license below) | xAI's trademark |
+| `agy.svg`, `brand-agy`, `brand_agy.xml` | Antigravity CLI, agent mark | Lobe Icons `antigravity-color.svg` (MIT license below; radial-gradient layered adaptation shared across Web and native clients) | Google brand terms |
+| `dsh.svg`, `brand-dsh`, `brand_dsh.xml` | DeepSeek Harness, agent mark | Simple Icons 16.36.0 `deepseek.svg` (CC0) in official `#4D6BFE` brand blue (`deepseek-color.svg`, Lobe Icons) | DeepSeek's trademark |
+| `kimi.svg` and `brand-kimi` | Kimi CLI, agent mark | Simple Icons 16.36.0 `kimi.svg` (CC0 for the file) | Moonshot AI's trademark |
+| `copilot.svg` and `brand-copilot` | GitHub Copilot, agent mark | Simple Icons 16.36.0 `githubcopilot.svg` (CC0 for the file) | GitHub's logo usage terms |
+| `web/src/ui/brands/trae.svg`, `brand-trae`, `brand_trae.xml` | TRAE, agent mark | Simple Icons `trae.svg` (CC0) in official green (`trae-color.svg`, Lobe Icons; light/dark paired) | TRAE's trademark |
+| `web/src/ui/engines/orca.svg`, `OrcaGlyph` in `CodingAgentAvatar.swift`, `engine_orca*.xml` | Orca hosting-engine badge | `github.com/stablyai/orca` (`docs/site/public/docs/logo.svg`, MIT license below) | Orca's trademark |
+| `web/src/ui/engines/herdr.svg`, `HerdrGlyph` in `CodingAgentAvatar.swift` | herdr hosting-engine badge | `github.com/herdrdev/herdr` (`assets/logo.svg`, Apache-2.0 license notice below; viewBox cropped to the mark) | Herdr's trademark |
+| `web/src/ui/engines/herdr-core.svg`, `HerdrAppRamGlyph` in `CodingAgentAvatar.swift` | Herdr App hosting-engine badge | `github.com/herdrdev/herdr-app` (`assets/icons/herdr-ui-icon-clean.svg`, Apache-2.0 license notice below; ram path from `github.com/herdrdev/herdr`, monochrome cutout framing) | Herdr's trademark |
+| `web/src/ui/engines/paseo.svg`, `PaseoGlyph` in `CodingAgentAvatar.swift`, `engine_paseo*.xml` | Paseo hosting-engine badge | `github.com/getpaseo/paseo` (`assets/brand/marks/paseo-green.svg`, Apache-2.0 license notice below) | Paseo's trademark |
+| `web/src/ui/engines/t3code.svg`, `T3CodeGlyph` in `CodingAgentAvatar.swift`, `engine_t3code*.xml` | T3 Code hosting-engine badge | `github.com/pingdotgg/t3code` (`assets/prod/logo.svg`, MIT license below) | T3 Code's trademark |
+| `web/src/ui/engines/cindy.svg`, `CindyGlyph` in `CodingAgentAvatar.swift` | Cindy hosting-engine badge | `github.com/makecindy/cindy` (`apps/mobile/plugins/usage-widgets/Assets.xcassets/logo-cindy.imageset/logo-cindy.svg`, Apache-2.0 license notice below; viewBox cropped to the mark) | Cindy's trademark |
+| `web/src/ui/engines/tern.svg`, `TernGlyph` in `CodingAgentAvatar.swift` | Tern hosting-engine badge | `stencil.so/tern` (`tn-mark` inline SVG, no separate asset license text found; viewBox cropped to the mark) | Stencil / Tern's trademark |
 | `web/src/ui/brands/github.svg` | GitHub mark in the web client | Same file as `brand-github` | GitHub's logo usage terms |
 | `web/src/ui/brands/telegram.svg` | Telegram in the web client | Same file as `brand-telegram` | Telegram's trademark |
 | `os-*` | Ubuntu, Debian, Fedora, Red Hat, CentOS, Rocky Linux, AlmaLinux, Arch Linux, Alpine Linux, openSUSE, NixOS, Linux (Tux) | Simple Icons (CC0 for the files) | Debian CC-BY-SA-3.0, NixOS CC-BY-4.0, Rocky Linux CC-BY-SA-4.0; the others under each project's trademark policy |
+
+The HarmonyOS conversation uses the same Primer GitHub mark for links and the Figma, Google Drive, Linear and Notion marks from [Simple Icons 16.38.1](https://github.com/simple-icons/simple-icons/tree/16.38.1/icons) (CC0 for the files) as `reference_*.svg`. The marks identify links to their respective services. Its `agent_brand_*.svg` files are the same files as the web client's Claude, Codex, Gemini and OpenCode agent marks above.
+
+The HarmonyOS device directory identifies the signing-in browser with the single-color Google Chrome, Firefox and Safari marks from Simple Icons 16.38.1 (`googlechrome.svg`, `firefoxbrowser.svg`, `safari.svg`; CC0 for the files), used under each owner's trademark terms. Microsoft Edge is no longer in Simple Icons and is shown with a generic glyph.
+
+The Apple, Android and Windows system glyphs come from [Bootstrap Icons 1.13.1](https://github.com/twbs/icons/tree/v1.13.1). The Linux distribution marks are shared with the iOS app. The HAP includes attribution and the Bootstrap Icons license in `rawfile/device-mark-notices.txt`.
+
+## Lobe Icons
+
+https://github.com/lobehub/lobe-icons
+
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ## Web client
 
@@ -60,6 +113,10 @@ a license file.
   published without a license file; their entries point at their source.
 - Authors' email addresses are left out of the license texts: the published hub binary embeds the web client, and the
   release scan (`scripts/release/check_bundle_privacy.py`) refuses email addresses in it.
+
+The client also includes the unmodified Latin variable WOFF2 subsets of Inter and JetBrains Mono from
+Fontsource 5.3.0. Their SIL Open Font License 1.1 texts are included beside their sources in
+`web/src/ui/font-assets/` and in the generated `third-party-licenses.txt`.
 
 ## Ovis
 
@@ -206,9 +263,9 @@ beside it.
 ## KaTeX, Mermaid and Phosphor Icons
 
 The apps draw formulas and diagrams offline with copies of KaTeX 0.16.22 (`katex.min.js`, `katex.min.css`) and Mermaid
-12.3.0 (`mermaid.min.js`) in `apple/Persona/Resources/Render` and `android/core/designsystem/src/main/assets/render`
-(the same files), each with its license beside it (`KaTeX-LICENSE.txt`, `mermaid-LICENSE.txt`). The web client takes
-the npm packages instead (see "Web client").
+12.3.0 (`mermaid.min.js`) in `apple/Persona/Resources/Render`, `android/core/designsystem/src/main/assets/render`, and
+`harmony/entry/src/main/resources/rawfile/render` (the same files), each with its license beside it (`KaTeX-LICENSE.txt`,
+`mermaid-LICENSE.txt`). The web client takes the npm packages instead (see "Web client").
 
 `mermaid.min.js` is Mermaid's own bundle and carries its dependencies, among them DOMPurify, used under Apache-2.0, and
 elkjs, used under EPL-2.0 (source at https://github.com/kieler/elkjs). The web client's generated notices list the same
@@ -409,6 +466,29 @@ The iOS app links MarqueeGlow (`apple/project.yml`) to draw the composer's glow 
 
 The package's LICENSE applies.
 
+## Snug and FreeDisplay
+
+Phone Screen (#9314, `apple/PersonaLink/Input/Sources/PersonaInput/PhoneScreen*.swift`,
+`apple/Packages/PersonaInputKit/Sources/PersonaInputKit/PhoneScreen.swift`) adapts Snug's virtual display and window
+handling: the mode list and its sizes, switching modes from a short-lived child, the Accessibility window moves and the
+records that put windows back. The private `CGVirtualDisplay` declarations
+(`apple/PersonaLink/Input/Sources/CGVirtualDisplayBridge/include/CGVirtualDisplay.h`) come through Snug from FreeDisplay.
+
+| Project | Source | License |
+| --- | --- | --- |
+| Snug | https://github.com/zephyr4123/snug | MIT, Copyright (c) 2026 AoyamaShou, Copyright (c) 2026 zephyr4123 |
+| FreeDisplay | https://github.com/huberdf/FreeDisplay | MIT |
+
+MIT License: Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions: The above copyright notice and
+this permission notice shall be included in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED
+"AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 ## SheetJS
 
 The web client opens spreadsheets with SheetJS Community Edition 0.20.3, kept as the tarball SheetJS publishes on
@@ -473,9 +553,38 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+## Primer Octicons
+
+GitHub's mark (`brand-github` above, and `web/src/ui/brands/github.svg`) is the `mark-github` icon of Primer Octicons,
+drawn as published.
+
+https://github.com/primer/octicons
+
+MIT License
+
+Copyright (c) 2026 GitHub Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## cindy
 
-`server/internal/assistant/models_catalog.json` (the built-in model catalog that fills in what a gateway lists) is taken from
+`server/internal/assistant/models/models_catalog.json` (the built-in model catalog that fills in what a gateway lists) is taken from
 cindy's model registry (`packages/model-providers/catalog/model-registry.json`): for the Claude series and the GLM,
 Kimi, DeepSeek V4, Qwen3, MiniMax, Seed and MiMo models cindy runs on Claude Code, only the id, name, context window,
 thinking levels (low, medium, high, xhigh, max) and default level, as the registry states them, reformatted to a flat
@@ -559,3 +668,7 @@ the License. You may obtain a copy of the License at http://www.apache.org/licen
 applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language
 governing permissions and limitations under the License.
+
+## Orca and T3 Code
+
+The hosting-engine badge vector shapes derived from Orca (`github.com/stablyai/orca`) and T3 Code (`github.com/pingdotgg/t3code`) are used under the MIT License (same terms as "Lobe Icons" above). Paseo (`github.com/getpaseo/paseo`), herdr (`github.com/herdrdev/herdr`), Herdr App (`github.com/herdrdev/herdr-app`), and Cindy (`github.com/makecindy/cindy`) artwork are used under the Apache License, Version 2.0 (terms under "cindy" above). Tern (`stencil.so/tern`) artwork remains subject to Stencil's trademark terms.

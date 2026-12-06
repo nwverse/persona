@@ -26,6 +26,8 @@ import (
 // /usr/bin/env, which would start the real agent (#5972). probeScript is that harness; parseProbe reads its output.
 
 const probeMarker = "__PERSONA_LAUNCHER_PROBE__"
+const probeEnv = `__jp_env() { /usr/bin/env | while IFS= read -r __jp_line; do printf '%s\0' "$__jp_line"; done; }`
+const probeShellEnv = `printf '\n%s' '` + probeMarker + ` base '; __jp_env; printf '\n'`
 
 // errProbeUnseen is a launcher the stubs never saw start an agent: it reaches claude some way they cannot stand in for
 // (a function that runs a script of its own, which execs claude by its absolute path). Nothing is known about what it
@@ -50,8 +52,7 @@ func probeScript(name string, args ...string) string {
 	for _, arg := range args {
 		command += " " + shellQuote(arg)
 	}
-	return fmt.Sprintf(`
-__jp_env() { /usr/bin/env | while IFS= read -r __jp_line; do printf '%%s\0' "$__jp_line"; done; }
+	return probeEnv + fmt.Sprintf(`
 __jp_report() {
   printf '%%s\n' "%[1]s agent $1"; shift
   local a; for a in "$@"; do printf '%%s\n' "%[1]s arg $a"; done
@@ -76,7 +77,7 @@ function env {
   done
   "$@"
 }
-printf '%%s' "%[1]s base "; __jp_env; printf '\n'
+%[4]s
 __jp_file=
 if [ -n "$ZSH_VERSION" ]; then
   case "$(whence -w %[3]s 2>/dev/null)" in *": command"|*": hashed") __jp_file=$(whence -p %[3]s 2>/dev/null) ;; esac
@@ -85,7 +86,7 @@ elif [ "$(type -t %[3]s 2>/dev/null)" = file ]; then
 fi
 if [ -n "$__jp_file" ]; then printf '%%s\n' "%[1]s file $__jp_file"; exit 0; fi
 ( %[2]s ) </dev/null
-`, probeMarker, command, name)
+`, probeMarker, command, name, probeShellEnv)
 }
 
 // Probe is what a launcher would run: the agent, its arguments, the environment it sets. File: the launcher is a file
@@ -100,12 +101,13 @@ type Probe struct {
 	Shell map[string]string
 	// Unset are the variables of Shell the agent did not get (`env -u NAME`, `unset NAME` in the launcher), sorted.
 	Unset []string
+	// envUnknown is set by the static wrapper probe when it cannot reconstruct the effective environment.
+	envUnknown bool
 }
 
 func parseProbe(out string) (Probe, bool) {
 	p := Probe{Env: map[string]string{}}
 	base := map[string]string{}
-	p.Shell = base
 	found := false
 	pairs := func(s string, into map[string]string) {
 		for _, kv := range strings.Split(s, "\x00") {
@@ -130,6 +132,7 @@ func parseProbe(out string) (Probe, bool) {
 			p.Args = append(p.Args, strings.TrimPrefix(rest, "arg "))
 		case strings.HasPrefix(rest, "base "):
 			pairs(strings.TrimPrefix(rest, "base "), base)
+			p.Shell = base
 		case strings.HasPrefix(rest, "env "):
 			pairs(strings.TrimPrefix(rest, "env "), p.Env)
 			envSeen = true
@@ -153,6 +156,23 @@ func parseProbe(out string) (Probe, bool) {
 	return p, found
 }
 
+// shellEnvProbe reads what a managed launcher inherits before personad launch applies its own settings.
+func shellEnvProbe(ctx context.Context) (Probe, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := loginShell(ctx, probeEnv+"\n"+probeShellEnv)
+	killGroupOnCancel(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return Probe{}, err
+	}
+	p, _ := parseProbe(string(out))
+	if p.Shell == nil {
+		return Probe{}, errProbeUnseen
+	}
+	return p, nil
+}
+
 var probeCache = struct {
 	sync.Mutex
 	at  map[string]time.Time
@@ -160,8 +180,12 @@ var probeCache = struct {
 }{at: map[string]time.Time{}, got: map[string]proto.LauncherDetail{}}
 
 // launcherProbeCached probes at most every 10 minutes per launcher: running one may run what it runs first (a script
-// that fetches a token), so opening its page again should not repeat that.
+// that fetches a token), so opening its page again should not repeat that. Past that it reads the kept probe
+// (keptProbe), which a message or a start has usually taken already.
 func (n *Node) launcherProbeCached(ctx context.Context, name string) proto.LauncherDetail {
+	if proto.IsExternalLauncher(name) {
+		return proto.LauncherDetail{Agent: "claude", Error: externalRefusal(ctx, "adapter_probe_unsupported").Error()}
+	}
 	probeCache.Lock()
 	if at, ok := probeCache.at[name]; ok && time.Since(at) < 10*time.Minute {
 		d := probeCache.got[name]
@@ -170,12 +194,15 @@ func (n *Node) launcherProbeCached(ctx context.Context, name string) proto.Launc
 	}
 	probeCache.Unlock()
 	var d proto.LauncherDetail
-	if p, err := n.launcherProbe(ctx, name); err == nil {
+	if p, err := n.keptProbe(ctx, name); err == nil {
 		d = LauncherDetail(p)
 	} else if errors.Is(err, errProbeUnseen) {
 		d = proto.LauncherDetail{Agent: launcherAgentType(name), Error: err.Error()}
 	} else {
 		d = proto.LauncherDetail{Error: err.Error()}
+		if ctx.Err() != nil && err == ctx.Err() {
+			return d // the caller gave up; the probe goes on and is kept for the next one
+		}
 	}
 	probeCache.Lock()
 	probeCache.at[name], probeCache.got[name] = time.Now(), d
@@ -185,8 +212,14 @@ func (n *Node) launcherProbeCached(ctx context.Context, name string) proto.Launc
 
 // launcherProbe runs the probe on this machine (a login shell, so ~/.zshrc defines the launcher).
 func (n *Node) launcherProbe(ctx context.Context, name string, args ...string) (Probe, error) {
+	if proto.IsExternalLauncher(name) {
+		return Probe{}, externalRefusal(ctx, "adapter_probe_unsupported")
+	}
 	if !shellcmd.NameRe.MatchString(name) {
 		return Probe{}, fmt.Errorf("invalid launcher %q", name)
+	}
+	if n.isAgyRemoteCLI(name, true) { // reads the list first on a cold node: a probe's answer is kept for minutes
+		name = agyAgent // the built-in remote row is agy itself, no command a probe could find (agyPaneLauncherQ)
 	}
 	if path := n.scriptLauncher(ctx, name); path != "" {
 		// A wrapper script on PATH is read, not run: the stubs below would not reach into it (pathlaunchers.go).
@@ -254,15 +287,24 @@ func withSettingsEnv(p Probe, home string) Probe {
 
 // settingsArg is the last --settings in args, "" for none: Claude Code keeps only the last one.
 func settingsArg(args []string) string {
-	s := ""
+	arg, _ := settingsArgIndex(args)
+	return arg
+}
+
+// settingsArgIndex gives the last settings value and the argument holding it, before any prompt separator.
+func settingsArgIndex(args []string) (string, int) {
+	s, index := "", -1
 	for i, a := range args {
+		if a == "--" {
+			break
+		}
 		if a == "--settings" && i+1 < len(args) {
-			s = args[i+1]
+			s, index = args[i+1], i+1
 		} else if v, ok := strings.CutPrefix(a, "--settings="); ok {
-			s = v
+			s, index = v, i
 		}
 	}
-	return s
+	return s, index
 }
 
 // --- what the probe means ---
@@ -350,10 +392,27 @@ func LauncherDetail(p Probe) proto.LauncherDetail {
 		if secretEnv.MatchString(k) && v != "" {
 			v = "•••"
 		}
+		if k == "ANTHROPIC_CUSTOM_HEADERS" {
+			v = maskHeaderValues(v)
+		}
 		v = maskSecrets(v) // a key in a header (ANTHROPIC_CUSTOM_HEADERS), a proxy's password
 		d.Env = append(d.Env, proto.LauncherEnv{Key: k, Value: v})
 	}
 	return d
+}
+
+// maskHeaderValues keeps configured header names useful for diagnostics while treating every value as secret, not only
+// values whose names happen to contain key, token or auth.
+func maskHeaderValues(raw string) string {
+	lines := strings.Split(raw, "\n")
+	for i, line := range lines {
+		name, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok || strings.TrimSpace(name) == "" || strings.TrimSpace(value) == "" {
+			continue
+		}
+		lines[i] = strings.TrimSpace(name) + ": •••"
+	}
+	return strings.Join(lines, "\n")
 }
 
 func firstNonEmpty(v ...string) string {

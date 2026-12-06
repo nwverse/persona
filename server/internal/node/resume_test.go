@@ -47,7 +47,7 @@ func fakeNodes(t *testing.T, replies ...map[string]any) chan sockRequest {
 	t.Setenv("PERSONA_HOME", "")
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
-	_ = os.MkdirAll(filepath.Join(home, ".persona"), 0o700)
+	_ = os.MkdirAll(filepath.Dir(nodeclient.SocketPath()), 0o700)
 	ln, err := net.Listen("unix", nodeclient.SocketPath())
 	if err != nil {
 		t.Fatal(err)
@@ -93,6 +93,20 @@ func TestHookResumesOnNextNode(t *testing.T) {
 	}
 	if first.Resume || !second.Resume || !third.Resume {
 		t.Fatal("only reconnects are resumes")
+	}
+	occurrence := func(req sockRequest) string {
+		raw, _ := json.Marshal(req)
+		var fields map[string]any
+		_ = json.Unmarshal(raw, &fields)
+		at, _ := fields["created_at"].(string)
+		return at
+	}
+	firstAt := occurrence(first)
+	if firstAt == "" || occurrence(second) != firstAt || occurrence(third) != firstAt {
+		t.Fatalf("occurrence timestamps %q %q %q, want one nonzero timestamp preserved across reconnects", firstAt, occurrence(second), occurrence(third))
+	}
+	if _, err := time.Parse(time.RFC3339Nano, firstAt); err != nil {
+		t.Fatalf("occurrence timestamp %q: %v", firstAt, err)
 	}
 }
 

@@ -1,7 +1,10 @@
+// @vitest-environment jsdom
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
 import { buildSpaces } from "./agent-groups";
 import { buildRepoMachineTree } from "./agent-repos";
-import { agentSort, byUpdated, latestOf, machineTreeByUpdate, projectsByUpdate, repoMachinesByUpdate, sortDate, spacesByUpdate } from "./agent-sort";
+import { activityOrder, byUpdated, latestOf, machineTreeByUpdate, projectsByUpdate, repoMachinesByUpdate, sortDate, spacesByUpdate, useActivityDates } from "./agent-sort";
 import { buildMachineTree } from "./herdr-tree";
 import type { AgentState, Machine, Session } from "./types";
 
@@ -15,13 +18,7 @@ const session = (id: string, state: AgentState, hour: number, patch: Partial<Ses
 });
 const ids = (list: { session_id: string }[]) => list.map((s) => s.session_id);
 
-describe("Agent 排序偏好", () => {
-  it("没选过的是状态优先，只认最近更新", () => {
-    expect(agentSort(null)).toBe("state");
-    expect(agentSort("bogus")).toBe("state");
-    expect(agentSort("updated")).toBe("updated");
-  });
-
+describe("the activity clock", () => {
   it("工作中的按开始工作的时间算，其余按更新时间；同一时间按 id 定序", () => {
     const working = session("w", "working", 9, { state_since: date(2) });
     expect(sortDate(working)).toBe(date(2));
@@ -127,5 +124,52 @@ describe("最近更新", () => {
     const parent = sorted[0]!.repos[0]!.worktrees[0]!;
     expect(parent.children.map((w) => w.name)).toEqual(["feature-c", "feature-b"]);
     expect(ids(parent.children[1]!.sessions)).toEqual(["child-new", "child-old"]);
+  });
+});
+
+describe("the clock held while the sidebar is in use", () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  function Probe({ sessions, frozen, out }: { sessions: Session[]; frozen: boolean; out: { current: string[] } }) {
+    const order = activityOrder(useActivityDates(sessions, frozen));
+    out.current = [...sessions].sort(order.byUpdated).map((s) => s.session_id);
+    return null;
+  }
+  it("keeps the times it had while frozen, reads the current ones once released, and reads a new session's own", () => {
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const out = { current: [] as string[] };
+    const render = (sessions: Session[], frozen: boolean) => act(() => root.render(createElement(Probe, { sessions, frozen, out })));
+    const a = session("a", "idle", 1), b = session("b", "idle", 2);
+    render([a, b], false);
+    expect(out.current).toEqual(["b", "a"]);
+    const touched = [session("a", "idle", 5), b];
+    render(touched, true);
+    expect(out.current).toEqual(["b", "a"]); // a is newer now, and does not move
+    render([...touched, session("c", "idle", 9)], true);
+    expect(out.current).toEqual(["c", "b", "a"]); // a new session has no held time: its own
+    render(touched, false);
+    expect(out.current).toEqual(["a", "b"]);
+    act(() => root.unmount());
+  });
+});
+
+describe("the hub's space order (#19150)", () => {
+  it("orders a computer's spaces as the hub says, pinned ones still first and unnamed ones after", async () => {
+    const { priorityTrees } = await import("./agent-sort");
+    const all = [
+      session("working", "working", 9, { space_id: "s1", space_name: "工作", space_index: 0, slot_id: "t1", slot_index: 0, state_since: date(9) }),
+      session("unread", "unread", 1, { space_id: "s2", space_name: "未看", space_index: 1, slot_id: "t2", slot_index: 0 }),
+      session("idle", "idle", 5, { space_id: "s3", space_name: "空闲", space_index: 2, slot_id: "t3", slot_index: 0 }),
+      session("new", "idle", 7, { space_id: "s4", space_name: "新的", space_index: 3, slot_id: "t4", slot_index: 0 }),
+    ];
+    const names = (tree: ReturnType<typeof buildMachineTree>) => tree.find((m) => m.machine.id === "machine-a")!.spaces.map((sp) => sp.name);
+    // the hub's rule puts an unread space before a working one (the iPhone's); s4 came after its last read
+    const hub = new Map([["machine-a/s2", 0], ["machine-a/s1", 1], ["machine-a/s3", 2]]);
+    expect(names(priorityTrees(undefined, undefined, hub).machineTree(buildMachineTree(machines, all)))).toEqual(["未看", "工作", "空闲", "新的"]);
+    // without the hub's order the client's own ranking stands (unread first by the hub's rank, #19617)
+    expect(names(priorityTrees().machineTree(buildMachineTree(machines, all)))[0]).toBe("未看");
+    // a pinned space stays first whatever the hub's place for it
+    const pinned = buildMachineTree(machines, all, { pins: { sessions: [], spaces: ["machine-a/空闲"] } });
+    expect(names(priorityTrees(undefined, undefined, hub).machineTree(pinned))).toEqual(["空闲", "未看", "工作", "新的"]);
   });
 });

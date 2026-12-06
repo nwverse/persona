@@ -3,10 +3,9 @@ import Foundation
 
 /// Who can attend a meeting (#2981, docs/assistant/meeting-minutes.md「What the phone does」): the main chat, Persona's
 /// other open chats, and the Agents that take messages now; only those the hub would let attend ("Sessions that never
-/// attend": a work computer's, another manager's, the health space's, a chat whose replies leave the apps, one that
-/// never asks before it acts). The session picked last starts the next meeting again while it can still attend, unless
-/// it was the main chat: the main chat attends only when picked for that meeting (#3862), else Persona stays out until
-/// the owner picks.
+/// attend": another manager's, the health space's, a chat whose replies leave the apps, one that never asks before it
+/// acts). The session picked last starts the next meeting again while it can still attend, unless it was the main chat:
+/// the main chat attends only when picked for that meeting (#3862), else Persona stays out until the owner picks.
 @MainActor enum MeetingAttendees {
     struct Candidate: Identifiable, Hashable {
         var key: SessionKey
@@ -41,6 +40,14 @@ import Foundation
         return hubDefault(model) ?? MeetingAttendanceDefaults.cachedRole()
     }
 
+    /// The role a room meeting starts in from the quick start's Invite (#8731): invited, the hub's default role if it
+    /// answers, else Listen (Persona answers on screen); not invited, off (notes where the hub takes it, `RecordingAttendance.room`).
+    static func invitedRole(_ model: AppModel, invited: Bool) -> MeetingAttendance {
+        guard invited else { return .off }
+        let role = defaultRole(model)
+        return role.answers ? role : .listener
+    }
+
     /// The hub takes the meeting conversation (#3862): `meeting_attendance` and `meeting_conversation` (from the last
     /// `hello`, kept for a start without the app in front, as `offered`).
     static func conversation(_ model: AppModel) -> Bool {
@@ -53,7 +60,8 @@ import Foundation
                                            photos: conversation && features.contains(MeetingAttendanceDefaults.photosFeature),
                                            liveView: liveView,
                                            highlights: liveView && features.contains(MeetingAttendanceDefaults.highlightsFeature),
-                                           transcription: liveView && features.contains(MeetingAttendanceDefaults.transcriptionFeature))
+                                           transcription: liveView && features.contains(MeetingAttendanceDefaults.transcriptionFeature),
+                                           notes: liveView && features.contains(MeetingAttendanceDefaults.notesFeature))
         return conversation
     }
 
@@ -79,6 +87,15 @@ import Foundation
         let features = model.hubFeatures
         guard !features.isEmpty else { return UserDefaults.standard.bool(forKey: MeetingAttendanceDefaults.highlightsKey) }
         return features.contains(MeetingAttendanceDefaults.highlightsFeature)
+    }
+
+    /// …and the notes role (#8851), which comes only with the live view: a meeting Persona isn't invited to has its room
+    /// follow it anyway (topics, highlights), answering nothing.
+    static func notes(_ model: AppModel) -> Bool {
+        guard liveView(model) else { return false }
+        let features = model.hubFeatures
+        guard !features.isEmpty else { return UserDefaults.standard.bool(forKey: MeetingAttendanceDefaults.notesKey) }
+        return features.contains(MeetingAttendanceDefaults.notesFeature)
     }
 
     /// …and hub transcription (phase 5), which comes only with the conversation and the live view: a meeting started now
@@ -135,7 +152,7 @@ import Foundation
 
     static func mainCandidate(_ model: AppModel) -> Candidate? {
         guard let key = model.assistantMain else { return nil }
-        // The same test as any other chat, once the hub has listed it (its computer may be a work one).
+        // The same test as any other chat, once the hub has listed it.
         if let s = model.session(key), !mayAttend(s, model: model) { return nil }
         return Candidate(key: key, title: model.persona.name, detail: String(localized: "Main Chat"), main: true, persona: true)
     }
@@ -145,9 +162,8 @@ import Foundation
         return Candidate(key: s.key, title: s.displayTitle, detail: "\(machine) · \(s.folderName)", main: false, persona: false)
     }
 
-    /// The contract's "Sessions that never attend", from what every client sees: other people's words never reach a work
-    /// computer, another manager, the health space, a chat whose replies leave the apps, or a session that never asks
-    /// before it acts.
+    /// The contract's "Sessions that never attend", from what every client sees: other people's words never reach another
+    /// manager, the health space, a chat whose replies leave the apps, or a session that never asks before it acts.
     static func mayAttend(_ s: Session, model: AppModel) -> Bool {
         // Every listed session carries its manager; only one other than the default's is out.
         if let roster = model.managerRoster {
@@ -156,9 +172,8 @@ import Foundation
             return false
         }
         if s.permissionMode == "bypassPermissions" { return false }
-        if model.machine(s.machineRef)?.trust == "work" { return false }
         if s.assistant {
-            if s.isHealth { return false }
+            if s.inSpace { return false }
             if let origin = s.origin, ["lark_agent", "channel", "extension", "inbox"].contains(origin) { return false }
             if let opener = s.openedBy, !opener.isEmpty { return false }
         }
@@ -219,7 +234,7 @@ import Foundation
     static func startAttendance(_ model: AppModel) -> RecordingAttendance {
         guard conversation(model) else { return defaultAttendance(model) }
         return .room(defaultRole(model), private: false, photos: photos(model), liveView: liveView(model),
-                     highlights: highlights(model), transcription: startTranscription(model))
+                     highlights: highlights(model), notes: notes(model), transcription: startTranscription(model))
     }
 
     /// A recording's attendance once it becomes a meeting again mid-recording, at `at` on its clock (a note turned into a

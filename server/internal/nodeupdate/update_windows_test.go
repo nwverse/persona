@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -22,12 +23,12 @@ import (
 // On Windows a node takes updates only when persona-link's supervisor says it restarts it (node --attach --supervised);
 // without that it tells the user to install Persona Link again, not about launchd or systemd.
 func TestWindowsNodeTakesUpdatesOnlyWhenSupervised(t *testing.T) {
-	declared := New("old", func() {}, Options{Supervised: true})
+	declared := New("old", func(string) {}, Options{Supervised: true})
 	t.Cleanup(declared.Close)
 	if ok, reason := declared.Capability(); !ok {
 		t.Fatalf("a node persona-link's supervisor restarts cannot take updates: %s", reason)
 	}
-	undeclared := New("old", func() {}, Options{})
+	undeclared := New("old", func(string) {}, Options{})
 	t.Cleanup(undeclared.Close)
 	if ok, reason := undeclared.Capability(); ok || reason != windowsUnsupervised {
 		t.Fatalf("got %v %q, want the Windows reason", ok, reason)
@@ -295,5 +296,47 @@ func TestWindowsSupervisedUpdateConfirmsOrRollsBack(t *testing.T) {
 func removeEventually(dir string) {
 	for deadline := time.Now().Add(5 * time.Second); os.RemoveAll(dir) != nil && time.Now().Before(deadline); {
 		time.Sleep(100 * time.Millisecond) // sleep-ok: polling for the last process to let go of its file
+	}
+}
+
+func TestSpawnRestartExitsWithRestartExitCode(t *testing.T) {
+	origExit := exitProcess
+	t.Cleanup(func() { exitProcess = origExit })
+
+	var gotCode int
+	var exitCalls int
+	exitProcess = func(code int) {
+		exitCalls++
+		gotCode = code
+	}
+
+	prepared := false
+	if err := SpawnRestart(`C:\persona\personad.exe`, func() error {
+		prepared = true
+		return nil
+	}); err != nil {
+		t.Fatalf("SpawnRestart: %v", err)
+	}
+	if !prepared {
+		t.Fatal("prepare hook did not run before exit")
+	}
+	if exitCalls != 1 || gotCode != nodeproto.RestartExitCode {
+		t.Fatalf("exitProcess called %d times with code %d, want 1 call with %d", exitCalls, gotCode, nodeproto.RestartExitCode)
+	}
+}
+
+func TestSpawnRestartFailsClosedOnPrepareError(t *testing.T) {
+	origExit := exitProcess
+	t.Cleanup(func() { exitProcess = origExit })
+
+	exitCalls := 0
+	exitProcess = func(int) { exitCalls++ }
+
+	wantErr := errors.New("breakaway check failed")
+	if err := SpawnRestart(`C:\persona\personad.exe`, func() error { return wantErr }); !errors.Is(err, wantErr) {
+		t.Fatalf("SpawnRestart = %v, want %v", err, wantErr)
+	}
+	if exitCalls != 0 {
+		t.Fatalf("exitProcess called %d times after prepare failure, want 0", exitCalls)
 	}
 }

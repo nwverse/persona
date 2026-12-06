@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { testFixture } from './support/test-resources.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '@kit.ArkTS') return { url: 'mock:arkts', shortCircuit: true };
-    if (context.parentURL?.endsWith('/models/ExtensionUI.ets')) {
+    if ((context.parentURL?.endsWith('/models/ExtensionUI.ets') || context.parentURL?.endsWith('/models/InboxSources.ets'))) {
       if (specifier === './ClientModel') return { url: 'mock:client', shortCircuit: true };
       if (specifier === './HubRepository') return { url: 'mock:repository', shortCircuit: true };
       if (specifier === '../design/Strings') return { url: 'mock:strings', shortCircuit: true };
@@ -31,6 +32,7 @@ registerHooks({
 
 const tree = await import('../entry/src/main/ets/core/ExtensionViewTree.ts');
 const { ExtensionUIModel } = await import('../entry/src/main/ets/models/ExtensionUI.ets');
+const createExtensionUI = testFixture(ExtensionUIModel, model => model.dispose());
 
 function viewWith(item) {
   return { sections: [{ key: 'section', items: [item] }] };
@@ -124,7 +126,7 @@ test('stream reducer rejects version gaps and snapshots from a retired epoch', (
 
 test('hidden first mount waits, then suspends an open response that races with hiding', () => {
   const f = fixtureClient({ features: ['extension_ui_stream_v1'] });
-  const model = new ExtensionUIModel();
+  const model = createExtensionUI();
   model.bind(f.client, 'demo', 'main', {}, undefined, false, () => {}, false);
   assert.equal(f.state.sent.length, 0);
   model.setVisible(true);
@@ -140,7 +142,7 @@ test('hidden first mount waits, then suspends an open response that races with h
 
 test('secret drafts stay local and are cleared when the page hides', () => {
   const f = fixtureClient();
-  const model = new ExtensionUIModel();
+  const model = createExtensionUI();
   const view = { sections: [{ key: 'section', items: [
     { type: 'field', key: 'secret', name: 'password', label: 'Password', kind: 'secret' },
     { type: 'field', key: 'plain', name: 'note', label: 'Note', kind: 'text' }
@@ -157,7 +159,7 @@ test('secret drafts stay local and are cleared when the page hides', () => {
 
 test('confirmed legacy action is rejected if its captured revision changes', async () => {
   const f = fixtureClient();
-  const model = new ExtensionUIModel();
+  const model = createExtensionUI();
   const view = viewWith({ type: 'button', key: 'delete', title: 'Delete', action: { id: 'delete', confirm: 'Delete this item?' } });
   model.bind(f.client, 'demo', 'main', {}, view, false, () => {}, true);
   const pending = model.performAction('delete', 'delete', 'press', { __role: 'destructive' }, 'Delete');
@@ -173,7 +175,7 @@ test('confirmed legacy action is rejected if its captured revision changes', asy
 
 test('page push and action return are sent to the parent native navigation owner', async () => {
   const f = fixtureClient();
-  const model = new ExtensionUIModel();
+  const model = createExtensionUI();
   const view = viewWith({ type: 'button', key: 'details', title: 'Details', action: { id: 'open', push: { ui: 'detail', state: '{"id":"42"}', title: 'Item 42' } } });
   const effects = [];
   model.bind(f.client, 'demo', 'main', { placement: 'extension_page' }, view, false, () => {}, true);
@@ -194,7 +196,7 @@ test('ambiguous streamed actions stay locked and retry the same event only after
   globalThis.setTimeout = (() => 1);
   try {
     const f = fixtureClient({ features: ['extension_ui_stream_v1'] });
-    const model = new ExtensionUIModel();
+    const model = createExtensionUI();
     const view = viewWith({ type: 'button', key: 'send', title: 'Send', action: { id: 'send' } });
     model.bind(f.client, 'demo', 'main', {}, view, false, () => {}, true);
     const page = model.stack[0];
@@ -235,7 +237,7 @@ test('ambiguous streamed actions stay locked and retry the same event only after
 
 test('legacy refresh failure remains visibly successful after the action reply is acknowledged', async () => {
   const f = fixtureClient({ request: async () => { throw new Error('refresh_failed'); }, call: async () => ({}) });
-  const model = new ExtensionUIModel();
+  const model = createExtensionUI();
   const view = viewWith({ type: 'button', key: 'save', title: 'Save', action: { id: 'save' } });
   model.bind(f.client, 'demo', 'main', {}, view, false, () => {}, true);
   await model.performAction('save', 'save', 'press');
@@ -247,14 +249,14 @@ test('legacy refresh failure remains visibly successful after the action reply i
 
 
 test('unrelated stream errors cannot fail another native extension page', () => {
-  const f = fixtureClient(), model = new ExtensionUIModel();
+  const f = fixtureClient(), model = createExtensionUI();
   model.bind(f.client, 'extension', 'home', {}, { sections: [] });
   model.phase = 'ready'; model.receiveError({ error: { code: 'expired' } }, 'another-page-request');
   assert.equal(model.phase, 'ready'); assert.equal(model.error, ''); model.dispose();
 });
 
 test('same-owner reconnect adopts the new connection and resumes without replaying an action', async () => {
-  const f = fixtureClient({ features: ['extension_ui_stream_v1'] }), model = new ExtensionUIModel();
+  const f = fixtureClient({ features: ['extension_ui_stream_v1'] }), model = createExtensionUI();
   model.bind(f.client, 'extension', 'home');
   const page = model.currentPage(); page.stream = true; page.snapshot = streamSnapshot({ sections: [] });
   model.phase = 'ready'; f.state.generation++; model.connectionChanged();
@@ -266,7 +268,7 @@ test('same-owner reconnect adopts the new connection and resumes without replayi
 
 
 test('a same-key ordinary replacement cannot reveal an earlier secret draft', () => {
-  const f = fixtureClient(), model = new ExtensionUIModel();
+  const f = fixtureClient(), model = createExtensionUI();
   model.bind(f.client, 'extension', 'home', {}, viewWith({type:'field',kind:'secret',key:'credential',name:'credential'}));
   model.setFieldValue('credential', 'private-value', true);
   assert.equal(model.fieldValue('credential'), 'private-value');
@@ -276,7 +278,7 @@ test('a same-key ordinary replacement cannot reveal an earlier secret draft', ()
 
 
 test('an unsupported initial component open falls back to a legacy read exactly once', async () => {
-  const f = fixtureClient({ features: ['extension_ui_stream_v1'] }), model = new ExtensionUIModel();
+  const f = fixtureClient({ features: ['extension_ui_stream_v1'] }), model = createExtensionUI();
   let reads = 0; f.state.request = async () => { reads++; return JSON.stringify({ view: { title: 'Legacy page', sections: [] } }); };
   model.bind(f.client, 'extension', 'legacy'); const request = f.state.sent.at(-1).request;
   model.receiveError({error:{code:'rejected'}},request.request_id);
@@ -286,7 +288,7 @@ test('an unsupported initial component open falls back to a legacy read exactly 
 });
 
 test('an initial authorization refusal never falls back to HTTP', async () => {
-  const f = fixtureClient({ features: ['extension_ui_stream_v1'] }), model = new ExtensionUIModel(); let reads=0;
+  const f = fixtureClient({ features: ['extension_ui_stream_v1'] }), model = createExtensionUI(); let reads=0;
   f.state.request = async () => { reads++; return '{}'; };
   model.bind(f.client,'extension','private'); const request=f.state.sent.at(-1).request;
   model.receiveError({error:{code:'forbidden'}},request.request_id); await Promise.resolve();
@@ -302,12 +304,12 @@ test('stream delta shape and escaped version numbers reject invalid precision',(
 });
 
 test('repeated identical route binding keeps the latest server state',()=>{
- const f=fixtureClient(),model=new ExtensionUIModel();model.bind(f.client,'extension','home',{}, {state:'latest',sections:[]},false,()=>{},true,'initial');
+ const f=fixtureClient(),model=createExtensionUI();model.bind(f.client,'extension','home',{}, {state:'latest',sections:[]},false,()=>{},true,'initial');
  const page=model.currentPage();model.bind(f.client,'extension','home',{},undefined,false,()=>{},true,'initial');assert.equal(model.currentPage(),page);assert.equal(model.pageState(),'latest');model.dispose();
 });
 
 test('the first multichoice toggle preserves server preselection',()=>{
- const f=fixtureClient(),model=new ExtensionUIModel();model.bind(f.client,'extension','home',{},viewWith({type:'field',kind:'multichoice',key:'choices',name:'choices',value:['a','b']}));
+ const f=fixtureClient(),model=createExtensionUI();model.bind(f.client,'extension','home',{},viewWith({type:'field',kind:'multichoice',key:'choices',name:'choices',value:['a','b']}));
  assert.deepEqual(JSON.parse(model.toggleValue('choices','a')),['b']);assert.deepEqual(JSON.parse(model.toggleValue('choices','c')),['b','c']);model.dispose();
 });
 
@@ -316,7 +318,7 @@ test('legacy timed refresh and targeted invalidation keep state and drafts, and 
  const originalTimeout=globalThis.setTimeout,originalClear=globalThis.clearTimeout,originalNow=Date.now;let now=1000,next=0;const timers=new Map();
  globalThis.setTimeout=(callback,delay)=>{const id=++next;timers.set(id,{callback:()=>{timers.delete(id);callback();},delay});return id;};globalThis.clearTimeout=id=>timers.delete(id);Date.now=()=>now;
  const f=fixtureClient();let reads=0;f.state.request=async(_path,_method,body)=>{reads++;if(reads>1)assert.equal(JSON.parse(body).state,'checkpoint');return JSON.stringify({view:{state:'checkpoint',refresh_after:30,sections:[{items:[{type:'field',key:'draft',name:'draft',value:'server'}]}]}});};
- const model=new ExtensionUIModel();
+ const model=createExtensionUI();
  try{
   model.bind(f.client,'extension','home');await new Promise(resolve=>setImmediate(resolve));model.setFieldValue('draft','Local edit');
   assert.equal(reads,1);assert.equal([...timers.values()][0].delay,30000);now+=30000;[...timers.values()][0].callback();await new Promise(resolve=>setImmediate(resolve));assert.equal(reads,2);assert.equal(model.fieldValue('draft'),'Local edit');
@@ -328,7 +330,7 @@ test('legacy timed refresh and targeted invalidation keep state and drafts, and 
 });
 
 test('legacy line replies correlate native code context by page, component, path and side',async()=>{
- const f=fixtureClient({call:async()=>({lines:{path:'file.ts',side:'old',start:2,lines:['hidden line'],total:10}})}),model=new ExtensionUIModel();
+ const f=fixtureClient({call:async()=>({lines:{path:'file.ts',side:'old',start:2,lines:['hidden line'],total:10}})}),model=createExtensionUI();
  model.bind(f.client,'extension','home',{},viewWith({type:'code',key:'code',path:'file.ts',context:{id:'context'}}));
  await model.performAction('code','context','press',{path:'file.ts',side:'old',from:2,to:2});
  assert.deepEqual(model.lineResultFor('code').lines,['hidden line']);assert.equal(model.lineResultFor('code').side,'old');assert.deepEqual(model.lineResultFor('another'),{});
@@ -340,28 +342,28 @@ test('legacy line replies correlate native code context by page, component, path
 test('a failed timed legacy refresh stops instead of retrying an expired deadline in a loop',async()=>{
  const oldTimeout=globalThis.setTimeout,oldClear=globalThis.clearTimeout;let next=0,reads=0;const timers=new Map();
  globalThis.setTimeout=(callback,delay)=>{const id=++next;timers.set(id,{callback:()=>{timers.delete(id);callback();},delay});return id;};globalThis.clearTimeout=id=>timers.delete(id);
- const f=fixtureClient({request:async()=>{reads++;throw Error('offline');}}),model=new ExtensionUIModel();
+ const f=fixtureClient({request:async()=>{reads++;throw Error('offline');}}),model=createExtensionUI();
  try{model.bind(f.client,'extension','home',{}, {refresh_after:30,sections:[]});assert.equal(timers.size,1);[...timers.values()][0].callback();await new Promise(resolve=>setImmediate(resolve));assert.equal(reads,1);assert.equal(model.phase,'failed');assert.equal(timers.size,0);assert.equal(model.currentPage().refreshDeadline,0);}finally{model.dispose();globalThis.setTimeout=oldTimeout;globalThis.clearTimeout=oldClear;}
 });
 
 
 test('HTTP code context accepts its larger character-based budget and omitted requested side',async()=>{
  for(const lines of [Array.from({length:700},()=> 'x'.repeat(100)),['汉'.repeat(10000)],['🟢'.repeat(12000)]]){
-  const f=fixtureClient({call:async()=>({lines:{path:'file.ts',start:2,lines,total:20000}})}),model=new ExtensionUIModel();model.bind(f.client,'extension','home',{},viewWith({type:'code',key:'code',path:'file.ts',context:{id:'context'}}));
+  const f=fixtureClient({call:async()=>({lines:{path:'file.ts',start:2,lines,total:20000}})}),model=createExtensionUI();model.bind(f.client,'extension','home',{},viewWith({type:'code',key:'code',path:'file.ts',context:{id:'context'}}));
   await model.performAction('code','context','press',{path:'file.ts',side:'old',from:2,to:'end'});
   assert.deepEqual(model.lineResultFor('code').lines,lines);assert.equal(model.lineResultFor('code').side,'old');model.dispose();
  }
 });
 
 test('streamed code context retains the smaller result budget',()=>{
- const f=fixtureClient(),model=new ExtensionUIModel();model.bind(f.client,'extension','home',{},viewWith({type:'code',key:'code',path:'file.ts',context:{id:'context'}}));
+ const f=fixtureClient(),model=createExtensionUI();model.bind(f.client,'extension','home',{},viewWith({type:'code',key:'code',path:'file.ts',context:{id:'context'}}));
  model.storeLineResult(model.currentPage(),'code','file.ts','new',{path:'file.ts',side:'new',start:1,lines:Array.from({length:700},()=> 'x'.repeat(100))},true);
  assert.deepEqual(model.lineResultFor('code'),{});model.dispose();
 });
 
 
 test('native control confirmation stays pending until cancel or the actual HTTP acknowledgement',async()=>{
- const f=fixtureClient(),model=new ExtensionUIModel(),view=viewWith({type:'button',key:'volume',action:{id:'volume',confirm:'Change volume?'}});
+ const f=fixtureClient(),model=createExtensionUI(),view=viewWith({type:'button',key:'volume',action:{id:'volume',confirm:'Change volume?'}});
  model.bind(f.client,'extension','home',{},view);let settled=false;
  const cancelled=model.performAction('volume','volume').then(()=>{settled=true;},error=>{settled=true;throw error;});
  await Promise.resolve();assert.equal(settled,false);model.confirmAction(model.confirmationToken,false);await assert.rejects(cancelled,/cancelled/);assert.equal(f.state.calls.length,0);
@@ -371,7 +373,7 @@ test('native control confirmation stays pending until cancel or the actual HTTP 
 });
 
 function confirmedStreamFixture() {
-  const f = fixtureClient({ features: ['extension_ui_stream_v1'] }), model = new ExtensionUIModel();
+  const f = fixtureClient({ features: ['extension_ui_stream_v1'] }), model = createExtensionUI();
   const action = { id: 'save', submit: true, confirm: 'Save this note?' };
   const view = viewWith({ type: 'button', key: 'save', title: 'Save', action });
   model.bind(f.client, 'demo', 'main', {}, view, false, () => {}, true);
@@ -437,7 +439,7 @@ test('cancelled consent and an unconfirmed pending stream event cannot resolve h
 
 test('late hello upgrades a restored route to stream and retires the earlier legacy read', async () => {
   let complete;
-  const f = fixtureClient({ request: () => new Promise(resolve => { complete = resolve; }) }), model = new ExtensionUIModel();
+  const f = fixtureClient({ request: () => new Promise(resolve => { complete = resolve; }) }), model = createExtensionUI();
   try {
     model.bind(f.client, 'demo', 'main');
     assert.equal(model.stack[0].stream, false);
@@ -455,7 +457,7 @@ test('late hello upgrades a restored route to stream and retires the earlier leg
 
 test('late stream negotiation falling back to an existing legacy view preserves its draft', async () => {
   const view = viewWith({ type: 'field', key: 'note', name: 'note', kind: 'text', value: 'Server note' });
-  const f = fixtureClient({ request: async () => JSON.stringify({ view }) }), model = new ExtensionUIModel();
+  const f = fixtureClient({ request: async () => JSON.stringify({ view }) }), model = createExtensionUI();
   try {
     model.bind(f.client, 'demo', 'main', {}, view); model.setFieldValue('note', 'Unsent note');
     f.client.features.push('extension_ui_stream_v1'); model.connectionChanged();
@@ -468,7 +470,7 @@ test('late stream negotiation falling back to an existing legacy view preserves 
 });
 
 test('an unsolicited server close retires the page before old snapshots or actions can revive it', async()=>{
-  const f=fixtureClient({features:['extension_ui_stream_v1']}),model=new ExtensionUIModel();
+  const f=fixtureClient({features:['extension_ui_stream_v1']}),model=createExtensionUI();
   const view=viewWith({type:'field',key:'note',name:'note',value:'server'});
   model.bind(f.client,'example','home',{},view,false,()=>{},true);
   const page=model.currentPage();page.stream=true;page.snapshot=streamSnapshot(view);page.view=view;model.phase='ready';model.setFieldValue('note','Retained draft');
@@ -485,7 +487,7 @@ test('an unsolicited server close retires the page before old snapshots or actio
 test('revoked legacy pages wait for a fresh render and retain only the unsent ordinary draft', async()=>{
   const reads=[];
   const f=fixtureClient({request:()=>new Promise(resolve=>reads.push(resolve))});
-  const model=new ExtensionUIModel(),view=viewWith({type:'field',key:'note',name:'note',value:'server'});
+  const model=createExtensionUI(),view=viewWith({type:'field',key:'note',name:'note',value:'server'});
   model.bind(f.client,'example','home',{},view,false,()=>{},true);model.setFieldValue('note','Local edit');
   try {
     model.refresh();assert.equal(reads.length,1);
@@ -502,7 +504,7 @@ test('revoked legacy pages wait for a fresh render and retain only the unsent or
 
 test('directory revocation closes a known stream once and closes a detached late open',async()=>{
   for(const established of [false,true]){
-    const f=fixtureClient({features:['extension_ui_stream_v1']}),model=new ExtensionUIModel();
+    const f=fixtureClient({features:['extension_ui_stream_v1']}),model=createExtensionUI();
     model.bind(f.client,'example','home',{},undefined,false,()=>{},true);
     const open=f.state.sent.at(-1).request,view=viewWith({type:'text',key:'text',text:'Old page'});
     try {
@@ -525,7 +527,7 @@ test('directory revocation closes a known stream once and closes a detached late
 test('retired legacy and stream pages cannot expose earlier code context under the same component identity',async()=>{
   for(const streamed of [false,true]){
     const view=viewWith({type:'code',key:'code',path:'file.ts',context:{id:'context'}});
-    const f=fixtureClient({features:streamed?['extension_ui_stream_v1']:[],request:async()=>JSON.stringify({view})}),model=new ExtensionUIModel();
+    const f=fixtureClient({features:streamed?['extension_ui_stream_v1']:[],request:async()=>JSON.stringify({view})}),model=createExtensionUI();
     model.bind(f.client,'example','home',{},view,false,()=>{},true);
     const page=model.currentPage();
     if(streamed){page.stream=true;page.snapshot=streamSnapshot(view);}
@@ -547,7 +549,9 @@ test('unchanged directory polling does not invalidate a native confirmation wait
   let writes=0;const view=viewWith({type:'button',key:'save',title:'Save',action:{id:'save',confirm:'Save this item?'}});
   const f=fixtureClient({features:['extensions','extension_ui_slots'],call:async(path,method)=>{
     if(method==='POST'){writes++;return {view};}return {ui:[{extension:'example',id:'home',title:'Example',placement:'nav_page'}]};}});
-  const directory=new ExtensionNavigation(),model=new ExtensionUIModel();directory.bind(f.client);await directory.refresh();
+  const directory=new ExtensionNavigation(),model=createExtensionUI();
+  t.after(() => directory.dispose());
+  directory.bind(f.client);await directory.refresh();
   model.bind(f.client,'example','home',{},view,false,()=>{},true);let published=directory.revision;
   try{
     const result=model.performAction('save','save','press').then(()=>null,error=>error),token=model.confirmationToken;assert.ok(token);
@@ -560,7 +564,7 @@ test('unchanged directory polling does not invalidate a native confirmation wait
 
 test('a page retired during a write stays inactive while a late receipt settles only its captured outcome',async()=>{
   for(const status of ['accepted','ambiguous']){
-    const links=[],f=fixtureClient({features:['extension_ui_stream_v1']}),model=new ExtensionUIModel();
+    const links=[],f=fixtureClient({features:['extension_ui_stream_v1']}),model=createExtensionUI();
     const view=viewWith({type:'button',key:'save',title:'Save',action:{id:'save'}});
     model.bind(f.client,'example','home',{},view,false,address=>links.push(address),true);
     const page=model.currentPage();page.stream=true;page.snapshot=streamSnapshot(view);page.view=view;model.phase='ready';
@@ -578,7 +582,7 @@ test('a page retired during a write stays inactive while a late receipt settles 
 });
 
 test('a pure stream mount applies normal receipts only after their version is consumed and releases busy',async()=>{
-  const links=[],f=fixtureClient({features:['extension_ui_stream_v1']}),model=new ExtensionUIModel();
+  const links=[],f=fixtureClient({features:['extension_ui_stream_v1']}),model=createExtensionUI();
   const view=viewWith({type:'button',key:'save',title:'Save',action:{id:'save'}});
   model.bind(f.client,'example','home',{},undefined,false,address=>links.push(address),true);
   await Promise.resolve();const open=f.state.sent.at(-1).request;assert.equal(open.request,'open');
@@ -588,4 +592,76 @@ test('a pure stream mount applies normal receipts only after their version is co
   assert.deepEqual(links,[]);assert.equal(model.busy,true);
   model.receive(JSON.stringify({type:'extension_ui_stream',kind:'snapshot',snapshot:streamSnapshot(view,2)}));
   assert.deepEqual(links,['https://example.com/completed']);assert.equal(model.busy,false);assert.equal(model.canInteract(),true);model.dispose();
+});
+
+test('manager-drawn Inbox Sources keeps its reserved route, owner and presentation links during navigation', async () => {
+  const reads = [], links = [];
+  const view = viewWith({ type: 'button', key: 'graph', title: 'Relationships', action: { id: 'open-graph' } });
+  const fixture = fixtureClient({
+    manager: 'a/b',
+    request: async (path, method, body) => {
+      reads.push([path, method, JSON.parse(body)]);
+      return JSON.stringify({ view });
+    },
+    call: async () => ({ open_url: 'persona://sources-graph', view }),
+  });
+  const model = createExtensionUI();
+  model.bind(fixture.client, '-subscriptions', 'pages', { assistant: 'Ada', graph: true }, undefined, true, url => links.push(url), true, '', true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(reads[0], ['/api/v1/subscriptions/-/ui?manager=a%2Fb', 'POST', { context: { assistant: 'Ada', graph: true, ui_version: 6 }, state: '' }]);
+  await model.performAction('graph', 'open-graph');
+  assert.deepEqual(links, ['persona://sources-graph']);
+  assert.equal(fixture.state.calls[0].path, reads[0][0]);
+  assert.equal(fixture.state.calls[0].body.action, 'open-graph');
+  model.dispose();
+  model.bind(fixture.client, '-subscriptions', 'pages', {}, view, true, url => links.push(url));
+  await model.performAction('graph', 'open-graph');
+  assert.equal(fixture.state.calls.at(-1).path, '/api/v1/extensions/-subscriptions/-/ui/pages');
+  assert.equal(links.length, 1);
+  model.dispose();
+});
+
+test('subscription setup links accept bounded text on the app-owned route', async () => {
+  const { inboxSourcesLink } = await import('../entry/src/main/ets/core/WireCompatibility.ts');
+  assert.deepEqual(inboxSourcesLink('jarvis://ask/?text=C%2B%2B%20%E5%A5%BD'), { kind: 'ask', text: 'C++ 好' });
+  assert.deepEqual(inboxSourcesLink('persona://sources-graph'), { kind: 'graph', text: '' });
+  for (const bad of ['https://ask?text=x', 'persona://ask/other?text=x', 'persona://ask@other?text=x', 'persona://ask?text=%20', 'persona://ask?text=%xy', 'persona://ask?text=' + 'x'.repeat(8001)]) assert.equal(inboxSourcesLink(bad), undefined, bad.slice(0,32));
+});
+
+test('source relationships preserve manager ordering, overlapping destinations and the nested settings back path', async () => {
+  const { InboxSourcesGraph, InboxSourcesNavigation } = await import('../entry/src/main/ets/models/InboxSources.ets');
+  const nav = new InboxSourcesNavigation();
+  nav.reset(); const home = nav.current();
+  nav.push('', 'Source Relationships', true); const graphPage = nav.current();
+  nav.push('object:12', 'Mail');
+  nav.setTitle(home.serial, 'A page that is no longer open');
+  assert.equal(nav.title, 'Mail');
+  assert.equal(nav.back(), true); assert.equal(nav.current().serial, graphPage.serial);
+  assert.equal(nav.back(), true); assert.equal(nav.current().serial, home.serial); assert.equal(nav.back(), false);
+  const graph = new InboxSourcesGraph();
+  graph.data = {
+    extensions: [{ id: 'local' }, { id: 'work' }],
+    reads: [{ id: 'in', extension: 'local' }, { id: 'sync', extension: 'work' }],
+    sources: [{ id: '1', read: 'sync', reading: false, to: ['kb'] }, { id: '2', read: 'in', reading: true, to: ['inbox','kb'] }],
+  };
+  assert.deepEqual(['all','inbox','kb','idle'].map(filter => graph.count(filter)), [2,1,2,1]);
+  assert.deepEqual(graph.groups().map(g => [g.entry.id, g.sources[0].id]), [['local','2'],['work','1']]);
+  graph.filter = 'idle';
+  assert.deepEqual(graph.groups().map(g => g.entry.id), ['work']);
+  graph.clear(); assert.equal(graph.count('all'), 0); assert.equal(graph.filter, 'all');
+});
+
+test('the Health rings open only their reserved HTTP form, even when the Hub advertises streaming extensions',async()=>{
+  for(const kind of ['water','protein']) {
+    const captured=[], f=fixtureClient({features:['extension_ui_stream_v1'],request:async(path,method,raw)=>{
+      captured.push([path,method,JSON.parse(raw)]);
+      return JSON.stringify({view:{title:kind,sections:[{items:[{type:'text',text:kind}]}]}});
+    }});
+    const pending=()=>new Promise(resolve=>setImmediate(resolve)),model=createExtensionUI();
+    model.bind(f.client,'-health-intake','pages',{locale:'en-US'},undefined,false,()=>{},true,JSON.stringify({kind}),false,true);
+    await pending();assert.deepEqual(captured[0],['/api/v1/assistant/health/intake/ui?space=health','POST',{state:JSON.stringify({kind}),context:{locale:'en-US',ui_version:6}}]);assert.equal(model.phase,'ready');
+    assert.equal(model.isStream(),false);assert.equal(f.state.sent.length,0);model.dispose();
+    const plugin=createExtensionUI();plugin.bind(f.client,'-health-intake','pages',{},undefined,true,()=>{},true,'',false,false);
+    await pending();assert.equal(captured.at(-1)[0],'/api/v1/extensions/-health-intake/-/ui/pages');plugin.dispose();
+  }
 });

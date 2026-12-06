@@ -10,9 +10,13 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import persona.core.contracts.api.*
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
@@ -26,17 +30,20 @@ internal fun HubConnectorPage(
     /** For the source subscriptions' entry row (#2041), the default manager's only; without them it is left out. */
     extensions: persona.core.contracts.api.ExtensionManagement? = null,
     onSubscriptions: (() -> Unit)? = null,
+    externalSources: ExternalSourcesApi? = null,
+    onOpenTodo: ((String) -> Unit)? = null,
 ) {
     val owner = manager?.takeIf { it.isNotBlank() } ?: LocalManagerRoster.current?.defaultManagerId.orEmpty()
     val subscriptions = rememberSubscriptionCounts(extensions.takeIf { manager.isNullOrBlank() && onSubscriptions != null }) { it.connector == connectorId }
     key(connectors, connectorId, owner) {
-        HubConnectorDetails(connectors, connectorId, onBack, owner, subscriptions, onSubscriptions ?: {})
+        HubConnectorDetails(connectors, connectorId, onBack, owner, subscriptions, onSubscriptions ?: {}, externalSources, onOpenTodo)
     }
 }
 
 @Composable
 private fun HubConnectorDetails(connectors: ConnectorsManagement?, connectorId: String, onBack: () -> Unit, owner: String,
-                                subscriptions: Pair<Int, Int>?, onSubscriptions: () -> Unit) {
+                                subscriptions: Pair<Int, Int>?, onSubscriptions: () -> Unit,
+                                externalSources: ExternalSourcesApi? = null, onOpenTodo: ((String) -> Unit)? = null) {
     val requestManager = remember(owner) { RequestManager(owner) }
     val scope = rememberCoroutineScope { requestManager }
     val feedback = LocalAppFeedback.current
@@ -44,31 +51,53 @@ private fun HubConnectorDetails(connectors: ConnectorsManagement?, connectorId: 
     var connector by remember { mutableStateOf<HubConnector?>(null) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
+    val loadSequence = remember(connectors, connectorId, owner) { java.util.concurrent.atomic.AtomicInteger(0) }
     var confirmingDelete by remember { mutableStateOf(false) }
     var confirmingLogout by remember { mutableStateOf(false) }
     val signIn = remember(connectors, connectorId, owner) { connectors?.let { ConnectorSignInModel(it, connectorId) } }
     val idle = remember { kotlinx.coroutines.flow.MutableStateFlow(ConnectorSignIn()) }
     val signInState by (signIn?.state ?: idle).collectAsState()
+    val github = remember(connectors, connectorId) { GitHubAuthSession(scope) { failureReasonText(it).resolve(res) } }
+    val inboxHolder = remember(connectors, connectorId) { GitHubInboxHolder() }
+    val scopedExternal = remember(externalSources, owner) {
+        externalSources?.let { if (owner.isNotBlank()) it.forManager(owner) else it }
+    }
+    val externalHost = rememberEmbeddedExternalSourcesHost(api = scopedExternal, connectorId = connectorId)
 
-    fun load() {
+    suspend fun fetch(quietly: Boolean) {
         if (connectors == null) {
             loading = false
             return
         }
-        scope.launch {
-            loading = true
-            try {
-                val list = connectors.connectors(all = true)
-                connector = list.firstOrNull { it.id == connectorId &&
-                    (owner.isEmpty() || (it.manager?.takeIf(String::isNotBlank) ?: owner) == owner) }
-                error = null
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
+        val seq = loadSequence.incrementAndGet()
+        if (!quietly || connector == null) loading = true
+        try {
+            val list = connectors.connectors(all = true)
+            if (loadSequence.get() != seq) return
+            connector = list.firstOrNull { it.id == connectorId &&
+                (owner.isEmpty() || (it.manager?.takeIf(String::isNotBlank) ?: owner) == owner) }
+            error = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (loadSequence.get() == seq) {
                 error = e.message ?: res.getString(R.string.settings_src_connector_read_failed)
-            } finally {
-                loading = false
             }
+        } finally {
+            if (loadSequence.get() == seq) loading = false
+        }
+    }
+
+    fun load() {
+        scope.launch { fetch(false) }
+    }
+
+    if (connectors != null) {
+        github.fetch = { connectors.gitHubAuth() }
+        github.apply = { machine -> connectors.setGitHubAuth(machine) }
+        github.onApplied = {
+            signIn?.cancel()
+            load()
         }
     }
 
@@ -91,9 +120,52 @@ private fun HubConnectorDetails(connectors: ConnectorsManagement?, connectorId: 
         feedback?.notice(if (who.isBlank()) res.getString(R.string.settings_src_connector_signed_in) else res.getString(R.string.settings_src_connector_signed_in_as, who))
         signIn?.signedInShown()
         load()
+        if (connectorId == "github") github.refresh()
     }
 
     val c = connector
+    val pollIntervalMs = ConnectorText.startPollIntervalMs(c)
+    val pollMaxTicks = ConnectorText.startPollMaxTicks(c)
+    LaunchedEffect(connectors, connectorId, owner, lifecycle, pollIntervalMs) {
+        if (connectors == null || pollIntervalMs == null) return@LaunchedEffect
+        var ticks = 0
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            withContext(requestManager) {
+                while (ticks < pollMaxTicks) {
+                    delay(pollIntervalMs)
+                    ticks++
+                    fetch(true)
+                }
+            }
+        }
+    }
+    LaunchedEffect(c?.id, owner) {
+        if (c != null && c.id == "github" && ConnectorText.signsInHere(c)) github.refresh()
+    }
+    val parsedInbox = if (c != null && c.id == "github") GitHubInboxOptions.parse(c.options) else null
+    LaunchedEffect(parsedInbox, connectors) {
+        if (inboxHolder.editor == null && parsedInbox != null && connectors != null) {
+            inboxHolder.editor = GitHubInboxEditor(parsedInbox, scope, { failure ->
+                res.getString(R.string.settings_gh_couldnt_save, failureReasonText(failure).resolve(res))
+            }) { options ->
+                val seq = loadSequence.incrementAndGet()
+                val updated = connectors.setGitHubInboxOptions(options)
+                if (loadSequence.get() == seq) {
+                    connector = updated
+                    loading = false
+                }
+            }
+        }
+    }
+    // Read in this function, not only inside the list, so a new source or a saved option redraws the page.
+    github.auth
+    github.choosing
+    github.error
+    github.loading
+    val inboxEditor = inboxHolder.editor
+    inboxEditor?.options
+    inboxEditor?.draft
+    inboxEditor?.error
     val title = c?.name ?: connectorId
     val stateLabel = c?.let { ConnectorText.state(res, it) } ?: stringResource(if (loading) R.string.settings_src_checking else R.string.settings_src_state_not_connected)
     val statusDot = c?.let { ConnectorText.status(it) } ?: Status.Offline
@@ -120,19 +192,34 @@ private fun HubConnectorDetails(connectors: ConnectorsManagement?, connectorId: 
             }
             c.error?.takeIf { it.isNotBlank() }?.let { err ->
                 item("connector-error") {
-                    JNotice(err, Modifier.padding(top = Tokens.Space.m), status = Status.NeedsYou)
+                    JNotice(err, Modifier.padding(top = Tokens.Space.m), status = ConnectorText.noticeStatus(c))
                 }
             }
-            c.guide?.takeIf { it.isNotEmpty() }?.let { guide ->
-                item("guide") {
-                    SettingsCaption(guide.joinToString("\n"), Modifier.padding(horizontal = pagePadding, vertical = Tokens.Space.s))
+            if (c.status != "ok" && c.status != "starting") {
+                c.guide?.takeIf { it.isNotEmpty() }?.let { guide ->
+                    item("guide") {
+                        SettingsCaption(guide.joinToString("\n"), Modifier.padding(horizontal = pagePadding, vertical = Tokens.Space.s))
+                    }
                 }
             }
 
             subscriptionsEntry(subscriptions, onSubscriptions)
 
             if (signIn != null && ConnectorText.signsInHere(c)) {
-                connectorSignIn(c, signInState.bind, signIn, scope, onSignOut = { confirmingLogout = true })
+                if (c.status == "starting") {
+                    if ((c.enabled ?: true) && !ConnectorText.isSignedIn(c) && c.error.isNullOrBlank()) {
+                        item("signin-starting") {
+                            SettingsCaption(
+                                stringResource(R.string.settings_src_connector_starting, c.name),
+                                Modifier.padding(horizontal = pagePadding, vertical = Tokens.Space.s),
+                            )
+                        }
+                    }
+                } else if (c.id == "github") {
+                    gitHubSignIn(c, github, signIn, signInState.bind, scope)
+                } else {
+                    connectorSignIn(c, signInState.bind, signIn, scope, onSignOut = { confirmingLogout = true })
+                }
             }
 
             item("settings-header") { JSectionHeader(stringResource(R.string.settings_src_settings_header)) }
@@ -140,8 +227,14 @@ private fun HubConnectorDetails(connectors: ConnectorsManagement?, connectorId: 
                 JGroupItem(GroupPosition.Single) {
                     JSwitchRow(stringResource(R.string.settings_src_enable), checked = c.enabled ?: true, onCheckedChange = { want ->
                         scope.launch {
+                            val seq = loadSequence.incrementAndGet()
                             try {
-                                connector = connectors?.setConnectorEnabled(c.id, want)
+                                val updated = connectors?.setConnectorEnabled(c.id, want)
+                                if (loadSequence.get() == seq) {
+                                    connector = updated
+                                    error = null
+                                    loading = false
+                                }
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
@@ -161,8 +254,14 @@ private fun HubConnectorDetails(connectors: ConnectorsManagement?, connectorId: 
                         JGroupItem(p) {
                             JSwitchRow(stringResource(R.string.settings_src_feed_archive), checked = c.archive ?: false, onCheckedChange = { want ->
                                 scope.launch {
+                                    val seq = loadSequence.incrementAndGet()
                                     try {
-                                        connector = connectors?.setConnectorFeed(c.id, "archive", want)
+                                        val updated = connectors?.setConnectorFeed(c.id, "archive", want)
+                                        if (loadSequence.get() == seq) {
+                                            connector = updated
+                                            error = null
+                                            loading = false
+                                        }
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (e: Exception) {
@@ -179,8 +278,14 @@ private fun HubConnectorDetails(connectors: ConnectorsManagement?, connectorId: 
                         JGroupItem(p) {
                             JSwitchRow(stringResource(R.string.settings_src_feed_inbox), checked = c.inbox ?: false, onCheckedChange = { want ->
                                 scope.launch {
+                                    val seq = loadSequence.incrementAndGet()
                                     try {
-                                        connector = connectors?.setConnectorFeed(c.id, "inbox", want)
+                                        val updated = connectors?.setConnectorFeed(c.id, "inbox", want)
+                                        if (loadSequence.get() == seq) {
+                                            connector = updated
+                                            error = null
+                                            loading = false
+                                        }
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (e: Exception) {
@@ -201,6 +306,8 @@ private fun HubConnectorDetails(connectors: ConnectorsManagement?, connectorId: 
                     }
                 }
             }
+            if (c.id == "github") inboxEditor?.let { gitHubInbox(it) }
+            embeddedExternalSourcesItems(externalHost, scope, onOpenTodo = onOpenTodo)
         }
         error?.let { err ->
             item("error") {
@@ -208,6 +315,8 @@ private fun HubConnectorDetails(connectors: ConnectorsManagement?, connectorId: 
             }
         }
     }
+
+    EmbeddedExternalSourcesOverlays(externalHost, onOpenTodo = onOpenTodo)
 
     if (confirmingLogout && c != null && signIn != null) {
         JDialog(

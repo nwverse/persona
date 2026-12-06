@@ -32,6 +32,9 @@ import { cutBelow } from "./card-cut";
 import { getState, reset, upsertSession } from "../../lib/store";
 import { t } from "../../i18n";
 import type { Interaction, Session } from "../../lib/types";
+import { loadPages } from "../../lib/lazy-page";
+
+await loadPages();
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -50,6 +53,8 @@ const say = (id: string, below: boolean, title = true) => act(() => {
     { target: head, isIntersecting: title, intersectionRatio: title ? 1 : 0, boundingClientRect: { top: 200 }, rootBounds: { bottom: 700 } },
   ]);
 });
+/** Opens every waiting card, as a tap on the first one's "2 / 6" does (the stack folds to that first card otherwise). */
+const openAll = () => act(() => host.querySelector<HTMLButtonElement>("[data-chat-cards-position]")!.click());
 const draw = (cards: Interaction[], narrow = false) => act(() => root.render(<PendingCards interactions={cards} answered={[]} narrow={narrow} keyboard={false} onDismissKeyboard={() => {}} />));
 
 beforeEach(() => {
@@ -76,11 +81,13 @@ describe("a waiting card cut off below the dock's box", () => {
 
   it("says in its answer row what the row answers, its title and command, and nothing while it is in view", () => {
     draw([question, permission]);
+    openAll();
     expect(host.querySelector("[data-card-answers]")).toBeNull();
     say("p_1", true);
     const line = card("p_1").querySelector<HTMLButtonElement>("[data-card-answers]")!;
     expect(line.closest("[data-card-actions]")).not.toBeNull();
-    expect(line.textContent).toBe(`${t("chat-interactions.permission_title", { tool: "Bash" })} · swift test`);
+    const title = t("approval-action.sentence", { actions: t("approval-action.action_unknown") });
+    expect(line.textContent).toBe(`${title} · swift test`);
     // a pointer reads the whole of it, however much the line truncates
     expect(line.title).toBe(line.textContent);
     expect(line.getAttribute("aria-label")).toBe(`${t("chat-interactions.show_card")}: ${line.textContent}`);
@@ -93,6 +100,7 @@ describe("a waiting card cut off below the dock's box", () => {
 
   it("brings the whole card into view on a click on that line, with the focus on the card", () => {
     draw([question, permission]);
+    openAll();
     say("p_1", true);
     const scrolled = vi.fn();
     const whole = card("p_1").querySelector<HTMLElement>("[data-pending-card]")!;
@@ -102,8 +110,91 @@ describe("a waiting card cut off below the dock's box", () => {
     expect(document.activeElement).toBe(whole);
   });
 
-  it("has the stack's first card say how many the stack holds while any is cut off, and only then", () => {
+  it("only previews the current question when scrolling hides its title", () => {
+    const second = "Where should the reports go?";
+    draw([{ ...question, questions: [...question.questions!, { question: second }] }], true);
+    const next = card(question.id).querySelector<HTMLButtonElement>(`[role="group"] button[aria-label="${t("chat-interactions.next_question")}"]`)!;
+    act(() => next.click());
+    say(question.id, true);
+    expect(card(question.id).querySelector("[data-card-answers]")).toBeNull();
+    say(question.id, true, false);
+    expect(card(question.id).querySelector("[data-card-answers]")?.textContent).toBe(second);
+  });
+
+  it("keeps the permission action group in the trailing flex item across clipping and confirmation", () => {
+    draw([{ ...permission, tool_name: "persona_settings", summary: "Change the default model profile", decision_class: "money" }]);
+    const footer = card("p_1").querySelector("[data-card-actions]")!;
+    const trailing = footer.lastElementChild!;
+    const button = (label: string) => [...footer.querySelectorAll("button")].find((b) => b.textContent === label)!;
+    const preview = () => footer.querySelector("[data-card-answers]");
+    const expectTrailing = (label: string) => {
+      expect(footer.lastElementChild).toBe(trailing);
+      expect(trailing.classList.contains("flex")).toBe(true);
+      expect(trailing.classList.contains("ml-auto")).toBe(true);
+      expect(trailing.contains(button(label))).toBe(true);
+    };
+    const allow = t("chat-interactions.allow");
+    const confirm = t("approval-impact.confirm");
+
+    say("p_1", true);
+    expect(preview()).not.toBeNull();
+    expect(footer.classList.contains("[&>:last-child]:order-2")).toBe(true);
+    expectTrailing(allow);
+
+    say("p_1", false);
+    expect(preview()).toBeNull();
+    expectTrailing(allow);
+    act(() => button(allow).click());
+    expectTrailing(confirm);
+    expect(trailing.contains(button(t("common.cancel")))).toBe(true);
+    expect(button(confirm).parentElement?.style.transformOrigin).toBe("right");
+
+    say("p_1", true);
+    expect(preview()).not.toBeNull();
+    expectTrailing(confirm);
+  });
+
+  it("requires a fresh confirmation when a settings card's decision class changes", () => {
+    const settings = { ...permission, tool_name: "persona_settings", decision_class: "outward" };
+    draw([settings]);
+    const footer = card("p_1").querySelector("[data-card-actions]")!;
+    const button = (label: string) => [...footer.querySelectorAll("button")].find((b) => b.textContent === label);
+    act(() => button(t("chat-interactions.allow"))!.click());
+    expect(button(t("approval-impact.confirm"))).toBeDefined();
+
+    draw([{ ...settings, decision_class: "irreversible" }]);
+    expect(button(t("approval-impact.confirm"))).toBeUndefined();
+    expect(button(t("chat-interactions.allow"))).toBeDefined();
+  });
+
+  it("uses the gated risk and tool reference in the sticky footer", () => {
+    const command = "set -e\npython3 - <<'PY'\nprint('example')\nPY";
+    draw([{
+      ...permission,
+      summary: command,
+      tool_input: { command, description: "Just checking status" },
+      gated_command: { risk: "unknown", script: true, references: ["lark-cli auth status"], line_count: 4 },
+    }], true);
+    expect(card("p_1").querySelector("[data-card-answers]")).toBeNull();
+    say("p_1", true);
+    expect(card("p_1").querySelector("[data-card-answers]")).toBeNull();
+    say("p_1", true, false);
+    const line = card("p_1").querySelector<HTMLButtonElement>("[data-card-answers]")!;
+    expect(line.textContent).toBe(`${t("lib-inbox.gated_unknown")} · lark-cli auth status`);
+    expect(line.title).toBe(line.textContent);
+    expect(line.title).not.toContain("set -e");
+    expect(line.title).not.toContain("Just checking status");
+  });
+
+  it("has the stack's first card say how many the stack holds while any is cut off once all are opened, and only then", () => {
     draw([question, permission]);
+    // folded to the first card, it says where it stands instead; opened, the same chip folds them back
+    say("q_1", true);
+    expect(host.querySelector("[data-chat-cards-count]")).toBeNull();
+    expect(card("q_1").querySelector("[data-chat-cards-position]")?.getAttribute("aria-expanded")).toBe("false");
+    openAll();
+    expect(card("q_1").querySelector("[data-chat-cards-position]")?.textContent).toBe(t("chat-interactions.first_only"));
+    say("q_1", false);
     expect(host.querySelector("[data-chat-cards-count]")).toBeNull();
     say("p_1", true);
     const count = host.querySelector("[data-chat-cards-count]")!;
@@ -131,6 +222,7 @@ describe("a waiting card cut off below the dock's box", () => {
 
   it("does not repeat a question whose title is in view: only once the question is out of view as well", () => {
     draw([question, permission]);
+    openAll();
     say("q_1", true);
     expect(card("q_1").querySelector("[data-card-answers]")).toBeNull();
     // the stack still says it goes on below
@@ -144,6 +236,7 @@ describe("a waiting card cut off below the dock's box", () => {
 
   it("keeps the next card mounted, with what was typed in it, when the card above it goes", () => {
     draw([permission, question]);
+    openAll();
     const next = card("q_1");
     const field = next.querySelector<HTMLInputElement>(`input[aria-label="${t("chat-interactions.custom_answer")}"]`)!;
     act(() => {
@@ -157,13 +250,14 @@ describe("a waiting card cut off below the dock's box", () => {
     expect(document.activeElement).toBe(field);
   });
 
-  it("says how many a narrow stack holds once it is opened in full, and leaves a folded one to its N more row", () => {
+  it("says how many a narrow stack holds once it is opened in full, and where it stands while folded to the first", () => {
     draw([question, permission], true);
-    say("p_1", true);
-    // folded: the first card only, the rest in the row under the box
+    say("q_1", true);
+    // folded: the first card only, with its place in the run instead of the count
     expect(host.querySelector("[data-chat-cards-count]")).toBeNull();
-    expect(host.querySelector("[data-chat-cards-fold]")).not.toBeNull();
-    act(() => host.querySelector<HTMLButtonElement>("[data-chat-cards-fold]")!.click());
+    expect(card("q_1").querySelector("[data-chat-cards-position]")).not.toBeNull();
+    openAll();
+    say("p_1", true);
     expect(host.querySelector("[data-chat-cards-count]")?.textContent).toBe(t("chat-interactions.pending", { count: 2 }));
     expect(card("q_1").contains(host.querySelector("[data-chat-cards-count]"))).toBe(true);
   });

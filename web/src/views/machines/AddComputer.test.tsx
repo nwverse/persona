@@ -20,6 +20,7 @@ const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { sta
 
 let posts: { path: string; body: unknown }[] = [];
 let refuse = "";
+let sshFails = false;
 let machine: Record<string, unknown> | null = null;
 let reads = 0; // GET /machines
 let visibility: DocumentVisibilityState = "visible";
@@ -43,6 +44,10 @@ function hub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
         install: { linux: `curl -fsSL https://example.com/install.sh | sh -s -- --node --pair '${PAIR}'` },
       }),
     );
+  }
+  if (path === "/machines/ssh/test" || path === "/machines/ssh") {
+    if (sshFails) return Promise.resolve(json({ code: "ssh_authentication", error: "电脑拒绝了 SSH 身份验证。" }, 502));
+    return Promise.resolve(json(path.endsWith("/test") ? { ok: true } : { machine: "build" }));
   }
   if (path === "/machines") return (reads++, Promise.resolve(json({ machines: machine ? [machine] : [] })));
   if (path === "/machines/home/confirm") {
@@ -70,8 +75,7 @@ const click = async (label: string) => {
   await act(async () => b.click());
   await flush();
 };
-const type = async (value: string) => {
-  const input = document.querySelector("input")!;
+const type = async (value: string, input = document.querySelector("input")!) => {
   const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
   await act(async () => {
     set.call(input, value);
@@ -93,6 +97,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   posts = [];
   refuse = "";
+  sshFails = false;
   machine = null;
   reads = 0;
   visibility = "visible";
@@ -107,6 +112,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  Object.assign(getState(), { features: [] });
   Reflect.deleteProperty(document, "visibilityState");
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -125,14 +131,14 @@ describe("AddComputer", () => {
     await startLinux();
     expect(posts[0]).toEqual({ path: "/auth/pair-codes", body: { add: { name: "家里的服务器", os: "linux" } } });
     expect(text()).toContain("curl -fsSL https://example.com/install.sh");
-    expect(text()).toContain("等「家里的服务器」连上来");
+    expect(text()).toContain("正在等待「家里的服务器」连接…");
 
     await poll(); // still offline
-    expect(text()).toContain("等「家里的服务器」连上来");
+    expect(text()).toContain("正在等待「家里的服务器」连接…");
 
     machine = { ...machine, online: true, os: "linux", hostname: "home" };
     await poll();
-    expect(text()).toContain("有一台电脑想加入：家里的服务器，是你的吗？");
+    expect(text()).toContain("一台电脑请求加入：家里的服务器，这是你的电脑吗？");
 
     await click("是我的电脑");
     expect(posts.at(-1)).toEqual({ path: "/machines/home/confirm", body: undefined });
@@ -150,16 +156,16 @@ describe("AddComputer", () => {
     machine = { ...machine, online: true };
     await show("visible");
     expect(reads).toBe(1);
-    expect(text()).toContain("有一台电脑想加入：家里的服务器，是你的吗？");
+    expect(text()).toContain("一台电脑请求加入：家里的服务器，这是你的电脑吗？");
   });
 
   it("removes it when it is not yours", async () => {
     await startLinux();
     machine = { ...machine, online: true };
     await poll();
-    await click("不是，删掉");
+    await click("不是，移除");
     expect(posts.at(-1)?.path).toBe("/machines/home/reject");
-    expect(text()).toContain("已删掉「家里的服务器」");
+    expect(text()).toContain("已移除「家里的服务器」");
   });
 
   it("confirming one that is not online: remove it, or a new link (first choice only if it never connected)", async () => {
@@ -171,14 +177,14 @@ describe("AddComputer", () => {
       await flush();
       expect(document.querySelector('[data-stage="offline"]')).not.toBeNull();
       // only asleep: a new link (it revokes the old pairing) is not the first choice
-      expect(button("重新出链接")?.className).toBe(button("删掉")?.className);
+      expect(button("重新生成链接")?.className).toBe(button("移除")?.className);
       Object.assign(getState(), { machines: [{ ...asleep, error_code: "never_connected" }] });
       await act(async () => root.render(<AddComputer open onClose={() => {}} confirm={{ id: "home", name: "家里的服务器" }} />));
       await flush();
-      expect(button("重新出链接")?.className).not.toBe(button("删掉")?.className);
-      await click("删掉");
+      expect(button("重新生成链接")?.className).not.toBe(button("移除")?.className);
+      await click("移除");
       expect(posts.at(-1)?.path).toBe("/machines/home/reject");
-      expect(text()).toContain("已删掉「家里的服务器」");
+      expect(text()).toContain("已移除「家里的服务器」");
     } finally {
       Object.assign(getState(), saved);
     }
@@ -190,9 +196,9 @@ describe("AddComputer", () => {
     await type("我的 MacBook");
     await click("下一步");
     expect(posts[0]?.body).toEqual({ add: { name: "我的 MacBook", os: "mac" } });
-    expect(button("拷贝配对链接")).toBeTruthy();
+    expect(button("复制配对链接")).toBeTruthy();
     expect(document.querySelector<HTMLAnchorElement>('a[href$="persona-link-install.md"]')).toBeTruthy();
-    expect(text()).toContain("要自己从源码编译");
+    expect(text()).toContain("需要自行从源码编译");
     expect(text()).not.toContain("curl");
   });
 
@@ -202,7 +208,7 @@ describe("AddComputer", () => {
     await flush();
     await type("我的 MacBook");
     await click("下一步");
-    expect(text()).toContain("hub 还没打开安全连接");
+    expect(text()).toContain("hub 尚未开启安全连接");
     expect(button("下一步")).toBeTruthy(); // still on the form, to try again
   });
 
@@ -216,10 +222,10 @@ describe("AddComputer", () => {
       await type("我的 MacBook");
       await click("下一步");
       const box = document.querySelector("[data-too-many]");
-      expect(box?.textContent).toContain("都还没连上来过");
-      expect(box?.textContent).not.toContain("等你确认");
+      expect(box?.textContent).toContain("但均尚未连接");
+      expect(box?.textContent).not.toContain("等待确认");
       expect(box?.textContent).toContain("电脑 a");
-      const remove = [...box!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "删掉")!;
+      const remove = [...box!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "移除")!;
       await act(async () => remove.click());
       await flush();
       expect(posts.at(-1)?.path).toBe("/machines/a/reject");
@@ -251,7 +257,7 @@ describe("AddComputer", () => {
   it("lets the user pick the system of a computer added elsewhere before", async () => {
     await act(async () => root.render(<AddComputer open onClose={() => {}} again={{ id: "home", name: "家里的服务器" }} />));
     await flush();
-    expect(button("拷贝配对链接")).toBeTruthy(); // nothing known: Mac
+    expect(button("复制配对链接")).toBeTruthy(); // nothing known: Mac
     await click("Linux");
     expect(text()).toContain("curl -fsSL https://example.com/install.sh");
     await click("Windows");
@@ -277,5 +283,69 @@ describe("AddComputer", () => {
     await flush();
     expect(button("下一步")).toBeTruthy(); // still the new dialog's form
     expect(text()).not.toContain("旧电脑");
+  });
+});
+
+describe("SSH setup in Add Computer", () => {
+  // Advanced is a fold (DisclosureHeader): the form mounts when it opens and leaves once it has closed
+  const sshHeader = () => document.querySelector<HTMLButtonElement>("[data-ssh-setup] > button[aria-expanded]");
+  const sshForm = () => document.querySelector<HTMLFormElement>("[data-ssh-setup] form");
+  const expand = async (open: boolean) => {
+    if ((sshHeader()!.getAttribute("aria-expanded") === "true") !== open) await act(async () => sshHeader()!.click());
+    await vi.waitFor(() => open ? expect(sshForm()).not.toBeNull() : expect(sshForm()).toBeNull());
+  };
+
+  it("offers no Advanced entry on an older hub", async () => {
+    await act(async () => root.render(<AddComputer open onClose={() => {}} />));
+    expect(sshHeader()).toBeNull();
+    expect(button("下一步")).toBeDefined();
+  });
+
+  it("loads the SSH form on expansion and keeps the standard draft when it is closed", async () => {
+    Object.assign(getState(), { features: ["machines_add", "machines_ssh"] });
+    await act(async () => root.render(<AddComputer open onClose={() => {}} />));
+    expect(sshHeader()?.textContent?.trim()).toBe("高级");
+    expect(sshForm()).toBeNull();
+    expect(button("下一步")).toBeDefined();
+    await type("Laptop");
+    await expand(true);
+    expect(text()).toContain("通过 SSH 连接");
+    expect(button("下一步")).toBeUndefined();
+    await expand(false);
+    expect(sshForm()).toBeNull();
+    expect(document.querySelector("input")?.value).toBe("Laptop");
+    expect(button("下一步")).toBeDefined();
+    expect(posts).toEqual([]);
+  });
+
+  it("keeps the alias on failure, tests without adding, and closes only after a successful add", async () => {
+    Object.assign(getState(), { features: ["machines_add", "machines_ssh"] });
+    const before = getState().machines;
+    const closed = vi.fn();
+    const added = vi.fn();
+    await act(async () => root.render(<AddComputer open onClose={closed} onSSHAdded={added} />));
+    await expand(true);
+    const fields = sshForm()!.querySelectorAll("input");
+    await type("build-dev", fields[0]);
+    sshFails = true;
+    await click("测试连接");
+    expect(document.querySelector("[role=alert]")?.textContent).toBe("电脑拒绝了 SSH 身份验证。");
+    expect(fields[0]?.value).toBe("build-dev");
+    expect(posts).toEqual([{ path: "/machines/ssh/test", body: { ssh_host: "build-dev" } }]);
+    expect(getState().machines).toBe(before);
+    expect(closed).not.toHaveBeenCalled();
+
+    sshFails = false;
+    await click("测试连接");
+    expect(text()).toContain("SSH 连接成功。");
+    expect(added).not.toHaveBeenCalled();
+    expect(getState().machines).toBe(before);
+    await type("Build computer", fields[1]);
+    await type("build", fields[2]);
+    await click("通过 SSH 添加");
+    expect(posts.at(-1)).toEqual({ path: "/machines/ssh", body: { ssh_host: "build-dev", name: "Build computer", id: "build" } });
+    expect(added).toHaveBeenCalledOnce();
+    expect(closed).toHaveBeenCalledOnce();
+    expect(getState().machines).toBe(before); // the authoritative machines push adds the card
   });
 });

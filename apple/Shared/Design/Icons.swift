@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 extension Theme {
     /// SF Symbols by meaning: one meaning, one symbol. Views write `Image(systemName: Theme.Icon.copy)`, not the name.
@@ -30,10 +31,15 @@ extension Theme {
         /// A status dot (online, unread).
         static let dot = "circle.fill"
         static let time = "clock"
+        /// Someday on a to-do (#10465): the owner's own "not now", put aside for some other day (its swipe and its
+        /// menu). Not `time`, which is Waiting's clock.
+        static let someday = "moon.stars.fill"
         /// An agent that only waits on background commands (Waiting in the Background, #6045): the mark in place of its dot.
         static let backgroundWaiting = "clock.fill"
-        /// Agents grouped or ordered by their state (the Agents list's By Status / By Status).
+        /// Agents grouped or ordered by their state (the Agents list's By Status grouping and its Priority order).
         static let byState = "circle.grid.2x1"
+        /// Agents ordered in stable structural order (the Agents list's Fixed order, #18770).
+        static let fixedOrder = listView
         /// Agents grouped by the app they run in (the Agents list's By App, #3756).
         static let byApp = "macwindow"
         static let muted = "bell.slash.fill"
@@ -45,6 +51,10 @@ extension Theme {
         /// Calls moved to the background.
         static let backgroundTask = "gearshape.2"
         static let backgroundTaskFilled = "gearshape.2.fill"
+        /// Running and recently completed background tasks in Agent chat.
+        static let backgroundTasks = taskPlan
+        /// A background command that watches an ongoing signal.
+        static let backgroundMonitor = screen
         /// A multi-agent workflow running in the background (Claude Code's Workflow tool).
         static let workflow = "flowchart"
         static let pinned = "pin.fill"
@@ -110,6 +120,9 @@ extension Theme {
         static let permissions = "lock.shield"
         /// The two little arrows after a value that opens a menu of choices.
         static let choices = "chevron.up.chevron.down"
+        /// The small chevron after an action's words that opens a menu of how far it goes (a pull-down, as UIKit draws
+        /// one): a group title's Mark All Seen in the Inbox (#10422). A value's menu of choices is `choices`.
+        static let pullDown = expand
         static let effort = "gauge.with.dots.needle.50percent"
         /// The effort level left to the model (its own default, Thinking Effort › Auto).
         static let effortAuto = "gauge.with.dots.needle.bottom.50percent"
@@ -191,6 +204,11 @@ extension Theme {
         /// New Worktree…: another checkout of a workspace's repository (docs/integrations/terminal.md「New worktree…」).
         static let newWorktree = "plus.rectangle.on.folder"
         static let retry = "arrow.clockwise"
+        /// Look a word up in the text_lookup extension (the edit menu's Look Up in <provider>, #10977).
+        static let lookUpWord = glossary
+        /// Save a looked-up word to the extension's list, and the word saved there (the lookup card's Save / Saved).
+        static let saveWord = "bookmark"
+        static let savedWord = "bookmark.fill"
         /// Put a computer's own Persona files right (Machine Details › What This Computer Can Do › Repair).
         static let repair = "wrench.adjustable"
         /// Loads the in-app page again (the link sheet's header).
@@ -201,6 +219,8 @@ extension Theme {
         /// The dictation bar's stop: the words go into the draft, nothing is sent (`DictationBar`).
         static let stopDictating = interrupt
         static let stopLoop = "stop.circle"
+        /// Stop a reply's translation while it comes in (#20662): Translate's place while it runs.
+        static let stopTranslating = interrupt
         static let run = "play.fill"
         /// Resume a stopped Agent in a terminal on its computer (#5521): the web's Resume shows the same play mark.
         static let resume = run
@@ -261,6 +281,8 @@ extension Theme {
         static let select = "selection.pin.in.out"
         /// Select Messages… (#3838): pick several messages in a chat to forward together.
         static let pickMessages = success
+        /// Select in a list's menu (#23288): pick several rows to act on together (the To-dos list).
+        static let pickRows = success
         static let insert = "text.cursor"
         static let view = "eye"
         /// Hide from a list (it stays where it is, out of sight).
@@ -296,12 +318,16 @@ extension Theme {
         /// Archive a conversation (out of the list, kept under Archived) and bring it back.
         static let archive = "archivebox"
         static let unarchive = "tray.and.arrow.up"
+        /// Move To…: file a chat or an Agent under one of the owner's long-running matters, or on its own (#11516).
+        static let moveTo = "rectangle.stack.badge.plus"
         static let mute = "bell.slash"
         static let unmute = "bell"
         /// An Inbox rule: where a chat's, sender's or repository's items go and what the AI twin does with them.
         static let inboxRule = "signpost.right"
         /// Source subscriptions (#2041): what a connector's read-only tools pull into the Inbox or the knowledge base.
         static let subscriptions = "arrow.2.circlepath"
+        /// Watching for You (#21594): what Persona keeps an eye on for the owner (mail, chats, updates); the same eye as `view`.
+        static let watching = view
         static let collapseAll = "rectangle.compress.vertical"
         static let expandAll = "rectangle.expand.vertical"
         static let newConversation = "plus.bubble"
@@ -329,6 +355,10 @@ extension Theme {
         static let voiceResume = "mic.circle.fill"
         /// Cut Persona off while it speaks (the voice screen's Interrupt).
         static let voiceInterruptSpeech = "hand.tap.fill"
+        /// The CarPlay Overview: its tab and the voice screen's button back to it.
+        static let carPlayOverview = "rectangle.stack.fill"
+        /// Token use and subscription windows on the CarPlay Overview (its Usage tab and rows).
+        static let carPlayTokens = "chart.pie.fill"
 
         // MARK: Navigation
 
@@ -337,12 +367,13 @@ extension Theme {
         /// Forward in a page's history (the link panel's web view).
         static let forward = "chevron.forward"
         static let expand = "chevron.down"
+        /// How a reply's translation shows, the menu beside Translate (#20662): the web's chevron there.
+        static let translationDisplay = expand
         static let collapse = "chevron.up"
         /// All of the lines hidden between a diff's hunks shown at once (UI version 5's `context`, #827): arrows out of a line.
         static let unfoldLines = "arrow.up.and.line.horizontal.and.arrow.down"
-        /// Holding the mic: slide this way to drop what was heard, or up to keep dictating hands-free (`DictationHold`).
+        /// Holding the mic: slide this way to drop what was heard (`DictationHold`).
         static let slideToCancel = back
-        static let slideToLock = collapse
         /// Clears an agent's context (/clear), in the 「+」 menu and panel.
         static let clearContext = "eraser"
 
@@ -362,6 +393,9 @@ extension Theme {
         static let ai = "sparkles"
         /// The composer's glow while a reply is generating (Settings › Appearance › Glow While Replying).
         static let composerGlow = "wand.and.rays"
+        /// A chat's screenshot with the assistant's banner at its top (Settings › Appearance › Persona Banner in
+        /// Screenshots, #9508).
+        static let screenshotBanner = "menubar.rectangle"
         /// The Agents tab and what stands for it.
         static let agents = "chevron.left.forwardslash.chevron.right"
         /// An agent run from its command line, not its desktop app: the badge on its mark (`AgentMark`, #6390).
@@ -382,6 +416,15 @@ extension Theme {
         static let contexts = "rectangle.stack"
         static let space = "square.stack.3d.up"
         static let spaceFilled = "square.stack.3d.up.fill"
+        /// A domain space (#13500, docs/assistant/health.md "Tracks and kinds"): one part of the user's life with its own
+        /// conversations and notes, the Assistant sidebar's Spaces section and its fallback mark. Not `space`, which is an
+        /// Agents engine's space of agents.
+        static let domainSpace = "square.3.layers.3d"
+        /// A domain space's own icons (the server's `layers` … `sun` tokens, `SpaceIcon`) where no meaning above has them.
+        static let spaceBook = "book.closed"
+        static let spaceFlag = "flag"
+        static let spaceSun = "sun.haze"
+        static let spaceSmile = "face.smiling.inverse"
         /// Open Space: go into a space from its menu.
         static let openSpace = "arrow.right.square"
         /// A busy space's idle agents folded into one row (N more idle).
@@ -398,7 +441,7 @@ extension Theme {
         /// A Moments (Feishu Moments) post in the inbox: the company's public feed.
         static let moments = "newspaper"
         static let folder = "folder"
-        /// Home: Back to Main Chat (the main conversation), a repository's main checkout in the Agents list's By Repository (as Orca
+        /// Home: the main conversation (Back to Main Chat, its row in the sidebar and in search results, #9973), a repository's main checkout in the Agents list's By Repository (as Orca
         /// and the web mark it), and the computer's home folder in the file page's path bar.
         static let home = "house"
         /// Home accessories and scenes (HomeKit, #2285).
@@ -426,6 +469,8 @@ extension Theme {
         static let machines = "macbook.and.iphone"
         /// Every machine, no filter (the Agents list's Machines › All Machines).
         static let allMachines = "square.grid.2x2"
+        /// Morning Overview (#23301): the 2x2 morning summary grid in the sidebar.
+        static let overview = allMachines
         /// Personal Agents: the Lark gateway's personal agents page (the Agents list's toolbar).
         static let personalAgents = "person.crop.circle.badge.checkmark"
         /// A computer whose kind is not known.
@@ -435,6 +480,10 @@ extension Theme {
         static let screen = "display"
         /// Which of a Mac's displays its VNC shows, when it has more than one (#80).
         static let displays = "display.2"
+        /// Phone Screen (#9314): one of the Mac's windows on a portrait display of its own, the live screen's third mode.
+        static let phoneScreen = "rectangle.portrait"
+        /// The Mac's windows to put on Phone Screen's display (#9314).
+        static let macWindows = "macwindow.on.rectangle"
         /// The Mac's pointer drawn over its screen in the app's VNC (#1343), when the Mac sends none of its own.
         static let pointer = "cursorarrow"
         /// VNC in a small window over everything (picture in picture).
@@ -499,6 +548,8 @@ extension Theme {
         static let skills = "puzzlepiece.extension"
         /// A plugin of the hub's (Settings › Extensions, docs/extensions/extensions.md).
         static let plugins = "powerplug"
+        /// Settings › Integrations (#18024, #23381): the unified GA entry for connected services, channels, data sources and extensions.
+        static let integrations = plugins
         /// Extension Market: the markets' catalog of plugins to install.
         static let pluginMarket = "storefront"
         /// A plugin installed from a market / upgraded to its newer version.
@@ -557,6 +608,18 @@ extension Theme {
         static let phoneControl = "iphone.radiowaves.left.and.right"
         static let watch = "applewatch"
         static let storage = "internaldrive"
+        /// The disk usage map (#14576): what fills a computer's disk, as boxes sized by what they hold.
+        static let usageMap = "square.split.bottomrightquarter"
+        /// Offload an item to the cloud through an extension's `disk_offload` provider.
+        static let cloudOffload = "icloud.and.arrow.up"
+        /// Bring an offloaded item back to the computer.
+        static let cloudRestore = gitFetch
+        /// A local box holding offloaded items (its badge), and the cloud side of the map.
+        static let offloaded = gitUpstream
+        /// Not changed for over a year (the map's Last Used tint marks cold boxes with it).
+        static let cold = pluginSnow
+        /// Clean a rebuildable cache (the existing cleanup's catalog).
+        static let cleanCache = "bubbles.and.sparkles"
         static let scanCode = "qrcode.viewfinder"
         static let handoff = "iphone.and.arrow.forward"
         /// The default web browser (open a link outside the app).
@@ -582,21 +645,33 @@ extension Theme {
         /// The user's own messages.
         static let user = "person.fill"
         static let inbox = "tray.full"
+        static let starredMessage = pluginStar
+        static let starredMessageFilled = "star.fill"
+        /// Settings › Advanced › Labs (#18885): experimental features trial page.
+        static let labs = "flask"
+        /// Agents Highlights tab (#18885): leading chip mark in the Agents filter capsule.
+        static let highlights = starredMessageFilled
         /// The conversations Persona opened by itself (the Inbox's AI twin, scheduled tasks, Lark /agent…): the sidebar's
         /// Auto Chats (#3266).
         static let autoConversations = "sparkles.rectangle.stack"
         static let mail = "envelope"
         static let mailFilled = "envelope.fill"
-        /// Feishu's chats as a source (the inbox's Lark filter, the knowledge base's Session).
-        static let feishuChats = "bubble.left.and.bubble.right"
+        /// First-class Messages surface (multi-source messaging conversations, personal AI assistants, and coding Agents).
+        static let messages = "bubble.left.and.bubble.right"
+        /// Backward-compatible alias for connector-specific callers (the inbox's Lark filter, knowledge base's Session).
+        static let feishuChats = messages
+        /// Live Agent speed / service tier icon (synced with spec/icons/meanings.json and Android PersonaIcons.speed).
+        static let speed = "bolt.fill"
         /// The mail accounts (Manage Accounts).
         static let mailAccounts = "envelope.badge"
         /// A chat app's bot the user talks to Persona through (Settings › Connectors › Lark Bot).
         static let chatBot = "message.badge.waveform"
         /// Settings › Channels: the ways of talking to Persona (docs/extensions/channels.md).
         static let channels = "ellipsis.bubble"
-        /// A voice channel (talking to Persona out loud), and a chat's way into a voice conversation (Voice Chat).
-        static let voiceChannel = "waveform.and.mic"
+        /// A voice channel (talking to Persona out loud), and a chat's way into a voice conversation (Voice Chat): a
+        /// handset, since it is a call with Persona and sits beside dictation's microphone (#8730). Filled, apart from
+        /// `phoneCall` (the phone's own calls).
+        static let voiceChannel = "phone.fill"
         /// The voice conversation's bar (docs/assistant/voice.md「UI」). Mute: turns the call's microphone off; muted, the button
         /// shows `voiceUnmute` (Unmute), the same mic filled like a toggle that is on, as the iOS Phone app's Mute. The muted
         /// orb wears `voiceMute`.
@@ -608,16 +683,26 @@ extension Theme {
         static let voiceCaptions = "captions.bubble"
         /// Voice: the voice Persona speaks in.
         static let voiceTimbre = "person.wave.2"
+        /// Call Persona (#9290): a phone call to Persona through the system's call UI, from the main conversation's +.
+        /// An outgoing handset, apart from Voice Chat's `voiceChannel` beside it (the chat's own voice, in the app).
+        static let callPersona = "phone.arrow.up.right"
+        /// The call screen's Speaker: the call's sound on the loudspeaker, a toggle (its round control fills when on), the
+        /// Phone app's glyph for it. Not `voiceSpeaking` (Persona speaking) nor `answersAloud` (the meeting room's answers
+        /// said out loud).
+        static let callSpeaker = "speaker.wave.3"
+        /// The call screen's Audio: picks where the call's sound goes (the system's route picker) when Bluetooth, a car
+        /// or headphones are there; the system's own glyph for it.
+        static let callAudioRoute = "airplay.audio"
+        /// The call screen's Minimize: down to the bar that returns to the call (the call goes on).
+        static let callMinimise = expand
+        /// The voice bar's way back to a system call's full screen (the call screen).
+        static let callExpand = enlarge
         /// Pairing a device or a bot with a one-time code.
         static let pairing = "link.badge.plus"
         /// Settings › Connectors: the data sources Persona reads and acts in (this device, mail, Lark).
         static let connectors = "point.3.connected.trianglepath.dotted"
-        /// This device as a connector (its contacts, calendar, photos…): iPhone, iPad or Mac.
-        #if os(macOS)
-        static let thisDevice = laptop
-        #else
+        /// This device as a connector (its contacts, calendar, photos…): iPhone or iPad.
         static let thisDevice = "iphone.gen3"
-        #endif
         /// AI Draft Reply: a reply drafted in the user's voice.
         static let draftReply = "pencil.and.scribble"
         /// A drafted reply that will not go out: its message was handled elsewhere first (a message card, #4797).
@@ -630,6 +715,9 @@ extension Theme {
         static let quickCommands = "slash.circle"
         /// The day's Today card at the top of the assistant's conversation (docs/assistant/unified-entry.md).
         static let today = "sun.max.fill"
+        /// To-dos' Today place (#10465, DESIGN_SYSTEM 3.5 "To-dos places"): an outline among the sidebar's outlined
+        /// places, and its empty state.
+        static let todoToday = "sun.min"
         /// Something done on the phone from the conversation: an event added to its calendar, a reminder.
         static let addedEvent = "calendar.badge.plus"
         static let addedReminder = "checklist.checked"
@@ -684,11 +772,15 @@ extension Theme {
         static let credentials = "key"
         /// Cannot be changed from here: a session the phone cannot send to, a launcher that fixes its own model.
         static let locked = "lock"
+        /// Password-protected content that can't be read here: an encrypted archive or a file in one (#23801).
+        static let encrypted = "lock.fill"
         /// Generic protection status supplied by a messaging source.
         static let protection = "shield"
         static let memory = "brain"
         /// Search (a list's, the sidebar's).
         static let search = "magnifyingglass"
+        /// A session's title as what a search reads (the Agents list's Search In › Title, #7443).
+        static let sessionTitle = "textformat"
         /// The knowledge base (~/.persona/data).
         static let knowledge = "books.vertical"
         /// A knowledge-base topic (#7251): what Persona learned on one subject.
@@ -698,6 +790,10 @@ extension Theme {
         /// Health: the health space (docs/assistant/health.md), its entry and its conversations' mark.
         static let health = "heart"
         static let healthFilled = "heart.fill"
+        /// Health intake and the iPhone's Activity summary.
+        static let water = pluginDroplet
+        static let protein = "fork.knife"
+        static let fitness = "figure.run"
         /// What stays private (Health's note on where its conversations and memory are kept).
         static let privacy = "checkmark.shield"
         /// A tool the app has no symbol for.
@@ -728,10 +824,20 @@ extension Theme {
         /// A subagent the agent started (the Agent / Task tool, a session's subagents); one at work.
         static let subagent = "person.2"
         static let subagentWorking = "person.2.badge.gearshape"
+        /// A session's side sessions (a Claude desktop app's side chats), kept in its chat behind one button (#7944).
+        static let sideSessions = "rectangle.portrait.on.rectangle.portrait"
         /// A conversation with an agent (an Agents chat, a session quoted as context, the chats in Storage).
         static let agentChat = "bubble.left.and.text.bubble.right"
-        /// A meeting (a scheduled task's meeting prep, the suggestion to prepare one, a meeting recording).
+        /// A meeting (a scheduled task's meeting prep, the suggestion to prepare one, a meeting recording, the drawer's
+        /// Meetings, #8731).
         static let meeting = "person.2.wave.2"
+        /// Invite someone into a meeting (#8731: Persona, on the Meetings home and in the meeting room).
+        static let invite = "person.badge.plus"
+        /// Leave the meeting room for the rest of the app while the meeting records (#8731: the room's collapse).
+        static let minimizeRoom = "chevron.compact.down"
+        /// Persona says its answers out loud in the meeting / only on screen (#8731: the meeting room's speaker).
+        static let answersAloud = "speaker.wave.2"
+        static let answersOnScreen = "speaker.slash"
         /// Persona stops attending the meeting being recorded (#2981: the recording Live Activity's Turn Off).
         static let attendanceOff = "waveform.slash"
         /// Talk to Persona in the meeting (#3862 phase 4): held on the meeting page, a talk window from the Live Activity.
@@ -746,9 +852,10 @@ extension Theme {
         static let mobileData = "cellularbars"
         /// The calendar event a meeting recording is named after (docs/apple/recording.md).
         static let calendarEvent = "calendar.day.timeline.left"
-        /// A meeting's minutes (#2710): a key point, a decision, a question left open (action items are `todo`).
+        /// A meeting's minutes (#2710): a key point, a decision, a disagreement (#16728), a question left open (action items are `todo`).
         static let keyPoint = "text.bubble.fill"
         static let decision = "signature"
+        static let disagreement = "bubble.left.and.exclamationmark.bubble.right"
         static let openQuestion = "questionmark.circle.dashed"
         /// A meeting's minutes as a whole (the watch's Meeting Minutes).
         static let minutes = "note.text"
@@ -805,6 +912,11 @@ extension Theme {
         static let fileOther = "doc.fill"
         /// A Feishu Base (bitable) as a file.
         static let baseFilled = "square.grid.3x2.fill"
+        /// Interactive extension maps and travel modes (UI version 12).
+        static let map = knowledgeMap
+        static let travelWalk = "figure.walk"
+        static let travelTransit = "tram"
+        static let travelCycle = "bicycle"
     }
 
     /// Other products' own marks, in the asset catalog's Brands folder (sources and terms in THIRD_PARTY_NOTICES.md).
@@ -813,8 +925,17 @@ extension Theme {
     nonisolated enum Brand {
         static let claude = "brand-claude"
         static let openAI = "brand-openai"
-        /// TRAE's mark (Simple Icons' trae.svg), a template image: it takes the foreground color.
+        /// TRAE's mark (Simple Icons' trae.svg), paired light/dark green original artwork.
         static let trae = "brand-trae"
+        static let opencode = "brand-opencode"
+        static let pi = "brand-pi"
+        static let gemini = "brand-gemini"
+        static let cursor = "brand-cursor"
+        static let grok = "brand-grok"
+        static let agy = "brand-agy"
+        static let dsh = "brand-dsh"
+        static let kimi = "brand-kimi"
+        static let copilot = "brand-copilot"
         static let lark = "brand-lark"
         /// GitHub's mark (primer/octicons mark-github), a template image: it takes the foreground color.
         static let github = "brand-github"
@@ -838,7 +959,11 @@ extension Theme {
         /// they fit the box: a round or wide mark fills it (1), a full square looks bigger than a circle of the same
         /// width, so it is drawn smaller, as on Material's keyline grid (18 of 24 for a square, 20 for a circle).
         static func optical(_ asset: String) -> CGFloat {
-            asset == microsoft ? 0.88 : 1
+            switch asset {
+            case microsoft, opencode, pi, kimi: 0.88
+            case cursor: 0.92
+            default: 1
+            }
         }
 
         /// Marks whose artwork is a circle: they fill a round badge (`BrandBadge`); any other shape is drawn at

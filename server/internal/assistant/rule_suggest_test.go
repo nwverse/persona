@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_tools_prompts
+
 package assistant
 
 import (
@@ -6,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,67 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// fakeRuleEvidence is the answers a suggested rule is counted from, without a database; like the database it returns
-// only what is inside the window.
-type fakeRuleEvidence struct {
-	decisions []db.TodoDecisionRow
-	plans     []*TaskPlan
-	events    []db.WorkEvent
-}
-
-func (f *fakeRuleEvidence) TodoDecisionsSince(_ context.Context, since time.Time) ([]db.TodoDecisionRow, error) {
-	var out []db.TodoDecisionRow
-	for _, r := range f.decisions {
-		if !r.CreatedAt.Before(since) {
-			out = append(out, r)
-		}
-	}
-	return out, nil
-}
-
-func (f *fakeRuleEvidence) TaskPlansMadeSince(_ context.Context, since time.Time) ([]db.TaskPlanRow, error) {
-	var out []db.TaskPlanRow
-	for _, p := range f.plans {
-		if p.CreatedAt.Before(since) || p.State == planOpen {
-			continue
-		}
-		raw, _ := json.Marshal(p.Tasks)
-		out = append(out, db.TaskPlanRow{ID: p.ID, Conversation: p.Conversation, Tasks: raw, State: p.State, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt})
-	}
-	return out, nil
-}
-
-func (f *fakeRuleEvidence) WorkEventsBetween(_ context.Context, since, _ time.Time, kinds []string) ([]db.WorkEvent, error) {
-	var out []db.WorkEvent
-	for _, e := range f.events {
-		if !e.At.Before(since) && slices.Contains(kinds, e.Kind) {
-			out = append(out, e)
-		}
-	}
-	return out, nil
-}
-
-// ruleStore is memStore with the revision-checked write standing authorizations need.
-type ruleStore struct{ *memStore }
-
-func (m ruleStore) CompareSetting(ctx context.Context, key string, revision int64, value any) (bool, error) {
-	var cur struct {
-		Revision int64 `json:"revision"`
-	}
-	if _, err := m.Setting(ctx, key, &cur); err != nil || cur.Revision != revision {
-		return false, err
-	}
-	return true, m.PutSetting(ctx, key, value)
-}
-
-func newRuleService(t *testing.T) (*Service, *fakeRuleEvidence) {
-	t.Helper()
-	s, _ := newTaskServiceOn(t, ruleStore{&memStore{}})
-	ev := &fakeRuleEvidence{}
-	s.rules.evidence = ev
-	return s, ev
-}
-
 func ruleAgo(d time.Duration) time.Time { return time.Now().UTC().Add(-d) }
 
 // rulePlan is a plan with one task that changes files in /code/app on box, made days ago.
@@ -86,16 +25,6 @@ func rulePlan(id, state string, days int, owner bool) *TaskPlan {
 	at := ruleAgo(time.Duration(days) * 24 * time.Hour)
 	return &TaskPlan{ID: id, Conversation: "conv1", State: state, CreatedAt: at, UpdatedAt: at,
 		Tasks: []PlanTask{{Title: "t", Machine: "box", Cwd: "/code/app", OwnerStarted: owner}}}
-}
-
-func ruleRequest(s *Service, role, path string) *httptest.ResponseRecorder {
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodPost, path, nil)
-	if role != "" {
-		r.Header.Set(RoleHeader, role)
-	}
-	s.ServeHTTP(w, r)
-	return w
 }
 
 func TestRuleActionReadsOnlyGoAheadsARuleMayCover(t *testing.T) {
@@ -486,12 +415,12 @@ func TestDelegateSuggestionStoresNothing(t *testing.T) {
 	if s.cardSuggestion(ctx, permission, i18n.En) != nil {
 		t.Fatal("suggested on a tool permission card")
 	}
-	before := s.store().(ruleStore).puts
+	before := s.store().(ruleStore).Puts()
 	w := ruleRequest(s, roleFull, "/api/v1/assistant/rule-suggestions/"+sg.ID+"/always")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"setting":"agents.delegate"`) || !strings.Contains(w.Body.String(), `"creates":""`) {
 		t.Fatalf("always: %d %s", w.Code, w.Body)
 	}
-	if puts := s.store().(ruleStore).puts; puts != before+1 { // the answer to the suggestion, and nothing else
+	if puts := s.store().(ruleStore).Puts(); puts != before+1 { // the answer to the suggestion, and nothing else
 		t.Fatalf("%d settings written", puts-before)
 	}
 	if s.cardSuggestion(ctx, question, i18n.En) != nil {
@@ -732,24 +661,188 @@ func TestOwnerDecidedIsKeptWithTheDecision(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return ruleOwnerDecisions(events)
+		filtered := make([]db.WorkEvent, 0, len(events))
+		for _, event := range events {
+			if event.Detail["todo"] == todo.ID {
+				filtered = append(filtered, event)
+			}
+		}
+		return ruleOwnerDecisions(filtered)
 	}
 	a := acceptAsk{Conclusion: true, Outcome: outcomeDecide, Reason: "The PR is green. What next?", Recommend: "Merge", WhyOwner: whyPriority}
-	if err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
+	if _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
 		t.Fatal(err)
 	}
 	list, err := database.ListTodoDecisions(ctx, todo.ID, true)
 	if err != nil || len(list) != 1 || list[0].Source != db.DecisionManual {
 		t.Fatalf("decisions: %+v %v", list, err)
 	}
-	if got := decided(); len(got) != 1 || got[list[0].ID] != whyPriority {
-		t.Fatalf("owner_decided = %v, want %s for %s", got, whyPriority, list[0].ID)
+	decisionID := list[0].ID
+	if got := decided(); len(got) != 1 || got[decisionID] != whyPriority {
+		t.Fatalf("owner_decided = %v, want %s for %s", got, whyPriority, decisionID)
 	}
 	a.ByDefault, a.Deadline = true, time.Now()
-	if err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
+	if _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
 		t.Fatal(err)
 	}
-	if got := decided(); len(got) != 1 {
+	list, err = database.ListTodoDecisions(ctx, todo.ID, true)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("decisions after the default: %+v %v", list, err)
+	}
+	if got := decided(); len(got) != 1 || got[decisionID] != whyPriority {
 		t.Fatalf("the hub's own call at the deadline left owner_decided: %v", got)
+	}
+}
+
+func TestRuleSuggestBotMessageSendThreeApprovalsAndAlways(t *testing.T) {
+	ctx := context.Background()
+	s, ev := newRuleService(t)
+	const target = "oc_example_eng_group"
+	id := ruleSuggestionID(ruleKindStanding, ruleMessageStandingScope("larkcli", target, "assistant_message", "bot"))
+
+	addEvent := func(channel, chat, scenario, identity string, approved bool, hoursAgo int) {
+		ev.events = append(ev.events, db.WorkEvent{
+			At:   ruleAgo(time.Duration(hoursAgo) * time.Hour),
+			Kind: ruleMessageSendEvent,
+			Detail: map[string]any{
+				"channel": channel, "target": chat, "scenario": scenario,
+				"identity": identity, "approved": approved, "interaction": fmt.Sprintf("ix_%d", len(ev.events)),
+			},
+		})
+	}
+
+	// Two approvals: not earned yet.
+	addEvent("larkcli", target, "assistant_message", "bot", true, 5)
+	addEvent("larkcli", target, "assistant_message", "bot", true, 4)
+	if sg := s.messageSendRuleSuggestion(ctx, "larkcli", target, "assistant_message", "bot", i18n.En); sg != nil {
+		t.Fatalf("suggested after 2 approvals: %+v", sg)
+	}
+	if w := ruleRequest(s, roleFull, "/api/v1/assistant/rule-suggestions/"+id+"/always"); w.Code != http.StatusNotFound {
+		t.Fatalf("always after 2 approvals: %d %s", w.Code, w.Body)
+	}
+
+	// Third approval (with zero TodoDecisions): earns suggestion across all locales.
+	addEvent("larkcli", target, "assistant_message", "bot", true, 1)
+	s.rules.forget()
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		sg := s.messageSendRuleSuggestion(ctx, "larkcli", target, "assistant_message", "bot", lang)
+		if sg == nil || sg.ID != id || sg.Kind != ruleKindStanding || sg.Creates != ruleKindStanding || sg.Count != 3 ||
+			sg.Scope.Machine != "larkcli" || sg.Scope.Directory != target || sg.Scope.Action != "send" ||
+			!strings.Contains(sg.Text, target) {
+			t.Fatalf("lang=%s suggestion: %+v", lang, sg)
+		}
+	}
+
+	// Non-full roles cannot accept Always.
+	for _, role := range []string{roleAnswer, roleExtension} {
+		if w := ruleRequest(s, role, "/api/v1/assistant/rule-suggestions/"+id+"/always"); w.Code != http.StatusForbidden {
+			t.Fatalf("%s role: %d %s", role, w.Code, w.Body)
+		}
+	}
+
+	// Full device Always creates a valid message-scoped bot standing authorization.
+	w := ruleRequest(s, roleFull, "/api/v1/assistant/rule-suggestions/"+id+"/always")
+	if w.Code != http.StatusOK {
+		t.Fatalf("always: %d %s", w.Code, w.Body)
+	}
+	list, err := s.standingAuthorizations(ctx)
+	if err != nil || list.Revision != 1 || len(list.Authorizations) != 1 {
+		t.Fatalf("registry: %+v %v", list, err)
+	}
+	g := list.Authorizations[0]
+	if g.ID == "" || g.GrantedAt.IsZero() || !g.Reversible || g.Messages == nil ||
+		g.Messages.Channel != "larkcli" || g.Messages.Target != target ||
+		g.Messages.Scenario != "assistant_message" || g.Messages.Identity != "bot" {
+		t.Fatalf("unexpected message grant: %+v", g)
+	}
+	if err := checkStandingGrant(g); err != nil {
+		t.Fatalf("generated grant failed checkStandingGrant: %v", err)
+	}
+	// Second Always returns 404 and does not duplicate.
+	if w := ruleRequest(s, roleFull, "/api/v1/assistant/rule-suggestions/"+id+"/always"); w.Code != http.StatusNotFound {
+		t.Fatalf("second always: %d %s", w.Code, w.Body)
+	}
+	// Decline resets the streak.
+	ev.events = nil
+	addEvent("larkcli", "oc_example_ops_group", "assistant_message", "bot", true, 5)
+	addEvent("larkcli", "oc_example_ops_group", "assistant_message", "bot", true, 4)
+	addEvent("larkcli", "oc_example_ops_group", "assistant_message", "bot", false, 3)
+	addEvent("larkcli", "oc_example_ops_group", "assistant_message", "bot", true, 2)
+	s.rules.forget()
+	if sg := s.messageSendRuleSuggestion(ctx, "larkcli", "oc_example_ops_group", "assistant_message", "bot", i18n.En); sg != nil {
+		t.Fatalf("decline did not reset streak: %+v", sg)
+	}
+}
+
+func TestRuleSuggestStrictlyForbidsUserIdentityMessageSends(t *testing.T) {
+	ctx := context.Background()
+	s, ev := newRuleService(t)
+	forbidden := []struct {
+		channel, target, scenario, identity string
+	}{
+		{"larkcli", "oc_example_eng_group", "assistant_message", "user"},
+		{"larkcli", "", "assistant_message", "bot"},
+		{"larkcli", "not_a_group", "assistant_message", "bot"},
+		{"lark", "oc_example_eng_group", "assistant_message", "bot"},
+		{"larkcli", "oc_example_eng_group", "inbox_reply", "user"},
+	}
+	for i, tc := range forbidden {
+		for j := range 4 {
+			ev.events = append(ev.events, db.WorkEvent{
+				At:   ruleAgo(time.Duration(20-3*i-j) * time.Hour),
+				Kind: ruleMessageSendEvent,
+				Detail: map[string]any{
+					"channel": tc.channel, "target": tc.target, "scenario": tc.scenario,
+					"identity": tc.identity, "approved": true, "interaction": fmt.Sprintf("ix_forbid_%d_%d", i, j),
+				},
+			})
+		}
+	}
+	cands, err := s.ruleCandidates(ctx, true)
+	if err != nil || len(cands) != 0 {
+		t.Fatalf("forbidden message send events produced candidates: %+v err=%v", cands, err)
+	}
+	for _, tc := range forbidden {
+		if sg := s.messageSendRuleSuggestion(ctx, tc.channel, tc.target, tc.scenario, tc.identity, i18n.En); sg != nil {
+			t.Fatalf("suggested rule for forbidden scope %+v: %+v", tc, sg)
+		}
+		id := ruleSuggestionID(ruleKindStanding, ruleMessageStandingScope(tc.channel, tc.target, tc.scenario, tc.identity))
+		if w := ruleRequest(s, roleFull, "/api/v1/assistant/rule-suggestions/"+id+"/always"); w.Code != http.StatusNotFound {
+			t.Fatalf("always succeeded for forbidden scope %+v: %d %s", tc, w.Code, w.Body)
+		}
+	}
+	// Defense in depth: calling ruleGrant directly with identity="user" must fail.
+	if _, err := s.ruleGrant(ctx, &ruleCandidate{
+		id: "rs_forged", kind: ruleKindStanding, count: 3, action: "send",
+		messages: &MessageAuthorization{Channel: "larkcli", Target: "oc_example_eng_group", Scenario: "assistant_message", Identity: "user"},
+	}, i18n.En); !errors.Is(err, errRuleSuggestionGone) {
+		t.Fatalf("ruleGrant allowed user identity: %v", err)
+	}
+	if list, _ := s.standingAuthorizations(ctx); len(list.Authorizations) != 0 {
+		t.Fatalf("forbidden scope created a standing grant: %+v", list)
+	}
+}
+
+func TestRuleMessageSendDeduplicatesReplayedInteractionIDs(t *testing.T) {
+	ctx := context.Background()
+	s, ev := newRuleService(t)
+	const target = "oc_example_replay_group"
+	for i := range 5 {
+		ev.events = append(ev.events, db.WorkEvent{
+			At:   ruleAgo(time.Duration(10-i) * time.Hour),
+			Kind: ruleMessageSendEvent,
+			Detail: map[string]any{
+				"channel": "larkcli", "target": target, "scenario": "assistant_message",
+				"identity": "bot", "approved": true, "interaction": "ix_same_card_replayed",
+			},
+		})
+	}
+	runs := ruleMessageSendRuns(ev.events)
+	scope := ruleMessageStandingScope("larkcli", target, "assistant_message", "bot")
+	if got := runs[scope]; got == nil || got.n != 1 {
+		t.Fatalf("replayed interaction count = %+v, want n=1", got)
+	}
+	if sg := s.messageSendRuleSuggestion(ctx, "larkcli", target, "assistant_message", "bot", i18n.En); sg != nil {
+		t.Fatalf("replayed interaction ID must not trigger 3x rule suggestion: %+v", sg)
 	}
 }

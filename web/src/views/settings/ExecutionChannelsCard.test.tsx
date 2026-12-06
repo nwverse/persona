@@ -1,0 +1,434 @@
+// @vitest-environment jsdom
+// Settings › Models › Engines and Channels: the engines the hub declares and where they are ready; the managed channels
+// listed without their secrets (only whether there are any), written with the catalog's revision and never with a
+// secret that was not typed again, a 409 read as "changed elsewhere", deleted with the revision, the last ten points
+// to go back to; and a launcher that is a channel's alias marked read-only, its refusal pointing to the channel.
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { initI18n, t } from "../../i18n";
+import { ApiError } from "../../lib/api";
+import type { ChannelCatalogView, ExecutionCatalog } from "../../lib/execution";
+import { LAUNCHER_HEALTH_STALE_MS } from "../../lib/machine-alerts";
+import type { Machine } from "../../lib/types";
+import { ChannelAliasNote, ChannelAliasPill, launcherWriteFailed } from "./ChannelAliasNote";
+import { ExecutionChannelsCard } from "./ExecutionChannelsCard";
+import { RuntimesCard } from "./RuntimesCard";
+
+const toast = vi.hoisted(() => vi.fn());
+const fakeStore = vi.hoisted(() => ({ loaded: false, machines: [] as Machine[] }));
+vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast }));
+vi.mock("../../lib/store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../lib/store")>();
+  return {
+    ...real,
+    useStore: <T,>(select: (s: ReturnType<typeof real.getState>) => T) =>
+      select({ ...real.getState(), loaded: fakeStore.loaded, machines: fakeStore.machines }),
+  };
+});
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const points = Array.from({ length: 12 }, (_, i) => ({ revision: 12 - i, at: "2026-11-27T00:00:00Z", action: "save", channel: "gw", channels: ["gw"] }));
+let view: ChannelCatalogView;
+type Call = { url: string; method: string; body?: Record<string, unknown> };
+let calls: Call[];
+let writeStatus: number;
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+let host: HTMLDivElement;
+let root: Root;
+
+beforeEach(async () => {
+  await initI18n("en");
+  toast.mockClear();
+  fakeStore.loaded = false;
+  fakeStore.machines = [];
+  calls = [];
+  writeStatus = 200;
+  view = {
+    revision: 7,
+    channels: [
+      { name: "gw", display_name: "Team gateway", base_url: "https://gw.example", endpoints: [{ protocol: "anthropic_messages" }], has_key: true, has_headers: true, share: "all" },
+      { name: "bare", base_url: "https://bare.example", endpoints: [{ protocol: "openai_responses" }], models: [{ canonical: "gpt-x" }], share: "none" },
+    ],
+    rollbacks: points,
+  };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const call: Call = { url, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined };
+    calls.push(call);
+    if (call.method === "GET" && url.endsWith("/execution/channels")) return json(view);
+    if (call.method === "GET" && url.includes("/execution/health")) return json({ records: [] });
+    if (writeStatus !== 200) return json({ error: "revision changed" }, writeStatus);
+    return json({ ok: true, revision: 8 });
+  }));
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  document.body.innerHTML = "";
+  vi.unstubAllGlobals();
+});
+
+const flush = async () => {
+  for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
+};
+const testId = <T extends Element = HTMLElement>(id: string) => document.querySelector<T>(`[data-testid="${id}"]`);
+const click = async (el: HTMLElement | null) => {
+  await act(async () => el!.click());
+  await flush();
+};
+async function type(id: string, value: string) {
+  await act(async () => {
+    const el = testId<HTMLInputElement | HTMLTextAreaElement>(id)!;
+    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await flush();
+}
+const writes = () => calls.filter((c) => c.method !== "GET");
+async function card(catalog?: ExecutionCatalog | null) {
+  await act(async () => root.render(<ExecutionChannelsCard catalog={catalog} />));
+  await flush();
+}
+
+it("refreshes a saved channel and reloads authoritative models, with recoverable errors", async () => {
+  await card();
+  await click(testId("channel-refresh-gw"));
+  expect(writes()).toEqual([expect.objectContaining({ method: "POST", body: { revision: 7 }, url: expect.stringMatching(/execution\/channels\/gw\/refresh-models$/) })]);
+  expect(calls.filter((c) => c.method === "GET" && c.url.endsWith("/execution/channels"))).toHaveLength(2);
+  writeStatus = 500;
+  await click(testId("channel-refresh-gw"));
+  expect(toast).toHaveBeenLastCalledWith(expect.any(String), "error");
+  expect(testId<HTMLButtonElement>("channel-refresh-gw")!.disabled).toBe(false);
+});
+
+describe("Channels", () => {
+  it("lists the channels with only whether a key and headers are kept, and ten points to go back to", async () => {
+    await card();
+    const gw = document.querySelector('[data-channel="gw"]')!;
+    expect(gw.textContent).toContain("Team gateway");
+    expect(gw.textContent).toContain(t("execution.key_saved"));
+    expect(gw.textContent).toContain(t("execution.headers_saved"));
+    expect(gw.textContent).not.toContain("gw-claude");
+    expect(document.querySelector('[data-channel="bare"]')!.textContent).toContain(t("execution.key_none"));
+    expect(document.querySelectorAll("[data-rollback]")).toHaveLength(10);
+    expect(document.body.textContent).toContain(t("execution.channels_footer"));
+  });
+
+  it("saves with the catalog's revision, keeping the secrets it was not given again", async () => {
+    await card();
+    await click(testId("channel-edit-gw"));
+    expect(document.body.textContent).toContain(t("execution.channels_live_note"));
+    const key = testId<HTMLInputElement>("channel-key")!;
+    expect(key.type).toBe("password");
+    expect(key.value).toBe("");
+    expect(key.placeholder).toBe(t("execution.secret_kept"));
+    expect(testId<HTMLInputElement>("channel-name")!.disabled).toBe(true);
+    await type("channel-base-url", "https://gw2.example");
+    await click(testId("channel-save"));
+    const [put] = writes();
+    expect(put.method).toBe("PUT");
+    expect(put.url).toMatch(/\/api\/v1\/execution\/channels\/gw$/);
+    expect(put.body).toMatchObject({ name: "gw", base_url: "https://gw2.example", revision: 7 });
+    for (const k of ["api_key", "headers", "has_key", "has_headers"]) expect(put.body).not.toHaveProperty(k);
+    expect(toast).toHaveBeenCalledWith(t("execution.channel_saved", { channel: "gw" }), "ok");
+    expect(document.querySelector("[data-channel-editor]")).toBeNull();
+  });
+
+  it("sends a typed key once, and checks a new channel before writing", async () => {
+    await card();
+    await click(testId("channel-add"));
+    await click(testId("channel-save"));
+    expect(document.querySelector('[data-channel-editor] [role="alert"]')?.textContent).toBe(t("execution.err_name"));
+    expect(writes()).toEqual([]);
+    await type("channel-name", "new-gw");
+    await type("channel-base-url", "https://new.example");
+    await type("endpoint-base-url-anthropic_messages", "https://new.example/anthropic");
+    await type("channel-key", "sk-example");
+    await click(testId("channel-save"));
+    const body = writes()[0].body!;
+    expect(body).toMatchObject({ name: "new-gw", api_key: "sk-example", endpoints: [{ protocol: "anthropic_messages", base_url: "https://new.example/anthropic" }],
+      model_policy: { mode: "passthrough" }, revision: 7 });
+    expect(body).not.toHaveProperty("bindings");
+    expect(body).not.toHaveProperty("aliases");
+  });
+
+  it("refuses an only-listed-models policy with no models listed", async () => {
+    await card();
+    await click(testId("channel-add"));
+    await type("channel-name", "fixed-gw");
+    await type("channel-base-url", "https://fixed.example");
+    await act(async () => {
+      const el = testId<HTMLSelectElement>("channel-model-policy")!;
+      el.value = "fixed";
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    await click(testId("channel-save"));
+    expect(document.querySelector('[data-channel-editor] [role="alert"]')?.textContent).toBe(t("execution.err_fixed_needs_models"));
+    expect(writes()).toEqual([]);
+  });
+
+  it("says another change came first (409) and reads the catalog again", async () => {
+    await card();
+    const reads = calls.length;
+    await click(testId("channel-edit-bare"));
+    writeStatus = 409;
+    await click(testId("channel-save"));
+    expect(document.querySelector('[data-channel-editor] [role="alert"]')?.textContent).toBe(t("execution.conflict"));
+    expect(testId<HTMLButtonElement>("channel-save")!.disabled).toBe(true);
+    expect(calls.slice(reads).filter((c) => c.method === "GET" && c.url.endsWith("/execution/channels"))).toHaveLength(1);
+  });
+
+  it("deletes with the revision after a confirm, and goes back to a point or undoes the last change", async () => {
+    await card();
+    await click(testId("channel-delete-bare"));
+    expect(writes()).toEqual([]);
+    await click(testId("channel-delete-confirm-bare"));
+    expect(writes()[0].method).toBe("DELETE");
+    expect(writes()[0].url).toMatch(/\/execution\/channels\/bare\?revision=7$/);
+    await click(testId("channel-rollback-11"));
+    await click(testId("channel-undo"));
+    expect(writes().slice(1).map((c) => [c.url.replace(/^.*\/api\/v1/, ""), c.body])).toEqual([
+      ["/execution/channels/rollback", { revision: 11 }],
+      ["/execution/channels/rollback", {}],
+    ]);
+    expect(toast).toHaveBeenCalledWith(t("execution.rolled_back"), "ok");
+    writeStatus = 409;
+    await click(testId("channel-undo"));
+    expect(toast).toHaveBeenCalledWith(t("execution.conflict"), "error");
+  });
+
+  it("renders per-computer green/gray/red health pills on managed and native channels", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/execution/channels")) return json(view);
+      if (url.includes("/execution/health")) {
+        return json({
+          records: [
+            { machine: "m1", launcher: "gw", channel: "gw", channel_kind: "managed", state: "ok" },
+            { machine: "m2", launcher: "gw", channel: "gw", channel_kind: "managed", state: "failing", kind: "auth", error: "401 invalid key" },
+            { machine: "m1", launcher: "claude", channel: "native:claude", channel_kind: "native", state: "ok" },
+            { machine: "m2", launcher: "claude", channel: "native:claude", channel_kind: "native", state: "not_logged_in", kind: "not_logged_in" },
+          ],
+        });
+      }
+      return json({ ok: true });
+    }));
+    await card();
+    const gwHealth = testId("channel-health-gw")!;
+    expect(gwHealth.querySelector('[data-machine-health="m1"]')?.getAttribute("data-state")).toBe("ok");
+    expect(gwHealth.querySelector('[data-machine-health="m1"]')?.textContent).toContain(t("execution.health_ok"));
+    expect(gwHealth.querySelector('[data-machine-health="m2"]')?.getAttribute("data-state")).toBe("failing");
+    expect(gwHealth.querySelector('[data-machine-health="m2"]')?.textContent).toContain(t("execution.health_failing"));
+
+    const nativeSection = document.querySelector('[data-native-channel="native:claude"]')!;
+    expect(nativeSection.querySelector('[data-machine-health="m2"]')?.getAttribute("data-state")).toBe("not_logged_in");
+    expect(nativeSection.querySelector('[data-machine-health="m2"]')?.textContent).toContain(t("execution.health_not_logged_in"));
+    expect(nativeSection.textContent).toContain(t("execution.not_logged_in_managed_hint"));
+  });
+
+  it("filters unpaired machines, stale failures, and unexposed native residuals while keeping paired offline machines and active limits", async () => {
+    const now = Date.now();
+    const freshAt = new Date(now - 10 * 60_000).toISOString();
+    const staleAt = new Date(now - LAUNCHER_HEALTH_STALE_MS - 30 * 60_000).toISOString();
+    const futureReset = new Date(now + 12 * 3600_000).toISOString();
+
+    fakeStore.loaded = true;
+    fakeStore.machines = [
+      { id: "win-box", name: "Windows PC", online: true },
+      { id: "offline-mac", name: "Offline Mac", online: false },
+    ];
+    const catalog: ExecutionCatalog = {
+      runtimes: [],
+      channels: [],
+      machines: [
+        { machine: "win-box", name: "Windows PC", online: true, known: true, runtimes: ["codex", "agy"], channels: ["native:codex", "native:agy", "gw"] },
+        { machine: "offline-mac", name: "Offline Mac", online: false, known: true, runtimes: ["claude"], channels: ["native:claude", "gw"] },
+      ],
+    };
+
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/execution/channels")) return json(view);
+      if (url.includes("/execution/health")) {
+        return json({
+          records: [
+            // Unpaired/removed machine -> must be hidden everywhere.
+            { machine: "removed-runner", launcher: "claude", channel: "native:claude", channel_kind: "native", state: "failing", kind: "other", error: "old error", checked_at: freshAt },
+            { machine: "removed-runner", launcher: "gw", channel: "gw", channel_kind: "managed", state: "failing", kind: "auth", error: "401", checked_at: freshAt },
+            // Stale (>6h) failure on paired machine -> hidden, not shown red.
+            { machine: "win-box", launcher: "gw", channel: "gw", channel_kind: "managed", state: "failing", kind: "timeout", error: "timed out long ago", checked_at: staleAt },
+            // Unexposed native:claude residual (not_in_terminal) on online Windows host -> hidden.
+            { machine: "win-box", launcher: "claude", channel: "native:claude", channel_kind: "native", state: "blocked", kind: "not_in_terminal", error: "bash: claude: command not found", checked_at: freshAt },
+            // Paired offline machine keeps neutral not_logged_in even when checked_at is old.
+            { machine: "offline-mac", launcher: "claude", channel: "native:claude", channel_kind: "native", state: "not_logged_in", kind: "not_logged_in", checked_at: staleAt },
+            // Active usage limit past 6h with future resets_at stays visible.
+            { machine: "win-box", launcher: "codex", channel: "native:codex", channel_kind: "native", state: "failing", kind: "usage_limit", error: "usage limit reached", checked_at: staleAt, resets_at: futureReset },
+            // Active AGY quota past 6h stays visible.
+            { machine: "win-box", launcher: "agy", channel: "native:agy", channel_kind: "native", agent: "agy", state: "failing", kind: "usage_limit", error: "RESOURCE_EXHAUSTED", checked_at: staleAt },
+          ],
+        });
+      }
+      return json({ ok: true });
+    }));
+
+    await card(catalog);
+
+    // Managed channel gw has neither removed-runner nor stale win-box pills.
+    expect(testId("channel-health-gw")).toBeNull();
+
+    // native:claude keeps paired offline-mac (not_logged_in) and hides both removed-runner and win-box's unexposed residual.
+    const claudeSection = document.querySelector('[data-native-channel="native:claude"]')!;
+    expect(claudeSection.querySelector('[data-machine-health="offline-mac"]')?.getAttribute("data-state")).toBe("not_logged_in");
+    expect(claudeSection.querySelector('[data-machine-health="removed-runner"]')).toBeNull();
+    expect(claudeSection.querySelector('[data-machine-health="win-box"]')).toBeNull();
+    expect(claudeSection.textContent).not.toContain("command not found");
+
+    // Active usage_limit (future resets_at) and active AGY quota remain visible.
+    const codexSection = document.querySelector('[data-native-channel="native:codex"]')!;
+    expect(codexSection.querySelector('[data-machine-health="win-box"]')?.getAttribute("data-state")).toBe("failing");
+    const agySection = document.querySelector('[data-native-channel="native:agy"]')!;
+    expect(agySection.querySelector('[data-machine-health="win-box"]')?.getAttribute("data-state")).toBe("failing");
+  });
+
+  it("is not there on a hub without channels", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ error: "not found" }, 404)));
+    await card();
+    expect(host.textContent).toBe("");
+  });
+
+  it("shows live extension source, degraded cached-config notice with actions, and detached state", async () => {
+    view = {
+      revision: 9,
+      channels: [
+        {
+          name: "live-gw",
+          display_name: "Live Gateway",
+          base_url: "https://live.example",
+          endpoints: [{ protocol: "anthropic_messages", api: true }, { protocol: "gemini_native" }],
+          has_key: true,
+          share: "all",
+          extension_source: {
+            extension_id: "example-gw",
+            contribution_id: "main",
+            mode: "live",
+            snapshot_version: "2.12.0",
+            health_state: "live",
+          },
+        },
+        {
+          name: "degraded-gw",
+          display_name: "Degraded Gateway",
+          base_url: "https://cached.example",
+          endpoints: [{ protocol: "anthropic_messages", api: true }],
+          has_key: true,
+          share: "all",
+          extension_source: {
+            extension_id: "example-gw",
+            contribution_id: "backup",
+            mode: "live",
+            snapshot_version: "2.12.0",
+            health_state: "cached_degraded",
+            degraded_reason: "extension_crashed",
+            last_error: "exit status 1",
+          },
+        },
+        {
+          name: "manual-gw",
+          display_name: "Manual Gateway",
+          base_url: "https://manual.example",
+          endpoints: [{ protocol: "openai_responses" }],
+          has_key: true,
+          share: "all",
+          extension_source: {
+            extension_id: "example-gw",
+            contribution_id: "old",
+            mode: "detached",
+          },
+        },
+      ],
+      rollbacks: [],
+    };
+    await card();
+    const liveRow = document.querySelector('[data-channel="live-gw"]')!;
+    expect(liveRow.textContent).toContain(t("execution.ext_live_badge", { extension: "example-gw" }));
+    expect(liveRow.textContent).toContain("v2.12.0");
+
+    const degradedRow = document.querySelector('[data-channel="degraded-gw"]')!;
+    expect(degradedRow.textContent).toContain(t("execution.ext_degraded_badge"));
+    expect(degradedRow.textContent).toContain(t("execution.ext_reason_crashed"));
+    expect(degradedRow.textContent).toContain("exit status 1");
+    expect(document.querySelector('[data-channel="manual-gw"]')!.textContent).toContain(t("execution.ext_detached_badge"));
+
+    await click(testId("channel-ext-sync-degraded-gw"));
+    await click(testId("channel-ext-detach-degraded-gw"));
+    expect(writes().map((c) => [c.method, c.url.replace(/^.*\/api\/v1/, ""), c.body])).toEqual([
+      ["POST", "/execution/channels/degraded-gw/sync-extension", { revision: 9 }],
+      ["POST", "/execution/channels/degraded-gw/detach-extension", { revision: 9 }],
+    ]);
+
+    // Verify zh-Hans displays exact required degraded notice copy.
+    await initI18n("zh-Hans");
+    await card();
+    const zhDegraded = document.querySelector('[data-channel="degraded-gw"]')!;
+    expect(zhDegraded.textContent).toContain("使用缓存配置（插件不可用）");
+    expect(zhDegraded.textContent).toContain("重试同步");
+    expect(zhDegraded.textContent).toContain("转为手动托管");
+  });
+});
+
+describe("a launcher that is a channel's alias", () => {
+  it("is marked read-only and opens the channel's editor", async () => {
+    const onLeave = vi.fn();
+    await act(async () => root.render(
+      <>
+        <ChannelAliasPill channel="gw" />
+        <ChannelAliasNote channel="gw" onLeave={onLeave} />
+        <ExecutionChannelsCard />
+      </>,
+    ));
+    await flush();
+    expect(document.querySelector('[data-channel-alias="gw"]')?.textContent).toBe(t("execution.alias_readonly", { channel: "gw" }));
+    expect(document.querySelector('[role="note"]')?.textContent).toContain(t("execution.alias_readonly_detail", { channel: "gw" }));
+    await click(testId("alias-edit-in-channels"));
+    expect(onLeave).toHaveBeenCalled();
+    expect(testId<HTMLInputElement>("channel-name")?.value).toBe("gw");
+  });
+
+  it("answers the hub's refusal with the way to the channel", () => {
+    launcherWriteFailed(new ApiError(400, "alias is read-only", { error: "alias is read-only", code: "err_alias_read_only" }), "gw");
+    expect(toast).toHaveBeenLastCalledWith(expect.any(String), "error", { label: t("execution.alias_edit_in_channels"), run: expect.any(Function) });
+    launcherWriteFailed(new Error("boom"));
+    expect(toast).toHaveBeenLastCalledWith(expect.any(String), "error");
+  });
+});
+
+describe("Engines", () => {
+  it("lists each engine, what it speaks, and where it is ready", async () => {
+    const catalog: ExecutionCatalog = {
+      runtimes: [{ runtime: "codex", protocols: ["openai_responses"], efforts: ["low", "high"] }, { runtime: "pi", protocols: [] }],
+      channels: [],
+      machines: [
+        { machine: "m1", name: "Mac", online: true, known: true, runtimes: ["codex"] },
+        { machine: "m2", name: "Linux box", online: false, known: true, runtimes: ["codex"] },
+      ],
+    };
+    await act(async () => root.render(<RuntimesCard catalog={catalog} />));
+    const codex = document.querySelector('[data-runtime="codex"]')!;
+    expect(codex.textContent).toContain("Codex");
+    expect(codex.textContent).toContain("OpenAI Responses");
+    expect(codex.textContent).toContain(t("execution.runtime_ready", { online: 1, total: 2 }));
+    expect(codex.textContent).toContain(t("execution.machine_offline", { machine: "Linux box" }));
+    expect(document.querySelector('[data-runtime="pi"]')!.textContent).toContain(t("execution.runtime_nowhere"));
+    await act(async () => root.render(<RuntimesCard catalog={null} />));
+    expect(host.textContent).toBe("");
+  });
+});

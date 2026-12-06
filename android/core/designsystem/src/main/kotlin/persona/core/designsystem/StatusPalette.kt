@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 
 /** One status, three uses: the dot or holder, text in that colour, and a soft tint behind it. */
 @Immutable
@@ -51,6 +52,15 @@ data class PersonaPalette(
     val scrim: Color,
     val dark: Boolean,
     val ai: Color = accent,
+    /**
+     * An added / removed line's tint behind its code, and the words that changed in it, deeper still (iOS `Theme.Diff.addFill` /
+     * `addEmphasis`, `delFill` / `delEmphasis`: `Tokens.Common.<Light|Dark>.Diff`). Glass takes the tokens' own colours; Brief and
+     * Board keep their own diff hue at the tokens' strength ([DiffTintAlpha]).
+     */
+    val diffAddFill: Color = diffAdd.copy(alpha = DiffTintAlpha.addFill),
+    val diffDelFill: Color = diffDel.copy(alpha = DiffTintAlpha.delFill),
+    val diffAddEmphasis: Color = diffAdd.copy(alpha = DiffTintAlpha.addEmphasis),
+    val diffDelEmphasis: Color = diffDel.copy(alpha = DiffTintAlpha.delEmphasis),
     val positiveRole: StatusColors? = null,
     val cautionRole: StatusColors? = null,
     val customRoles: Boolean = false,
@@ -74,7 +84,35 @@ data class PersonaPalette(
     val codeNumberOverride: Color? = null,
     /** Words on the accent are white, as on iOS (Glass); otherwise whichever of black and white reads better. */
     val whiteOnAccent: Boolean = false,
+    /** Hyperlink and file-chip icon colour: decoupled from [accent] so Brief uses editorial ink-blue while keeping ink buttons. */
+    val link: Color = accent,
+    /** Inline file-chip background tint (`persona-path:` references). */
+    val fileChipFill: Color = link.copy(alpha = if (dark) 0.14f else 0.08f).compositeOn(surfaceOpaque),
+    /** Inline file-chip 1dp outline, distinguishing clickable file chips from borderless inline code. */
+    val fileChipBorder: Color = link.copy(alpha = if (dark) 0.28f else 0.20f).compositeOn(surfaceOpaque),
+    /** Secondary metadata inside an inline file chip (folded directory prefix and `:line` suffix). */
+    val fileChipMeta: Color = ink2,
+    /** Borderless neutral background behind ordinary inline code spans. */
+    val inlineCodeFill: Color = sunken,
+    /** Code-block card surface (distinct from [background] in Brief light and dark). */
+    val codeSurface: Color = sunken,
+    /** Code-block compact top header surface; transparent where bar and body share one surface. */
+    val codeHeader: Color = Tokens.Android.RichText.transparent,
+    /** Code-block card outline; transparent where code blocks sit unbordered on [codeSurface]. */
+    val codeBorder: Color = Tokens.Android.RichText.transparent,
+    /** Leading vertical bar of a blockquote card. */
+    val quoteBar: Color = accent,
+    /** Background fill of a blockquote card. */
+    val quoteFill: Color = accentSoft,
+    /** Decorative quote mark tint; transparent in Brief to keep editorial blockquotes quiet. */
+    val quoteMark: Color = accent,
 ) {
+    /** Soft hyperlink underline colour (34% light / 36% dark) so underlines do not cut through CJK bottom strokes. */
+    val linkUnderline: Color get() = link.copy(alpha = if (dark) 0.36f else 0.34f)
+
+    /** The reply's inline code ink, at the same step toward secondary text as on the web. */
+    val replyCodeInk: Color get() = lerp(ink, ink2, 0.45f)
+
     /** Strings in a Lark code block (#934): the style's added-line green, so it follows light / dark and the style. */
     val codeString: Color get() = codeStringOverride ?: diffAdd
     /** Numbers in a Lark code block (#934): the style's caution text, so it follows light / dark, the style and theme packages. */
@@ -108,6 +146,8 @@ data class PersonaPalette(
     fun source(kind: SourceKind): StatusColors = when (kind) {
         SourceKind.Feishu -> sourceFeishu
         SourceKind.Terminal -> sourceTerminal
+        // an app's own chat (an Orca chat, #17054): the neutral idle tint, the colour of a quiet row's marks
+        SourceKind.Desktop -> idle
     }
 
     fun status(status: Status): StatusColors = when (status) {
@@ -116,6 +156,8 @@ data class PersonaPalette(
         Status.Unread -> done
         Status.Idle -> idle
         Status.Offline -> offline
+        // Error, the fifth phase (docs/protocol/agent-states.md "Five phases"): the danger colours, as the web's red
+        Status.Error -> danger
         Status.Unknown, Status.Muted -> idle
         Status.Waiting -> working.copy(dot = working.dot.copy(alpha = 0.55f))
     }
@@ -161,6 +203,8 @@ internal object Palettes {
         danger = StatusColors(Tokens.Common.Dark.danger, Tokens.Common.Dark.danger, Tokens.Common.Dark.danger.copy(alpha = 0.12f), Color.Black),
         positive = Tokens.Common.Dark.positive, caution = Tokens.Common.Dark.caution, cautionText = Tokens.Common.Dark.cautionText,
         diffAdd = Tokens.Common.Dark.Diff.add, diffDel = Tokens.Common.Dark.Diff.del,
+        diffAddFill = Tokens.Common.Dark.Diff.addFill, diffDelFill = Tokens.Common.Dark.Diff.delFill,
+        diffAddEmphasis = Tokens.Common.Dark.Diff.addEmphasis, diffDelEmphasis = Tokens.Common.Dark.Diff.delEmphasis,
         terminalBackground = Tokens.Common.Dark.terminalBackground, terminalText = Tokens.Common.Dark.terminalText,
         scrim = Color.Black.copy(alpha = 0.45f), dark = true, ai = Tokens.Common.Dark.ai,
         positiveRole = StatusColors(Tokens.Common.Dark.positive, Tokens.Common.Dark.positive, Tokens.Common.Dark.positive.copy(alpha = 0.12f), Color.Black),
@@ -187,6 +231,8 @@ internal object Palettes {
         danger = StatusColors(Tokens.Common.Light.danger, Tokens.Common.Light.danger, Tokens.Common.Light.danger.copy(alpha = 0.12f)),
         positive = Tokens.Common.Light.positive, caution = Tokens.Common.Light.caution, cautionText = Tokens.Common.Light.cautionText,
         diffAdd = Tokens.Common.Light.Diff.add, diffDel = Tokens.Common.Light.Diff.del,
+        diffAddFill = Tokens.Common.Light.Diff.addFill, diffDelFill = Tokens.Common.Light.Diff.delFill,
+        diffAddEmphasis = Tokens.Common.Light.Diff.addEmphasis, diffDelEmphasis = Tokens.Common.Light.Diff.delEmphasis,
         terminalBackground = Tokens.Common.Light.terminalBackground, terminalText = Tokens.Common.Light.terminalText,
         scrim = Color.Black.copy(alpha = 0.2f), dark = false, ai = Tokens.Common.Light.ai,
         positiveRole = StatusColors(Tokens.Common.Light.positive, Tokens.Common.Light.positive, Tokens.Common.Light.positive.copy(alpha = 0.12f)),
@@ -215,25 +261,47 @@ internal object Palettes {
         // paper and ink: a source tag is ink on a grey slip, like any other tag
         sourceFeishu = StatusColors(Color(0xFF5C6573), Color(0xFF5C6573), Color(0xFFE9ECF0)),
         sourceTerminal = StatusColors(Color(0xFF5C6573), Color(0xFF5C6573), Color(0xFFE9ECF0)),
+        link = Tokens.Android.RichText.BriefLight.link,
+        fileChipFill = Tokens.Android.RichText.BriefLight.fileChipFill,
+        fileChipBorder = Tokens.Android.RichText.BriefLight.fileChipBorder,
+        fileChipMeta = Tokens.Android.RichText.BriefLight.fileChipMeta,
+        inlineCodeFill = Tokens.Android.RichText.BriefLight.inlineCodeFill,
+        codeSurface = Tokens.Android.RichText.BriefLight.codeSurface,
+        codeHeader = Tokens.Android.RichText.BriefLight.codeHeader,
+        codeBorder = Tokens.Android.RichText.BriefLight.codeBorder,
+        quoteBar = Tokens.Android.RichText.BriefLight.quoteBar,
+        quoteFill = Tokens.Android.RichText.BriefLight.quoteFill,
+        quoteMark = Tokens.Android.RichText.transparent,
     )
     val BriefDark = PersonaPalette(
-        background = Color(0xFF0E1117), surface = Color(0xFF181C24), surfaceOpaque = Color(0xFF181C24),
-        surfaceStrong = Color(0xFF242934), sunken = Color(0xFF0E1117), line = Color(0xFF232833),
-        strokeTop = Color(0xFF232833), strokeBottom = Color(0xFF232833),
-        ink = Color(0xFFECEFF4), ink2 = Color(0xFF9CA4B3), ink3 = Color(0xFF9CA4B3),
-        action = Color(0xFFECEFF4), onAction = Color(0xFF0E1117), accent = Color(0xFFECEFF4), accentSoft = Color(0xFF242934),
+        background = Color(0xFF111113), surface = Color(0xFF161618), surfaceOpaque = Color(0xFF161618),
+        surfaceStrong = Color(0xFF1E1E21), sunken = Color(0xFF101012), line = Color(0xFF202024),
+        strokeTop = Color(0xFF202024), strokeBottom = Color(0xFF202024),
+        ink = Color(0xFFF5F5F7), ink2 = Color(0xFFA3A3AB), ink3 = Color(0xFF92929B),
+        action = Color(0xFFF5F5F7), onAction = Color(0xFF111113), accent = Color(0xFFF5F5F7), accentSoft = Color(0xFF1E1E21),
         marker = Color(0xFFE9C846), onMarker = Color(0xFF15130A),
         needsYou = StatusColors(Color(0xFFE9C846), Color(0xFFF2D876), Color(0xFF3A3315), Color(0xFF15130A)),
-        working = StatusColors(Color(0xFFECEFF4), Color(0xFFECEFF4), Color(0xFF242934), Color(0xFF0E1117)),
+        working = StatusColors(Color(0xFFF5F5F7), Color(0xFFF5F5F7), Color(0xFF1E1E21), Color(0xFF111113)),
         done = StatusColors(Color(0xFF4CC38A), Color(0xFF6FD3A2), Color(0xFF15291F), Color(0xFF07170F)),
-        idle = StatusColors(Color(0xFF4A5160), Color(0xFF9CA4B3), Color(0xFF181C24)),
-        offline = StatusColors(Color(0xFF3A404C), Color(0xFF9CA4B3), Color(0xFF181C24)),
+        idle = StatusColors(Color(0xFF505058), Color(0xFFA3A3AB), Color(0xFF161618)),
+        offline = StatusColors(Color(0xFF3C3C42), Color(0xFFA3A3AB), Color(0xFF161618)),
         danger = StatusColors(Color(0xFFFF6B5E), Color(0xFFFF8A80), Color(0xFF3A1A17), Color(0xFF2B0808)),
         positive = Color(0xFF4CC38A), caution = Color(0xFFE9C846), cautionText = Color(0xFFF2D876),
         diffAdd = Color(0xFF4CC38A), diffDel = Color(0xFFFF7A6E),
-        terminalBackground = Color(0xFF07090D), terminalText = Color(0xFFE9E6DF), scrim = Color(0x99000000), dark = true,
-        sourceFeishu = StatusColors(Color(0xFF9CA4B3), Color(0xFF9CA4B3), Color(0xFF242934)),
-        sourceTerminal = StatusColors(Color(0xFF9CA4B3), Color(0xFF9CA4B3), Color(0xFF242934)),
+        terminalBackground = Color(0xFF0B0B0C), terminalText = Color(0xFFE9E6DF), scrim = Color(0x99000000), dark = true,
+        sourceFeishu = StatusColors(Color(0xFFA3A3AB), Color(0xFFA3A3AB), Color(0xFF1E1E21)),
+        sourceTerminal = StatusColors(Color(0xFFA3A3AB), Color(0xFFA3A3AB), Color(0xFF1E1E21)),
+        link = Tokens.Android.RichText.BriefDark.link,
+        fileChipFill = Tokens.Android.RichText.BriefDark.fileChipFill,
+        fileChipBorder = Tokens.Android.RichText.BriefDark.fileChipBorder,
+        fileChipMeta = Tokens.Android.RichText.BriefDark.fileChipMeta,
+        inlineCodeFill = Tokens.Android.RichText.BriefDark.inlineCodeFill,
+        codeSurface = Tokens.Android.RichText.BriefDark.codeSurface,
+        codeHeader = Tokens.Android.RichText.BriefDark.codeHeader,
+        codeBorder = Tokens.Android.RichText.BriefDark.codeBorder,
+        quoteBar = Tokens.Android.RichText.BriefDark.quoteBar,
+        quoteFill = Tokens.Android.RichText.BriefDark.quoteFill,
+        quoteMark = Tokens.Android.RichText.transparent,
     )
 
     // Board: a grey board with white strips; the strip holder colour is the state.
@@ -255,21 +323,21 @@ internal object Palettes {
         terminalBackground = Color(0xFF0E141B), terminalText = Color(0xFFE6E3DA), scrim = Color(0x660E141B), dark = false,
     )
     val BoardDark = PersonaPalette(
-        background = Color(0xFF0E1114), surface = Color(0xFF1A1E23), surfaceOpaque = Color(0xFF1A1E23),
-        surfaceStrong = Color(0xFF22272E), sunken = Color(0xFF13161A), line = Color(0xFF2A3037),
-        strokeTop = Color(0xFF2A3037), strokeBottom = Color(0xFF2A3037),
-        ink = Color(0xFFE8ECF1), ink2 = Color(0xFF98A3B2), ink3 = Color(0xFF98A3B2),
-        action = Color(0xFFE8ECF1), onAction = Color(0xFF0E1114), accent = Color(0xFF4C8DFF), accentSoft = Color(0xFF15284D),
-        marker = Color(0xFF15284D), onMarker = Color(0xFFE8ECF1),
+        background = Color(0xFF0B0B0C), surface = Color(0xFF161618), surfaceOpaque = Color(0xFF161618),
+        surfaceStrong = Color(0xFF1E1E21), sunken = Color(0xFF101012), line = Color(0xFF2E2E33),
+        strokeTop = Color(0xFF2E2E33), strokeBottom = Color(0xFF2E2E33),
+        ink = Color(0xFFF5F5F7), ink2 = Color(0xFFA3A3AB), ink3 = Color(0xFF92929B),
+        action = Color(0xFFF5F5F7), onAction = Color(0xFF0B0B0C), accent = Color(0xFF4C8DFF), accentSoft = Color(0xFF15284D),
+        marker = Color(0xFF15284D), onMarker = Color(0xFFF5F5F7),
         needsYou = StatusColors(Color(0xFFFFB224), Color(0xFFFFC75E), Color(0xFF3A2B0C), Color(0xFF2B1D00)),
         working = StatusColors(Color(0xFF4C8DFF), Color(0xFF7FAEFF), Color(0xFF15284D), Color(0xFF091A35)),
         done = StatusColors(Color(0xFF35C46C), Color(0xFF5ED68C), Color(0xFF103020), Color(0xFF04210F)),
-        idle = StatusColors(Color(0xFF5E6976), Color(0xFF98A3B2), Color(0xFF22272E)),
-        offline = StatusColors(Color(0xFF454D58), Color(0xFF98A3B2), Color(0xFF1A1E23)),
+        idle = StatusColors(Color(0xFF5E5E66), Color(0xFFA3A3AB), Color(0xFF1E1E21)),
+        offline = StatusColors(Color(0xFF46464D), Color(0xFFA3A3AB), Color(0xFF161618)),
         danger = StatusColors(Color(0xFFFF5C5C), Color(0xFFFF8585), Color(0xFF3A1717), Color(0xFF2B0808)),
         positive = Color(0xFF35C46C), caution = Color(0xFFFFB224), cautionText = Color(0xFFFFC75E),
         diffAdd = Color(0xFF35C46C), diffDel = Color(0xFFFF6B6B),
-        terminalBackground = Color(0xFF07090B), terminalText = Color(0xFFE6E3DA), scrim = Color(0x99000000), dark = true,
+        terminalBackground = Color(0xFF070708), terminalText = Color(0xFFE6E3DA), scrim = Color(0x99000000), dark = true,
     )
 
     fun of(style: AppStyle, dark: Boolean): PersonaPalette = when (style) {
@@ -277,7 +345,17 @@ internal object Palettes {
         AppStyle.Brief -> if (dark) BriefDark else BriefLight
         AppStyle.Board -> if (dark) BoardDark else BoardLight
     }
+
+    internal fun isDefaultStyleAccent(accent: Color, dark: Boolean): Boolean =
+        if (dark) {
+            accent == GlassDark.accent || accent == BriefDark.accent || accent == BoardDark.accent
+        } else {
+            accent == GlassLight.accent || accent == BriefLight.accent || accent == BoardLight.accent
+        }
 }
+
+/** True when an explicit [ThemeColor] or extension role theme replaced the style's default accent. */
+fun PersonaPalette.hasCustomAccent(): Boolean = customRoles || !Palettes.isDefaultStyleAccent(accent, dark)
 
 @Immutable
 data class PersonaColors(
@@ -299,7 +377,7 @@ data class PersonaColors(
 internal fun PersonaPalette.legacy() = PersonaColors(
     brand = accent, danger = danger.dot, positive = positive, caution = caution, cautionText = cautionText,
     ai = ai, loop = working.dot, countBadge = needsYou.dot, onCountBadge = needsYou.onDot,
-    codeBackground = sunken, terminalBackground = terminalBackground, terminalText = terminalText,
+    codeBackground = codeSurface, terminalBackground = terminalBackground, terminalText = terminalText,
 )
 
 /**
@@ -309,7 +387,7 @@ internal fun PersonaPalette.legacy() = PersonaColors(
 enum class Tone { Neutral, Positive, Caution, Danger }
 
 /** Where an agent was opened, each on its own tint ([PersonaPalette.source]): a Feishu group's topic or a terminal pane. */
-enum class SourceKind { Feishu, Terminal }
+enum class SourceKind { Feishu, Terminal, Desktop }
 
 /** [tone]'s colours: positive is the done green, caution the needs-you amber, danger red, neutral the idle grey. */
 fun PersonaPalette.tone(tone: Tone): StatusColors = when (tone) {
@@ -321,7 +399,7 @@ fun PersonaPalette.tone(tone: Tone): StatusColors = when (tone) {
 
 /** An agent's state (docs/protocol/agent-states.md). Pages show [localizedLabel] (or [labelRes] outside composition). */
 enum class Status {
-    NeedsYou, Working, Unread, Idle, Offline, Unknown, Waiting, Muted;
+    NeedsYou, Working, Unread, Idle, Offline, Unknown, Waiting, Muted, Error;
 
     @get:StringRes val labelRes: Int get() = when (this) {
         NeedsYou -> R.string.designsystem_status_needs_you
@@ -332,6 +410,7 @@ enum class Status {
         Unknown -> R.string.designsystem_status_unknown
         Waiting -> R.string.designsystem_status_waiting
         Muted -> R.string.designsystem_status_muted
+        Error -> R.string.designsystem_status_error
     }
 
     /** The name in the page's language. */
@@ -351,3 +430,11 @@ fun statusTone(status: Status, darkTheme: Boolean): StatusTone =
 /** A diff's words that changed in a line (UI version 5, #3136): the add / delete colour, deeper than the line's own tint. */
 val PersonaPalette.diffAddWord: Color get() = diffAdd.copy(alpha = 0.30f)
 val PersonaPalette.diffDelWord: Color get() = diffDel.copy(alpha = 0.30f)
+
+/** The strength of a diff line's tint and of its changed words' (the tokens' alpha, the same in light and dark), for the styles with a diff hue of their own. */
+internal object DiffTintAlpha {
+    val addFill: Float get() = Tokens.Common.Light.Diff.addFill.alpha
+    val delFill: Float get() = Tokens.Common.Light.Diff.delFill.alpha
+    val addEmphasis: Float get() = Tokens.Common.Light.Diff.addEmphasis.alpha
+    val delEmphasis: Float get() = Tokens.Common.Light.Diff.delEmphasis.alpha
+}

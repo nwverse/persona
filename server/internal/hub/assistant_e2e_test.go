@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -26,13 +27,7 @@ func TestAssistantOverTheBus(t *testing.T) {
 	h, srv, _ := newBusHub(t)
 	store := managerDB(t, h) // the assistant's state: its settings and tables
 	ctx := context.Background()
-	keys := []string{"assistant", "assistant.tasks", "assistant.routines", "assistant.followups", "assistant.runs",
-		"assistant.titles", "assistant.archived", "assistant.relay"}
-	clear := func() {
-		for _, k := range keys {
-			_ = store.PutSetting(context.Background(), k, nil)
-		}
-	}
+	clear := func() { clearAssistantSettings(store) }
 	clear()
 	t.Cleanup(clear)
 	old := taskSettleDelay
@@ -40,6 +35,7 @@ func TestAssistantOverTheBus(t *testing.T) {
 	t.Cleanup(func() { taskSettleDelay = old })
 	n := newAssistantNode(t, h) // the assistant's machine, "server"
 	n.m.info.Home = "/home/me"
+	n.m.online = true // runTask's execution guard sees this in-process peer as an online machine (#6806, as #11718).
 	now := time.Now().UTC()
 	editSessions(n.m, func([]proto.Session) []proto.Session {
 		return []proto.Session{{SessionID: "main-1", Cwd: convDir, Title: "长期对话", UpdatedAt: now},
@@ -50,7 +46,7 @@ func TestAssistantOverTheBus(t *testing.T) {
 	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Timezone: "Asia/Shanghai"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PutSetting(ctx, "assistant.tasks", []assistant.Task{{ID: "r1", Title: "早报", Prompt: "给我今天的早报",
+	if err := store.PutSetting(ctx, "assistant.tasks", []schedule.Task{{ID: "r1", Title: "早报", Prompt: "给我今天的早报",
 		Repeat: "once", At: now.Add(-time.Second), Enabled: true}}); err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +110,12 @@ func TestAssistantOverTheBus(t *testing.T) {
 	})
 
 	// A task plan: the tool's card reaches the app (ws.broadcast), the app starts it (relayed), its agent starts on box.
-	if r := mcp("task_plan", json.RawMessage(planArgs(false))); r.IsError {
+	// The main conversation's own plan starts at once unless a task is the owner's to start (decision rights): this one
+	// says it takes an irreversible step, so it waits on its card.
+	var planIn map[string]any
+	_ = json.Unmarshal(planArgs(false), &planIn)
+	planIn["tasks"].([]any)[0].(map[string]any)["owner_step"] = "irreversible"
+	if r := mcp("task_plan", planIn); r.IsError {
 		t.Fatalf("task_plan: %+v", r)
 	}
 	plan := app.wait(t, "the plan card", func(m map[string]any) bool { return m["type"] == "task_plan" })
@@ -132,8 +133,8 @@ func TestAssistantOverTheBus(t *testing.T) {
 		return false
 	})
 
-	// notify_user: a push to the app (notify.request).
-	if r := mcp("notify_user", map[string]string{"title": "提醒", "body": "早报好了"}); r.IsError {
+	// notify_user: a push to the app (notify.request); P0 qualifies under the default decision-rights gate.
+	if r := mcp("notify_user", map[string]string{"title": "提醒", "body": "早报好了", "push_level": "P0"}); r.IsError {
 		t.Fatalf("notify_user: %+v", r)
 	}
 	app.wait(t, "the push", func(m map[string]any) bool {
@@ -143,7 +144,7 @@ func TestAssistantOverTheBus(t *testing.T) {
 	// ask_user: a card on the phone (its snapshot's interactions); the answer goes back as manager.action.
 	asked := make(chan proto.ToolResult, 1)
 	go func() {
-		asked <- mcp("ask_user", map[string]any{"questions": []map[string]any{{"question": "发吗？", "options": []map[string]string{{"label": "发"}, {"label": "不发"}}}}})
+		asked <- mcp("ask_user", map[string]any{"why_owner": "visible_to_others", "questions": []map[string]any{{"question": "发吗？", "options": []map[string]string{{"label": "发"}, {"label": "不发"}}}}})
 	}()
 	card := app.wait(t, "the question card", func(m map[string]any) bool {
 		ix, _ := m["interaction"].(map[string]any)
@@ -260,6 +261,24 @@ func TestAssistantProcessIsSupervised(t *testing.T) {
 	}
 	_ = started[0].Process.Kill()
 	eventually(t, 30*time.Second, "started again and connected", func() bool { return child(2) })
+	if out := managerRestartRequest(t, srv, h.cfg.Token, busAssistant, http.StatusOK); out["ok"] != true || out["manager"] != busAssistant || out["mode"] != "child" {
+		t.Fatalf("child restart receipt = %v", out)
+	}
+	eventually(t, 30*time.Second, "the requested replacement connected", func() bool { return child(3) })
+	mu.Lock()
+	stoppedCleanly := started[1].ProcessState.Success()
+	mu.Unlock()
+	if !stoppedCleanly {
+		t.Fatal("the child did not exit cleanly after the restart request")
+	}
+	if err := h.pauseDevelopmentWriters(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if out := managerRestartRequest(t, srv, h.cfg.Token, busAssistant, http.StatusConflict); out["code"] != "manager_quiesced" {
+		t.Fatalf("paused child restart = %v", out)
+	}
+	h.resumeDevelopmentWriters()
+	eventually(t, 30*time.Second, "the child resumed after the backup", func() bool { return child(4) })
 }
 
 // The hub's child stops when the hub is gone (its stdin closes), so a hub that died leaves no assistant behind.

@@ -1,17 +1,20 @@
 {
+  "by_highlights": "Highlights",
   "by_machine": "By machine",
   "by_repo": "By repo",
+  "by_code_projects": "Code projects",
+  "seg_code_projects": "Projects",
   "by_project": "By project",
   "by_state": "By status",
   "by_todo": "By to-do",
+  "seg_highlights": "Highlights",
   "seg_todo": "To-do",
   "seg_machine": "Machine",
   "seg_repo": "Repo",
   "seg_project": "Project",
   "seg_state": "Status",
-  "state_muted": "Muted",
   "source_feishu": "Lark group",
-  "source_terminal": "Terminal",
+  "source_terminal": "In a tab",
   "source_desktop": "Desktop app",
   "open_feishu_topic": "Open this topic in Lark"
 }

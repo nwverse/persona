@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	neturl "net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,8 +48,11 @@ var setDirs = []struct {
 }{{HubSet, "hub"}, {ManagerSet, "manager"}}
 
 type DB struct {
-	pool *pgxpool.Pool
-	sets Sets
+	pool          *guardedPool // the pools and their guards (guardedpool.go)
+	sets          Sets
+	compatibility CompatibilityPolicy
+	todoStateOnce sync.Once
+	todoState     TodoStateMachine
 	// olderHub: the hub's database is shared with the default manager's settings table, which a hub build from before
 	// hub_settings reads (followOlderHub): the hub's keys are kept there too.
 	olderHub  atomic.Bool
@@ -57,6 +61,29 @@ type DB struct {
 	closeDone chan struct{}
 	// pids are the server processes of this pool's connections (OtherManagers tells them from another process's).
 	pids *pidSet
+	// writerLease, when set on a manager pool, fences all setting writes against the active epoch (writer_lease.go).
+	writerLease atomic.Pointer[ManagerWriterLease]
+}
+
+// QueryRow runs one ordinary read on the existing pool. It carries no manager-owned types.
+func (d *DB) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	return d.pool.QueryRow(ctx, query, args...)
+}
+
+// Transaction runs fn in one transaction on the existing pool.
+func (d *DB) Transaction(ctx context.Context, fn func(pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, d.pool, fn)
+}
+
+// TransactionContext is Transaction whose fn gets the transaction's ctx: a query through d on it (rather than on tx)
+// asks the pool for a second connection, which the pool guard counts as a re-entrant acquire (guardedpool.go).
+func (d *DB) TransactionContext(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+	return d.pool.txFunc(ctx, pgx.TxOptions{}, fn)
+}
+
+// ReadSnapshot runs related reads against the same committed state.
+func ReadSnapshot(ctx context.Context, d *DB, fn func(pgx.Tx) error) error {
+	return pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, fn)
 }
 
 // pidSet is the backend process ids of a pool's open connections.
@@ -95,17 +122,20 @@ func (p *pidSet) list() []int32 {
 
 // Open connects and applies the pending migrations of sets. It retries for a while so the hub can start alongside
 // the container.
-func Open(ctx context.Context, url string, sets Sets) (*DB, error) {
+//
+// opts size and name its pools (WithMaxConns, WithPoolRole, WithRolePool: a manager's bulkheads) and tune their guards;
+// without any it is one pool of 8 connections named for sets, as before.
+func Open(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, error) {
 	if sets == 0 || sets&^AllSets != 0 {
 		return nil, fmt.Errorf("db.Open: bad migration sets %d", sets)
 	}
-	pids := &pidSet{}
-	pool, err := connectTracked(ctx, url, appName(sets), pids)
+	d, err := attach(ctx, url, sets, opts)
 	if err != nil {
 		return nil, err
 	}
-	d := &DB{pool: pool, sets: sets, pids: pids}
-	if err := d.migrate(ctx); err != nil {
+	pool := d.pool
+	// Migrations queue on the advisory lock behind another process's on purpose: their acquire is not bounded.
+	if err := d.migrate(WithAcquireWait(ctx, 0)); err != nil {
 		pool.Close()
 		return nil, err
 	}
@@ -120,13 +150,32 @@ func Open(ctx context.Context, url string, sets Sets) (*DB, error) {
 
 // Attach connects the way Open does for sets, migrating nothing and taking up nothing (a tool that looks at a database
 // another build owns: assistant drop-shared-tables).
-func Attach(ctx context.Context, url string, sets Sets) (*DB, error) {
+func Attach(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, error) {
+	return attach(ctx, url, sets, opts)
+}
+
+// AttachReadOnly attaches to the database at raw with every transaction read-only (Postgres refuses any write): the
+// readouts and dry runs of the assistant's commands (north-star, owner-utterances backfill --dry-run).
+func AttachReadOnly(ctx context.Context, raw string, sets Sets) (*DB, error) {
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return nil, errors.New("not a postgres:// URL")
+	}
+	q := u.Query()
+	q.Set("default_transaction_read_only", "on")
+	u.RawQuery = q.Encode()
+	return attach(ctx, u.String(), sets, nil)
+}
+
+func attach(ctx context.Context, url string, sets Sets, opts []OpenOption) (*DB, error) {
+	cfg := newOpenConfig(opts)
 	pids := &pidSet{}
-	pool, err := connectTracked(ctx, url, appName(sets), pids)
+	cfg.pids = pids
+	pool, err := openPools(ctx, url, appName(sets), cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &DB{pool: pool, sets: sets, pids: pids}, nil
+	return &DB{pool: pool, sets: sets, pids: pids, compatibility: cfg.compatibility}, nil
 }
 
 // Check connects the way Open does and lets go again, migrating nothing: a new hub binary waiting to take over
@@ -138,6 +187,53 @@ func Check(ctx context.Context, url string) error {
 	}
 	pool.Close()
 	return nil
+}
+
+// BackendPIDs are the server process ids of this pool's open connections. A
+// process that must tell its own sessions from another writer's (the hub,
+// quiescing its own writers for a snapshot) passes them as the ones to ignore.
+func (d *DB) BackendPIDs() []int32 { return d.pids.list() }
+
+// dialDedicatedConn opens a standalone non-pooled connection using the primary pool's
+// connection config, registering its backend PID with d.pids until closeFn runs.
+// Session-level advisory locks (LockKeyRotation, LockManagerMove) use this instead of
+// borrowing a pooled slot (#18578).
+func (d *DB) dialDedicatedConn(ctx context.Context, purpose string) (*pgx.Conn, func(), error) {
+	cfg := d.pool.primary.p.Config().ConnConfig.Copy()
+	cfg.Tracer = nil
+	if cfg.RuntimeParams == nil {
+		cfg.RuntimeParams = map[string]string{}
+	}
+	delete(cfg.RuntimeParams, "statement_timeout")
+	delete(cfg.RuntimeParams, "idle_in_transaction_session_timeout")
+	delete(cfg.RuntimeParams, "lock_timeout")
+	if base := cfg.RuntimeParams["application_name"]; base != "" && purpose != "" {
+		cfg.RuntimeParams["application_name"] = base + ":" + purpose
+	} else if base == "" {
+		name := appName(d.sets)
+		if purpose != "" {
+			name += ":" + purpose
+		}
+		cfg.RuntimeParams["application_name"] = name
+	}
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	pid := c.PgConn().PID()
+	if d.pids != nil {
+		d.pids.add(pid)
+	}
+	var once sync.Once
+	closeFn := func() {
+		once.Do(func() {
+			if d.pids != nil {
+				d.pids.remove(pid)
+			}
+			_ = c.Close(context.Background())
+		})
+	}
+	return c, closeFn, nil
 }
 
 // appName is the application_name a part's connections give Postgres, so a part can tell the other's connections
@@ -164,6 +260,13 @@ func connect(ctx context.Context, url, app string) (*pgxpool.Pool, error) {
 
 // connectTracked is connect, keeping the server process id of each connection in pids while it is open (nil: none).
 func connectTracked(ctx context.Context, url, app string, pids *pidSet) (*pgxpool.Pool, error) {
+	return connectPool(ctx, url, app, PoolPrimary, 8, pids, nil, nil)
+}
+
+// connectPool connects one pool of maxConns connections named app with role's suffix (an application_name the
+// database_url sets keeps its own name and gets the suffix too, so a manager's stays prefixed by AppManager where it
+// was). rp, when not nil, is the guarded pool it becomes: its holders are forgotten as connections go back.
+func connectPool(ctx context.Context, url, app string, role PoolRole, maxConns int32, pids *pidSet, rp *rolePool, openCfg *openConfig) (*pgxpool.Pool, error) {
 	if url == "" {
 		return nil, errors.New("hub 的数据库还没装好。运行 personad hub setup，它会帮你建好。")
 	}
@@ -171,19 +274,37 @@ func connectTracked(ctx context.Context, url, app string, pids *pidSet) (*pgxpoo
 	if err != nil {
 		return nil, fmt.Errorf("parse database_url: %w", err)
 	}
-	if _, set := cfg.ConnConfig.RuntimeParams["application_name"]; !set && app != "" {
-		cfg.ConnConfig.RuntimeParams["application_name"] = app
+	if name, set := cfg.ConnConfig.RuntimeParams["application_name"]; set {
+		if role != PoolPrimary {
+			cfg.ConnConfig.RuntimeParams["application_name"] = appWithRole(name, role)
+		}
+	} else if app != "" {
+		cfg.ConnConfig.RuntimeParams["application_name"] = appWithRole(app, role)
 	}
-	cfg.MaxConns = 8
+	applySessionTimeouts(cfg.ConnConfig.RuntimeParams, role, openCfg)
+	cfg.MaxConns = maxConns
+	if rp != nil {
+		cfg.ConnConfig.Tracer = releaseTracer{rp: rp}
+	}
 	cfg.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
 		utcTimes(c.TypeMap())
 		if pids != nil {
 			pids.add(c.PgConn().PID())
 		}
+		if rp != nil {
+			rp.open.Add(1)
+		}
 		return nil
 	}
-	if pids != nil {
-		cfg.BeforeClose = func(c *pgx.Conn) { pids.remove(c.PgConn().PID()) }
+	if pids != nil || rp != nil {
+		cfg.BeforeClose = func(c *pgx.Conn) {
+			if pids != nil {
+				pids.remove(c.PgConn().PID())
+			}
+			if rp != nil {
+				rp.open.Add(-1)
+			}
+		}
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -238,15 +359,24 @@ func (d *DB) migrate(ctx context.Context) error {
 	return d.migrateFrom(ctx, migrations)
 }
 
+// ErrUnsupportedGeneration means this build cannot write the track's data generation.
+var ErrUnsupportedGeneration = errors.New("unsupported database data generation")
+
+const schemaMigrationLock int64 = 424242
+
 // renumbered are migrations a database may have recorded under the number they had before a merge gave them another
 // one (two lines of work picked the same number). Such a record would make migrate skip the migration that has the old
 // number now, and run the renumbered one again; so it is moved to the new number first, or dropped when the new number
 // is recorded too. The renumbered migrations are idempotent; the ones that took over the old numbers never ran there.
 var renumbered = []struct{ from, to string }{
-	{"0071_pair_tokens.sql", "0111_pair_tokens.sql"},             // 0071 is sent_messages
-	{"0081_device_push_relay.sql", "0141_device_push_relay.sql"}, // 0081 is device_sessions
-	{"0428_todo_source.sql", "0429_todo_source.sql"},             // 0428 is manager_moved
-	{"0492_client_password.sql", "0505_client_password.sql"},     // 0492 is the manager's agent_shares
+	{"0520_task_workspaces.sql", "20261119163935_task_workspaces.sql"},   // earlier backend preparation builds
+	{"0515_workspace_naming.sql", "20261118234802_workspace_naming.sql"}, // naming branch before timestamped migrations
+	{"0513_todo_repositories.sql", "0516_todo_repositories.sql"},         // 0513 is assistant_search_plain
+	{"0514_todo_repositories.sql", "0516_todo_repositories.sql"},         // 0514 is assistant_search_strong
+	{"0071_pair_tokens.sql", "0111_pair_tokens.sql"},                     // 0071 is sent_messages
+	{"0081_device_push_relay.sql", "0141_device_push_relay.sql"},         // 0081 is device_sessions
+	{"0428_todo_source.sql", "0429_todo_source.sql"},                     // 0428 is manager_moved
+	{"0492_client_password.sql", "0505_client_password.sql"},             // 0492 is the manager's agent_shares
 }
 
 // lastUnified is the last migration from before the split: a NULL-part row up to it stands for both sets.
@@ -265,74 +395,129 @@ const lastUnified = 419
 //
 // The rows are read once, under the lock: no migration writes schema_migrations, so they change only by what this
 // records itself. A database that is up to date costs a few reads and no write (docs/server/server.md "Migrations").
+// The files of every set are checked first (planMigrations): a set this build can't run refuses the open before the
+// database is touched.
 func (d *DB) migrateFrom(ctx context.Context, fsys fs.FS) error {
+	var parts []string
+	for _, sd := range setDirs {
+		if d.sets&sd.set != 0 {
+			parts = append(parts, sd.part)
+		}
+	}
+	plan, err := planMigrations(fsys, parts)
+	if err != nil {
+		return err
+	}
 	// Serialize concurrent hubs, managers (and tests) on one advisory lock.
 	conn, err := d.pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
 	defer conn.Release()
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(424242)`); err != nil {
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, schemaMigrationLock); err != nil {
 		return err
 	}
-	defer conn.Exec(context.Background(), `SELECT pg_advisory_unlock(424242)`) //nolint:errcheck
-	if err := splitSchemaMigrations(ctx, conn); err != nil {
-		return err
-	}
-	recs, err := readSchemaRecords(ctx, conn)
+	defer conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, schemaMigrationLock) //nolint:errcheck
+	layout, err := readMigrationLayout(ctx, conn)
 	if err != nil {
 		return err
 	}
-	for _, r := range renumbered {
-		if !recs.named(r.from) {
-			continue // renumberMigration would change no row
+	ledger, err := layout.read(ctx, conn)
+	if err != nil {
+		return err
+	}
+	// Compatibility recognizes historical aliases before the actual ledger is rewritten.
+	candidate := ledger.normalizedCopy()
+	fresh := ledger.Fresh()
+	var initialReceipts []MigrationReceipt
+	for _, part := range parts {
+		track := MigrationTrack{part}
+		policy := CurrentCompatibility(track)
+		explicitPolicy := d.compatibility.Track == track
+		if explicitPolicy {
+			policy = d.compatibility
 		}
-		if err := renumberMigration(ctx, conn, r.from, r.to); err != nil {
-			return fmt.Errorf("renumber migration %s: %w", r.from, err)
+		result, err := candidate.ClassifyAt(policy, candidate.Generation(track))
+		if err != nil {
+			return err
 		}
-		if recs, err = readSchemaRecords(ctx, conn); err != nil {
+		// Implicit baseline Open is also used to initialize a new track in an existing database.
+		initializeTrack := !explicitPolicy && result.Status.code == "untracked" &&
+			policy.Write.Min == BaselineGeneration && len(policy.RequiredMigrations) == 0
+		if !result.Writable && !initializeTrack {
+			return incompatibleMigration(policy, result)
+		}
+		if fresh && policy.Write.Min > BaselineGeneration {
+			initialReceipts = append(initialReceipts, MigrationReceipt{track, freshInstallReceiptID, policy.Write.Min})
+		}
+	}
+	// Publish a high-generation layout and its receipts atomically. If startup is interrupted,
+	// a retry must still see an empty database instead of a partially initialized baseline.
+	var writer migrationConn = conn
+	var bootstrapTx pgx.Tx
+	if len(initialReceipts) != 0 {
+		bootstrapTx, err = conn.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer bootstrapTx.Rollback(context.WithoutCancel(ctx)) //nolint:errcheck
+		writer = bootstrapTx
+	}
+	relation := layout.relation()
+	if !layout.split {
+		if err := splitSchemaMigrations(ctx, writer, relation); err != nil {
 			return err
 		}
 	}
-	for _, sd := range setDirs {
-		if d.sets&sd.set == 0 {
-			continue
+	for _, r := range renumbered {
+		if !ledger.records.named(r.from) {
+			continue // renumberMigration would change no row
 		}
-		if err := migrateSet(ctx, conn, fsys, sd.part, recs); err != nil {
+		if err := renumberMigration(ctx, writer, relation, r.from, r.to); err != nil {
+			return fmt.Errorf("renumber migration %s: %w", r.from, err)
+		}
+		if ledger, err = readSchemaRecords(ctx, writer, true, relation); err != nil {
 			return err
 		}
+	}
+	for _, part := range parts {
+		if err := migrateSet(ctx, writer, layout, fsys, part, plan[part], ledger.records); err != nil {
+			return err
+		}
+	}
+	if bootstrapTx != nil {
+		for _, receipt := range initialReceipts {
+			if err := recordMigration(ctx, bootstrapTx, relation, upgradePrefix+receipt.Track.part,
+				migrationFile{upgradePrefix + receipt.UnitID, -receipt.Generation}); err != nil {
+				return fmt.Errorf("record fresh database generation for %s: %w", receipt.Track, err)
+			}
+		}
+		return bootstrapTx.Commit(ctx)
 	}
 	return nil
 }
 
-// schemaMigrationsSplit says whether schema_migrations is already as splitSchemaMigrations' statements leave it: a
-// table in the schema CREATE TABLE makes it in, with a part column, without schema_migrations_pkey, and with a
-// relation named schema_migrations_version_part next to it. Each condition is what one statement's IF [NOT] EXISTS
-// looks at.
-const schemaMigrationsSplit = `SELECT coalesce((
-	SELECT c.relkind = 'r' AND n.nspname = current_schema()
-		AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'part' AND a.attnum > 0 AND NOT a.attisdropped)
-		AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = c.oid AND k.conname = 'schema_migrations_pkey')
-		AND EXISTS (SELECT 1 FROM pg_class i WHERE i.relnamespace = c.relnamespace AND i.relname = 'schema_migrations_version_part')
-	FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass('schema_migrations')), false)`
+type migrationConn interface {
+	execer
+	schemaQuerier
+	Begin(context.Context) (pgx.Tx, error)
+}
 
 // splitSchemaMigrations makes schema_migrations, or gives one from before the split its part column: the rows it has
-// keep part NULL, and a version may have a row for each part. A table that is so already is left alone: an ALTER TABLE
+// keep part NULL, and a version may have a row for each part. It also widens an int version to bigint, as a
+// timestamped migration's version needs (migrationVersion); the rows keep their numbers. A build from before reads the
+// wider column into a Go int, 64 bits on every platform the hub and the managers are built for, and finds its own
+// migrations done: v0.8.2 itself was run against such databases (#10618; TestOlderBuildAfterTimestampedMigrations
+// replays only its catalog check and its read). A table that is so already is left alone: an ALTER TABLE
 // that changes nothing still takes an ACCESS EXCLUSIVE lock and a transaction id, on every start.
-func splitSchemaMigrations(ctx context.Context, conn *pgxpool.Conn) error {
-	var split bool
-	if err := conn.QueryRow(ctx, schemaMigrationsSplit).Scan(&split); err != nil {
-		return fmt.Errorf("schema_migrations: %w", err)
-	}
-	if split {
-		return nil
-	}
+func splitSchemaMigrations(ctx context.Context, conn execer, relation string) error {
 	for _, q := range []string{
-		`CREATE TABLE IF NOT EXISTS schema_migrations (
-			version int NOT NULL, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now(), part text)`,
-		`ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS part text`,
-		`ALTER TABLE schema_migrations DROP CONSTRAINT IF EXISTS schema_migrations_pkey`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS schema_migrations_version_part ON schema_migrations (version, (coalesce(part, '')))`,
+		`CREATE TABLE IF NOT EXISTS ` + relation + ` (
+			version bigint NOT NULL, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now(), part text)`,
+		`ALTER TABLE ` + relation + ` ADD COLUMN IF NOT EXISTS part text`,
+		`ALTER TABLE ` + relation + ` DROP CONSTRAINT IF EXISTS schema_migrations_pkey`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS schema_migrations_version_part ON ` + relation + ` (version, (coalesce(part, '')))`,
+		`ALTER TABLE ` + relation + ` ALTER COLUMN version TYPE bigint`,
 	} {
 		if _, err := conn.Exec(ctx, q); err != nil {
 			return fmt.Errorf("schema_migrations: %w", err)
@@ -348,22 +533,7 @@ type schemaRecord struct {
 }
 
 // schemaRecords are schema_migrations' rows by version.
-type schemaRecords map[int][]schemaRecord
-
-func readSchemaRecords(ctx context.Context, conn *pgxpool.Conn) (schemaRecords, error) {
-	rows, err := conn.Query(ctx, `SELECT version, name, part FROM schema_migrations`)
-	if err != nil {
-		return nil, err
-	}
-	recs := schemaRecords{}
-	var version int
-	var r schemaRecord
-	_, err = pgx.ForEachRow(rows, []any{&version, &r.name, &r.part}, func() error {
-		recs[version] = append(recs[version], r)
-		return nil
-	})
-	return recs, err
-}
+type schemaRecords map[int64][]schemaRecord
 
 // named says whether a row records the file name.
 func (recs schemaRecords) named(name string) bool {
@@ -379,7 +549,7 @@ func (recs schemaRecords) named(name string) bool {
 
 // done says whether part has migration name (numbered version) applied: a row of that part, or a NULL-part one from up
 // to lastUnified or of the same file (migrateFrom).
-func (recs schemaRecords) done(version int, name, part string) bool {
+func (recs schemaRecords) done(version int64, name, part string) bool {
 	for _, r := range recs[version] {
 		if r.part.Valid && r.part.String == part || !r.part.Valid && (version <= lastUnified || r.name == name) {
 			return true
@@ -388,117 +558,192 @@ func (recs schemaRecords) done(version int, name, part string) bool {
 	return false
 }
 
-// migrateSet applies the migrations in migrations/<part> that part has not (recs), adding each to recs as it records it.
-func migrateSet(ctx context.Context, conn *pgxpool.Conn, fsys fs.FS, part string, recs schemaRecords) error {
-	dir := "migrations/" + part
-	entries, err := fs.ReadDir(fsys, dir)
-	if err != nil {
-		return err
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	for _, e := range entries {
-		name := e.Name()
-		version, err := migrationVersion(name)
+// migrationFile is a migration a part runs: its file name and the version it records.
+type migrationFile struct {
+	name    string
+	version int64
+}
+
+// planMigrations is each part's migrations (directories under migrations/ of fsys) in name order, checked as a whole
+// before any runs: a name with no version refuses the open, and so do two files of one version in a part, since the
+// record of one would make the other look done. Nothing is applied then, in any part, so no database is left with
+// half of them; the error names every file to fix, and how.
+func planMigrations(fsys fs.FS, parts []string) (map[string][]migrationFile, error) {
+	plan := map[string][]migrationFile{}
+	var errs []error
+	for _, part := range parts {
+		entries, err := fs.ReadDir(fsys, "migrations/"+part)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if recs.done(version, name, part) {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		byVersion := map[int64][]string{}
+		for _, e := range entries {
+			version, err := migrationVersion(e.Name())
+			if err != nil {
+				errs = append(errs, fmt.Errorf("migrations/%s: %w", part, err))
+				continue
+			}
+			byVersion[version] = append(byVersion[version], e.Name())
+			plan[part] = append(plan[part], migrationFile{e.Name(), version})
+		}
+		for _, f := range plan[part] {
+			if names := byVersion[f.version]; len(names) > 1 && names[0] == f.name {
+				errs = append(errs, fmt.Errorf("migrations/%s: %s have the same version %d: keep the name of the "+
+					"one that merged first (a database may have recorded it) and rename the others, each to a UTC "+
+					"second of its own: $(date -u +%%Y%%m%%d%%H%%M%%S)_<name>.sql", part, strings.Join(names, ", "), f.version))
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("no migration was applied: %w", errors.Join(errs...))
+	}
+	return plan, nil
+}
+
+// migrateSet applies part's migrations (planMigrations) that part has not (recs), adding each to recs as it records
+// it.
+func migrateSet(ctx context.Context, conn migrationConn, layout migrationLayout, fsys fs.FS, part string, files []migrationFile, recs schemaRecords) error {
+	for _, f := range files {
+		if recs.done(f.version, f.name, part) {
 			continue
 		}
-		sql, err := fs.ReadFile(fsys, dir+"/"+name)
+		sql, err := fs.ReadFile(fsys, "migrations/"+part+"/"+f.name)
 		if err != nil {
 			return err
 		}
 		err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, string(sql)); err != nil {
+			return applyMigration(ctx, tx, layout.relation(), part, f, func() error {
+				if err := layout.useMigrationSchema(ctx, tx); err != nil {
+					return err
+				}
+				_, err := tx.Exec(ctx, string(sql))
 				return err
-			}
-			_, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version, name, part) VALUES ($1, $2, $3)`, version, name, part)
-			return err
+			})
 		})
 		if err != nil {
-			return fmt.Errorf("migration %s/%s: %w", part, name, err)
+			return fmt.Errorf("migration %s/%s: %w", part, f.name, err)
 		}
-		recs[version] = append(recs[version], schemaRecord{name: name, part: pgtype.Text{String: part, Valid: true}})
+		recs[f.version] = append(recs[f.version], schemaRecord{name: f.name, part: pgtype.Text{String: part, Valid: true}})
 	}
 	return nil
 }
 
-// migrationVersion is the number a migration file name starts with.
-func migrationVersion(name string) (int, error) {
-	version, err := strconv.Atoi(strings.SplitN(name, "_", 2)[0])
-	if err != nil {
-		return 0, fmt.Errorf("bad migration name %s", name)
+// applyMigration records a migration in the same transaction as its changes and assertions.
+func applyMigration(ctx context.Context, tx pgx.Tx, relation, part string, f migrationFile, change func() error) error {
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '0'; SET LOCAL lock_timeout = '0'; SET LOCAL idle_in_transaction_session_timeout = '0'`); err != nil {
+		return err
 	}
-	return version, nil
+	if err := change(); err != nil {
+		return err
+	}
+	return recordMigration(ctx, tx, relation, part, f)
+}
+
+func recordMigration(ctx context.Context, tx pgx.Tx, relation, part string, f migrationFile) error {
+	_, err := tx.Exec(ctx, `INSERT INTO `+relation+` (version, name, part) VALUES ($1, $2, $3)`, f.version, f.name, part)
+	return err
+}
+
+// A migration file is named YYYYMMDDHHMMSS_<name>.sql, the UTC second it was written, so two lines of work adding one
+// at once practically never pick the same version, and neither has to look anything up (docs/server/server.md
+// "Migrations"; planMigrations refuses a set where they did). The files
+// from before are NNNN_<name>.sql, numbers picked by hand, frozen (migrations_test.go lastNumbered). A timestamp has
+// more digits than a number and starts with 2 where every number starts with 0, so the timestamped files sort after
+// the numbered ones, and name order is version order.
+const (
+	numberedDigits = 4
+	stampLayout    = "20060102150405"
+)
+
+// migrationVersion is the version a migration file name starts with: its number, or its timestamp read as one
+// (20261119123000).
+func migrationVersion(name string) (int64, error) {
+	prefix, _, ok := strings.Cut(name, "_")
+	if !ok || strings.Trim(prefix, "0123456789") != "" ||
+		len(prefix) != numberedDigits && len(prefix) != len(stampLayout) {
+		return 0, fmt.Errorf("bad migration name %s: want YYYYMMDDHHMMSS_<name>.sql", name)
+	}
+	if len(prefix) == len(stampLayout) {
+		if _, err := time.Parse(stampLayout, prefix); err != nil {
+			return 0, fmt.Errorf("bad migration name %s: %s is not a UTC time YYYYMMDDHHMMSS", name, prefix)
+		}
+	}
+	return strconv.ParseInt(prefix, 10, 64)
 }
 
 // renumberMigration moves a database's record of migration from (applied under its old number) to to's name and
 // number; when to is recorded already, the old record only goes away.
-func renumberMigration(ctx context.Context, conn *pgxpool.Conn, from, to string) error {
+func renumberMigration(ctx context.Context, conn migrationConn, relation, from, to string) error {
 	version, err := migrationVersion(to)
 	if err != nil {
 		return err
 	}
 	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `DELETE FROM schema_migrations WHERE name = $1
-			AND EXISTS (SELECT 1 FROM schema_migrations WHERE version = $2)`, from, version); err != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM `+relation+` WHERE name = $1
+			AND EXISTS (SELECT 1 FROM `+relation+` WHERE version = $2)`, from, version); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE schema_migrations SET version = $2, name = $3 WHERE name = $1`, from, version, to)
+		_, err := tx.Exec(ctx, `UPDATE `+relation+` SET version = $2, name = $3 WHERE name = $1`, from, version, to)
 		return err
 	})
 }
 
-// TruncateForTest clears tables in tests: those of them the database's sets have, with what refers to them.
+// TruncateForTest clears business tables in a test database and preserves its migration ledger.
 func (d *DB) TruncateForTest(ctx context.Context) error {
-	cascade, err := d.truncateCascade(ctx, []string{"workspace_board", "workspace_snapshots", "push_device_retirements", "devices",
-		"device_tokens", "live_activities", "phone_tools", "phone_write_queue", "node_sessions", "mail_accounts", "interactions",
-		"settings", "inbox_items", "kb_entities", "connector_secrets", "machine_systems", "machine_metrics", "sent_messages",
-		"todos", "todo_agents", "assistant_always", "machine_trust", "hub_settings", "manager_outbox", "handed_over",
-		"machine_audit", "sent_as_user"})
+	tables, err := d.tablesToTruncateForTest(ctx, false)
 	if err != nil {
-		return err
+		return fmt.Errorf("discover test tables: %w", err)
 	}
-	return d.truncateNonEmpty(ctx, cascade)
+	return d.truncateNonEmpty(ctx, tables)
 }
 
-// truncateCascade is what TRUNCATE tables CASCADE empties: those of tables the database has, and each table whose
-// foreign key refers to one of these, and so on.
-func (d *DB) truncateCascade(ctx context.Context, tables []string) ([]string, error) {
-	var out []string
-	err := d.pool.QueryRow(ctx, `WITH RECURSIVE c(rel) AS (
-			SELECT to_regclass(t) FROM unnest($1::text[]) AS t WHERE to_regclass(t) IS NOT NULL
-			UNION SELECT k.conrelid FROM pg_constraint k JOIN c ON k.confrelid = c.rel WHERE k.contype = 'f')
-		SELECT coalesce(array_agg(rel::regclass::text ORDER BY rel::regclass::text), '{}') FROM c`, tables).Scan(&out)
-	return out, err
+// tablesToTruncateForTest finds business tables independently of the search path.
+// A heap with no descendants and zero main-fork bytes has no rows to probe. Tables with
+// allocated pages, inheritance, partitioning, or a different access method still need EXISTS.
+// includeEmpty bypasses the physical check when testing migration coverage.
+func (d *DB) tablesToTruncateForTest(ctx context.Context, includeEmpty bool) ([]string, error) {
+	var tables []string
+	err := d.pool.QueryRow(ctx, `SELECT ARRAY(
+		SELECT pg_catalog.quote_ident(t.schemaname) || '.' || pg_catalog.quote_ident(t.tablename)
+		FROM pg_catalog.pg_tables t
+		JOIN pg_catalog.pg_namespace n ON n.nspname = t.schemaname
+		JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.tablename
+		WHERE left(t.schemaname, 3) <> 'pg_' AND t.schemaname <> 'information_schema'
+			AND t.tablename <> 'schema_migrations'
+			AND ($1 OR CASE WHEN c.relkind = 'r' AND NOT c.relhassubclass
+				AND c.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'heap')
+				THEN pg_catalog.pg_relation_size(c.oid) > 0 ELSE true END)
+		ORDER BY t.schemaname, t.tablename)`, includeEmpty).Scan(&tables)
+	return tables, err
 }
 
-// truncateNonEmpty empties tables (truncateCascade's) with one TRUNCATE ... CASCADE of those that have a row. TRUNCATE
-// gives every table it names new files, a row in it or not: clearing two dozen tables, mostly empty, cost a test
-// more than most of what it then did. The tables left empty are the same.
+// truncateNonEmpty uses one TRUNCATE ... CASCADE for tables with rows and their foreign-key dependents.
+// Skipping unrelated empty tables saves their exclusive locks and file rewrites.
 //
-// The probe and the TRUNCATE are two statements: a row not yet committed when the probe looks, or written to a table it
-// found empty after it, stays, where one TRUNCATE of every table would wait for the writer's lock and clear it. So it is
-// for the start of a test, before anything it starts writes there.
+// Discovery and the row probe run before TRUNCATE. Call the reset at the start of a test,
+// before its writers start: a row committed after a probe observes an empty table can remain.
 func (d *DB) truncateNonEmpty(ctx context.Context, tables []string) error {
 	if len(tables) == 0 {
 		return nil
 	}
 	probe := make([]string, len(tables))
 	for i, t := range tables {
-		probe[i] = `SELECT ` + strconv.Itoa(i) + ` WHERE EXISTS (SELECT FROM ` + t + `)`
+		probe[i] = `EXISTS (SELECT FROM ` + t + `)`
 	}
-	var rowful []int
-	if err := d.pool.QueryRow(ctx, `SELECT coalesce(array_agg(i), '{}') FROM (`+strings.Join(probe, " UNION ALL ")+`) AS p(i)`).Scan(&rowful); err != nil {
+	var hasRows []bool
+	if err := d.pool.QueryRow(ctx, `SELECT ARRAY[`+strings.Join(probe, ", ")+`]`).Scan(&hasRows); err != nil {
 		return err
 	}
-	if len(rowful) == 0 {
-		return nil
+	// Keep catalog order when taking the truncate locks.
+	var names []string
+	for i, found := range hasRows {
+		if found {
+			names = append(names, tables[i])
+		}
 	}
-	names := make([]string, len(rowful))
-	for i, n := range rowful {
-		names[i] = tables[n]
+	if len(names) == 0 {
+		return nil
 	}
 	_, err := d.pool.Exec(ctx, `TRUNCATE `+strings.Join(names, ", ")+` CASCADE`)
 	return err

@@ -36,6 +36,8 @@ pub struct Reducer {
     items: Vec<Arc<Item>>,
     ids: HashSet<String>,
     history: Option<String>,
+    /// Target history token while a non-destructive lightweight tip-reset reload is in flight.
+    reloading_history: Option<String>,
     covered: i64,
     has_more: Option<bool>,
     loaded_once: bool,
@@ -63,6 +65,13 @@ impl Reducer {
     pub fn loaded_once(&self) -> bool {
         self.loaded_once
     }
+    pub fn is_reloading_history(&self) -> bool {
+        self.reloading_history.is_some()
+    }
+    /// Clears an in-flight lightweight tip-reset reload marker when the reload fails or is cancelled.
+    pub fn clear_pending_reload(&mut self) {
+        self.reloading_history = None;
+    }
     pub fn first_seq(&self) -> Option<i64> {
         self.items.first().map(|i| i.seq)
     }
@@ -81,6 +90,7 @@ impl Reducer {
     ) {
         self.clear();
         self.opened.clear();
+        self.reloading_history = None;
         self.items = items.into_iter().map(Arc::new).collect();
         self.history = history;
         self.covered = covered.max(0);
@@ -99,9 +109,34 @@ impl Reducer {
             has_more,
             more_after,
         } = batch;
+        if let Some(pending) = self.reloading_history.clone() {
+            if let Some(h) = &history
+                && h != &pending
+            {
+                self.reloading_history = None;
+            } else if history.as_deref() == Some(pending.as_str())
+                && from_seq.is_none()
+                && !more_after
+                && (has_more.is_some() || backlog)
+            {
+                self.reloading_history = None;
+                self.replace(items, history, to_seq, has_more.unwrap_or(true));
+                if backlog {
+                    self.loaded_once = true;
+                }
+                return Gap::None;
+            } else {
+                // Keep the previous visible page intact while GET /items is in flight.
+                return Gap::None;
+            }
+        }
         if let (Some(new), Some(old)) = (&history, &self.history)
             && new != old
         {
+            if items.is_empty() && from_seq.is_some_and(|f| f > 0) {
+                self.reloading_history = Some(new.clone());
+                return Gap::Reload;
+            }
             self.restore(Vec::new(), Some(new.clone()), 0, None, false);
             if from_seq.is_some_and(|f| f > 0) {
                 return Gap::Reload;
@@ -148,6 +183,7 @@ impl Reducer {
         self.items.clear();
         self.ids.clear();
         self.opened.clear();
+        self.reloading_history = None;
         self.has_more = Some(has_more);
         if history.is_some() {
             self.history = history;
@@ -227,6 +263,13 @@ impl Reducer {
             .filter(|item| item.is_work())
             .map(|item| (*item).clone())
             .collect();
+        if evidence.is_empty() {
+            return if deduplicated {
+                Self::newest_copies(items)
+            } else {
+                items
+            };
+        }
         let items = if deduplicated {
             Self::newest_copies(items)
         } else {
@@ -253,6 +296,10 @@ impl Reducer {
         let deduplicated = self.items.len() != self.ids.len();
         let incoming = new.into_iter().map(Arc::new).collect::<Vec<_>>();
         self.items = Self::retain_promotion(std::mem::take(&mut self.items), &self.opened, &incoming, deduplicated);
+        if deduplicated {
+            self.items = Self::newest_copies(std::mem::take(&mut self.items));
+            self.ids = self.items.iter().map(|item| item.id.clone()).collect();
+        }
         if deduplicated {
             self.items.sort_by_key(|item| item.key());
         }
@@ -289,15 +336,19 @@ impl Reducer {
             !(old.kind != "fold" && old.is_work() && folds.iter().any(|fold| fold.folds(old))
                 || old.kind == "fold" && batch_work.iter().any(|work| old.folds(work)))
         });
-        self.ids = self.items.iter().map(|i| i.id.clone()).collect();
+        let retained_ids: HashSet<String> = self.items.iter().map(|item| item.id.clone()).collect();
+        self.ids.retain(|id| retained_ids.contains(id));
+        self.ids.extend(fresh.iter().map(|item| item.id.clone()));
+        let incoming_ids: HashSet<&str> = fresh.iter().map(|item| item.id.as_str()).collect();
+        self.items.retain(|item| !incoming_ids.contains(item.id.as_str()));
         let existing_first = self.first_seq();
         for item in fresh {
             self.insert_shared(item);
         }
-        let reaches_start = match (new_min, existing_first.or_else(|| self.items.first().map(|i| i.seq))) {
-            (Some(min), Some(first)) => min <= first,
-            _ => false,
-        };
+        if deduplicated {
+            self.items.sort_by_key(|item| item.key());
+        }
+        let reaches_start = new_min.is_some_and(|min| min <= existing_first.unwrap_or(i64::MAX));
         if let Some(more) = has_more
             && backlog
             && (!self.loaded_once || self.items.len() <= new_len)
@@ -311,15 +362,36 @@ impl Reducer {
     }
 
     fn merge_shared(&mut self, items: Vec<Arc<Item>>) {
-        for item in items {
-            self.insert_shared(item);
+        let mut by_id: std::collections::HashMap<String, usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.id.clone(), index))
+            .collect();
+        for item in Self::newest_copies(items) {
+            if let Some(index) = by_id.get(&item.id).copied()
+                && self.items[index].seq == item.seq
+                && self.items[index].part() == item.part()
+            {
+                if self.items[index].json() != item.json() {
+                    self.items[index] = item;
+                }
+            } else {
+                by_id.insert(item.id.clone(), self.items.len());
+                self.ids.insert(item.id.clone());
+                self.items.push(item);
+            }
         }
     }
 
     fn insert_shared(&mut self, item: Arc<Item>) {
         // A repeated full item replaces the old copy, including changed receipt metadata. Keep its Arc when nothing
         // changed so the runtime's incremental diff stays cheap for append-only pushes.
-        if let Some(old) = self.items.iter_mut().find(|old| old.id == item.id) {
+        if let Some(old) = self
+            .items
+            .iter_mut()
+            .find(|old| old.id == item.id && old.seq == item.seq && old.part() == item.part())
+        {
             if old.json() != item.json() {
                 *old = item;
             }
@@ -359,6 +431,37 @@ mod tests {
     }
 
     #[test]
+    fn replaced_fold_work_keeps_ids_for_later_pages() {
+        let mut reducer = Reducer::new();
+        reducer.restore(
+            Item::list_from_json(r#"[{"id":"fold:1#0","seq":1,"role":"assistant","kind":"fold","fold":{"through_seq":4,"through_id":"4#0"}}]"#).unwrap(),
+            Some("h".into()),
+            4,
+            Some(false),
+            true,
+        );
+        let first = Item::list_from_json(r#"[{"id":"1#0","seq":1,"role":"assistant","kind":"thinking","text":"第一步"},{"id":"2#0","seq":2,"role":"assistant","kind":"tool_use","tool_name":"Read"}]"#).unwrap();
+        reducer.merge(first, false, None);
+        assert!(reducer.items().iter().any(|item| item.id == "1#0"));
+        assert!(reducer.ids.contains("1#0"));
+        let next =
+            Item::list_from_json(r#"[{"id":"3#0","seq":3,"role":"assistant","kind":"tool_result","text":"后续"}]"#)
+                .unwrap();
+        reducer.merge(next, false, None);
+        assert_eq!(
+            reducer.items().iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["1#0", "2#0", "3#0"]
+        );
+        let repeated =
+            Item::list_from_json(r#"[{"id":"1#0","seq":1,"role":"assistant","kind":"thinking","text":"更新"}]"#)
+                .unwrap();
+        reducer.merge(repeated, false, None);
+        assert_eq!(reducer.items().len(), 3);
+        assert_eq!(reducer.ids.len(), 3);
+        assert!(reducer.items()[0].json().contains("更新"));
+    }
+
+    #[test]
     fn partial_work_keeps_the_folds_promotion() {
         let mut reducer = Reducer::new();
         reducer.restore(
@@ -376,5 +479,120 @@ mod tests {
         reducer.merge(incoming, false, None);
         assert_eq!(reducer.items().len(), 1);
         assert!(reducer.items()[0].supervision_user);
+    }
+
+    #[test]
+    fn lightweight_tip_reset_preserves_visible_items_and_has_more_while_reloading() {
+        let mut reducer = Reducer::new();
+        let initial = Item::list_from_json(
+            r#"[{"id":"4900#0","seq":4900,"role":"user","kind":"text","text":"Latest prompt"},{"id":"5000#0","seq":5000,"role":"assistant","kind":"text","text":"Latest reply"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reducer.apply(Batch {
+                items: initial,
+                history: Some("v1".into()),
+                from_seq: None,
+                to_seq: Some(5000),
+                backlog: true,
+                has_more: Some(true),
+                more_after: false,
+            }),
+            Gap::None
+        );
+
+        // Lightweight tip-reset (from_seq > 0, empty items, new history) must keep existing items and has_more intact.
+        assert_eq!(
+            reducer.apply(Batch {
+                items: Vec::new(),
+                history: Some("v2".into()),
+                from_seq: Some(5000),
+                to_seq: Some(5000),
+                backlog: false,
+                has_more: None,
+                more_after: false,
+            }),
+            Gap::Reload
+        );
+        assert_eq!(reducer.items().iter().map(|i| i.seq).collect::<Vec<_>>(), [4900, 5000]);
+        assert_eq!(reducer.has_more(), Some(true));
+        assert_eq!(reducer.covered(), 5000);
+        assert_eq!(reducer.history(), Some("v1"));
+        assert!(reducer.loaded_once());
+
+        // Duplicate in-flight tip-reset for the same pending history must not clear items or trigger another reload.
+        assert_eq!(
+            reducer.apply(Batch {
+                items: Vec::new(),
+                history: Some("v2".into()),
+                from_seq: Some(5000),
+                to_seq: Some(5000),
+                backlog: false,
+                has_more: None,
+                more_after: false,
+            }),
+            Gap::None
+        );
+        assert_eq!(reducer.items().iter().map(|i| i.seq).collect::<Vec<_>>(), [4900, 5000]);
+
+        // Authoritative replacement page commits the new history cleanly while retaining loaded_once.
+        let reloaded = Item::list_from_json(
+            r#"[{"id":"4900#0","seq":4900,"role":"user","kind":"text","text":"Latest prompt"},{"id":"5001#0","seq":5001,"role":"assistant","kind":"text","text":"Updated reply"}]"#,
+        )
+        .unwrap();
+        reducer.replace(reloaded, Some("v2".into()), Some(5001), true);
+        assert_eq!(reducer.history(), Some("v2"));
+        assert_eq!(reducer.covered(), 5001);
+        assert_eq!(reducer.has_more(), Some(true));
+        assert!(reducer.loaded_once());
+        assert_eq!(reducer.items().iter().map(|i| i.seq).collect::<Vec<_>>(), [4900, 5001]);
+
+        // A third history arriving mid-reload re-targets without dropping visible items.
+        assert_eq!(
+            reducer.apply(Batch {
+                items: Vec::new(),
+                history: Some("v3".into()),
+                from_seq: Some(5001),
+                to_seq: Some(5001),
+                backlog: false,
+                has_more: None,
+                more_after: false,
+            }),
+            Gap::Reload
+        );
+        assert_eq!(
+            reducer.apply(Batch {
+                items: Vec::new(),
+                history: Some("v4".into()),
+                from_seq: Some(5002),
+                to_seq: Some(5002),
+                backlog: false,
+                has_more: None,
+                more_after: false,
+            }),
+            Gap::Reload
+        );
+        assert_eq!(reducer.items().iter().map(|i| i.seq).collect::<Vec<_>>(), [4900, 5001]);
+
+        // An authoritative latest page for the pending history resolves the reload in place.
+        let latest_v4 =
+            Item::list_from_json(r#"[{"id":"5002#0","seq":5002,"role":"assistant","kind":"text","text":"V4 reply"}]"#)
+                .unwrap();
+        assert_eq!(
+            reducer.apply(Batch {
+                items: latest_v4,
+                history: Some("v4".into()),
+                from_seq: None,
+                to_seq: Some(5002),
+                backlog: true,
+                has_more: Some(true),
+                more_after: false,
+            }),
+            Gap::None
+        );
+        assert_eq!(reducer.history(), Some("v4"));
+        assert_eq!(reducer.covered(), 5002);
+        assert_eq!(reducer.has_more(), Some(true));
+        assert_eq!(reducer.items().iter().map(|i| i.seq).collect::<Vec<_>>(), [5002]);
     }
 }

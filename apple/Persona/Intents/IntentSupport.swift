@@ -77,7 +77,7 @@ nonisolated enum IntentText {
 /// Shortcut wording. The provider spells the same sentences out as `AppShortcutPhrase` interpolations (the system
 /// needs the `\(.applicationName)` token there); these templates keep the readable version testable.
 nonisolated enum IntentPhrases {
-    static let askClaude = "用 %@ 问 Claude" // i18n-ignore
+    static let askClaude = "用 %@ 问 Agent" // i18n-ignore
     static let status = "%@ 状态" // i18n-ignore
     static let approve = "用 %@ 批准第一个" // i18n-ignore
     static let addTodo = "用 %@ 新建待办" // i18n-ignore
@@ -118,11 +118,12 @@ nonisolated enum IntentFailure: LocalizedError {
     /// Maps anything thrown while talking to the hub onto a sentence Siri can read out.
     static func sentence(for error: Error, host: String? = nil) -> String {
         if let failure = error as? IntentFailure { return failure.sentence }
+        if let senderMessage = OutboundSenderError.localizedMessage(for: error) { return senderMessage }
         if let api = error as? APIError {
             switch api.status {
             case 401, 403: return String(localized: "The pairing has expired. Open Persona to pair again.")
             case 410: return String(localized: "This was already handled.")
-            default: return api.message
+            default: return api.userMessage ?? api.message
             }
         }
         let whereHub = host.map { String(localized: " (\($0))", comment: "Hub host appended to a connection error") } ?? ""
@@ -180,11 +181,18 @@ nonisolated enum IntentSupport {
         return out
     }
 
-    /// Every group's sessions, or one group's.
+    /// Every group's sessions, or one group's, as the Agents list has them: a side session folded into its parent's
+    /// chat (`folded`).
     static func sessions(group: String? = nil) async throws -> [Session] {
         var out: [Session] = []
         for api in try clients() where group == nil || api.group == group { out += try await api.sessions() }
-        return out
+        return folded(out)
+    }
+
+    /// A side session lives in its parent's chat (#7944, `SideFold`): Siri and Shortcuts list, count and send to the
+    /// parent, in its folded state, never the side. By what each hub's last hello said (intents read no hello).
+    static func folded(_ sessions: [Session]) -> [Session] {
+        SideFold.fold(sessions, groups: SideFold.rememberedGroups(Set(sessions.map(\.group)))).listed
     }
 
     /// Every group's pending interactions.
@@ -233,10 +241,12 @@ nonisolated enum IntentPicker {
     /// own. A quiet task's agent (the hub's `quiet`, #1731) is the main conversation's to tell, and a muted agent (it
     /// or its space, `mutes` by group, or the hub's `muted` stamp on the card) is not shown anywhere. 「Persona 状态」
     /// reads from these and 「批准第一个待处理」 settles from these, so Siri never approves a card it did not read
-    /// out (#5257).
+    /// out (#5257). A card its task's supervisor holds (`Interaction.supervisorHeld`) is not the user's to answer: Siri
+    /// neither reads it out nor settles it.
     static func visible(_ interactions: [Interaction], sessions: [Session], mutes: [String: Pins]) -> [Interaction] {
         let byKey = Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
         return interactions.filter { ix in
+            guard !ix.isDisplayMirror, ix.answerableHere else { return false }
             let s = byKey[ix.sessionKey]
             switch TabBadges.place(ix.sessionKey, session: s, quiet: s?.quiet == true, mutes: mutes[ix.group]) {
             case .assistant: return true
@@ -251,7 +261,7 @@ nonisolated enum IntentPicker {
     /// left out, by the same rule as the waiting cards (`TabBadges.place`).
     static func working(_ sessions: [Session], mutes: [String: Pins]) -> Int {
         sessions.filter { s in
-            s.state == .working && TabBadges.place(s.key, session: s, quiet: s.quiet, mutes: mutes[s.group]) == .agents
+            s.agentView.phase == .working && TabBadges.place(s.key, session: s, quiet: s.quiet, mutes: mutes[s.group]) == .agents
         }.count
     }
 

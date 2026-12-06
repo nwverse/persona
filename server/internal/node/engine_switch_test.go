@@ -47,6 +47,7 @@ func writeThread(t *testing.T, home, id, cwd, first string) {
 	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-11-12T10-00-00-"+id+".jsonl"), []byte(lines), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	clearRolloutCache(filepath.Join(home, ".codex")) // a look before the file is cached for 5 s (writeWaitRollout)
 }
 
 // codexComesUp plays Codex in pane: once codex-start is typed there, it keeps what the file held (the words, message
@@ -226,7 +227,8 @@ func TestEngineSwitchRefusals(t *testing.T) {
 			}
 			n.runtimes.known[sidA] = knownSession{runtime: "rt", label: "Runtime", at: time.Now()}
 			n.runtimes.mu.Unlock()
-		}, map[string]any{"launcher": "cx"}, proto.CodeSwitchUnsupported},
+			// A runtime's session keeps its launcher: session.modes refuses any other, the other engine's too (#21852).
+		}, map[string]any{"launcher": "cx"}, proto.CodeLauncherIncompatible},
 		{"a session Persona cannot tell the launcher of", func(t *testing.T, n *Node, f *fakeHerdr, cwd string) {
 			n.state.mu.Lock()
 			delete(n.state.Sessions, sidA)
@@ -253,6 +255,48 @@ func TestEngineSwitchRefusals(t *testing.T) {
 			}
 			if got := drove(f); len(got) != 0 {
 				t.Errorf("a refused switch drove the terminal: %q", got)
+			}
+		})
+	}
+}
+
+func TestEngineSwitchRefusesAndEvictsVanishedPane(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reads int
+	}{
+		{name: "initial check", reads: 1},
+		{name: "before quitting", reads: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
+			n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: time.Now()})
+			missing := herdrFail{Code: "pane_not_found", Message: "pane not found"}
+			if tc.reads == 1 {
+				f.reply("pane.read", missing)
+			} else {
+				f.after(func(c herdrCall) {
+					if c.Method == "pane.read" && c.Params["format"] == "ansi" {
+						f.reply("pane.read", missing)
+					}
+				})
+			}
+
+			err := tell(t, n, "continue", true)
+			if code, data := refusalOf(t, err); code != notDelivered || data["reason"] != "terminal_finished" || data["delivered"] != deliveredNone {
+				t.Fatalf("send = %v, data = %v", err, data)
+			}
+			if got := f.trace("pane.read"); len(got) != tc.reads {
+				t.Errorf("screen reads = %v, want %d", got, tc.reads)
+			}
+			if got := drove(f); len(got) != 0 {
+				t.Errorf("the switch drove a vanished terminal: %v", got)
+			}
+			if a, ok := n.agent(sidA); ok {
+				t.Errorf("the vanished terminal still has a live agent: %+v", a)
+			}
+			if n.pendingSwitch(sidA) == nil {
+				t.Error("the switch no longer waits")
 			}
 		})
 	}
@@ -287,8 +331,8 @@ func pickFor(t *testing.T, n *Node, id string, params map[string]any) error {
 
 // The user's next message moves the conversation to Codex: the claude is quit in its pane and Codex started in the
 // same shell through codex-start, in the conversation's folder, with the handoff block and then the user's words as
-// its first message (nothing typed a second time). The new thread's record names the Claude Code stretch it continues,
-// the old session's names none, and the list shows the conversation once: the Codex row, with the conversation's
+// its first message (nothing typed a second time). The new thread's record names the Claude Code stretch it continues
+// and the model and effort picked (what a resume runs), the old session's names none, and the list shows the conversation once: the Codex row, with the conversation's
 // title. The to-do the claude's pane was linked to is handed on (persona_from), and the pane Persona opened for the
 // old session is marked as the new one's.
 func TestEngineSwitchToCodexOnTheUsersNextMessage(t *testing.T) {
@@ -297,7 +341,7 @@ func TestEngineSwitchToCodexOnTheUsersNextMessage(t *testing.T) {
 	agent["tokens"] = map[string]any{"persona_todo_ref": "todo-1@m1/" + sidA, personaTabToken: sidA}
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agent}, nil))
 	title := rowOf(t, n, sidA).Title
-	if err := pick(t, n, map[string]any{"launcher": "cx", "model": "gpt-6"}); err != nil {
+	if err := pick(t, n, map[string]any{"launcher": "cx", "model": "gpt-6", "effort": "max"}); err != nil {
 		t.Fatal(err)
 	}
 	f.reset()
@@ -320,7 +364,7 @@ func TestEngineSwitchToCodexOnTheUsersNextMessage(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("codex-start files: %+v", got)
 	}
-	if got[0].Dir != cwd || !strings.Contains(strings.Join(got[0].Argv, " "), " launch cx --model gpt-6") {
+	if got[0].Dir != cwd || !strings.Contains(strings.Join(got[0].Argv, " "), " launch cx --model gpt-6 -c model_reasoning_effort=max") {
 		t.Errorf("codex-start runs %q in %q", got[0].Argv, got[0].Dir)
 	}
 	checkHandoffBlock(t, got[0].Prompt, "claude", "codex", "gpt-6", false, "hello")
@@ -330,7 +374,7 @@ func TestEngineSwitchToCodexOnTheUsersNextMessage(t *testing.T) {
 	}
 	st, ok := n.state.get(switchedThread)
 	if !ok || len(st.EngineHistory) != 1 || st.EngineHistory[0].SessionID != sidA || st.EngineHistory[0].Agent != "claude" ||
-		st.EngineHistory[0].Until.Before(before) || st.PendingSwitch != nil || st.Launcher != "cx" || st.Model != "gpt-6" {
+		st.EngineHistory[0].Until.Before(before) || st.PendingSwitch != nil || st.Launcher != "cx" || st.Model != "gpt-6" || st.ModelEffort != "max" {
 		t.Fatalf("the new thread's record = %+v (%v)", st, ok)
 	}
 	if old, _ := n.state.get(sidA); old.EngineHistory != nil || old.PendingSwitch != nil {
@@ -353,6 +397,7 @@ func TestEngineSwitchToCodexOnTheUsersNextMessage(t *testing.T) {
 // the block saying so (resumed) and the user's words after it; its record carries both earlier stretches, itself
 // among them, and it is listed, its own earlier stretch naming it notwithstanding.
 func TestEngineSwitchBackResumesTheEarlierSession(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, until := codexSwitchNode(t)
 	// Persona joined the Codex thread on its app-server: it does not join it again once the conversation moved on.
 	n.codices = newCodexRegistry()
@@ -406,6 +451,7 @@ func TestEngineSwitchBackResumesTheEarlierSession(t *testing.T) {
 // An earlier session that does not come up gives way to a fresh one, once: the block then says the conversation goes
 // on from the summary (not resumed), and the earlier session's record is put back as it was.
 func TestEngineSwitchFallsBackToAFreshSession(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := codexSwitchNode(t)
 	n.claudeStart, n.claudeReady = time.Second, time.Second
 	before, _ := n.state.get(sidA)
@@ -442,6 +488,7 @@ func TestEngineSwitchFallsBackToAFreshSession(t *testing.T) {
 // resumed on its own launcher in the same shell, the message is refused with nothing typed (switch_failed), and the
 // switch is dropped.
 func TestEngineSwitchFailureRollsBack(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	old := codexStartWait
 	codexStartWait = time.Second
 	t.Cleanup(func() { codexStartWait = old })
@@ -755,6 +802,7 @@ func TestEngineSwitchStopsWhenTheStartMayHaveTheMessage(t *testing.T) {
 // nothing typed): the earlier session it resumed is not given up for a fresh one with the message again; it takes the
 // conversation, as far as the records go.
 func TestEngineSwitchStopsWhenTheFirstPromptIsUnconfirmed(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := codexSwitchNode(t)
 	n.claudeStart, n.claudeReady = 2*time.Second, 2*time.Second
 	n.state.setPendingSwitch(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
@@ -789,6 +837,7 @@ func TestEngineSwitchHoldsTheEarlierSessionWhileItResumesIt(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			useSignedInClaudeProbe(t)
 			n, f, _, cwd, _ := codexSwitchNode(t)
 			n.claudeStart, n.claudeReady = 10*time.Second, 10*time.Second
 			f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
@@ -871,6 +920,7 @@ func TestEngineSwitchHoldsTheEarlierSessionWhileItResumesIt(t *testing.T) {
 // A switch does not resume an earlier session the user's Resume is starting right now: a fresh session takes the
 // conversation, and the Resume's start is the only one of that session.
 func TestEngineSwitchLeavesAnEarlierSessionBeingResumed(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := codexSwitchNode(t)
 	n.state.setPendingSwitch(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
 	quitsOn(f, "w1:p1", sidB, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidB))
@@ -955,6 +1005,10 @@ func TestCodexStartClaimsItsFile(t *testing.T) {
 func TestEngineSwitchToAnUnrecordedCodexThread(t *testing.T) {
 	const thread = "01a19a00-0000-7000-8000-00000000507a"
 	withShortCodexWaits(t, time.Second, time.Second)
+	// The resumed thread never shows up in the fake herdr: the answer comes when the resume's wait runs out.
+	oldResume := codexResumeWait
+	codexResumeWait = time.Second
+	t.Cleanup(func() { codexResumeWait = oldResume })
 	t.Cleanup(func() { codexResumes.Delete(thread) })
 	n, f, home, cwd, _ := switchNode(t, proto.StatusIdle, longTurn)
 	until := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
@@ -991,6 +1045,7 @@ func TestEngineSwitchToAnUnrecordedCodexThread(t *testing.T) {
 // A switch whose new claude came up behind a dialog of its own did not type its first message: the handoff waits on
 // the session's record and goes in front of the next message sent to it, whoever sends it, once.
 func TestEngineSwitchKeepsTheHandoffForTheNextMessage(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := codexSwitchNode(t)
 	n.state.setPendingSwitch(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
 	quitsOn(f, "w1:p1", sidB, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidB))
@@ -1036,6 +1091,78 @@ func TestEngineSwitchKeepsTheHandoffForTheNextMessage(t *testing.T) {
 		t.Fatal("the message was not typed")
 	}
 	checkHandoffBlock(t, got[0], "codex", "claude", "", true, "and now?")
+	if st, _ := n.state.get(sidA); st.PendingHandoff != nil {
+		t.Errorf("the handoff still waits after going in: %+v", st.PendingHandoff)
+	}
+}
+
+// The same switch, and the user answers the dialog without sending anything: the first message the node held for the
+// dialog (firstAfterDialog) goes in with the handoff, and the handoff still on the record is not put in front of the
+// next message as well.
+func TestEngineSwitchHandoffGoesInOnceWithTheHeldFirstMessage(t *testing.T) {
+	useSignedInClaudeProbe(t)
+	withFirstAfterDialog(t, 10*time.Second, 20*time.Millisecond)
+	n, f, home, cwd, _ := codexSwitchNode(t)
+	n.state.setPendingSwitch(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
+	quitsOn(f, "w1:p1", sidB, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidB))
+	plain, ansi := screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi")
+	var mu sync.Mutex
+	status := ""
+	f.after(func(c herdrCall) {
+		switch {
+		case c.Method == "pane.send_input" && strings.Contains(str(c.Params["text"]), "--resume "+sidA):
+			mu.Lock()
+			status = proto.StatusBlocked // the resume's own dialog holds the keyboard
+			mu.Unlock()
+			f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, proto.StatusBlocked, "w1:p1", "w1:t1", "w1", cwd, "")}, nil))
+		case c.Method == "agent.prompt": // what is typed reaches the transcript
+			line, _ := json.Marshal(map[string]any{"type": "user", "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "cwd": cwd,
+				"message": map[string]any{"role": "user", "content": str(c.Params["text"])}})
+			appendTranscript(t, home, cwd, sidA, string(line))
+		}
+	})
+	f.handle("agent.get", func(p map[string]any) any {
+		mu.Lock()
+		defer mu.Unlock()
+		if status == "" {
+			return map[string]any{"agent": nil}
+		}
+		return map[string]any{"agent": map[string]any{"agent": "claude", "agent_status": status, "pane_id": "w1:p1",
+			"tab_id": "w1:t1", "workspace_id": "w1"}}
+	})
+	if err := tellTo(t, n, sidB, "and now?"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if st, _ := n.state.get(sidA); st.PendingHandoff == nil || !st.PendingHandoff.Resumed {
+		t.Fatalf("the handoff is not kept: %+v", st.PendingHandoff)
+	}
+	heldPolls(t, f, 5) // the dialog stays a while: nothing typed
+	if got := promptsTo(f); len(got) != 0 {
+		t.Fatalf("typed into the dialog: %q", got)
+	}
+	// The user answers the dialog and sends nothing: the held message goes in, carrying the handoff.
+	f.setScreens("w1:p1", plain, ansi)
+	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, "")}, nil))
+	mu.Lock()
+	status = proto.StatusIdle
+	mu.Unlock()
+	n.dialogWait.Wait()
+	got := promptsTo(f)
+	if len(got) != 1 {
+		t.Fatalf("the held first message was typed %d times: %q", len(got), got)
+	}
+	checkHandoffBlock(t, got[0], "codex", "claude", "", true, "and now?")
+	if p, ok := n.lostFirst.get(sidA); ok {
+		t.Errorf("still marked lost: %s", p.why)
+	}
+	// The next message goes without the handoff: the session has it already.
+	listSessions(t, n)
+	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "go on"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if got := promptsTo(f); len(got) != 2 || got[1] != "go on" {
+		t.Fatalf("typed %q, want the next message without the handoff", got)
+	}
 	if st, _ := n.state.get(sidA); st.PendingHandoff != nil {
 		t.Errorf("the handoff still waits after going in: %+v", st.PendingHandoff)
 	}
@@ -1096,6 +1223,7 @@ func TestEngineSwitchKeepsTheHandoffUntilTheMessageIsIn(t *testing.T) {
 // A switch whose codex-start said it could not run the launcher falls back, even when the shell it failed back to
 // comes in front only a moment after the start gave up.
 func TestEngineSwitchFallsBackWhenCodexStartFailedLate(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	withShortCodexWaits(t, time.Second, time.Second)
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: time.Now()})
@@ -1199,6 +1327,7 @@ func TestTookUpAgain(t *testing.T) {
 // is looked at again as soon as the switch holds it, before the first Ctrl+C: a fresh session takes the conversation at
 // once, without waiting for that lock.
 func TestEngineSwitchLooksAgainBeforeTheQuit(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := codexSwitchNode(t)
 	unlock := n.typing.lock(sidA) // a message to it going in
 	t.Cleanup(unlock)

@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 // Inbox phase 1 (docs/assistant/inbox.md): an inbox item grows into an event — the manager's processing conversation
 // (`handling`), at most one suggestion to confirm, and the chain (`chain`). Mirrors the hub's inbox item fields; every
@@ -8,19 +9,55 @@ extension InboxItem {
     /// The assistant's own row (#6430, source `assistant`): the manager puts a conversation into the Inbox itself.
     var isAssistantRow: Bool { source == "assistant" }
 
-    /// The row's text repeats the summary under it (the assistant's own rows: their text is the summary), so it is drawn once.
+    /// The row's text repeats the summary under it (the assistant's own rows: their text is the summary, or its first
+    /// words cut with an ellipsis when it is long), so it is drawn once.
     var repeatsSummary: Bool {
         guard isAssistantRow, let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty else { return false }
         let text = preview.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !text.isEmpty && text.hasPrefix(summary)
+        guard !text.isEmpty else { return false }
+        let head = text.hasSuffix("…") ? String(text.dropLast()) : text
+        return text.hasPrefix(summary) || !head.isEmpty && summary.hasPrefix(head)
     }
 
-    /// The assistant's own row whose text is only its title and summary, already shown above: no Content section.
+    /// A row from before the hub kept an assistant post's Markdown as `body` (#9041): its summary and preview hold that
+    /// Markdown run into one line.
+    var markdownInSummary: Bool { isAssistantRow && body == nil }
+
+    /// What the detail draws as Markdown: an assistant row's `body`, or an older row's summary (`markdownInSummary`);
+    /// nil for any other row, whose summary is the AI's line about it.
+    var markdownBody: String? {
+        guard isAssistantRow else { return nil }
+        let text = (body ?? summary)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return text.isEmpty ? nil : text
+    }
+
+    /// The summary as a line or two of the list (or a strip) draws it: an older assistant row's without its marks.
+    var lineSummary: String? { markdownInSummary ? summary.map(Self.withoutMarks) : summary }
+
+    /// The preview likewise.
+    var linePreview: String { markdownInSummary ? Self.withoutMarks(preview) : preview }
+
+    nonisolated private static let marksMemo = TextMemo<String>(limit: 64)
+
+    /// Markdown run into one line, as words: emphasis, code and heading marks go (`Fmt.plain`), and so do the list
+    /// markers the lost line breaks left between words and a mark the cut left alone (`Due*…`). Only for an older
+    /// assistant row's text (`markdownInSummary`): a plain line's own dashes are not touched anywhere else.
+    nonisolated static func withoutMarks(_ text: String) -> String {
+        marksMemo(text) { text in
+            Fmt.plain(text).replacingOccurrences(of: "*…", with: "…").split(whereSeparator: \.isWhitespace)
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "*")) }
+                .filter { !$0.isEmpty && $0 != "-" && $0 != "+" }
+                .joined(separator: " ")
+        }
+    }
+
+    /// The assistant's own row whose text is only its title and summary (or its Markdown `body`), already shown above:
+    /// no Content section.
     func onlyTitleAndSummary(_ context: String?) -> Bool {
         guard isAssistantRow, let summary, !summary.isEmpty else { return false }
         func flat(_ s: String) -> String { s.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
         let text = flat(context ?? preview)
-        return text.isEmpty || text == flat(title + " " + summary) || text == flat(summary)
+        return text.isEmpty || [summary, body].compactMap { $0 }.contains { text == flat(title + " " + $0) || text == flat($0) }
     }
 
     /// The processing conversation bound to the item.
@@ -335,6 +372,7 @@ nonisolated enum InboxEventText {
     static var assistantSays: String { String(localized: "Assistant says") }
     static var saySomething: String { String(localized: "Say something") }
     static var tryAgain: String { String(localized: "Try again [Inbox Detail]") }
+    /// What Try Again says to the processing conversation on a hub from before `POST /api/v1/inbox/{id}/retry`.
     static var retryInstruction: String { String(localized: "Please try again.") }
 
     /// The suggestion card's buttons, in order: the main one first.
@@ -364,10 +402,13 @@ nonisolated struct InboxSuggestionBody: Encodable, Sendable, Equatable {
     var text: String?
     /// A to-do suggestion confirmed: its due as the card shows it (a day, or an RFC 3339 moment).
     var due: String? = nil
+    /// Chosen outbound sender key when confirming an outbound reply suggestion.
+    var selectedSender: String? = nil
     var clientID: String
 
     enum CodingKeys: String, CodingKey {
         case version, action, text, due
+        case selectedSender = "selected_sender"
         case clientID = "client_id"
     }
 }
@@ -378,6 +419,14 @@ extension APIClient {
     func inboxSuggestion(_ id: String, _ body: InboxSuggestionBody) async throws -> InboxItem {
         try await post("/api/v1/inbox/" + id + "/suggestion", body: body, timeout: 60, as: InboxItem.self)
     }
+
+    /// Try Again on handling that failed (docs/assistant/inbox.md "Retry failed handling"): the item's manager retries the
+    /// handling itself and answers the item with its new handling state. A 409 `inbox_retry_stale` (it moved on) or
+    /// `inbox_retry_disabled` (settings or policy keep the AI twin off it) carries the item as it is
+    /// (`InboxSuggestionOutcome.retried`).
+    func retryInbox(_ id: String) async throws -> InboxItem {
+        try await post("/api/v1/inbox/" + id + "/retry", timeout: 60, as: InboxItem.self)
+    }
 }
 
 /// What came of acting on a suggestion, for the card to draw.
@@ -386,23 +435,58 @@ nonisolated enum InboxSuggestionOutcome: Equatable, Sendable {
     case done(InboxItem)
     /// Another suggestion came meanwhile (409 suggestion_stale): nothing ran; the item with the new one when the hub sent it.
     case stale(InboxItem?)
-    /// Not done; the words to show, and the item when the hub sent it (409 inbox_item_done).
+    /// Not done; the words to show, and the item when the hub sent it (across 409, 503, 502, 404, 410, etc.).
     case failed(String, InboxItem?)
 
     static let staleCode = "suggestion_stale"
+    /// A Try Again the hub turned down because the item moved on meanwhile.
+    static let retryStaleCode = "inbox_retry_stale"
 
-    /// The outcome of a failed request.
-    static func of(_ error: Error) -> InboxSuggestionOutcome {
+    /// The outcome of a failed request. When `expectedItemID` is set, an embedded `item` for another id is ignored so a
+    /// mismatched error body can neither overwrite an unrelated row nor close the current editor.
+    static func of(_ error: Error, expectedItemID: String? = nil) -> InboxSuggestionOutcome {
         guard let e = error as? APIError else { return .failed(error.localizedDescription, nil) }
-        let item = e.status == 409 ? embeddedItem(e.details) : nil
+        let item = embeddedItem(e.details, expectedItemID: expectedItemID)
         if e.status == 409 && e.code == staleCode { return .stale(item) }
-        return .failed(e.message, item)
+        if e.userMessage == nil, let senderMessage = OutboundSenderError.localizedMessage(for: e) { return .failed(senderMessage, item) }
+        return .failed(message(for: e), item)
     }
 
-    /// The `item` of an error's body.
-    static func embeddedItem(_ details: JSONValue?) -> InboxItem? {
+    /// The outcome of a Try Again the hub turned down (`APIClient.retryInbox`): stale with the item as it is when it moved
+    /// on; otherwise failed with the hub's words (and the item, when the hub sent it).
+    static func retried(_ error: Error, expectedItemID: String? = nil) -> InboxSuggestionOutcome {
+        if let e = error as? APIError, e.status == 409, e.code == retryStaleCode {
+            return .stale(embeddedItem(e.details, expectedItemID: expectedItemID))
+        }
+        return of(error, expectedItemID: expectedItemID)
+    }
+
+    /// User-facing words for a suggestion or retry API error: prefer localized `user_message` or `businessMessage`
+    /// (and generic 5xx `internal` wording so internal diagnostics stay hidden), keep non-empty server `message`
+    /// verbatim otherwise, and fall back to HTTP status text or a localized generic prompt when `message` is blank.
+    static func message(for e: APIError) -> String {
+        if e.userMessage != nil || e.businessMessage != nil || (e.code == "internal" && e.status >= 500 && !e.showsNodeReason) {
+            return e.localizedDescription
+        }
+        if !e.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return e.message
+        }
+        if e.status >= 100 {
+            var copy = e
+            copy.message = HTTPURLResponse.localizedString(forStatusCode: e.status)
+            return copy.localizedDescription
+        }
+        let fallback = e.localizedDescription
+        return fallback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "Try again later.") : fallback
+    }
+
+    /// The `item` of an error's body, or nil when absent, malformed, blank-id, or for another item than `expectedItemID`.
+    static func embeddedItem(_ details: JSONValue?, expectedItemID: String? = nil) -> InboxItem? {
         guard case .object(let obj)? = details, let raw = obj["item"], let data = try? JSONEncoder().encode(raw) else { return nil }
-        return try? JSON.decoder.decode(InboxItem.self, from: data)
+        guard let item = try? JSON.decoder.decode(InboxItem.self, from: data) else { return nil }
+        guard !item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if let expectedItemID, item.id != expectedItemID { return nil }
+        return item
     }
 }
 

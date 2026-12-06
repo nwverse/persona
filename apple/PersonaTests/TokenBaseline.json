@@ -14,7 +14,7 @@
   "Persona\/DesignSystem\/ThemedIcon.swift" : {
     "rawSymbol" : 2
   },
-  "Persona\/Screen\/VNCPiPCard.swift" : {
+  "Modules\/ScreenShare\/VNCPiPCard.swift" : {
     "rawSymbol" : 1
   },
   "Persona\/Views\/Assistant\/AssistantProfileView.swift" : {
@@ -22,7 +22,7 @@
   },
   "Persona\/Views\/Assistant\/AssistantSidebar.swift" : {
     "padding" : 1,
-    "rawSymbol" : 3
+    "rawSymbol" : 2
   },
   "Persona\/Views\/Assistant\/OnboardingChecklist.swift" : {
     "rawSymbol" : 4
@@ -37,9 +37,6 @@
   },
   "Persona\/Views\/Chat\/MessageMenu.swift" : {
     "hstackSpacing" : 1
-  },
-  "Persona\/Views\/Chat\/MessageViews.swift" : {
-    "rawSymbol" : 1
   },
   "Persona\/Views\/Chat\/RenderedMarkdown.swift" : {
     "rawSymbol" : 2
@@ -105,9 +102,6 @@
   "Persona\/Views\/Inbox\/Lark\/LarkComposer.swift" : {
     "rawSymbol" : 2
   },
-  "Persona\/Views\/Inbox\/Lark\/LarkConversationRow.swift" : {
-    "rawSymbol" : 1
-  },
   "Persona\/Views\/Inbox\/Lark\/LarkEncryption.swift" : {
     "rawSymbol" : 1
   },
@@ -119,7 +113,7 @@
     "rawSymbol" : 1
   },
   "Persona\/Views\/Inbox\/Lark\/LarkMedia.swift" : {
-    "rawSymbol" : 2
+    "rawSymbol" : 1
   },
   "Persona\/Views\/Inbox\/Lark\/LarkMessageContent.swift" : {
     "hexColor" : 8,
@@ -180,7 +174,7 @@
   },
   "Persona\/Views\/Session\/SessionPanes.swift" : {
     "animation" : 1,
-    "padding" : 2
+    "padding" : 1
   },
   "Persona\/Views\/Session\/Terminal\/TerminalTheme.swift" : {
     "hexColor" : 100
@@ -200,10 +194,6 @@
   },
   "Persona\/Views\/Settings\/ExtensionOperationViews.swift" : {
     "rawSymbol" : 5
-  },
-  "Persona\/Views\/Settings\/SettingsView.swift" : {
-    "animation" : 1,
-    "padding" : 1
   },
   "Persona\/Views\/Settings\/StorageView.swift" : {
     "hstackSpacing" : 1

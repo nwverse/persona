@@ -1,4 +1,5 @@
 // Shapes of the hub's admin API (docs/operations/admin.md "API", docs/archive/operations/plan-hub-mesh.md 2.7 for peers).
+import type { MachineLinkSwitch } from "../lib/types";
 
 export type Access = "loopback" | "lan" | "cidrs" | "any";
 
@@ -105,6 +106,7 @@ export interface AdminMachine {
   proxy?: string; // service: socks5://… it is dialed through (no password)
   hub_id?: string; // the hub it is reached through now
   paths?: MachinePath[];
+  link_switch?: MachineLinkSwitch; // switching this ssh computer to Persona Link (#10662); absent from older hubs
 }
 
 export interface AddedMachine {
@@ -123,6 +125,7 @@ export interface ConnectorRepair {
 export interface MachinesView {
   machines: AdminMachine[];
   tls: boolean;
+  ssh_setup?: boolean;
   restart: Restart;
 }
 
@@ -130,6 +133,144 @@ export interface LinkPair {
   pair_url: string;
   expires_at: string;
   command: string;
+}
+
+export type DeviceSharingIneligibleReason =
+  | "answer_only_credential"
+  | "link_credential"
+  | "peer_credential"
+  | "extension_credential"
+  | "pair_credential"
+  | "master_credential"
+  | "restricted_credential"
+  | "other_authority"
+  | "revoked"
+  | string;
+
+export interface DeviceSharingOwner {
+  owner_subject: string | null;
+  binding_revision: number;
+  revoked: boolean;
+  enrollable: boolean;
+  ineligible_reason?: DeviceSharingIneligibleReason;
+}
+
+export interface OwnerSubject {
+  owner_subject: string;
+  label: string;
+  revision: number;
+}
+
+export interface DeviceOwnerBinding {
+  credential_id: string;
+  owner_subject: string | null;
+  binding_revision: number;
+  revoked: boolean;
+}
+
+export interface AdminOwnerDevice {
+  credential_id: string;
+  name: string;
+  kind: string;
+  role: string;
+  status: "active" | "revoked" | string;
+  binding_revision: number;
+  last_seen?: string;
+  revoked_at?: string;
+}
+
+export interface AdminOwnerSession {
+  machine_id: string;
+  machine_name: string;
+  session_id: string;
+  title: string;
+  updated_at?: string;
+  owner_revision: number;
+  attributed_at?: string;
+}
+
+export interface AdminOwnerShare {
+  share_id: string;
+  machine_id: string;
+  machine_name: string;
+  session_id: string;
+  session_title: string;
+  status: "active" | "revoked" | "expired" | string;
+  publication_status: "frozen" | "live" | "paused" | string;
+  selection_count: number;
+  include_future: boolean;
+  show_tools: boolean;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface AdminOwnerSubjectDetail {
+  owner_subject: string;
+  label: string;
+  revision: number;
+  devices: AdminOwnerDevice[];
+  sessions: AdminOwnerSession[];
+  shares: AdminOwnerShare[];
+}
+
+export interface AdminOwnerOverviewResponse {
+  subjects: AdminOwnerSubjectDetail[];
+  inventory_partial?: boolean;
+}
+
+export interface AdminSessionMachine {
+  id: string;
+  name: string;
+  online: boolean;
+}
+
+export interface AdminSessionRow {
+  machine_id: string;
+  machine_name: string;
+  session_id: string;
+  title: string;
+  agent?: string;
+  agent_label?: string;
+  status?: string;
+  cwd?: string;
+  updated_at?: string;
+  owner_subject: string | null;
+  owner_label?: string;
+  owner_revision: number;
+  attributed_at?: string;
+}
+
+export interface AdminSessionsResponse {
+  machine?: AdminSessionMachine;
+  sessions: AdminSessionRow[];
+  total: number;
+  inventory_partial?: boolean;
+}
+
+export interface OwnershipInspectionMessage {
+  message_id: string;
+  role: "user" | "assistant" | string;
+  text: string;
+}
+
+export interface OwnershipInspection {
+  verification_id: string;
+  verification_version: string;
+  incarnation: string;
+  owner_subject: string | null;
+  owner_revision: number;
+  source_kind: string;
+  complete: boolean;
+  message_count: number;
+  preview: OwnershipInspectionMessage[];
+  expires_at: string;
+}
+
+export interface SessionAttributionResult {
+  owner_subject: string;
+  owner_revision: number;
+  incarnation: string;
+  audit_id: string;
 }
 
 export interface Device {
@@ -141,6 +282,7 @@ export interface Device {
   last_seen?: string;
   revoked_at?: string;
   machine_id?: string;
+  sharing_owner?: DeviceSharingOwner;
 }
 
 export interface PhonePair {
@@ -237,6 +379,21 @@ export interface PermissionLine {
   detail?: string;
 }
 
+/**
+ * Server-computed rollback affordance on an extension detail (the `rollback` object). The hub
+ * decides whether POST …/rollback accepts the current state and which version it restores, so the
+ * admin UI follows this instead of inferring the action from `previous_version` (which is empty in
+ * the anchor-less built-in predecessor state even though rollback to the built-in works, #21926).
+ * Older hubs omit the object; callers fall back to the `previous_version` proxy.
+ */
+export interface ExtensionRollbackAffordance {
+  available: boolean;
+  /** The version rollback restores: the previous package version, or the built-in's version. */
+  version?: string;
+  /** `previous`: the prior package version; `builtin`: the compiled-in predecessor. */
+  target?: "previous" | "builtin" | string;
+}
+
 export interface AdminExtension {
   id: string;
   name: string;
@@ -254,6 +411,8 @@ export interface AdminExtension {
   homepage?: string;
   origin?: string;
   previous_version?: string;
+  /** Server-computed rollback affordance (newer hubs); absent on older hubs and fixtures. */
+  rollback?: ExtensionRollbackAffordance;
   read_only?: boolean;
   secrets?: { name: string; title: string; required?: boolean; set: boolean }[];
   permissions: PermissionLine[];
@@ -263,6 +422,8 @@ export interface AdminExtension {
   sandbox?: import("../lib/extensions").ExtensionSandbox;
   /** An extension whose program runs on computers: the hub's aggregate across its machines. */
   node_status?: import("../lib/extensions").NodeStatusSummary;
+  /** An extension installed from a market: how its package was verified (docs/extensions/extensions.md "Private market keys"). */
+  market_signature?: import("../lib/extension-market").ExtensionSignature;
 }
 
 export interface AdminExtensions {
@@ -363,7 +524,9 @@ export interface LogsPage {
 
 // ── usage sources (docs/server/usage-windows.md "Account-pool gateways", docs/operations/admin.md): account-pool gateways feeding the sidebar's usage bars ──
 
-export type UsageSourceType = "relay" | "generic";
+/** relay: a relay's management API (management key); relay_key: the same relay's key self-service usage, read with
+ *  an ordinary API key (#12311); generic: Persona's own JSON shape. */
+export type UsageSourceType = "relay" | "relay_key" | "generic";
 
 export interface UsageSeen {
   accounts: number;
@@ -372,6 +535,8 @@ export interface UsageSeen {
   providers: Record<string, number>;
   /** accounts the gateway listed at all */
   listed: number;
+  /** relay_key: the relay answered but shares no account quota with this key */
+  quota_hidden?: boolean;
 }
 
 export interface UsageSourceStatus {
@@ -398,6 +563,9 @@ export interface UsageSources {
   poll_minutes: number;
   sources: UsageSource[];
   limit: number;
+  /** Providers the usage bars leave out (display only), and the ones to choose from (#11753). Absent on an older manager. */
+  hidden_providers?: string[];
+  providers?: string[];
 }
 
 export interface UsageSourceInput {
@@ -410,4 +578,4 @@ export interface UsageSourceInput {
   enabled?: boolean;
 }
 
-export type UsageTestResult = ({ ok: true } & Pick<UsageSeen, "accounts" | "windows" | "providers" | "listed">) | { ok: false; code: string };
+export type UsageTestResult = ({ ok: true } & Pick<UsageSeen, "accounts" | "windows" | "providers" | "listed" | "quota_hidden">) | { ok: false; code: string };

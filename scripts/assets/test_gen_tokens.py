@@ -353,6 +353,24 @@ class RepositoryTests(unittest.TestCase):
                 self.assertEqual(self.catalog.values[f"status.{mode}.waiting.text"], self.catalog.values[f"common.{mode}.loop"])
                 self.assertEqual(self.catalog.values[f"status.{mode}.muted.text"], self.catalog.values[f"status.{mode}.idle.text"])
 
+    def test_ios_metric_colors_match(self):
+        swift = (gen.ROOT / "apple/Persona/Views/Machines/MetricCharts.swift").read_text()
+        for name in ("cpu", "mem", "rx", "tx", "load"):
+            found = re.search(rf'static let {name} = Color\(light: 0x([A-F0-9]+), dark: 0x([A-F0-9]+)\)', swift)
+            self.assertIsNotNone(found, f"MetricColor.{name} not found")
+            light, dark = found.groups()
+            for mode, value in (("light", light), ("dark", dark)):
+                self.assertEqual(self.catalog.values[f"metric.{mode}.{name}"], color(value), f"{name} {mode}")
+
+    def test_diff_fills_and_emphasis_follow_theme_swift(self):
+        swift = (gen.ROOT / "apple/Shared/Design/Theme.swift").read_text()
+        for name in ("addFill", "delFill", "addEmphasis", "delEmphasis"):
+            found = re.search(rf'static let {name} = Color\(light: 0x([A-F0-9]+), dark: 0x([A-F0-9]+)\)\.opacity\(([0-9.]+)\)', swift)
+            self.assertIsNotNone(found, f"Theme.Diff.{name} not found in Theme.swift")
+            light, dark, alpha = found.groups()
+            for mode, h in (("light", light), ("dark", dark)):
+                self.assertEqual(self.catalog.values[f"common.{mode}.diff.{name}"], color(h, float(alpha)), f"{name} {mode}")
+
     KOTLIN = gen.ROOT / "android/core/designsystem/src/main/kotlin/persona/core/designsystem/Tokens.kt"
 
     def test_committed_kotlin_matches_the_generator(self):
@@ -399,15 +417,25 @@ class RepositoryTests(unittest.TestCase):
         self.assertTrue(tokens)
         self.assertEqual({name: ios.get(name) for name in tokens}, tokens, "a size in spec/tokens differs from Theme.Size")
 
+    def test_ios_split_page_min_matches(self):
+        match = re.search(r'static let splitPageMin: CGFloat = ([0-9.]+)$', self.swift_enum("Size"), re.M)
+        self.assertIsNotNone(match, "Theme.Size.splitPageMin not found")
+        self.assertEqual(float(match[1]), self.catalog.values["size.splitPageMin"]["value"])
+
     def test_ios_type_levels_match(self):
-        # Theme.Font on the iPhone (the #else branch): each name is a Dynamic Type style, maybe with a weight or monospaced,
-        # and Theme.Level gives its size and line height. sectionHeader is the caption level in semibold.
+        # Theme.Font: each name is a Dynamic Type style, maybe with a weight or monospaced, and Theme.Level gives its size
+        # and line height. sectionHeader is the caption level in semibold. The enums have no platform branch since the
+        # os(macOS) ones went (#13479), so the whole enum is the iPhone's (#13489).
         font = self.swift_enum("Font")
-        iphone = font[font.index("#else"):font.index("#endif")]
-        styles = dict(re.findall(r'static let (\w+) = SwiftUI\.Font\.(\w+(?:\.[\w(.)]*)?)$', iphone, re.M))
+        styles = dict(re.findall(r'static let (\w+) = SwiftUI\.Font\.(\w+(?:\.[\w(.)]*)?)$', font, re.M))
+        # iOS-only display styles, named one by one so nothing else slips past: they have no Theme.Level case and no
+        # type.* token. presentation is the weekly review presenter's titles and key numbers, its only user (#19341,
+        # DESIGN_SYSTEM.md 2.2): the module is iPhone and iPad only, and the web presenter sizes its own text.
+        ios_only = {"presentation"}
+        self.assertLessEqual(ios_only, styles.keys(), "an iOS-only style left Theme.Font: drop it from ios_only")
         theme = (gen.ROOT / "apple/Shared/Design/Theme.swift").read_text()
         level = theme[theme.index("    enum Level {"):theme.index("var extraLeading")]
-        sizes_block = level[level.index("#else"):level.index("#endif")]
+        sizes_block = level[:level.index("var lineHeight")]
         heights_block = level[level.index("var lineHeight"):]
 
         def cases(block):
@@ -421,7 +449,7 @@ class RepositoryTests(unittest.TestCase):
         weights = {"bold()": 700, "weight(.semibold)": 600, "weight(.medium)": 500}
         expected = {}
         for name, expr in styles.items():
-            if name in ("scale",) or name.endswith(("Strong", "Heavy", "Medium")):
+            if name in ("scale",) or name in ios_only or name.endswith(("Strong", "Heavy", "Medium")):
                 continue
             style, _, rest = expr.partition(".")
             weight = weights.get(rest, 600 if style == "headline" else 400)
@@ -433,6 +461,7 @@ class RepositoryTests(unittest.TestCase):
             if key.startswith("type."):
                 _, name, part = key.split(".")
                 tokens.setdefault(name, {})[part] = value["value"] if isinstance(value, dict) and "value" in value else value
+        self.assertFalse(ios_only & tokens.keys(), "an iOS-only style is in spec/tokens: make it a shared level instead")
         self.assertEqual(len(expected), 9)
         self.assertEqual(expected, tokens)
 
@@ -496,13 +525,37 @@ class RepositoryTests(unittest.TestCase):
             "scale": seconds(r'static let composerPressScale: CGFloat = ([0-9.]+)\n')[0],
             "duration": round(float(press[2]) * 1000), "curve": press[1], "releaseDuration": round(release[4] * 1000),
         }
+        # Android-only motion groups that do not have an iOS Theme.Motion counterpart yet.
+        android_only = {"sendFlight"}
         tokens = {}
         for key, value in self.catalog.values.items():
             parts = key.split(".")
-            if parts[0] == "motion" and len(parts) == 3:
+            if parts[0] == "motion" and len(parts) == 3 and parts[1] not in android_only:
                 tokens.setdefault(parts[1], {})[parts[2]] = value["value"] if isinstance(value, dict) else value
         self.assertEqual(expected, tokens)
         self.assertEqual(self.catalog.values["motion.reduced"], {"value": 0, "unit": "ms"})
+
+    def test_android_send_flight_motion_tokens(self):
+        expected = {
+            "duration": {"value": 520, "unit": "ms"},
+            "bounce": 0.14,
+            "compactDuration": {"value": 460, "unit": "ms"},
+            "compactBounce": 0.08,
+            "placementDuration": {"value": 480, "unit": "ms"},
+            "placementBounce": 0.06,
+            "liftoffScale": 0.94,
+            "fallbackStartScale": 0.92,
+        }
+        for name, value in expected.items():
+            self.assertEqual(self.catalog.values[f"motion.sendFlight.{name}"], value)
+        kt = gen.render_kotlin(self.catalog, "persona.core.designsystem")
+        self.assertIn("object SendFlight {", kt)
+        self.assertIn("const val duration: Int = 520", kt)
+        self.assertIn("const val liftoffScale: Float = 0.94f", kt)
+        css = gen.render_css(self.catalog)
+        self.assertIn("--motion-send-flight-duration: var(--motion-reduced);", css)
+        self.assertIn("--motion-send-flight-compact-duration: var(--motion-reduced);", css)
+        self.assertIn("--motion-send-flight-placement-duration: var(--motion-reduced);", css)
 
     def test_existing_contrast_conflicts_are_not_silenced(self):
         failures = {(r.style, r.mode, r.rule) for r in self.catalog.contrast_results() if not r.passed}

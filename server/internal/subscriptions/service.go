@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -34,12 +35,13 @@ const (
 
 // ConnectorInfo is a registered connector as subscriptions see it.
 type ConnectorInfo struct {
-	ID        string
-	Extension string // the extension that brings it; "" for a built-in one
-	Status    string // connector.StateOK when it can be called
-	Enabled   bool
-	Direct    Direct
-	Conn      connector.Connector
+	ID           string
+	Extension    string // the extension that brings it; "" for a built-in one
+	Status       string // connector.StateOK when it can be called
+	Enabled      bool
+	Direct       Direct
+	Conn         connector.Connector
+	LoginRefused bool
 }
 
 func (c ConnectorInfo) ready() bool {
@@ -56,6 +58,9 @@ type Connectors interface {
 type Options struct {
 	Store      Store
 	Connectors Connectors
+	// ReadAllowed fences one subscription before connector calls or stored content reads. Nil permits every read; a
+	// false answer pauses only that subscription, never an unrelated source on the same manager.
+	ReadAllowed func(ctx context.Context, sub Subscription) bool
 	// Location is the user's time zone: {{since_date}}, daily_at, times without a zone.
 	Location func() *time.Location
 	// Audit records a change (plugin_audit): on connector, action by whom, with detail that holds no content.
@@ -111,15 +116,17 @@ func (realClock) Sleep(ctx context.Context, d time.Duration) error {
 type Service struct {
 	o Options
 
-	mu       sync.Mutex
-	catalogs map[string]catalogEntry
-	reading  map[string]bool // catalogs being read in the background
-	gates    map[string]*gate
-	busy     map[string]bool // connectors whose subscriptions are running now
-	running  int
-	asked    map[string]bool      // subscriptions asked to run now
-	kicked   map[string]time.Time // when a connector's changed event makes each of its subscriptions due (ConnectorChanged)
-	wake     chan struct{}
+	mu        sync.Mutex
+	catalogs  map[string]catalogEntry
+	reading   map[string]bool // catalogs being read in the background
+	gates     map[string]*gate
+	busy      map[string]bool // connectors whose subscriptions are running now
+	running   int
+	retryBusy map[string]bool      // busy connectors whose due work was skipped by startDue; re-poked on worker exit
+	retryCap  bool                 // due connectors skipped because running == maxRunning; re-poked on worker exit
+	asked     map[string]time.Time // subscriptions asked to run now (due at or after the stored time; zero means immediately)
+	kicked    map[string]time.Time // when a connector's changed event makes each of its subscriptions due (ConnectorChanged)
+	wake      chan struct{}
 
 	// Push sources (push.go): one push at a time, and each device's items in the last hour.
 	pushMu sync.Mutex
@@ -162,10 +169,14 @@ func New(o Options) *Service {
 		o.Delivered = func(Subscription) {}
 	}
 	return &Service{o: o, catalogs: map[string]catalogEntry{}, reading: map[string]bool{}, gates: map[string]*gate{},
-		busy: map[string]bool{}, asked: map[string]bool{}, kicked: map[string]time.Time{}, wake: make(chan struct{}, 1), pushed: map[string][]time.Time{}}
+		busy: map[string]bool{}, retryBusy: map[string]bool{}, asked: map[string]time.Time{}, kicked: map[string]time.Time{}, wake: make(chan struct{}, 1), pushed: map[string][]time.Time{}}
 }
 
 func (s *Service) now() time.Time { return s.o.Clock.Now().UTC() }
+
+func (s *Service) readAllowed(ctx context.Context, sub Subscription) bool {
+	return s.o.ReadAllowed == nil || s.o.ReadAllowed(ctx, sub)
+}
 
 // shown is s as the API shows it: off while both destinations are off, its floor of intervals filled in.
 func shown(sub Subscription) Subscription {
@@ -456,6 +467,12 @@ func (s *Service) DryRun(ctx context.Context, in DryRunRequest) (DryRun, error) 
 	if in.Connector == "" || in.Source == "" {
 		return DryRun{}, errorf(http.StatusBadRequest, CodeBadRequest, "a dry run needs id, or connector and source")
 	}
+	if sub != nil && !s.readAllowed(ctx, *sub) {
+		dr := newDryRun()
+		dr.Error = readPausedProblem()
+		dr.Warnings = append(unknownWarnings(in.Unknown), dr.Warnings...)
+		return dr, nil
+	}
 	c, ok := s.o.Connectors.Find(ctx, in.Connector)
 	if !ok {
 		return DryRun{}, notFound("connector")
@@ -469,16 +486,31 @@ func (s *Service) DryRun(ctx context.Context, in DryRunRequest) (DryRun, error) 
 	return dr, nil
 }
 
+func newDryRun() DryRun {
+	return DryRun{
+		Checks:   []Check{{Key: CheckReadOnly}, {Key: CheckArgs}, {Key: CheckFields}, {Key: CheckDedup}, {Key: CheckInterval}},
+		Items:    []Preview{},
+		Paths:    []PathValue{},
+		Warnings: []Warning{},
+	}
+}
+
+func readPausedProblem() *Problem {
+	return &Problem{CodeNotConnected, "The source is paused by private-chat visibility."}
+}
+
 // check is a full validation of a recipe on a source: read-only, arguments, a real call and its fields, dedup and
 // the interval it would run at (-1: the default for the recipe; daily set: once a day). With no recipe, the source's
 // first own one is used. t is filled as far as it got.
 func (s *Service) check(ctx context.Context, c ConnectorInfo, sourceID string, recipe *Recipe, sub *Subscription, interval int, daily string) (DryRun, target) {
-	dr := DryRun{Checks: []Check{{Key: CheckReadOnly}, {Key: CheckArgs}, {Key: CheckFields}, {Key: CheckDedup}, {Key: CheckInterval}},
-		Items: []Preview{}, Paths: []PathValue{}, Warnings: []Warning{}}
+	dr := newDryRun()
 	t := target{conn: c, sub: sub}
 	fail := func(p *Problem) (DryRun, target) {
 		dr.Error = p
 		return dr, t
+	}
+	if sub != nil && !s.readAllowed(ctx, *sub) {
+		return fail(readPausedProblem())
 	}
 	if !c.ready() {
 		return fail(&Problem{CodeNotConnected, "The connector cannot be reached now."})
@@ -727,8 +759,11 @@ func withRecipe(sub Subscription, t target, dr DryRun, origin string, now time.T
 	next.ToolFingerprint, next.WeakDedup, next.Shape = fingerprint(t.tool), dr.WeakDedup, dr.Shape
 	next.SourceMin, next.MaxCallsPerHour = intOr(t.source.MinIntervalSeconds), intOr(t.source.MaxCallsPerHour)
 	next.RunState, next.Error, next.FailCount, next.FailingSince, next.ShapeMisses = StateOK, nil, 0, nil, 0
+	next.syncReconnectSince = time.Time{}
+	next.syncFailure = connectorwire.SyncHealth{}
 	if !SameRecipe(t.recipe, sub.Recipe) {
 		next.Continuation = nil
+		next.Answer, next.AnswerAt = nil, nil // another recipe's answer: each thread's newest stored until its next run
 	}
 	if t.recipe.Mode != sub.Recipe.Mode {
 		next.SnapshotHash = ""
@@ -808,6 +843,11 @@ func (s *Service) Update(ctx context.Context, id string, p Patch, by Actor) (Sub
 	now := s.now()
 	var changed []string
 	if p.Recipe != nil {
+		if !s.readAllowed(ctx, *cur) {
+			dr := newDryRun()
+			dr.Error = readPausedProblem()
+			return Subscription{}, refused(dr)
+		}
 		c, ok := s.o.Connectors.Find(ctx, cur.Connector)
 		if !ok {
 			return Subscription{}, errorf(http.StatusServiceUnavailable, CodeNotConnected, "the connector is not registered")
@@ -948,7 +988,7 @@ func (s *Service) RunNow(ctx context.Context, id string, by Actor) (Subscription
 		return Subscription{}, pushOnly("pull")
 	}
 	s.mu.Lock()
-	s.asked[id] = true
+	s.asked[id] = time.Time{}
 	s.mu.Unlock()
 	s.o.Audit(ctx, sub.Connector, "subscription_run_now", by, map[string]any{"subscription": id})
 	s.poke()
@@ -1007,6 +1047,17 @@ func (s *Service) ConnectorChanged(ctx context.Context, id string) {
 // they took from it (#2039): its destinations are switched off first, so they take nothing more meanwhile; when the
 // removal fails the subscription stays (off), and deleting again finishes it. It is recorded either way.
 func (s *Service) Delete(ctx context.Context, id string, withData bool, by Actor) error {
+	return s.delete(ctx, id, withData, by, nil)
+}
+
+// DeleteAt is Delete with an optimistic-concurrency predicate. A clarified
+// approval uses it so an update between its final state check and the delete
+// cannot be removed under a stale proposal.
+func (s *Service) DeleteAt(ctx context.Context, id string, revision int64, withData bool, by Actor) error {
+	return s.delete(ctx, id, withData, by, &revision)
+}
+
+func (s *Service) delete(ctx context.Context, id string, withData bool, by Actor, expected *int64) error {
 	sub, err := s.o.Store.GetSubscription(ctx, id)
 	if err != nil {
 		return err
@@ -1014,16 +1065,41 @@ func (s *Service) Delete(ctx context.Context, id string, withData bool, by Actor
 	if sub == nil {
 		return notFound("subscription")
 	}
+	if expected != nil && sub.Revision != *expected {
+		return conflictWith(sub)
+	}
 	if withData && s.o.Forget != nil {
-		if sub, err = s.switchOff(ctx, *sub); err != nil {
+		if sub, err = s.switchOff(ctx, *sub, expected); err != nil {
 			return err
+		}
+		if expected != nil && sub.Revision != *expected {
+			// switchOff had to change the revision before the destinations could
+			// forget their data; the delete predicate follows that fresh revision.
+			expected = new(int64)
+			*expected = sub.Revision
 		}
 		if err := s.o.Forget(ctx, *sub); err != nil {
 			s.o.Logf("subscription %s: delete its data: %v", id, err)
 			return err
 		}
 	}
-	if err := s.o.Store.DeleteSubscription(ctx, id); err != nil {
+	if expected == nil {
+		err = s.o.Store.DeleteSubscription(ctx, id)
+	} else {
+		var ok bool
+		ok, err = s.o.Store.DeleteSubscriptionAt(ctx, id, *expected)
+		if err == nil && !ok {
+			cur, getErr := s.o.Store.GetSubscription(ctx, id)
+			if getErr != nil {
+				return getErr
+			}
+			if cur == nil {
+				return notFound("subscription")
+			}
+			return conflictWith(cur)
+		}
+	}
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -1035,9 +1111,10 @@ func (s *Service) Delete(ctx context.Context, id string, withData bool, by Actor
 	return nil
 }
 
-// switchOff turns both destinations of sub off (a delete with its data, before the destinations remove theirs),
-// at whatever revision it is now.
-func (s *Service) switchOff(ctx context.Context, sub Subscription) (*Subscription, error) {
+// switchOff turns both destinations of sub off (a delete with its data, before the destinations remove theirs).
+// When expected is nil (unconditional Delete), it retries at whatever revision the subscription has now; when
+// expected is non-nil (DeleteAt), a CAS miss returns a conflict instead of overwriting a concurrent update.
+func (s *Service) switchOff(ctx context.Context, sub Subscription, expected *int64) (*Subscription, error) {
 	for range 3 {
 		if !on(sub) {
 			return &sub, nil
@@ -1060,6 +1137,9 @@ func (s *Service) switchOff(ctx context.Context, sub Subscription) (*Subscriptio
 		}
 		if cur == nil {
 			return nil, notFound("subscription")
+		}
+		if expected != nil {
+			return nil, conflictWith(cur)
 		}
 		sub = *cur
 	}
@@ -1087,6 +1167,15 @@ func (e *Error) MarshalJSON() ([]byte, error) {
 func (s *Service) Recent(ctx context.Context, id string, n int) ([]Held, error) {
 	if n <= 0 {
 		return []Held{}, nil
+	}
+	if s.o.ReadAllowed != nil {
+		sub, err := s.o.Store.GetSubscription(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if sub == nil || !s.readAllowed(ctx, *sub) {
+			return []Held{}, nil
+		}
 	}
 	held, err := s.o.Store.HeldItems(ctx, id, ItemQuery{Limit: n, Newest: true})
 	if err != nil {

@@ -2,8 +2,8 @@ package assistant
 
 import (
 	"slices"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -21,8 +21,10 @@ const (
 	reviewReworkEvent = "review_rework"
 )
 
-// wrongDoneWithin: a reopen this soon after the judge closed a to-do says the close was wrong.
-const wrongDoneWithin = 24 * time.Hour
+// wrongDoneWithin: a reopen this soon after the judge closed a to-do says the close was wrong. The supervision read
+// settles an acceptance by the same day, and owns the constant (availability.SupervisionReopenWithin,
+// availability/availability_supervision.go).
+const wrongDoneWithin = availability.SupervisionReopenWithin
 
 // wrongDoneStats is the work stats' wrong_done: how many to-dos the judge closed were reopened within wrongDoneWithin,
 // and how many supervised tasks the judge found done task_review sent back.
@@ -32,7 +34,7 @@ type wrongDoneStats struct {
 }
 
 // closedByJudge: done to-do t was closed by the hub's done judge, not by a person: on its own (done_by auto), or a
-// supervised task whose check passed, which the judge accepted for its supervisor (judgeClose: its review by "judge").
+// supervised task whose check passed before #5732, which the judge accepted for its supervisor (its review by "judge").
 func closedByJudge(t *Todo) bool {
 	switch {
 	case t.DoneBy == db.DoneByAuto:
@@ -53,5 +55,6 @@ func reopenedDetail(t *Todo, row db.TodoRow) map[string]any {
 	if row.ReopenedAt != nil {
 		at = *row.ReopenedAt
 	}
-	return map[string]any{"todo": t.ID, "done_by": t.DoneBy, "judge": closedByJudge(t), "after": at.Sub(*t.DoneAt).Seconds()}
+	return map[string]any{"todo": t.ID, "done_by": t.DoneBy, "judge": closedByJudge(t), "after": at.Sub(*t.DoneAt).Seconds(),
+		"was_finished": t.StartError == "" && !t.Cancelled()}
 }

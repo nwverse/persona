@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +21,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -30,8 +33,9 @@ import (
 // meshNode is a computer's node: it answers the calls a hub makes and can push events and ask questions. A resident
 // one takes one connection at a time (a new one drops the one before), like `personad node --attach`.
 type meshNode struct {
-	uid, host string
-	resident  bool
+	uid, host     string
+	resident      bool
+	portHalfClose bool
 
 	mu       sync.Mutex
 	sessions []proto.Session
@@ -126,11 +130,8 @@ func (f *meshNode) dialer(h *Hub) func(context.Context) (net.Conn, error) {
 			}
 		}
 		fc.p.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
-			if method == "port.dial" { // a forwarded port: a stream to 127.0.0.1:port
-				var p struct {
-					ID   string `json:"id"`
-					Port int    `json:"port"`
-				}
+			if method == devicewire.MethodPortDial { // a forwarded port: a stream to 127.0.0.1:port
+				var p devicewire.PortDial
 				_ = json.Unmarshal(params, &p)
 				c, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(p.Port)))
 				if err != nil {
@@ -140,16 +141,17 @@ func (f *meshNode) dialer(h *Hub) func(context.Context) (net.Conn, error) {
 					c.Close()
 					return nil, err
 				}
+				if f.portHalfClose && p.StreamVersion == devicewire.PortStreamHalfCloseV1 {
+					fc.mux.StartHalfClose(p.ID, c.(*net.TCPConn), true)
+					return devicewire.PortDialReply{StreamVersion: p.StreamVersion}, nil
+				}
 				fc.mux.Start(p.ID, c)
-				return map[string]any{}, nil
+				return devicewire.PortDialReply{}, nil
 			}
 			f.mu.Lock()
 			held := f.hold[method]
 			if held != nil {
-				if f.held == nil {
-					f.held = map[string]int{}
-				}
-				f.held[method]++
+				meshPut(&f.held, method, f.held[method]+1)
 			}
 			f.mu.Unlock()
 			if held != nil {
@@ -180,13 +182,9 @@ func (f *meshNode) dialer(h *Hub) func(context.Context) (net.Conn, error) {
 		}
 		go func() {
 			_ = fc.p.Serve(context.Background(), nodeSide)
+			fc.mux.CloseAll()
 			f.mu.Lock()
-			for i, c := range f.conns {
-				if c == fc {
-					f.conns = append(f.conns[:i], f.conns[i+1:]...)
-					break
-				}
-			}
+			f.conns = slices.DeleteFunc(f.conns, func(c *meshNodeConn) bool { return c == fc })
 			f.mu.Unlock()
 		}()
 		return hubSide, nil
@@ -198,6 +196,7 @@ func (f *meshNode) handle(method string, params json.RawMessage) (any, error) {
 		SessionID string `json:"session_id"`
 		AfterSeq  *int   `json:"after_seq"`
 		Text      string `json:"text"`
+		ClientID  string `json:"client_msg_id"`
 	}
 	_ = json.Unmarshal(params, &p)
 	f.mu.Lock()
@@ -220,6 +219,11 @@ func (f *meshNode) handle(method string, params json.RawMessage) (any, error) {
 		return map[string]any{}, nil
 	case "session.send":
 		f.sent = append(f.sent, p.Text)
+		return map[string]any{"delivered": "yes"}, nil
+	case "session.a2a.send":
+		f.sent = append(f.sent, p.Text)
+		items := f.items[p.SessionID]
+		f.items[p.SessionID] = append(items, proto.Item{Seq: len(items) + 1, Role: "user", Kind: proto.KindText, Text: p.Text, ClientMsgID: p.ClientID})
 		return map[string]any{"delivered": "yes"}, nil
 	case "terminal.watch":
 		var c struct {
@@ -306,10 +310,11 @@ func startTestHubWith(t *testing.T, id, name string, st *meshStore, dir string, 
 }
 
 // testHubOpts: plain serves the hub without TLS (no key, http:// addresses only); plainAllow is its
-// mesh.plaintext.allow.
+// mesh.plaintext.allow; publicURL overrides cfg.PublicURL before the hub's goroutines start.
 type testHubOpts struct {
 	plain      bool
 	plainAllow []string
+	publicURL  string
 }
 
 func startTestHubOpts(t *testing.T, id, name string, st *meshStore, dir string, machines []MachineConfig, nodes []*meshNode, o testHubOpts) *testHub {
@@ -319,6 +324,9 @@ func startTestHubOpts(t *testing.T, id, name string, st *meshStore, dir string, 
 	}
 	cfg := defaultConfig()
 	cfg.Machines, cfg.dir, cfg.Name = machines, dir, name
+	if o.publicURL != "" {
+		cfg.PublicURL = o.publicURL
+	}
 	off := false
 	cfg.Mesh.Discovery, cfg.Mesh.PathSwitchSeconds = &off, 1
 	cfg.Mesh.Plaintext.Allow = o.plainAllow
@@ -350,12 +358,10 @@ func startTestHubOpts(t *testing.T, id, name string, st *meshStore, dir string, 
 	}
 	port := srv.Listener.Addr().(*net.TCPAddr).Port
 	h.public.mu.Lock()
-	if o.plain {
-		h.public.endpoints = []Endpoint{{URL: srv.URL, Kind: "lan", Port: port, Scheme: "http"}}
-	} else {
+	if !o.plain {
 		h.public.port, h.public.fp = port, link.Pin(srv.Certificate())
-		h.public.endpoints = []Endpoint{{URL: srv.URL, Kind: "lan", Port: port, Scheme: "https"}}
 	}
+	h.public.endpoints = []Endpoint{{URL: srv.URL, Kind: "lan", Port: port, Scheme: strings.SplitN(srv.URL, ":", 2)[0]}}
 	h.public.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	h.linkPing = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
@@ -388,9 +394,7 @@ func pairHubs(t *testing.T, a, b *testHub) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	code, err := b.h.newPeerCode(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	meshNoError(t, err)
 	if _, err := a.h.joinPeer(ctx, code.Code); err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -403,9 +407,7 @@ func pairHubs(t *testing.T, a, b *testHub) {
 func (mh *testHub) deviceToken(t *testing.T, role string) (tok, id string) {
 	t.Helper()
 	tok, id = "jd_"+randomHex(24), "dev_"+randomHex(6)
-	if err := mh.store.CreateDeviceToken(context.Background(), db.DeviceToken{ID: id, Name: "phone", Kind: "phone", Role: role}, hashToken(tok)); err != nil {
-		t.Fatal(err)
-	}
+	meshNoError(t, mh.store.CreateDeviceToken(context.Background(), db.DeviceToken{ID: id, Name: "phone", Kind: "phone", Role: role}, hashToken(tok)))
 	return tok, id
 }
 
@@ -414,9 +416,7 @@ var insecureClient = &http.Client{Timeout: 20 * time.Second, Transport: &http.Tr
 func (mh *testHub) do(t *testing.T, method, path, token, body string) (int, []byte) {
 	t.Helper()
 	req, err := http.NewRequest(method, mh.srv.URL+path, strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
+	meshNoError(t, err)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := insecureClient.Do(req)
@@ -428,18 +428,53 @@ func (mh *testHub) do(t *testing.T, method, path, token, body string) (int, []by
 	return resp.StatusCode, b
 }
 
-func (mh *testHub) machines(t *testing.T, token string) map[string]proto.Machine {
+func meshNoError(t *testing.T, err error) {
 	t.Helper()
-	code, b := mh.do(t, "GET", "/api/v1/machines", token, "")
-	if code != 200 {
-		t.Fatalf("machines: %d %s", code, b)
-	}
-	var out struct {
-		Machines []proto.Machine `json:"machines"`
-	}
-	if err := json.Unmarshal(b, &out); err != nil {
+	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func meshEqual[T comparable](t *testing.T, what string, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s: got %v, want %v", what, got, want)
+	}
+}
+
+func meshDecode[T any](t *testing.T, b []byte) T {
+	t.Helper()
+	var out T
+	meshNoError(t, json.Unmarshal(b, &out))
+	return out
+}
+
+func (mh *testHub) requirePeerCredentialsRevoked(t *testing.T) {
+	t.Helper()
+	tokens, err := mh.store.DeviceTokens(t.Context())
+	meshNoError(t, err)
+	mh.store.mu.Lock()
+	defer mh.store.mu.Unlock()
+	for _, token := range tokens {
+		if token.Kind == "peer" && !mh.store.revoked[token.ID] {
+			t.Fatalf("failed pairing left a live peer credential: %+v", token)
+		}
+	}
+}
+
+func (mh *testHub) request(t *testing.T, method, path, token, body string, want int) []byte {
+	t.Helper()
+	status, data := mh.do(t, method, path, token, body)
+	if status != want {
+		t.Fatalf("%s %s: got %d, want %d: %s", method, path, status, want, data)
+	}
+	return data
+}
+
+func (mh *testHub) machines(t *testing.T, token string) map[string]proto.Machine {
+	t.Helper()
+	b := mh.request(t, "GET", "/api/v1/machines", token, "", http.StatusOK)
+	out := meshDecode[struct{ Machines []proto.Machine }](t, b)
 	m := map[string]proto.Machine{}
 	for _, x := range out.Machines {
 		if _, dup := m[x.ID]; dup {
@@ -557,15 +592,7 @@ func itemTexts(m map[string]any) []string {
 
 func hasItem(text string) func(map[string]any) bool {
 	return func(m map[string]any) bool {
-		if m["type"] != "items" {
-			return false
-		}
-		for _, s := range itemTexts(m) {
-			if s == text {
-				return true
-			}
-		}
-		return false
+		return m["type"] == "items" && slices.Contains(itemTexts(m), text)
 	}
 }
 
@@ -580,22 +607,14 @@ func TestMeshDuplicateLink(t *testing.T) {
 	b := startTestHub(t, hubB, "Office", nil, nil)
 	pairHubs(t, a, b)
 	kept := a.h.peerLinkTo(hubB)
-	if kept.dialer != hubA {
-		t.Fatalf("the link was dialed by %s", kept.dialer)
-	}
-	b.h.mesh.mu.Lock()
-	row := b.h.mesh.peers[hubA]
-	b.h.mesh.mu.Unlock()
+	meshEqual(t, "preferred dialer", kept.dialer, hubA)
+	row, _ := b.h.pairedWith(hubA)
 	token, err := b.h.openKey(row.Token)
-	if err != nil {
-		t.Fatal(err)
-	}
+	meshNoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	conn, addr, err := b.h.dialPeer(ctx, row.FP, token, b.h.peerEndpoints(hubA))
-	if err != nil {
-		t.Fatal(err)
-	}
+	meshNoError(t, err)
 	// Refused by either side: B itself (its link is A's), or A closing it (4011) before or after the hellos.
 	if err = b.h.runPeerLink(ctx, conn, hubA, hubB, addr, ""); err == nil {
 		t.Fatal("the second link was served")
@@ -613,9 +632,7 @@ func TestMeshPairingCode(t *testing.T) {
 	c := startTestHub(t, hubC, "Lab", nil, nil)
 	ctx := context.Background()
 	code, err := b.h.newPeerCode(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	meshNoError(t, err)
 	if !strings.HasPrefix(code.Code, "persona://peer?") || time.Until(code.ExpiresAt) > peerCodeLife || time.Until(code.ExpiresAt) < peerCodeLife-time.Minute {
 		t.Fatalf("code %+v", code)
 	}
@@ -629,12 +646,7 @@ func TestMeshPairingCode(t *testing.T) {
 		t.Fatal("a hub paired with itself")
 	}
 	// The credential C issued for B before trying is revoked again.
-	toks, _ := c.store.DeviceTokens(ctx)
-	for _, tk := range toks {
-		if tk.Kind == "peer" && !c.store.revoked[tk.ID] {
-			t.Fatalf("a failed pairing left a live credential: %+v", tk)
-		}
-	}
+	c.requirePeerCredentialsRevoked(t)
 	expired, _ := b.h.newPeerCode(ctx)
 	b.store.mu.Lock()
 	for k := range b.store.codes {
@@ -647,11 +659,36 @@ func TestMeshPairingCode(t *testing.T) {
 		t.Fatal("an expired code paired")
 	}
 	// A peer's credential opens the link and nothing else (on the center, which answers the API).
-	a.h.mesh.mu.Lock()
-	row := a.h.mesh.peers[hubB]
-	a.h.mesh.mu.Unlock()
+	row, _ := a.h.pairedWith(hubB)
 	peerTok, _ := a.h.openKey(row.Token) // the credential B issued to A
 	if code, _ := b.do(t, "GET", "/api/v1/machines", peerTok, ""); code != 403 {
 		t.Fatalf("a peer credential on the API: %d", code)
+	}
+}
+
+func TestJoinPeerRollbackOnPersistOrSealFailure(t *testing.T) {
+	for _, fault := range []string{"SavePeer", "sealKey"} {
+		t.Run(fault+" failure revokes issued credential and keeps mesh group", func(t *testing.T) {
+			a := startTestHub(t, hubA, "Home", nil, nil)
+			b := startTestHub(t, hubB, "Office", nil, nil)
+			group := a.h.group()
+			if fault == "SavePeer" {
+				a.store.mu.Lock()
+				a.store.savePeerErr = errors.New("save peer failed")
+				a.store.mu.Unlock()
+			} else {
+				meshNoError(t, os.Mkdir(filepath.Join(a.h.cfg.dir, "secret.key"), 0o700))
+			}
+			code, err := b.h.newPeerCode(t.Context())
+			meshNoError(t, err)
+			if _, err := a.h.joinPeer(t.Context(), code.Code); err == nil {
+				t.Fatal("join succeeded")
+			}
+			a.requirePeerCredentialsRevoked(t)
+			meshEqual(t, "group after failed join", a.h.group(), group)
+			if _, paired := a.h.pairedWith(hubB); paired {
+				t.Fatal("failed join left peer in memory")
+			}
+		})
 	}
 }

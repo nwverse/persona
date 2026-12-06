@@ -3,5 +3,15 @@
   "summary": "Workers: {count} · Running: {running}",
   "waiting": "Waiting for worker",
   "scroll_left": "Scroll to earlier workers",
-  "scroll_right": "Scroll to more workers"
+  "scroll_right": "Scroll to more workers",
+  "no_sides": "No side sessions",
+  "sides_scroll_left": "Scroll to earlier side sessions",
+  "sides_scroll_right": "Scroll to more side sessions",
+  "side_sessions": "Side sessions",
+  "read_only": "Read-only",
+  "read_only_hint": "This side chat can read but can't send messages, start work or change anything. Use Send to main chat to bring a reply back.",
+  "send_to_main": "Send to main chat",
+  "send_to_chat": "Send to {title}",
+  "send_to_parent": "Send to parent chat",
+  "sent_to_parent": "Added to the message box. Send it when you're ready."
 }

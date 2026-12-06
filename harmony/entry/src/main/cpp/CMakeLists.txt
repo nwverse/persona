@@ -25,7 +25,7 @@ add_custom_command(TARGET persona_ssh POST_BUILD COMMAND ${CMAKE_COMMAND} -E cop
 if(DEFINED ENV{PERSONA_CORE_LIBRARY})
   set(PERSONA_CORE_LIBRARY "$ENV{PERSONA_CORE_LIBRARY}")
 else()
-  set(PERSONA_CORE_LIBRARY "${CMAKE_CURRENT_SOURCE_DIR}/../../../../native/app-core/target/aarch64-unknown-linux-ohos/release/libpersona_core_ohos.so")
+  set(PERSONA_CORE_LIBRARY "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../native/app-core/target/aarch64-unknown-linux-ohos/release/libpersona_core_ohos.so")
 endif()
 if(NOT EXISTS "${PERSONA_CORE_LIBRARY}")
   message(FATAL_ERROR "Build the locked shared Rust core with native/app-core/scripts/build-ohos.sh before the HAP")
@@ -36,3 +36,13 @@ add_custom_target(persona_core_package ALL
   COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PERSONA_CORE_LIBRARY}" "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libpersona_core_ohos.so"
   DEPENDS "${PERSONA_CORE_LIBRARY}")
+
+add_library(persona_screen_video SHARED screen_video_decoder.cpp ws_fast_mask.cpp)
+target_link_libraries(persona_screen_video PRIVATE
+  libnative_media_vdec.so
+  libnative_media_core.so
+  libnative_media_codecbase.so
+  libnative_window.so
+  libace_napi.z.so
+  libhilog_ndk.z.so
+)

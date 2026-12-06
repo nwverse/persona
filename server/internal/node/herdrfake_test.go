@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -74,16 +75,23 @@ func startFileCommand(text string) (string, bool) {
 type herdrFail struct{ Code, Message string }
 
 // connDeadline bounds one connection: a client that never writes its line cannot hold up the calls behind it.
-const connDeadline = 5 * time.Second
+// PaneCloseIf keeps its connection idle during the final safety checks.
+const connDeadline = 30 * time.Second
 
-func newFakeHerdr(t *testing.T) *fakeHerdr {
+func newFakeHerdr(t *testing.T, concurrent ...bool) *fakeHerdr {
 	t.Helper()
 	// Under /tmp, not $TMPDIR: macOS limits unix socket paths to 104 bytes.
-	dir, err := os.MkdirTemp("/tmp", "hf")
-	if err != nil {
-		t.Fatal(err)
+	var dir string
+	if runtime.GOOS == "windows" {
+		dir = t.TempDir()
+	} else {
+		var err error
+		dir, err = os.MkdirTemp("/tmp", "hf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
 	f := &fakeHerdr{sock: filepath.Join(dir, "h.sock"), on: map[string]func(map[string]any) any{},
 		screen: map[string]string{}, ansi: map[string]string{}}
 	ln, err := herdr.Listen(f.sock)
@@ -97,7 +105,11 @@ func newFakeHerdr(t *testing.T) *fakeHerdr {
 			if err != nil {
 				return
 			}
-			f.serveConn(c) // one at a time: the recorded order is the order the node made the calls
+			if len(concurrent) > 0 && concurrent[0] {
+				go f.serveConn(c) // a guarded close keeps an idle connection open during its last reads
+			} else {
+				f.serveConn(c) // preserve request order in tests that assert a serial trace
+			}
 		}
 	}()
 	return f
@@ -137,7 +149,9 @@ func (f *fakeHerdr) serveConn(c net.Conn) {
 		}
 		result = map[string]any{"read": map[string]any{"text": text}}
 	}
-	f.log = append(f.log, call)
+	if req.Method != "ping" { // the server's version (herdr.Client.ServerVersion): a read, not something the node did
+		f.log = append(f.log, call)
+	}
 	hooks := slices.Clone(f.hooks)
 	limit := f.replyLimit
 	f.mu.Unlock()
@@ -331,13 +345,19 @@ func agentOf(kind, session, status, pane, tab, ws, cwd, title string) map[string
 // herdrNode is a Node wired to a fresh fake herdr, with a temp home (~/.claude/projects exists, empty) and every map
 // the herdr paths touch. The two package-level caches that outlive a test (the offline list and the compatible CLI's panes and
 // statuses) are cleared before and after it; the other caches are keyed by the test's own temp paths.
-func herdrNode(t *testing.T) (*Node, *fakeHerdr, string) {
+func herdrNode(t *testing.T, concurrent ...bool) (*Node, *fakeHerdr, string) {
 	t.Helper()
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	// herdr's config is the temp home's, not one the environment points at (herdr.WorktreesDir)
 	t.Setenv("HERDR_CONFIG_PATH", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
-	f := newFakeHerdr(t)
+	// The fixture's claudes are this test process or made-up pids: their engine pane variables are the fixture's, not those
+	// of the terminal the tests were started in (a developer's herdr pane would otherwise make every claude "driven"
+	// there, and a send would type into that pane instead of being refused). A test that wants a pane sets its own.
+	oldPaneEnv := paneEnvOfPID
+	paneEnvOfPID = func(int) map[string]string { return nil }
+	t.Cleanup(func() { paneEnvOfPID = oldPaneEnv })
+	f := newFakeHerdr(t, concurrent...)
 	n, home := testNode(t)
 	n.hosts, n.dir, n.bin = herdrHosts(&herdr.Client{Socket: f.sock}), filepath.Join(home, ".persona"), "/tmp/persona-test/personad"
 	n.panes, n.panePIDs, n.modes, n.driving = map[string]string{}, map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
@@ -360,7 +380,8 @@ func herdrNode(t *testing.T) (*Node, *fakeHerdr, string) {
 	withFirstPromptWaits(t, 400*time.Millisecond, 3*time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
 	n.firstPromptParent = ctx
-	t.Cleanup(n.engLists.Wait) // a prompt check can still request a list before it stops
+	t.Cleanup(n.resumeWait.Wait) // background herdr resume reports can still write n.dir (op-guard) or call the fake socket
+	t.Cleanup(n.engLists.Wait)   // a prompt check can still request a list before it stops
 	t.Cleanup(func() {
 		cancel()           // assertions are finished; do not wait out recovery on a fake that never writes a transcript
 		n.firstWait.Wait() // before restoring waits or closing the socket used by an in-flight check
@@ -380,11 +401,17 @@ func withFirstPromptWaits(t *testing.T, wait, recover time.Duration) {
 // request runs one hub request through the node's handler; the result comes back as decoded JSON.
 func request(t *testing.T, n *Node, method string, params map[string]any) (map[string]any, error) {
 	t.Helper()
+	return requestCtx(t, context.Background(), n, method, params)
+}
+
+// requestCtx is request with ctx as the hub's call (its deadline, as the hub gives it).
+func requestCtx(t *testing.T, ctx context.Context, n *Node, method string, params map[string]any) (map[string]any, error) {
+	t.Helper()
 	b, err := json.Marshal(params)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := n.handle(context.Background(), method, b)
+	res, err := n.handle(ctx, method, b)
 	out := map[string]any{}
 	if res != nil {
 		rb, _ := json.Marshal(res)

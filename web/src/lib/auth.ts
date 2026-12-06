@@ -1,6 +1,8 @@
 import { storedCredentials } from "./compatibility";
-import { api, ApiError, setPairedToken } from "./api";
+import { api, ApiError, clearTemporaryViewToken, isViewLinkToken, setPairedToken, setTemporaryViewToken, setToken } from "./api";
 import { formatDate, t } from "../i18n";
+
+export { isViewLinkToken };
 
 function browserName() {
   const ua = navigator.userAgent;
@@ -13,14 +15,28 @@ function browserName() {
  *  sign-in here names it in `replaces`, so the hub takes it off then. */
 export const UNREVOKED_KEY = "persona.unrevokedTokenId";
 
-export const unrevokedTokenId = (): string => localStorage.getItem(UNREVOKED_KEY) ?? "";
+export const unrevokedTokenId = (): string => {
+  try {
+    return localStorage.getItem(UNREVOKED_KEY) ?? "";
+  } catch {
+    return "";
+  }
+};
 
 export function keepUnrevoked(id: string) {
-  localStorage.setItem(UNREVOKED_KEY, id);
+  try {
+    localStorage.setItem(UNREVOKED_KEY, id);
+  } catch {
+    // blocked or full storage must not interrupt sign-out
+  }
 }
 
 export function forgetUnrevoked() {
-  if (localStorage.getItem(UNREVOKED_KEY) !== null) localStorage.removeItem(UNREVOKED_KEY);
+  try {
+    if (localStorage.getItem(UNREVOKED_KEY) !== null) localStorage.removeItem(UNREVOKED_KEY);
+  } catch {
+    // blocked storage must not interrupt sign-in
+  }
 }
 
 /** The name this browser's device token goes by on the hub, with the day it signed in: two browsers of the same kind
@@ -30,9 +46,9 @@ export function deviceName(now: Date = new Date()) {
 }
 
 // pairToken turns what was pasted on the login page into the token to try: a bare token (the hub's, `jp_…`, `jd_…`)
-// as it is; the token in a `persona://pair?…` / `persona://pair?…` link (what `personad hub pair` prints for the app);
-// or the token in any link carrying `?token=…` or `#token=…`. Anything else comes back trimmed, so the hub turns it
-// down as before.
+// as it is, or the token from `?token=…` or `#token=…` in a link. For app pairing links, `url`, `alt` and `via`
+// are routing hints for native clients. Browser sign-in sends the extracted token to the hub serving this page.
+// Anything else comes back trimmed for the hub to validate.
 export function pairToken(input: string): string {
   const t = input.trim();
   if (!/^[a-z][a-z0-9+.-]*:/i.test(t)) return t;
@@ -74,6 +90,51 @@ export async function pair(input: string): Promise<void> {
   }
   if (tokenId === undefined) setPairedToken(use);
   else setPairedToken(use, tokenId);
+}
+
+/** Validate a short-lived read-only view link token (`jv_...`) and keep it only for the current tab session without
+ *  exchanging for a permanent device credential or writing to localStorage. */
+export async function enterTemporaryView(input: string): Promise<void> {
+  const t = pairToken(input);
+  if (!isViewLinkToken(t)) throw new ApiError(401, "invalid token", { code: "invalid_token" });
+  await api("/machines", { token: t });
+  setTemporaryViewToken(t);
+}
+
+/** Resolve a token extracted from the page URL (`#token=…` / `?token=…`).
+ *  Keeps an already-valid persistent credential intact; when a stale persistent credential is rejected
+ *  and a `jv_` view link is opened, clears the rejected persistent credential so it cannot shadow
+ *  the temporary view token in `getToken()`. */
+export async function openLinkedToken(token: string): Promise<void> {
+  const viewLink = isViewLinkToken(token);
+  const persistent = storedCredentials().token;
+  let persistentRejected = false;
+  if (persistent) {
+    try {
+      await api("/machines", { token: persistent });
+      return;
+    } catch (err) {
+      persistentRejected = err instanceof ApiError && (err.status === 401 || err.status === 403);
+    }
+  }
+  if (!viewLink) {
+    await pair(token);
+    return;
+  }
+  if (persistentRejected) setToken("");
+  await enterTemporaryView(token);
+  if (storedCredentials().token) {
+    // Persistent check failed with a non-401/403 error while the hub accepted the view link:
+    // re-check the persistent token before clearing it so a transient glitch never discards a
+    // valid sign-in, while a persistently unusable credential cannot shadow the validated view token.
+    try {
+      await api("/machines", { token: persistent });
+      clearTemporaryViewToken();
+    } catch {
+      setToken("");
+      setTemporaryViewToken(pairToken(token));
+    }
+  }
 }
 
 // takeToken finds a token in a link (`?token=…`, or `#token=…`, which never reaches the server) and returns it with

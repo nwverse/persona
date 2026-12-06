@@ -101,6 +101,19 @@ func (h *hookTurns) agent(id string, pid int, start string, now time.Time) {
 	t.pid, t.start = pid, start
 }
 
+// process is the claude process the session's hooks last ran under (pid, its start mark), 0 when they have not said.
+func (h *hookTurns) process(id string) (pid int, start string) {
+	if h == nil {
+		return 0, ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if t := h.m[id]; t != nil {
+		return t.pid, t.start
+	}
+	return 0, ""
+}
+
 // canBypass: the session's claude was started so that Allow All is in its shift+tab cycle (#1379).
 func (h *hookTurns) canBypass(id string) bool {
 	if h == nil {
@@ -249,12 +262,35 @@ func sameProcess(pid int, start string) bool {
 		return false
 	}
 	if start != "" {
-		if cur := procStartMark(pid); cur != "" || strings.HasPrefix(start, "linux:") || strings.HasPrefix(start, "windows:") {
+		if cur := procStartMark(pid); cur != "" || strings.HasPrefix(start, "linux:") || strings.HasPrefix(start, "windows:") || strings.HasPrefix(start, "darwin:") {
 			return cur == start
 		}
 	}
 	return alive(pid)
 }
 
-// processAlive is sameProcess; a variable so tests can say who lives.
-var processAlive = sameProcess
+// processAliveFn is sameProcess; guarded by processAliveMu so tests swapping it in cleanup never race with
+// background notifySessions goroutines reading it.
+var (
+	processAliveMu sync.RWMutex
+	processAliveFn = sameProcess
+)
+
+func processAlive(pid int, start string) bool {
+	processAliveMu.RLock()
+	fn := processAliveFn
+	processAliveMu.RUnlock()
+	return fn(pid, start)
+}
+
+func swapProcessAlive(fn func(int, string) bool) func() {
+	processAliveMu.Lock()
+	was := processAliveFn
+	processAliveFn = fn
+	processAliveMu.Unlock()
+	return func() {
+		processAliveMu.Lock()
+		processAliveFn = was
+		processAliveMu.Unlock()
+	}
+}

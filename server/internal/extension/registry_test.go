@@ -45,10 +45,35 @@ func (s *memStore) Extensions(context.Context) ([]Record, error) {
 	return out, nil
 }
 
-func (s *memStore) PutExtension(_ context.Context, r Record) error {
+func (s *memStore) PutExtension(ctx context.Context, r Record) error {
+	return s.PutExtensionPlan(ctx, []Record{r})
+}
+
+func (s *memStore) PutExtensionPlan(_ context.Context, records []Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.rows[r.StorageKey()] = r
+	for _, r := range records {
+		if r.ExpectedConfig != nil {
+			current, ok := s.rows[r.StorageKey()]
+			if ok {
+				old := current.Config
+				if len(old) == 0 {
+					old = json.RawMessage(`{}`)
+				}
+				if !sameJSON(old, r.ExpectedConfig) {
+					return ErrSettingsMoved
+				}
+			}
+		}
+	}
+	for _, r := range records {
+		deleted := slices.Clone(r.DeleteSecrets)
+		r.ExpectedConfig, r.DeleteSecrets = nil, nil
+		s.rows[r.StorageKey()] = r
+		for _, name := range deleted {
+			delete(s.secrets[r.StorageKey()], name)
+		}
+	}
 	return nil
 }
 
@@ -1132,7 +1157,10 @@ func TestRegistrySnapshotsAreIndependent(t *testing.T) {
 		Record: Record{
 			ID: "alpha", Enabled: true,
 			Manifest: json.RawMessage(`{"name":"original"}`), Config: json.RawMessage(`{"value":"original"}`),
-			Aliases: []string{"old-alpha"}, Granted: Permissions{Network: []string{"example.invalid"}, Hub: []string{"sessions:read"}},
+			Aliases: []string{"old-alpha"}, Granted: Permissions{
+				Network: []string{"example.invalid"}, Hub: []string{"sessions:read"},
+				Browser: &BrowserPermission{Sites: []string{"https://example.invalid"}},
+			},
 			DisabledContributions: []string{"tools/disabled"}, Remote: &Remote{RPCSocket: "original.sock"},
 		},
 		Manifest: &Manifest{}, Full: &Manifest{}, Schema: &Schema{}, Warnings: []string{"original warning"},
@@ -1156,6 +1184,7 @@ func TestRegistrySnapshotsAreIndependent(t *testing.T) {
 	copy.Record.Aliases[0] = "changed"
 	copy.Record.Granted.Network[0] = "changed"
 	copy.Record.Granted.Hub[0] = "changed"
+	copy.Record.Granted.Browser.Sites[0] = "https://changed.invalid"
 	copy.Record.DisabledContributions[0] = "changed"
 	copy.Record.Remote.RPCSocket = "changed.sock"
 	copy.Warnings[0] = "changed"
@@ -1167,12 +1196,15 @@ func TestRegistrySnapshotsAreIndependent(t *testing.T) {
 		t.Fatal("mutating a snapshot changed the registry entry")
 	}
 	fresh := r.Snapshots()[0]
-	if fresh == copy || fresh.Record.Remote == copy.Record.Remote || string(fresh.Record.Config) != `{"value":"original"}` {
+	if fresh == copy || fresh.Record.Remote == copy.Record.Remote || fresh.Record.Granted.Browser == copy.Record.Granted.Browser ||
+		string(fresh.Record.Config) != `{"value":"original"}` {
 		t.Fatal("a later snapshot reused a previous snapshot's mutable state")
 	}
 	p.Record.Config[0] = '['
 	p.Record.Remote.RPCSocket = "updated.sock"
-	if string(fresh.Record.Config) != `{"value":"original"}` || fresh.Record.Remote.RPCSocket != "original.sock" {
+	p.Record.Granted.Browser.Sites[0] = "https://updated.invalid"
+	if string(fresh.Record.Config) != `{"value":"original"}` || fresh.Record.Remote.RPCSocket != "original.sock" ||
+		fresh.Record.Granted.Browser.Sites[0] != "https://example.invalid" {
 		t.Fatal("registry changes reached an earlier snapshot")
 	}
 }

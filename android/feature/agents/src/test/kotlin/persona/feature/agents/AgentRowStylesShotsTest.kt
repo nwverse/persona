@@ -36,7 +36,6 @@ import org.robolectric.annotation.Config
 import persona.core.contracts.*
 import persona.core.contracts.api.*
 import persona.core.designsystem.AppStyle
-import persona.core.designsystem.HomeChrome
 import persona.core.designsystem.LocalHomeChrome
 import persona.core.designsystem.PersonaTheme
 import persona.core.domain.sort.AgentGrouping
@@ -44,11 +43,14 @@ import persona.core.domain.sort.AgentListDisplay
 import persona.core.navigation.AppTab
 import persona.core.navigation.Navigator
 import java.io.File
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
 
 /**
  * The Agents list's row styles on Glass (#4338 A9, iOS `AgentRowStyles.swift`): Avatar, Two Lines, State Cards and
  * Compact List in By Repository and By Status, light and dark, on the sessions of `AgentRowContentShotsTest` (two
- * computers; needs you, working, background waiting, muted, unread, awaiting reply, seen). Then ⋯ › Display, and
+ * computers; needs you, working, background waiting, muted, unread, awaiting reply, seen). Then Display in list settings, and
  * Brief's Compact / Detailed left as they were. PNGs in `build/row-styles-shots/`.
  */
 @RunWith(AndroidJUnit4::class)
@@ -57,6 +59,7 @@ import java.io.File
 class AgentRowStylesShotsTest {
     @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
 
+    private val clock = Clock.fixed(Instant.parse("2026-01-01T00:08:00Z"), ZoneOffset.UTC)
     private val sessions = listOf(
         """"machine_id":"mac","session_id":"needs","title":"Approve the migration","state":"needs_you","cwd":"/code/app","pane_id":"w1:p1",
            "space_id":"s1","space_name":"app","slot_id":"t1","slot_index":1,"model":"claude-opus-4-6","last_text":"Run the database migration on staging?"""",
@@ -88,11 +91,11 @@ class AgentRowStylesShotsTest {
     @Test fun glassLight() = shoot(dark = false)
     @Test fun glassDark() = shoot(dark = true)
 
-    /** Glass's ⋯ offers iOS's four under Display, one checked; Brief keeps Compact and Detailed (decision 8). */
+    /** Glass offers iOS's four under Display, one checked; Brief keeps Compact and Detailed (decision 8). */
     @Test fun displayInTheListSettings() {
         val model = open()
         val out = File(System.getProperty("persona.shots") ?: "build/row-styles-shots").also { it.mkdirs() }
-        rule.onNodeWithContentDescription("List settings").performClick()
+        rule.reselectAgentsTab()
         rule.waitForIdle()
         for (d in listOf(false, true)) {
             rule.runOnIdle { dark = d }
@@ -131,7 +134,8 @@ class AgentRowStylesShotsTest {
         rule.waitForIdle()
         val needs = said("Approve the migration")
         assertTrue(needs.toString(), "Needs you  Run the database migration on staging?" in needs)
-        assertTrue(needs.toString(), "Terminal" in needs)
+        assertTrue(needs.toString(), "In a tab" in needs)
+        assertTrue(needs.toString(), "8 min ago" in needs)
         // Two Lines has no line for the model.
         assertTrue(said("Fix the login bug").none { "Sonnet" in it })
     }
@@ -162,8 +166,8 @@ class AgentRowStylesShotsTest {
         }))
         rule.setContent {
             PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
-                CompositionLocalProvider(LocalHomeChrome provides HomeChrome(emptyList(), "Agents", onSelect = {}, leading = {})) {
-                    AgentsScreen(model, Nowhere, AgentsMetadata())
+                CompositionLocalProvider(LocalHomeChrome provides agentsHomeChrome) {
+                    AgentsScreen(model, Nowhere, AgentsMetadata(), clock = clock)
                 }
             }
         }

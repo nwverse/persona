@@ -2,30 +2,44 @@ package hub
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/netaddr"
 )
 
+const (
+	cloudflareDefaultAPI = "https://api.cloudflare.com/client/v4"
+	alidnsDefaultAPI     = "https://alidns.aliyuncs.com"
+	cloudflareAutoTTL    = 1
+	cloudflareMinTTL     = 30
+	ddnsMaxTTL           = 86400
+	ddnsMaxResponseBytes = 1 << 20
+)
+
 // DDNSConfig optionally publishes the hub's stable addresses.
-// TODO: Add Alibaba Cloud DNS and DNSPod providers later.
+// TODO: Add DNSPod provider later.
 type DDNSConfig struct {
-	Provider   string `json:"provider"`
-	Record     string `json:"record"`
-	ZoneID     string `json:"zone_id,omitempty"`
-	TokenFile  string `json:"token_file,omitempty"`
-	WebhookURL string `json:"webhook_url,omitempty"`
-	TTL        int    `json:"ttl,omitempty"`
+	Provider       string   `json:"provider"`
+	Record         string   `json:"record"`
+	Domain         string   `json:"domain,omitempty"`
+	ZoneID         string   `json:"zone_id,omitempty"`
+	TokenFile      string   `json:"token_file,omitempty"`
+	WebhookURL     string   `json:"webhook_url,omitempty"`
+	TTL            int      `json:"ttl,omitempty"`
+	IPv4Interfaces []string `json:"ipv4_interfaces,omitempty"`
 }
 
 type ddnsAddresses struct {
@@ -36,30 +50,42 @@ type ddnsAddresses struct {
 
 // All mutable updater state belongs to run's goroutine.
 type ddnsUpdater struct {
-	cfg       DDNSConfig
-	advertise []string
-	client    *http.Client
-	api       string
-	list      func() ([]netaddr.Addr, error)
-	logf      func(string, ...any)
-	wake      chan struct{}
-	retryMin  time.Duration
-	retryMax  time.Duration
-	selected  netaddr.Addr
-	published ddnsAddresses
+	cfg          DDNSConfig
+	advertise    []string
+	client       *http.Client
+	api          string
+	list         func() ([]netaddr.Addr, error)
+	logf         func(string, ...any)
+	now          func() time.Time
+	nonce        func() (string, error)
+	wake         chan struct{}
+	retryMin     time.Duration
+	retryMax     time.Duration
+	selected     netaddr.Addr
+	selectedIPv4 netaddr.Addr
+	published    ddnsAddresses
+}
+
+func defaultDDNSAPI(provider string) string {
+	switch provider {
+	case "alidns":
+		return alidnsDefaultAPI
+	default:
+		return cloudflareDefaultAPI
+	}
 }
 
 func newDDNSUpdater(cfg DDNSConfig, advertise []string, logf func(string, ...any)) *ddnsUpdater {
 	cfg.Record = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(cfg.Record)), ".")
-	if cfg.TTL == 0 {
-		cfg.TTL = 1 // Cloudflare's automatic TTL.
-	}
+	cfg.Domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(cfg.Domain)), ".")
+	cfg.IPv4Interfaces = append([]string(nil), cfg.IPv4Interfaces...)
 	return &ddnsUpdater{
 		cfg: cfg, advertise: append([]string(nil), advertise...), logf: logf,
 		client: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
-		api: "https://api.cloudflare.com/client/v4", list: netaddr.List,
+		api: defaultDDNSAPI(cfg.Provider), list: netaddr.List,
+		now: time.Now, nonce: randomAlidnsNonce,
 		wake: make(chan struct{}, 1), retryMin: time.Second, retryMax: 5 * time.Minute,
 	}
 }
@@ -128,6 +154,10 @@ func (d *ddnsUpdater) update(ctx context.Context) error {
 	if d.cfg.Record == "" || !strings.Contains(d.cfg.Record, ".") {
 		return errors.New("public.ddns.record must be a full domain name")
 	}
+	ipv4Patterns, err := validateDDNSIPv4Interfaces(d.cfg.IPv4Interfaces)
+	if err != nil {
+		return err
+	}
 	addrs, err := d.list()
 	if err != nil {
 		return errors.New("cannot discover stable DDNS addresses")
@@ -139,23 +169,34 @@ func (d *ddnsUpdater) update(ctx context.Context) error {
 	} else {
 		d.selected = netaddr.Addr{}
 	}
-	// Neither public_url nor an automatically discovered IPv4 proves public ingress.
-	for _, raw := range d.advertise {
-		endpoint, ok := configuredEndpoint(raw, "https", 443, time.Time{})
-		if !ok {
-			continue
+	if len(ipv4Patterns) > 0 {
+		if selected, ok := selectDDNSIPv4(addrs, ipv4Patterns, d.selectedIPv4); ok {
+			d.selectedIPv4 = selected
+			next.IPv4 = selected.IP.Unmap().WithZone("").String()
+		} else {
+			d.selectedIPv4 = netaddr.Addr{}
 		}
-		u, _ := url.Parse(endpoint.URL)
-		ip, err := netip.ParseAddr(u.Hostname())
-		if err == nil && ip.Zone() == "" && netaddr.Classify(ip) == netaddr.PublicIPv4 {
-			next.IPv4 = ip.Unmap().String()
-			break
+	}
+	// Automatic IPv4 discovery stays disabled unless ipv4_interfaces is configured:
+	// neither public_url nor an arbitrary local IPv4 proves public ingress.
+	if next.IPv4 == "" {
+		for _, raw := range d.advertise {
+			endpoint, ok := configuredEndpoint(raw, "https", 443, time.Time{})
+			if !ok {
+				continue
+			}
+			u, _ := url.Parse(endpoint.URL)
+			ip, err := netip.ParseAddr(u.Hostname())
+			if err == nil && ip.Zone() == "" && netaddr.Classify(ip) == netaddr.PublicIPv4 {
+				next.IPv4 = ip.Unmap().String()
+				break
+			}
 		}
 	}
 	if next == d.published || (next.IPv6 == "" && next.IPv4 == "") {
 		return nil
 	}
-	token, err := ddnsToken(d.cfg.TokenFile, d.cfg.Provider == "cloudflare")
+	token, err := ddnsToken(d.cfg.TokenFile, d.cfg.Provider == "cloudflare" || d.cfg.Provider == "alidns")
 	if err != nil {
 		return err
 	}
@@ -165,29 +206,157 @@ func (d *ddnsUpdater) update(ctx context.Context) error {
 			return err
 		}
 	case "cloudflare":
-		if d.cfg.ZoneID == "" || (d.cfg.TTL != 1 && (d.cfg.TTL < 30 || d.cfg.TTL > 86400)) {
+		ttl := d.cfg.TTL
+		if ttl == 0 {
+			ttl = cloudflareAutoTTL // Cloudflare's automatic TTL.
+		}
+		if d.cfg.ZoneID == "" || (ttl != cloudflareAutoTTL && (ttl < cloudflareMinTTL || ttl > ddnsMaxTTL)) {
 			return errors.New("invalid Cloudflare zone_id or ttl")
 		}
-		// Remember each successful family separately so a partial failure is not republished.
-		for _, record := range []struct {
-			kind, address string
-			published     *string
-		}{
-			{"AAAA", next.IPv6, &d.published.IPv6},
-			{"A", next.IPv4, &d.published.IPv4},
-		} {
-			if record.address != "" && record.address != *record.published {
-				if err := d.cloudflare(ctx, token, record.kind, record.address); err != nil {
-					return err
-				}
-				*record.published = record.address
-			}
+		if err := d.publishFamilies(next, func(kind, address string) error {
+			return d.cloudflare(ctx, token, kind, address, ttl)
+		}); err != nil {
+			return err
+		}
+	case "alidns":
+		accessKeyID, accessKeySecret, err := alidnsCredentials(token)
+		if err != nil {
+			return err
+		}
+		rr, err := splitAlidnsRecord(d.cfg.Record, d.cfg.Domain)
+		if err != nil {
+			return err
+		}
+		if d.cfg.TTL < 0 || d.cfg.TTL > ddnsMaxTTL {
+			return errors.New("invalid Alibaba Cloud DNS ttl")
+		}
+		if err := d.publishFamilies(next, func(kind, address string) error {
+			return d.alidns(ctx, accessKeyID, accessKeySecret, rr, kind, address)
+		}); err != nil {
+			return err
 		}
 	default:
 		return errors.New("unsupported DDNS provider")
 	}
 	d.published = next
 	return nil
+}
+
+// publishFamilies remembers each successful family separately so a partial failure is not republished.
+func (d *ddnsUpdater) publishFamilies(next ddnsAddresses, publish func(kind, address string) error) error {
+	for _, record := range []struct {
+		kind, address string
+		published     *string
+	}{
+		{"AAAA", next.IPv6, &d.published.IPv6},
+		{"A", next.IPv4, &d.published.IPv4},
+	} {
+		if record.address != "" && record.address != *record.published {
+			if err := publish(record.kind, record.address); err != nil {
+				return err
+			}
+			*record.published = record.address
+		}
+	}
+	return nil
+}
+
+func validateDDNSIPv4Interfaces(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	patterns := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		p := strings.TrimSpace(entry)
+		if p == "" {
+			return nil, errors.New("public.ddns.ipv4_interfaces entries must be an interface name or a non-empty prefix ending with '*'")
+		}
+		if star := strings.IndexByte(p, '*'); star >= 0 && (star != len(p)-1 || star == 0) {
+			return nil, errors.New("public.ddns.ipv4_interfaces entries must be an interface name or a non-empty prefix ending with '*'")
+		}
+		patterns = append(patterns, p)
+	}
+	return patterns, nil
+}
+
+func matchDDNSInterface(iface, pattern string) bool {
+	if prefix, wildcard := strings.CutSuffix(pattern, "*"); wildcard {
+		return strings.HasPrefix(strings.ToLower(iface), strings.ToLower(prefix))
+	}
+	return strings.EqualFold(iface, pattern)
+}
+
+func eligibleDDNSIPv4(a netaddr.Addr) bool {
+	if !a.IP.IsValid() || a.IP.Zone() != "" {
+		return false
+	}
+	ip := a.IP.Unmap()
+	if !ip.Is4() {
+		return false
+	}
+	if a.InterfaceFlags&net.FlagUp == 0 || a.InterfaceFlags&net.FlagLoopback != 0 {
+		return false
+	}
+	switch netaddr.Classify(ip) {
+	case netaddr.PublicIPv4, netaddr.PrivateIPv4, netaddr.SharedIPv4:
+	default:
+		return false
+	}
+	if a.ScopeKnown && a.Scope != 0 {
+		return false
+	}
+	if a.FlagsKnown && a.Flags&(netaddr.FlagDeprecated|netaddr.FlagTentative|netaddr.FlagDADFailed) != 0 {
+		return false
+	}
+	if a.LifetimesKnown && (a.PreferredLifetime == 0 || a.ValidLifetime == 0) {
+		return false
+	}
+	return true
+}
+
+// selectDDNSIPv4 evaluates patterns in priority order and returns the chosen eligible IPv4 address. Within the
+// highest-priority matching pattern, current is kept while it remains eligible to avoid flapping; if a higher-priority
+// pattern later becomes available, it takes precedence.
+func selectDDNSIPv4(addrs []netaddr.Addr, patterns []string, current netaddr.Addr) (netaddr.Addr, bool) {
+	curIP := current.IP.Unmap().WithZone("")
+	for _, pattern := range patterns {
+		var matched []netaddr.Addr
+		for _, a := range addrs {
+			if matchDDNSInterface(a.Interface, pattern) && eligibleDDNSIPv4(a) {
+				matched = append(matched, a)
+			}
+		}
+		if len(matched) == 0 {
+			continue
+		}
+		for _, a := range matched {
+			if a.Interface == current.Interface && a.IP.Unmap().WithZone("") == curIP {
+				return a, true
+			}
+		}
+		slices.SortFunc(matched, func(a, b netaddr.Addr) int {
+			aSec := a.FlagsKnown && a.Flags&netaddr.FlagTemporary != 0
+			bSec := b.FlagsKnown && b.Flags&netaddr.FlagTemporary != 0
+			if aSec != bSec {
+				if !aSec {
+					return -1
+				}
+				return 1
+			}
+			if n := cmp.Compare(a.Interface, b.Interface); n != 0 {
+				return n
+			}
+			if n := a.IP.Unmap().Compare(b.IP.Unmap()); n != 0 {
+				return n
+			}
+			if n := cmp.Compare(a.PrefixLen, b.PrefixLen); n != 0 {
+				return n
+			}
+			return cmp.Compare(a.InterfaceIndex, b.InterfaceIndex)
+		})
+		return matched[0], true
+	}
+	return netaddr.Addr{}, false
 }
 
 func ddnsToken(path string, required bool) (string, error) {
@@ -222,7 +391,7 @@ type ddnsCloudflareResponse struct {
 	Result  json.RawMessage `json:"result"`
 }
 
-func (d *ddnsUpdater) cloudflare(ctx context.Context, token, kind, address string) error {
+func (d *ddnsUpdater) cloudflare(ctx context.Context, token, kind, address string, ttl int) error {
 	base := d.api + "/zones/" + url.PathEscape(d.cfg.ZoneID) + "/dns_records"
 	query := url.Values{"type": {kind}, "name": {d.cfg.Record}, "per_page": {"2"}}
 	var response ddnsCloudflareResponse
@@ -255,7 +424,7 @@ func (d *ddnsUpdater) cloudflare(ctx context.Context, token, kind, address strin
 		Content string `json:"content"`
 		TTL     int    `json:"ttl"`
 		Proxied bool   `json:"proxied"`
-	}{kind, d.cfg.Record, address, d.cfg.TTL, false}
+	}{kind, d.cfg.Record, address, ttl, false}
 	return d.request(ctx, method, target, token, payload, &response)
 }
 
@@ -289,7 +458,7 @@ func (d *ddnsUpdater) request(ctx context.Context, method, target, token string,
 	}
 	if response != nil {
 		*response = ddnsCloudflareResponse{}
-		if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(response); err != nil {
+		if err := json.NewDecoder(io.LimitReader(res.Body, ddnsMaxResponseBytes)).Decode(response); err != nil {
 			return errors.New("invalid Cloudflare response")
 		}
 		if !response.Success {

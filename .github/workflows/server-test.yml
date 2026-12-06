@@ -11,14 +11,24 @@ jobs:
   server:
     name: Server ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        shard: [node, managers, other, build]
+        shard: [node, managers, other, build, core-node, core-managers, core-other]
+        include:
+          - shard: managers
+            recovery-drill: TestReferenceHubBuiltinSplitTableCutover/committed_restore_starts_previous_program
+          - shard: core-managers
+            recovery-drill: TestReferenceHubBuiltinSplitTableCutover/committed_restore_starts_previous_program
+          - shard: other
+            recovery-drill: TestReferenceStandaloneManagerSplitTableRecovery/post_commit_startup_failure
+          - shard: core-other
+            recovery-drill: TestReferenceStandaloneManagerSplitTableRecovery/post_commit_startup_failure
     env:
       CI_SERVER_SHARD: ${{ matrix.shard }}
+      CI_RECOVERY_DRILL: ${{ matrix.recovery-drill }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,15 +47,61 @@ jobs:
             ~/go/pkg/mod
             ~/.cache/go-build
           key: server-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.shard }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-${{ hashFiles('server/**/*.go', 'sdk/go/**/*.go') }}
+          # Core Node compiles the core server. Reuse its main cache when Core Managers has no entry yet.
           restore-keys: |
             server-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.shard }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
             server-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.shard }}-
+            ${{ matrix.shard == 'core-managers' && format('server-go-v1-{0}-{1}-{2}-core-node-{3}-', runner.os, runner.arch, steps.go.outputs.go-version, hashFiles('server/go.sum', 'sdk/go/go.sum')) || '' }}
       - uses: oven-sh/setup-bun@v2
-        if: matrix.shard == 'other'
+        if: matrix.shard == 'other' || matrix.shard == 'core-other'
         with:
           bun-version: '1.4.2'
+      - name: Load the hub AppArmor profile on the hosted test VM
+        if: matrix.shard == 'other'
+        shell: bash
+        run: |
+          security=$(docker info --format '{{json .SecurityOptions}}')
+          if [[ "$security" == *apparmor* ]]; then
+            if ! command -v apparmor_parser >/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends apparmor
+            fi
+            profiles=(deploy/docker/*.apparmor)
+            if [ "${#profiles[@]}" -ne 1 ] || [ ! -f "${profiles[0]}" ]; then
+              printf 'Expected one regular AppArmor profile file, found %s candidates\n' "${#profiles[@]}" >&2
+              exit 1
+            fi
+            sudo apparmor_parser -r "${profiles[0]}"
+          fi
+      - name: Install PostgreSQL 18 client tools
+        if: env.CI_RECOVERY_DRILL != ''
+        shell: bash
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-client-18
+          pg_bin=/usr/lib/postgresql/18/bin
+          "$pg_bin/pg_dump" --version
+          "$pg_bin/pg_restore" --version
+          printf '%s\n' "$pg_bin" >> "$GITHUB_PATH"
       - name: Server checks
-        run: scripts/ci/server.sh "$CI_SERVER_SHARD"
+        shell: bash
+        run: |
+          if [ -z "$CI_RECOVERY_DRILL" ]; then
+            exec scripts/ci/server.sh "$CI_SERVER_SHARD"
+          fi
+          log=$(mktemp "$RUNNER_TEMP/recovery-drill.XXXXXX")
+          trap 'rm -f "$log"' EXIT
+          scripts/ci/server.sh "$CI_SERVER_SHARD" | tee "$log"
+          drill=${CI_RECOVERY_DRILL%%/*}
+          # Go can report a passing parent when one of its recovery subtests skips.
+          if grep -Eq "^[[:blank:]]*--- SKIP: ${drill}[[:blank:]/]" "$log"; then
+            echo "::error::Recovery drill $drill or one of its subtests was skipped"
+            exit 1
+          fi
+          if ! grep -Eq "^[[:blank:]]*--- PASS: $CI_RECOVERY_DRILL " "$log"; then
+            echo "::error::Recovery drill $CI_RECOVERY_DRILL did not report a pass"
+            exit 1
+          fi
       - name: Save shard Go caches
         if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4

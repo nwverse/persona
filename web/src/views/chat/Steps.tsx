@@ -4,16 +4,20 @@ import { useState } from "react";
 import { imageURL } from "../../lib/api";
 import { compactionLabel } from "../../lib/compaction";
 import { clock } from "../../lib/format";
-import { openPanel } from "../../lib/panel";
-import { getSession } from "../../lib/store";
+import { openPanel, useReadOnlyFile } from "../../lib/panel";
+import { getSession, useStore, type State } from "../../lib/store";
 import { taskLabel, taskPill, taskSubject, wakeSummary, type Tone } from "../../lib/tasks";
 import type { Item } from "../../lib/types";
 import { Collapse, copyText, cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
-import { Markdown } from "../../ui/Markdown";
+import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { FoldedReport } from "./FoldedReport";
+import { useFullText } from "./FullText";
+import { withoutCutMark } from "../../lib/tool-detail";
 import { useChatContext } from "./chat-context";
-import { ChatImageViewer } from "./ImageViewer";
+import { ChatImageViewer } from "./LazyImageViewer";
+import type { GridPicture } from "./PhotoGrid";
+import { PhotoGrid } from "./LazyPhotos";
 import { t } from "../../i18n";
 
 function firstLine(s?: string) {
@@ -88,7 +92,7 @@ function Disclosure({
               },
             })}
             className={cx(
-              "inline-flex h-5.5 min-w-0 items-center truncate rounded-chip bg-hover-2 px-1.5 text-[11.5px] text-[#43464c] shadow-hairline dark:bg-field dark:text-ink-2",
+              "inline-flex h-5.5 min-w-0 items-center truncate rounded-chip bg-hover-2 px-1.5 text-[11.5px] text-ink-2 shadow-hairline dark:bg-field",
               mono && "font-mono",
               onChip && "cursor-pointer underline-offset-2 hover:text-accent-ink hover:underline dark:hover:text-accent-ink",
             )}
@@ -159,30 +163,34 @@ export function CompactDivider({ item }: { item: Item }) {
 
 export function NoticeRow({ item, mid, sid }: { item: Item; mid: string; sid: string }) {
   const { tasks, jumpToCall } = useChatContext();
+  const readOnly = useReadOnlyFile();
+  const full = useFullText(item.compact ? undefined : item, mid, sid);
   if (item.compact) return <CompactDivider item={item} />;
   const task = item.task;
   if (task) {
     const call = tasks.calls.get(item.id);
     const pill = taskPill(task, call ? tasks.startedAt.get(call) : undefined, item.ts);
     const out = task.output_file;
+    const detailText = full.taskDetail ?? (full.more ? withoutCutMark(task.detail ?? "") : task.detail ?? "");
     const detail = (
       <div className="flex flex-col gap-1.5 py-1">
         {task.kind === "shell" ? (
-          <Mono text={`$ ${task.detail || task.title || ""}`} />
+          <Mono text={`$ ${detailText || task.title || ""}`} />
         ) : task.kind === "agent" ? (
-          task.detail && (
-            <FoldedReport id={`notice:${item.id}`} text={task.detail} className="text-[12px] leading-relaxed">
-              <Markdown text={task.detail} small mid={mid} cwd={getSession(mid, sid)?.cwd} />
+          detailText && (
+            <FoldedReport id={`notice:${item.id}`} text={detailText} className="text-[12px] leading-relaxed">
+              <MarkdownOnDemand text={detailText} small mid={mid} cwd={getSession(mid, sid)?.cwd} />
             </FoldedReport>
           )
         ) : (
-          task.detail && <Mono text={task.detail} />
+          detailText && <Mono text={detailText} />
         )}
-        {task.kind === "monitor" && (task.status === "event" || !task.detail) && task.title && <p className="text-[12px] text-ink-3">{task.title}</p>}
+        {full.more}
+        {task.kind === "monitor" && (task.status === "event" || !detailText) && task.title && <p className="text-[12px] text-ink-3">{task.title}</p>}
         {out && (
           <button
             type="button"
-            onClick={() => openPanel({ kind: "file", mid, path: out, cwd: getSession(mid, sid)?.cwd })}
+            onClick={() => openPanel({ kind: "file", mid, path: out, cwd: getSession(mid, sid)?.cwd, ...(readOnly ? { readOnly: true } : {}) })}
             className="flex w-fit items-center gap-1.5 rounded-[6px] px-0.5 text-[12px] font-medium whitespace-nowrap text-accent-ink hover:underline"
           >
             <Icon name="read" size={12} />
@@ -209,7 +217,7 @@ export function NoticeRow({ item, mid, sid }: { item: Item; mid: string; sid: st
         chip={taskSubject(task, call ? tasks.descriptions.get(call) : undefined) || firstLine(item.text)}
         mono={task.kind === "shell"}
         status={pill ? <span className={cx("rounded-[4px] px-1 text-[10.5px] font-medium whitespace-nowrap", TONE[pill.tone])}>{pill.text}</span> : null}
-        detail={task.detail || task.title || out || (call && jumpToCall) ? detail : undefined}
+        detail={detailText || task.title || out || (call && jumpToCall) ? detail : undefined}
         items={item.id}
       />
     );
@@ -226,7 +234,10 @@ export function NoticeRow({ item, mid, sid }: { item: Item; mid: string; sid: st
   return (
     <div className="flex min-h-7 items-start gap-2 px-[3px] py-1 text-[12.5px] text-ink-2" data-items={item.id}>
       <Icon name="bell" size={13} className="mt-[3px] shrink-0 text-ink-3" />
-      <span className="min-w-0 leading-relaxed whitespace-pre-wrap">{item.text}</span>
+      <div className="flex min-w-0 flex-col">
+        <span className="min-w-0 leading-relaxed whitespace-pre-wrap">{full.text}</span>
+        {full.more}
+      </div>
     </div>
   );
 }
@@ -236,9 +247,51 @@ export function imageSrc(item: Item, mid: string, sid: string) {
   return imageURL(mid, sid, item.id);
 }
 
+const CHAT_IMAGE_PREVIEW = 800;
+
+function inlineImageSrc(item: Item, mid: string, sid: string, state: State): string | undefined {
+  if (item.image?.data) return imageSrc(item, mid, sid);
+  // Logical item URLs keep their public session identity. Capability follows the physical source.
+  const source = item.image?.source_machine ?? (item.id.startsWith("segment:") ? undefined : mid);
+  const machine = state.machines.find((m) => m.id === source);
+  if (!machine && source && !state.loaded) return undefined; // avoid fetching the original while capabilities load
+  // The original route can still serve stored history when the source is offline.
+  return machine?.online && machine.session_image_preview
+    ? imageURL(mid, sid, item.id, { preview: CHAT_IMAGE_PREVIEW, version: item.image?.version })
+    : imageSrc(item, mid, sid);
+}
+
+export function useInlineImageSrc(item: Item | undefined, mid: string, sid: string) {
+  return useStore((state) => item && inlineImageSrc(item, mid, sid, state));
+}
+
+/** A message's own images (image items): the grid, and the chat's image viewer from the one chosen. */
+export function MessagePictures({ items, mid, sid }: { items: Item[]; mid: string; sid: string }) {
+  const [open, setOpen] = useState<Item | null>(null);
+  const sources = useStore((state) => items.map((item) => inlineImageSrc(item, mid, sid, state)));
+  if (!items.length) return null;
+  const pictures = items.map((item, i): GridPicture => {
+    const w = item.image?.width,
+      h = item.image?.height;
+    return {
+      key: item.id,
+      label: t("chat-steps.view_image"),
+      ratio: w && h ? w / h : undefined,
+      draw: <img src={sources[i]} alt="" loading="lazy" decoding="async" className="size-full object-cover" />,
+      open: () => setOpen(item),
+    };
+  });
+  return (
+    <>
+      <PhotoGrid pictures={pictures} />
+      {open && <ChatImageViewer item={open} mid={mid} sid={sid} onClose={() => setOpen(null)} />}
+    </>
+  );
+}
+
 export function Thumb({ item, mid, sid, size = 132 }: { item: Item; mid: string; sid: string; size?: number }) {
   const [open, setOpen] = useState(false);
-  const src = imageSrc(item, mid, sid);
+  const src = useInlineImageSrc(item, mid, sid);
   const w = item.image?.width,
     h = item.image?.height;
   const ratio = w && h ? w / h : 1;
@@ -258,4 +311,3 @@ export function Thumb({ item, mid, sid, size = 132 }: { item: Item; mid: string;
     </>
   );
 }
-

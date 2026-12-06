@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -14,11 +16,6 @@ import (
 )
 
 // The finished push's decision and the unified states (fleet_push.go, fleet.go), moved from the hub's tests.
-
-// markStates is fillStateMarks with the machine's whole list.
-func (s *Service) markStates(machine string, list []proto.Session, now time.Time) {
-	s.fillStateMarks(machine, list, now, true)
-}
 
 func TestTurnTracker(t *testing.T) {
 	t0 := time.Date(2026, 10, 29, 10, 0, 0, 0, time.UTC)
@@ -196,6 +193,7 @@ func TestAgentState(t *testing.T) {
 		{proto.Session{Status: proto.StatusDone, UpdatedAt: now}, time.Time{}, proto.StateUnread},
 		{proto.Session{Status: proto.StatusDone, UpdatedAt: now}, now.Add(-time.Minute), proto.StateUnread},
 		{proto.Session{Status: proto.StatusDone, UpdatedAt: now}, now.Add(time.Second), proto.StateIdle},
+		{proto.Session{Status: proto.StatusDone, Archived: true, UpdatedAt: now}, time.Time{}, proto.StateIdle},
 		{proto.Session{Status: proto.StatusIdle, UpdatedAt: now}, time.Time{}, proto.StateIdle},
 		{proto.Session{Status: proto.StatusOffline}, time.Time{}, proto.StateOffline},
 		{proto.Session{Status: proto.StatusUnknown}, time.Time{}, proto.StateUnknown},
@@ -204,6 +202,70 @@ func TestAgentState(t *testing.T) {
 		if got := agentState(c.s, c.seen); got != c.want {
 			t.Errorf("case %d: %s, want %s", i, got, c.want)
 		}
+	}
+}
+
+// The question and the turn have independent lifetimes. Exercise the inventory used by
+// both the assistant conversation snapshot and the published Agent lists.
+func TestPendingCardUnseenResult(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	at := time.Now().UTC()
+	ft.hold(proto.Interaction{ID: "question", MachineID: "m1", SessionID: "chat", Kind: proto.IxQuestion})
+	for _, tc := range []struct {
+		name, status, reply, failure string
+		archived                     bool
+		seen                         time.Time
+		want                         bool
+	}{
+		{"finished after asking", proto.StatusDone, "The draft is ready.", "", false, time.Time{}, true},
+		{"previously opened", proto.StatusDone, "The draft is ready.", "", false, at.Add(-3 * time.Second), true},
+		{"seen within clock slack", proto.StatusDone, "The draft is ready.", "", false, at.Add(-2 * time.Second), false},
+		{"archived finished reply", proto.StatusDone, "The draft is ready.", "", true, time.Time{}, false},
+		{"still asking", proto.StatusWorking, "An earlier reply", "", false, time.Time{}, false},
+		{"waiting for permission", proto.StatusBlocked, "An earlier reply", "", false, time.Time{}, false},
+		{"seen on host", proto.StatusIdle, "The draft is ready.", "", false, time.Time{}, false},
+		{"failed turn", proto.StatusDone, "An earlier reply", "model error", false, time.Time{}, false},
+		{"no reply", proto.StatusDone, "", "", false, time.Time{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ft.s.fleet.mu.Lock()
+			ft.s.fleet.seen = map[[2]string]time.Time{{"m1", "chat"}: tc.seen}
+			ft.s.fleet.mu.Unlock()
+			raw := proto.Session{SessionID: "chat", Status: tc.status, Archived: tc.archived, UpdatedAt: at, LastText: tc.reply, TurnError: tc.failure}
+			row := ft.s.decorateInventory("m1", []proto.Session{raw}, false)[0]
+			data, err := json.Marshal(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Contains(string(data), `"unseen_result":true`)
+			if got != tc.want || row.State != proto.StateNeedsYou || row.PendingInteractions != 1 {
+				t.Errorf("unseen result %t, state %q, cards %d", got, row.State, row.PendingInteractions)
+			}
+		})
+	}
+}
+
+func TestMainCardAfterSilentRound(t *testing.T) {
+	s := newFleetTestNoStore(t).s
+	at := time.Now().UTC()
+	row := proto.Session{MachineID: "mac", SessionID: "main", State: proto.StateNeedsYou, Rev: 2,
+		PendingInteractions: 1, SeenAt: at, UnseenResult: true}
+	s.applyMainConversationAttention(&row, "main", "mac")
+	if row.UnseenResult || row.State != proto.StateNeedsYou {
+		t.Fatal("a pending visibility check exposed the main conversation's silent work")
+	}
+	row.UnseenResult = true
+	s.putConversationAttention(t.Context(), "mac", "main", conversationAttentionEntry{
+		Rev: 2, Silent: true, HasVisible: true, VisibleAt: at.Add(-time.Minute),
+	})
+	s.applyMainConversationAttention(&row, "main", "mac")
+	if row.UnseenResult || row.State != proto.StateNeedsYou || row.PendingInteractions != 1 {
+		t.Fatal("a silent round revived an already read reply or cleared its pending card")
+	}
+	row.UnseenResult, row.SeenAt = true, at.Add(-time.Hour)
+	s.applyMainConversationAttention(&row, "main", "mac")
+	if !row.UnseenResult || row.State != proto.StateNeedsYou {
+		t.Fatal("a silent round hid a previous unread reply behind its pending card")
 	}
 }
 
@@ -284,7 +346,7 @@ func TestBackgroundWaiting(t *testing.T) {
 }
 
 func TestMarkStates(t *testing.T) {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	t0 := time.Now()
 	list := []proto.Session{{SessionID: "a", State: proto.StateWorking}}
 	s.markStates("m", list, t0)
@@ -306,7 +368,7 @@ func TestMarkStates(t *testing.T) {
 // A session the node stops listing loses its state mark and its hook flag; other machines and listed sessions keep
 // theirs. A hook flag for a session not yet listed (its hook came before the list) is kept.
 func TestMarkStatesForgetsEndedSessions(t *testing.T) {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	// What a non-report-only hook.event records (NodeEvent; a bare Service has no fleet to take the event).
 	hook := func(machine, sid string) {
 		if s.fleet.hooked == nil {
@@ -469,5 +531,43 @@ func TestTurnError(t *testing.T) {
 		if (got != "") != tc.cut || kind != "" {
 			t.Errorf("turnError(%s, %q) = %q, %q", tc.state, tc.text, got, kind)
 		}
+	}
+}
+
+// A live terminal row whose node kept StatusBlocked (for example, a generic dialog or approval overlay confirmed by
+// the node's screen read, or before an approval card reaches the manager) must remain StateNeedsYou in the assistant
+// even when PendingInteractions is 0 and ActivityAt keeps advancing.
+func TestDecorateInventoryPreservesNodeBlockedStatus(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	s := ft.s
+
+	makeRaw := func(status string, activityAt time.Time) proto.Session {
+		at := activityAt
+		return proto.Session{
+			SessionID: "s1", Agent: "codex", CodexRoute: "terminal", AsksRead: true,
+			Status: status, AttentionReason: "waiting",
+			Activity: "Running command", ActivityAt: &at,
+			UpdatedAt: activityAt,
+		}
+	}
+
+	// Simulate the session already being in StateNeedsYou for 20s while ActivityAt advances.
+	s.fleet.mu.Lock()
+	s.fleet.stateSince = map[[2]string]stateMark{
+		{"m1", "s1"}: {state: proto.StateNeedsYou, at: time.Now().Add(-20 * time.Second)},
+	}
+	s.fleet.mu.Unlock()
+
+	for pass := 1; pass <= 2; pass++ {
+		out := s.decorateInventory("m1", []proto.Session{makeRaw(proto.StatusBlocked, time.Now().Add(-time.Second))}, true)
+		if len(out) != 1 || out[0].State != proto.StateNeedsYou || out[0].Status != proto.StatusBlocked {
+			t.Fatalf("pass %d: got state=%s status=%s, want needs_you/blocked", pass, out[0].State, out[0].Status)
+		}
+	}
+
+	// Once the node clears stale StatusBlocked after a fresh screen read and reports StatusWorking, the row becomes working.
+	outWorking := s.decorateInventory("m1", []proto.Session{makeRaw(proto.StatusWorking, time.Now().Add(-time.Second))}, true)
+	if len(outWorking) != 1 || outWorking[0].State != proto.StateWorking || outWorking[0].Status != proto.StatusWorking {
+		t.Fatalf("node-validated working: got state=%s status=%s, want working", outWorking[0].State, outWorking[0].Status)
 	}
 }

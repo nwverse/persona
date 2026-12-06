@@ -23,6 +23,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/acceptloop"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // RunCommand is personad's hidden subcommand that is the sandbox's first process on Linux: it carries the proxy's
@@ -53,6 +54,9 @@ type Plan struct {
 	Self string
 	// MemoryMB and CPUPercent cap it (Linux, with a systemd user scope).
 	MemoryMB, CPUPercent int
+	// OOMScoreAdj raises Linux /proc/self/oom_score_adj before bwrap starts (0: unset, 1..1000: positive eviction priority).
+	// Applied prior to bwrap so the child inherits it across bwrap's read-only /proc bind mount.
+	OOMScoreAdj int
 	// Scope: wrap it in systemd-run --user --scope for the caps.
 	Scope bool
 	// Env is the hub's environment, for what systemd-run needs to reach the user's manager.
@@ -73,13 +77,55 @@ type Mount struct {
 	DataFD int
 }
 
+// StatusReason identifies Persona-owned status text without deriving meaning from its rendered wording. Why remains
+// the default-language string for logs and old readers; Reason lets a later reader render the same fact in its language.
+type StatusReason struct {
+	Key  string    `json:"key"`
+	Args i18n.Args `json:"args,omitempty"`
+}
+
+// NewStatusReason makes a structured, localizable status reason. Its Error text is the legacy default wording.
+func NewStatusReason(key string, args i18n.Args) *StatusReason {
+	return &StatusReason{Key: key, Args: args}
+}
+
+// Error keeps the canonical default-language text used by logs and persisted why fields.
+func (r *StatusReason) Error() string { return r.Text(i18n.Default) }
+
+// Text renders the reason in lang. An unsupported requested language follows the product's English fallback.
+func (r *StatusReason) Text(lang i18n.Lang) string {
+	if r == nil {
+		return ""
+	}
+	if lang != "" {
+		lang = i18n.Resolve(string(lang))
+	}
+	return i18n.T(lang, r.Key, r.Args)
+}
+
+func statusWhy(lang i18n.Lang, why string, reason *StatusReason) string {
+	if reason != nil && reason.Key != "" {
+		return reason.Text(lang)
+	}
+	return why
+}
+
 // Support is what this machine can do.
 type Support struct {
 	OS          string
 	Bwrap       string // its path ("" none)
 	Scope       bool   // systemd-run --user --scope works
 	SandboxExec bool
-	Why         string // why there is no sandbox, when there is none
+	Why         string        // why there is no sandbox, when there is none
+	Reason      *StatusReason `json:"reason,omitempty"` // structured form of Persona-owned Why, when available
+}
+
+// WhyIn renders Persona-owned probe reasons in lang. A probe without metadata keeps its original diagnostic verbatim.
+func (s Support) WhyIn(lang i18n.Lang) string { return statusWhy(lang, s.Why, s.Reason) }
+
+func (s *Support) setReason(key string, args i18n.Args) {
+	s.Reason = NewStatusReason(key, args)
+	s.Why = s.Reason.Error()
 }
 
 // Available says whether programs can run in a sandbox here.
@@ -94,13 +140,33 @@ func (s Support) Available() bool {
 }
 
 var (
-	probeOnce sync.Once
-	probed    Support
+	// probeMu guards the probe's cache; probeFn runs the probe itself (tests replace it).
+	probeMu  sync.Mutex
+	probeFn  = probe
+	probed   Support
+	probedAt time.Time
+	probedOK bool
 )
 
-// Probe finds out once what this machine can do.
+// probeRetryInterval is how long a failed probe is reused before it is tried again. A missing bwrap is the exception
+// (see Probe): LookPath is cheap, so it is tried on every call and recovers the moment bwrap is installed.
+const probeRetryInterval = 2 * time.Second
+
+// Probe finds out what this machine can do. A machine that can sandbox is probed once. A machine that cannot is
+// probed again at most every probeRetryInterval (a broken mount stays cached so list endpoints do not spawn bwrap over
+// and over), except that a missing bwrap is checked on every call: LookPath costs microseconds and one installed a
+// moment ago is picked up at once (#13540).
 func Probe() Support {
-	probeOnce.Do(func() { probed = probe() })
+	probeMu.Lock()
+	defer probeMu.Unlock()
+	if probedOK {
+		return probed
+	}
+	if !probedAt.IsZero() && (probed.Reason == nil || probed.Reason.Key != "extension-status.sandbox_no_bwrap") && time.Since(probedAt) < probeRetryInterval {
+		return probed
+	}
+	probed, probedAt, probedOK = probeFn(), time.Now(), false
+	probedOK = probed.Available()
 	return probed
 }
 
@@ -112,19 +178,19 @@ func probe() Support {
 	case "linux":
 		path, err := exec.LookPath("bwrap")
 		if err != nil {
-			s.Why = i18n.T(i18n.Default, "extension-status.sandbox_no_bwrap")
+			s.setReason("extension-status.sandbox_no_bwrap", nil)
 			return s
 		}
 		dir, err := os.MkdirTemp("", "persona-sandbox-probe-*")
 		if err != nil {
-			s.Why = i18n.T(i18n.Default, "extension-sandbox.probe_tmp", i18n.Args{"err": err.Error()})
+			s.setReason("extension-sandbox.probe_tmp", i18n.Args{"err": err.Error()})
 			return s
 		}
 		defer os.RemoveAll(dir)
 		pkg, data, run := filepath.Join(dir, "pkg"), filepath.Join(dir, "data"), filepath.Join(dir, "run")
 		for _, d := range []string{pkg, data, run} {
 			if err := os.MkdirAll(d, 0o700); err != nil {
-				s.Why = i18n.T(i18n.Default, "extension-sandbox.probe_tmp", i18n.Args{"err": err.Error()})
+				s.setReason("extension-sandbox.probe_tmp", i18n.Args{"err": err.Error()})
 				return s
 			}
 		}
@@ -134,13 +200,13 @@ func probe() Support {
 		}
 		out, err := exec.CommandContext(ctx, path, bwrapProbeArgs(pkg, data, run, trueBin)...).CombinedOutput()
 		if err != nil {
-			s.Why = i18n.T(i18n.Default, "extension-status.sandbox_bwrap_start", i18n.Args{"err": firstLine(out, err)})
+			s.setReason("extension-status.sandbox_bwrap_start", i18n.Args{"err": firstLine(out, err)})
 			return s
 		}
 		// The namespaces alone are not enough: a container or a restricted user namespace may let bwrap make them and
 		// still refuse /proc, the tmpfs mounts or the read-only remount. Try the very mounts a start makes.
-		if why := probeMounts(ctx, path); why != "" {
-			s.Why = why
+		if reason := probeMounts(ctx, path); reason != nil {
+			s.Why, s.Reason = reason.Error(), reason
 			return s
 		}
 		s.Bwrap = path
@@ -151,41 +217,41 @@ func probe() Support {
 		}
 	case "darwin":
 		if _, err := os.Stat("/usr/bin/sandbox-exec"); err != nil {
-			s.Why = i18n.T(i18n.Default, "extension-status.sandbox_no_exec")
+			s.setReason("extension-status.sandbox_no_exec", nil)
 			return s
 		}
 		if out, err := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true").CombinedOutput(); err != nil {
-			s.Why = i18n.T(i18n.Default, "extension-status.sandbox_exec_start", i18n.Args{"err": firstLine(out, err)})
+			s.setReason("extension-status.sandbox_exec_start", i18n.Args{"err": firstLine(out, err)})
 			return s
 		}
 		s.SandboxExec = true
 	default:
-		s.Why = i18n.T(i18n.Default, "extension-status.sandbox_os", i18n.Args{"os": runtime.GOOS})
+		s.setReason("extension-status.sandbox_os", i18n.Args{"os": runtime.GOOS})
 	}
 	return s
 }
 
 // probeMounts runs true in a sandbox set up exactly as Linux sets one up, with throwaway directories for the
-// package, data, run directory and personad; "" when it starts, else why not.
-func probeMounts(ctx context.Context, bwrap string) string {
+// package, data, run directory and personad; nil when it starts, else a structured reason why not.
+func probeMounts(ctx context.Context, bwrap string) *StatusReason {
 	dir, err := os.MkdirTemp("", "persona-sandbox-probe-")
 	if err != nil {
-		return i18n.T(i18n.Default, "extension-status.sandbox_probe_dir", i18n.Args{"err": err.Error()})
+		return NewStatusReason("extension-status.sandbox_probe_dir", i18n.Args{"err": err.Error()})
 	}
 	defer os.RemoveAll(dir)
 	plan := Plan{Pkg: filepath.Join(dir, "pkg"), Data: filepath.Join(dir, "data"), Run: filepath.Join(dir, "run"), Self: filepath.Join(dir, "self")}
 	for _, d := range []string{plan.Pkg, plan.Data, plan.Run} {
 		if err := os.Mkdir(d, 0o700); err != nil {
-			return i18n.T(i18n.Default, "extension-status.sandbox_probe_dir", i18n.Args{"err": err.Error()})
+			return NewStatusReason("extension-status.sandbox_probe_dir", i18n.Args{"err": err.Error()})
 		}
 	}
 	if err := os.WriteFile(plan.Self, nil, 0o600); err != nil {
-		return i18n.T(i18n.Default, "extension-status.sandbox_probe_dir", i18n.Args{"err": err.Error()})
+		return NewStatusReason("extension-status.sandbox_probe_dir", i18n.Args{"err": err.Error()})
 	}
 	if out, err := exec.CommandContext(ctx, bwrap, append(linuxSetup(plan), "--", "true")...).CombinedOutput(); err != nil {
-		return i18n.T(i18n.Default, "extension-status.sandbox_mount", i18n.Args{"err": firstLine(out, err)})
+		return NewStatusReason("extension-status.sandbox_mount", i18n.Args{"err": firstLine(out, err)})
 	}
-	return ""
+	return nil
 }
 
 func firstLine(out []byte, err error) string {
@@ -208,7 +274,8 @@ func bwrapProbeArgs(pkg, data, run, trueBin string) []string {
 		args = append(args, "--ro-bind-try", d, d)
 	}
 	args = append(args,
-		"--proc", "/proc",
+		// Bind the outer procfs read-only rather than mounting another: the fresh PID namespace still controls visibility.
+		"--ro-bind", "/proc", "/proc",
 		"--dev", "/dev",
 		"--tmpfs", "/tmp",
 		"--tmpfs", "/run",
@@ -242,13 +309,21 @@ func Linux(bwrap string, plan Plan) (string, []string, []string) {
 	if plan.Strict {
 		env = ProxyEnv("")
 	} // the adapter explicitly addresses the fixed-identity broker
+	adj := ClampOOMScoreAdj(plan.OOMScoreAdj)
 	if !plan.Scope {
+		if adj > 0 && plan.Self != "" {
+			wrap := append([]string{RunCommand, "--oom-score-adj", strconv.Itoa(adj), "--", bwrap}, args...)
+			return plan.Self, wrap, env
+		}
 		return bwrap, args, env
 	}
 	unit := fmt.Sprintf("persona-ext-%s-%d", plan.ID, time.Now().UnixNano())
 	launcher := []string{bwrap}
 	if plan.Strict {
 		launcher = []string{plan.Self, RunCommand, "--resource-check", strconv.Itoa(plan.MemoryMB), strconv.Itoa(plan.CPUPercent), unit + ".scope", "--", bwrap}
+	}
+	if adj > 0 && plan.Self != "" {
+		launcher = append([]string{plan.Self, RunCommand, "--oom-score-adj", strconv.Itoa(adj), "--"}, launcher...)
 	}
 	scope := []string{"--user", "--scope", "--quiet", "--collect", "--unit", unit,
 		"-p", "MemoryMax=" + strconv.Itoa(plan.MemoryMB) + "M", "-p", "MemorySwapMax=0",
@@ -268,7 +343,7 @@ func linuxSetup(plan Plan) []string {
 	args := []string{"--die-with-parent"}
 	if plan.Strict {
 		args = append(args, "--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts", "--cap-drop", "ALL",
-			"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
+			"--ro-bind", "/proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
 			"--ro-bind", plan.Self, SelfPath, "--ro-bind", plan.ProxySocket, plan.ProxySocket)
 		for _, m := range plan.ReadOnly {
 			if m.DataFD > 0 {
@@ -283,7 +358,7 @@ func linuxSetup(plan Plan) []string {
 	for _, d := range systemDirs {
 		args = append(args, "--ro-bind-try", d, d)
 	}
-	args = append(args, "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
+	args = append(args, "--ro-bind", "/proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
 		"--ro-bind", plan.Pkg, plan.Pkg,
 		"--bind", plan.Data, plan.Data,
 		"--bind", plan.Run, plan.Run,
@@ -302,10 +377,17 @@ func linuxSetup(plan Plan) []string {
 	return args
 }
 
-// ProxyEnv points every common HTTP client at proxy, and nothing past it.
+// ProxyEnv points every common HTTP client at proxy, and nothing past it. Node's own fetch and WebSocket ignore these
+// variables unless NODE_USE_ENV_PROXY is set (Node 24.0 / 22.21 and later; older versions ignore it), so a sandboxed
+// Node program would otherwise dial straight out and fail with ENETUNREACH before the proxy ever sees it (#15707).
+// With no proxy (strict sandboxes, which address their broker explicitly) Node is not told to use one.
 func ProxyEnv(proxy string) []string {
-	return []string{"HTTP_PROXY=" + proxy, "HTTPS_PROXY=" + proxy, "http_proxy=" + proxy, "https_proxy=" + proxy,
+	env := []string{"HTTP_PROXY=" + proxy, "HTTPS_PROXY=" + proxy, "http_proxy=" + proxy, "https_proxy=" + proxy,
 		"ALL_PROXY=" + proxy, "all_proxy=" + proxy, "NO_PROXY=", "no_proxy="}
+	if proxy != "" {
+		env = append(env, "NODE_USE_ENV_PROXY=1")
+	}
+	return env
 }
 
 // toolsRule lets the program read its command-line programs (manifest.tools), when it has any.
@@ -421,9 +503,14 @@ func linksOn(p string) []string {
 	return links
 }
 
+var verifyResources = VerifyResources
+
 // Run is RunCommand: carry the sandbox's loopback port to the proxy's socket, run the program with this process's
 // stdin, stdout and stderr, pass on the signals the hub sends, and exit as it does.
 func Run(args []string, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "--oom-score-adj" {
+		return runOOMScoreAdjExec(args[1:], stderr)
+	}
 	if len(args) > 0 && args[0] == "--development-exec" {
 		return runDevelopmentExec(args[1:], stderr)
 	}
@@ -436,17 +523,11 @@ func Run(args []string, stderr io.Writer) int {
 		if mErr != nil || cErr != nil {
 			return 2
 		}
-		if err := VerifyResources(memory, cpu, args[3]); err != nil {
+		if err := verifyResources(memory, cpu, args[3]); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		cmd := exec.Command(args[5], args[6:]...)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, stderr
-		if err := cmd.Run(); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return 0
+		return runSupervised(args[5], args[6:], stderr, stderr)
 	}
 	var sock, listen string
 	var dev []string
@@ -477,7 +558,7 @@ func Run(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "sandbox: --proxy-socket <path> --listen <addr> -- <command> …")
 		return 2
 	}
-	ln, err := net.Listen("tcp", listen)
+	ln, err := osproc.Listen("tcp", listen)
 	if err != nil {
 		fmt.Fprintf(stderr, "sandbox: %v\n", err)
 		return 1
@@ -487,20 +568,38 @@ func Run(args []string, stderr io.Writer) int {
 	if dev != nil {
 		return runDevelopmentChild(append(dev, args...), SelfPath, stderr)
 	}
-	cmd := exec.Command(args[1], args[2:]...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(stderr, "sandbox: %v\n", err)
-		return 127
-	}
+	return runSupervised(args[1], args[2:], os.Stderr, stderr)
+}
+
+func runSupervised(name string, args []string, childStderr, errOut io.Writer) int {
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	cmd := exec.Command(name, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, childStderr
+	if err := cmd.Start(); err != nil {
+		signal.Stop(sigs)
+		fmt.Fprintf(errOut, "sandbox: %v\n", err)
+		return 127
+	}
+	proc := cmd.Process
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
-		for s := range sigs {
-			_ = cmd.Process.Signal(s)
+		defer wg.Done()
+		for {
+			select {
+			case s := <-sigs:
+				_ = proc.Signal(s)
+			case <-done:
+				return
+			}
 		}
 	}()
-	err = cmd.Wait()
+	err := cmd.Wait()
+	signal.Stop(sigs)
+	close(done)
+	wg.Wait()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		if st, ok := exit.Sys().(syscall.WaitStatus); ok && st.Signaled() {
@@ -509,6 +608,7 @@ func Run(args []string, stderr io.Writer) int {
 		return exit.ExitCode()
 	}
 	if err != nil {
+		fmt.Fprintf(errOut, "sandbox: %v\n", err)
 		return 1
 	}
 	return 0

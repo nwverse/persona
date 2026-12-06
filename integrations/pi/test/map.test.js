@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { branchItems, branchKey, entryItems, imageOf, lastText, toolInput, toolName } from '../lib/map.js'
+import { branchItems, branchKey, callName, entryItems, imageOf, lastText, toolInput, toolName } from '../lib/map.js'
 
 const msg = (id, parentId, message) => ({ type: 'message', id, parentId, timestamp: '2026-11-01T10:00:00.000Z', message })
 
@@ -43,6 +43,14 @@ test('interrupted and failed turns, compactions and the user\'s own commands lea
   assert.deepEqual(entryItems({ type: 'model_change', id: 'm', parentId: null }, 5), [])
   assert.equal(toolName('bash'), 'Bash')
   assert.deepEqual(toolInput('write', { path: 'x', content: 'y' }), { file_path: 'x', content: 'y' })
+  assert.equal(callName('edit', { path: 'a.go', oldText: 'before', newText: 'after' }), 'Edit')
+  assert.deepEqual(toolInput('edit', { path: 'a.go', oldText: 'before', newText: 'after' }), {
+    file_path: 'a.go',
+    old_string: 'before',
+    new_string: 'after',
+  })
+  assert.equal(callName('edit', { path: 'a.go', edits: [{ oldText: 'a', newText: 'b' }, { oldText: 'c', newText: 'd' }] }), 'MultiEdit')
+  assert.deepEqual(toolInput('edit', { path: 'a.go', edits: [null] }), { file_path: 'a.go' })
 })
 
 test('a branch shows only its entries, at their file positions; its key changes only when it leaves the file order', () => {
@@ -69,4 +77,40 @@ test('a branch shows only its entries, at their file positions; its key changes 
   assert.equal(branchKey(more, main), 'root')
   assert.equal(branchKey(more, main.slice(0, 3)), 'root@a1', 'a leaf with entries after it is a branch of its own')
   assert.equal(branchKey(e, main.slice(0, 3)), 'root@a1')
+})
+
+test('assistant preview filters standalone botmux lines before flattening the branch', () => {
+  const marker = 'BOTMUX_NOTHING_TO_SEND'
+  const message = (text) => ({ message: { role: 'assistant', content: [{ type: 'text', text }] } })
+  const words = 'The manual calls it ' + marker
+  const branch = [message(words + '\n  ' + marker + '\r\nDetails.'), message(marker)]
+  assert.equal(lastText(branch), words + ' Details.')
+})
+
+test('entryItems, imageOf and lastText tolerate invalid timestamps and non-array or string content', () => {
+  for (const badTs of [Number.NaN, Number.POSITIVE_INFINITY, 8.64e16, 'not-a-timestamp']) {
+    const items = entryItems({
+      type: 'message',
+      id: 'a-ts',
+      parentId: null,
+      timestamp: badTs,
+      message: { role: 'assistant', content: 'Plain assistant text' },
+    }, 1)
+    assert.equal(items.length, 1)
+    assert.equal(items[0].text, 'Plain assistant text')
+    assert.equal(Number.isFinite(Date.parse(items[0].ts)), true)
+  }
+
+  assert.deepEqual(entryItems(msg('u-obj', null, { role: 'user', content: { bad: true } }), 2), [])
+  assert.deepEqual(entryItems(msg('a-obj', null, { role: 'assistant', content: { bad: true } }), 3), [])
+  assert.equal(imageOf(msg('u-obj', null, { role: 'user', content: { bad: true } }), 0), undefined)
+  assert.equal(lastText([{ message: { role: 'assistant', content: { bad: true } } }]), '')
+
+  const mixed = entryItems(msg('r-null', null, {
+    role: 'toolResult',
+    toolCallId: 'c1',
+    isError: false,
+    content: [{ type: 'text', text: null }, { type: 'text', text: 'valid line' }],
+  }), 4)
+  assert.equal(mixed[0].text, 'valid line')
 })

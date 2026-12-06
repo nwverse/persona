@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // Declarative UI (docs/extensions/extensions.md "Declarative UI"): a plugin never runs code in the apps. It answers ui.render with a View
@@ -26,10 +27,17 @@ type UIItem struct {
 	// on the page of a launcher whose gateway is one of Hosts, or of any launcher when there are none: the plugin then
 	// answers unsupported for gateways not its own; it may send requests there with the key, as quota does), nav_page,
 	// overview_card, capsule_card, machine_section, inbox_item.
-	Placement string   `json:"placement"`
-	Hosts     []string `json:"hosts,omitempty"`
+	Placement string `json:"placement"`
+	// Clients narrows the extension's supported clients. Omitted inherits them.
+	Clients clientPlatforms `json:"clients,omitempty"`
+	// FallbackUI names another full page in the same extension.
+	FallbackUI fallbackUIID `json:"fallback_ui,omitzero"`
+	Hosts      []string     `json:"hosts,omitempty"`
 	// Icon is a nav_page's icon, from UIIcons (each app draws its own); the default when empty.
 	Icon string `json:"icon,omitempty"`
+	// IconColor is a nav_page's icon color, one of wire.Colors as a row's icon_color: drawn only while the owner chose
+	// Colored sidebar icons (#10822, docs/extensions/extensions.md "UI slots"); the sidebar's neutral ink when empty.
+	IconColor string `json:"icon_color,omitempty"`
 	// Opens is the ui (a nav_page or extension_page of the same extension) a compact card or widget opens when
 	// tapped.
 	Opens string `json:"opens,omitempty"`
@@ -39,7 +47,20 @@ type UIItem struct {
 	// its own (WidgetRefreshDefault when 0). A widget's only.
 	Families       []string `json:"families,omitempty"`
 	RefreshMinutes int      `json:"refresh_minutes,omitempty"`
+	// Group is the sidebar group a nav_page goes in unless the user put it elsewhere (#9071, docs/extensions/extensions.md
+	// "UI slots"): pages of any extension naming the same id share it. Its title is translated in l10n's groups.
+	Group     *UIGroup      `json:"group,omitempty"`
+	WebBundle WebBundleSpec `json:"web_bundle,omitzero"`
 }
+
+// UIGroup is a sidebar group a nav_page names: its id (a-z, 0-9, -) and its title in the manifest's language.
+type UIGroup struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+// uiGroupID is a group id's shape.
+var uiGroupID = lazyre.New(`^[a-z][a-z0-9-]{0,31}$`)
 
 // Refresh is how often widget u is drawn again on its own.
 func (u UIItem) Refresh() time.Duration {
@@ -109,11 +130,8 @@ const (
 	SizeFull    = "full"
 )
 
-var (
-	UIPlatforms = []string{"ios", "mac", "android", "web"}
-	// UIIcons is the fixed icon set (a nav_page's, a row's, an empty state's): the schema's NavIcon.
-	UIIcons = wire.NavIcons
-)
+// UIIcons is the fixed icon set (a nav_page's, a row's, an empty state's): the schema's NavIcon.
+var UIIcons = wire.NavIcons
 
 // UIVersion is the version of the UI this hub knows: 1 the first eight items and two slots; 2 the slots of UISlots,
 // chart and stat_grid, refresh_after and the render context; 3 markdown, table, empty and loading, a row's icon, avatar
@@ -123,9 +141,14 @@ var (
 // generated files, drafts of a pending review and its bar, resolving threads, a code's line links, and an action
 // answering with lines or with components in place; 6 pictures, controls in rows, candlestick, area, donut and pie
 // charts and sparks, a row's extra actions, grids and carousels, date, time, multiple choice and multi-line fields,
-// title styles, named colors and more icons (#5464). An app says which it draws (context.ui_version, 1 when it says
-// nothing); the hub leaves out of a View what the app does not know, or draws it with what it knows (Fit).
-const UIVersion = 6
+// title styles, named colors and more icons (#5464); 7 a section's key for the native stream (#5956), which needs no
+// downgrade; 8 the columns layout, a section's span, icon, link and columns (#9158); 9 a tile's gauge (#9337); 10 a
+// graph (#9727); 11 a scene (#12544); 12 a map (#14730); 13 a code's navigate, go to definition; 14 reactive
+// DataModel, $expr bindings, Action.set, display_mode, and cell_strip / matrix_grid / diagram / formula / control_bar
+// primitives; 15 conditional visibility, graph edge labels and tones, graph steps, and sortable tables with sparse
+// cell styles. An app says which it draws (context.ui_version, 1 when it says nothing); the hub leaves out of a View
+// what the app does not know, or draws it with what it knows (Fit).
+const UIVersion = 15
 
 // PageSlot says whether placement is the extension's own page: extension_page, or plugin_page as it was called.
 func PageSlot(placement string) bool {
@@ -175,8 +198,11 @@ type UIParams struct {
 	State        string            `json:"state"`
 	Action       string            `json:"action,omitempty"`
 	Values       map[string]string `json:"values,omitempty"`
-	Placement    string            `json:"placement"`
-	Size         string            `json:"size"`
+	// OwnerUIToken is set on a ui.action to an extension granted assistant.entries.write: one use, 30 seconds, it
+	// lets the managed rulebook write this action makes be stored as the owner's (extmgr/rulebook_tokens.go).
+	OwnerUIToken string `json:"owner_ui_token,omitempty"`
+	Placement    string `json:"placement"`
+	Size         string `json:"size"`
 	// UIVersion is what the app that asks draws (UIVersion at most): a plugin may draw an older app something it knows.
 	UIVersion int          `json:"ui_version"`
 	TZ        string       `json:"tz,omitempty"`     // the user's time zone ("Asia/Shanghai"); "" when unknown
@@ -226,32 +252,65 @@ type AuthRelayItem = wire.AuthRelayItem
 // (docs/extensions/secret-providers.md).
 type SecretProviderItem = wire.SecretProviderItem
 
+// RepositoryProviderItem is a contribution to repository_providers: a code-hosting source on the exact hosts it names
+// (docs/extensions/repository-providers.md).
+type RepositoryProviderItem = wire.RepositoryProviderItem
+
+// TextLookupItem is a contribution to text_lookup: a dictionary the apps ask for a word the user taps
+// (docs/extensions/extensions.md "Looking up a word").
+type TextLookupItem = wire.TextLookupItem
+
+// CodeIntelligenceItem is a contribution to code_intelligence: a provider the built-in file viewer asks where a name
+// is defined, implemented and used, what it is and what a file holds (docs/extensions/extensions.md "Code
+// intelligence for the file viewer").
+type CodeIntelligenceItem = wire.CodeIntelligenceItem
+
+// RepositoryLinkLabel is what a repository provider calls one kind of its links (wire.RepositoryLinkKinds), "MR" for a
+// pull_request: it only relabels.
+type RepositoryLinkLabel = wire.RepositoryLinkLabel
+
 // Events this hub has.
 var (
 	// EventTopics are the events by topic; how the install screen says each is extension-permissions.event_<topic with
 	// _ for .> (Explain). No text here: the catalogs are read on first use, not when the package starts (#1308).
 	EventTopics = map[string]bool{
-		"kb.changed":      true,
-		"kb.forgotten":    true,
-		"inbox.changed":   true,
-		"agent.needs_you": true,
-		"agent.finished":  true,
-		"todo.changed":    true,
-		"todo.decision":   true,
-		"leader.changed":  true,
-		"leader.report":   true,
+		"assistant.entries.changed": true,
+		"kb.changed":                true,
+		"kb.forgotten":              true,
+		"inbox.changed":             true,
+		"agent.needs_you":           true,
+		"agent.finished":            true,
+		"agent.changed":             true,
+		"todo.changed":              true,
+		"todo.decision":             true,
+		"leader.changed":            true,
+		"leader.report":             true,
+		"placement.pending":         true,
+		"lark.messages":             true,
 	}
 
-	// EventScopes are the hub scopes an event needs besides the subscription: only an extension granted the scope
-	// (or the legacy full-hub grant) is told. A topic not listed needs none.
-	EventScopes = map[string]string{
-		"kb.changed":     ScopeKBRead,
-		"kb.forgotten":   ScopeKBRead,
-		"todo.changed":   ScopeTodosRead,
-		"todo.decision":  ScopeTodosRead,
-		"leader.changed": ScopeLeadersRead,
-		"leader.report":  ScopeLeadersRead,
+	// EventScopes are the hub scopes an event needs besides the subscription, any one of them: only an extension
+	// granted one (or the legacy full-hub grant, for a scope in every scope) is told. A topic not listed needs none.
+	EventScopes = map[string][]string{
+		"assistant.entries.changed": {ScopeAssistantEntriesRead},
+		"kb.changed":                {ScopeKBRead},
+		"kb.forgotten":              {ScopeKBRead},
+		"inbox.changed":             {ScopeInboxRead},
+		"agent.needs_you":           {ScopeAgentsAttention, ScopeAgentsRead},
+		"agent.finished":            {ScopeAgentsAttention, ScopeAgentsRead},
+		"agent.changed":             {ScopeAgentsRead},
+		"todo.changed":              {ScopeTodosRead},
+		"todo.decision":             {ScopeTodosRead},
+		"leader.changed":            {ScopeLeadersRead},
+		"leader.report":             {ScopeLeadersRead},
+		"placement.pending":         {ScopeTasksSchedule},
+		"lark.messages":             {ScopeLarkMessagesRead},
 	}
+
+	// EventsScopedLater are the topics that reached every subscriber without a scope until #19435. An extension
+	// installed before then that subscribes to one keeps hearing it through a one-time implied grant the extension
+	// manager records (docs/extensions/extensions.md "Events"); new installs and updates declare a scope of EventScopes.
+	EventsScopedLater = []string{"agent.needs_you", "agent.finished", "inbox.changed"}
 )
 
 // The View and its components are the wire types generated from schema/extension/view.schema.json (sdk/go/wire):

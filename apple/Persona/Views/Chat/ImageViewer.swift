@@ -2,9 +2,7 @@ import MarkdownUI
 import PersonaKit
 import Photos
 import SwiftUI
-#if canImport(UIKit)
 import UIKit
-#endif
 
 /// An image the viewer shows: its bytes, a picture file on a machine (its thumbnail, as big as the node draws one), or
 /// a Feishu image (a hub path or a web URL, through `LarkMedia`). `title` / `detail` are the two lines of the top bar
@@ -12,10 +10,15 @@ import UIKit
 struct ViewerImage: Identifiable, Hashable {
     var payload: ImagePayload?
     var file: FileRef?
+    /// A reply's machine-local image: read in full through ChatImageLoader, not a path-only FileThumbnails entry.
+    var download: FileRef?
     var url: String?
     var title: String?
     var detail: String?
-    var id: String { payload?.identity ?? file.map { "file:" + $0.id } ?? url.map { "url:" + $0 } ?? "" }
+    var id: String {
+        if let download { return "download:" + download.machineRef.path + ":" + (download.cwd ?? "") + ":" + download.path }
+        return payload?.identity ?? file.map { "file:" + $0.id } ?? url.map { "url:" + $0 } ?? ""
+    }
 
     /// Width × height in pixels when known before decoding.
     var pixelSize: String? {
@@ -41,6 +44,7 @@ struct ImageViewer: View {
     /// Pages whose last load gave no picture: they say so, with Retry, instead of spinning on (#182). Not loaded again
     /// until Retry.
     @State private var failed: Set<Int> = []
+    @State private var failureReasons: [Int: String] = [:]
     @State private var chrome = true
     /// How far a pull-down has gone, 0…1: the backdrop and the bars fade with it.
     @State private var pull: CGFloat = 0
@@ -49,6 +53,8 @@ struct ImageViewer: View {
     @State private var showInfo = false
     /// The pictures being decoded; not observed (nothing draws from it).
     @State private var loading = Loading()
+    /// Where the bars and the page are, for a zoomed picture to scroll clear of the bars (#18225).
+    @State private var cover = BarsCover()
 
     /// Opens at `tapped` within the whole conversation when it is there, else within `local`.
     init(images local: [ImagePayload], index: Int, conversation: [ImagePayload] = [], attach: ((UIImage) -> Void)? = nil) {
@@ -83,6 +89,21 @@ struct ImageViewer: View {
     /// The bars: shown, and not while the picture is being pulled away.
     private var barsOpacity: Double { showsChrome ? Double(max(0, 1 - pull * 3)) : 0 }
 
+    /// What covers the page's edges: the bars while they are shown (a little clear of them), else only the status bar
+    /// and the Home indicator. A zoomed picture scrolls clear of it, so every edge of it can be brought into view; it
+    /// used to stop at the screen's edges, its top under the status bar and the bars (#18225).
+    private var obscured: ZoomInsets {
+        let safe = cover.safeArea
+        let side = max(safe.leading, safe.trailing)
+        var insets = ZoomInsets(top: safe.top, left: side, bottom: safe.bottom, right: side)
+        guard showsChrome, cover.page.height > 0 else { return insets }
+        // The page draws past the safe area (`ignoresSafeArea`); its measured frame is the safe part of it.
+        let top = cover.page.minY - safe.top, bottom = cover.page.maxY + safe.bottom
+        if cover.topBarBottom > top { insets.top = max(insets.top, cover.topBarBottom - top + Theme.Space.s) }
+        if cover.bottomBarsTop > top, cover.bottomBarsTop < bottom { insets.bottom = max(insets.bottom, bottom - cover.bottomBarsTop + Theme.Space.s) }
+        return insets
+    }
+
     var body: some View {
         ZStack {
             (showsChrome ? Theme.Viewer.canvas : Theme.Viewer.immersive)
@@ -95,6 +116,7 @@ struct ImageViewer: View {
                 .allowsHitTesting(showsChrome && pull == 0)
                 .animation(Theme.Motion.state, value: showsChrome)
         }
+        .coordinateSpace(.named(BarsCover.space))
         .sheet(item: $openedFile) { ref in FileViewer(ref: ref) }
         .fullScreenCover(item: Binding(get: { editing.map(EditTarget.init) }, set: { if $0 == nil { editing = nil } })) { t in
             ImageEditor(EditedImage(source: t.image), doneTitle: String(localized: "Add to Message")) { edited in
@@ -106,10 +128,8 @@ struct ImageViewer: View {
         }
         // The viewer's own pull-down closes it (the system's zoom-transition drag would fight the zoomed picture's pan).
         .interactiveDismissDisabled()
-        #if os(iOS) || os(visionOS)
         .statusBarHidden(!showsChrome)
         .persistentSystemOverlays(showsChrome ? .automatic : .hidden)
-        #endif
         #if DEBUG
         // Screenshots: `-showViewerChromeHidden YES` opens with the bars hidden, `-showViewerInfo YES` with Info open.
         .task {
@@ -122,7 +142,6 @@ struct ImageViewer: View {
     // MARK: Pages
 
     @ViewBuilder private var pager: some View {
-        #if os(iOS) || os(visionOS)
         // UIKit pages the pictures: a page-style TabView stopped between two pages now and then (#5678, ImagePager.swift).
         ImagePagerView(count: images.count, images: decoded, index: $index,
                        onTap: toggleChrome,
@@ -133,32 +152,19 @@ struct ImageViewer: View {
                        onNeed: { i in Task { await load(i) } },
                        failed: failed,
                        // On the black backdrop (a neighbour seen mid-swipe while the bars are hidden) its words go light.
-                       failure: { i in AnyView(notLoaded(i).environment(\.colorScheme, showsChrome ? colorScheme : .dark)) })
+                       failure: { i in AnyView(notLoaded(i).environment(\.colorScheme, showsChrome ? colorScheme : .dark)) },
+                       obscured: obscured,
+                       barsHidden: !showsChrome)
             .ignoresSafeArea()
+            .onGeometryChange(for: BarsCover.Page.self) { BarsCover.Page(frame: $0.frame(in: .named(BarsCover.space)), safeArea: $0.safeAreaInsets) } action: {
+                cover.page = $0.frame
+                cover.safeArea = $0.safeArea
+            }
             // The one it opens on and the ones either side, before a swipe brings them on.
             .task(id: index) {
                 for i in [index, index + 1, index - 1] { await load(i) }
             }
-        #else
-        // No page-style TabView on the Mac: one image at a time, ← / → and the pager's arrows move (ImagePager).
-        ImagePager(count: images.count, index: $index) { i in page(i) }
-        #endif
     }
-
-    #if os(macOS)
-    private func page(_ i: Int) -> some View {
-        Group {
-            if let img = decoded[i] {
-                ZoomableImage(image: img, onTap: toggleChrome)
-            } else if failed.contains(i) {
-                notLoaded(i)
-            } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .task(id: i) { await load(i) }
-    }
-    #endif
 
     /// Decodes picture `i` once (a page asking again while it loads waits for nothing).
     private func load(_ i: Int) async {
@@ -176,12 +182,12 @@ struct ImageViewer: View {
     /// failures for the session), would only fail again. The bars stay while it is the page shown (`showsChrome`).
     private func notLoaded(_ i: Int) -> some View {
         let item = images[i]
-        let again = item.payload.map { $0.ref != nil } ?? (item.url != nil)
+        let again = item.download != nil || item.payload.map { $0.ref != nil } ?? (item.url != nil)
         let retry: (title: String, run: () -> Void)? = again
             ? (title: String(localized: "Retry [Components b8784c]"), run: { self.retry(i) }) : nil
-        let message = again ? String(localized: "Couldn't get this image. Tap Retry to try again.")
+        let message = failureReasons[i] ?? (again ? String(localized: "Couldn't get this image. Tap Retry to try again.")
             : item.payload == nil && item.file != nil ? String(localized: "Couldn't get a preview of this image. Use Open in Files in the ⋯ menu.")
-            : String(localized: "This image's data can't be opened")
+            : String(localized: "This image's data can't be opened"))
         return EmptyStateView(symbol: Theme.Icon.error, title: String(localized: "Image didn't load"), message: message, action: retry,
                               tint: Theme.caution)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -191,15 +197,12 @@ struct ImageViewer: View {
     /// Retry on a page that did not load: its load runs again.
     private func retry(_ i: Int) {
         failed.remove(i)
+        failureReasons[i] = nil
         Task { await load(i) }
     }
 
     private func toggleChrome() {
-        #if os(macOS)
-        // A click keeps the bars on the Mac (they hold the only close button besides Esc).
-        #else
         chrome.toggle()
-        #endif
     }
 
     // MARK: Bars
@@ -207,11 +210,13 @@ struct ImageViewer: View {
     private var chromeBars: some View {
         VStack(spacing: 0) {
             topBar
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(BarsCover.space)).maxY } action: { cover.topBarBottom = $0 }
             Spacer(minLength: 0)
             VStack(spacing: Theme.Space.m) {
                 if images.count > 1 { ViewerThumbStrip(images: images, index: $index) }
                 bottomBar
             }
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(BarsCover.space)).minY } action: { cover.bottomBarsTop = $0 }
         }
         .padding(.vertical, Theme.Space.s)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge) // the bars must fit an iPhone SE's width
@@ -219,7 +224,8 @@ struct ImageViewer: View {
 
     private var topBar: some View {
         ViewerTopBar {
-            Button { dismiss() } label: { ViewerIcon(symbol: Theme.Icon.back) }
+            // ✕, as the share card's viewer and every presented page (#9653); ‹ is for a page that was pushed.
+            Button { dismiss() } label: { ViewerIcon(symbol: Theme.Icon.close) }
                 .viewerRound()
                 .accessibilityLabel("Close")
                 .accessibilityIdentifier("viewer-close")
@@ -340,11 +346,7 @@ struct ImageViewer: View {
     // MARK: Actions
 
     static func pixels(_ img: UIImage) -> String {
-        #if canImport(UIKit)
         "\(Int(img.size.width * img.scale))×\(Int(img.size.height * img.scale))"
-        #else
-        "\(Int(img.size.width))×\(Int(img.size.height))"
-        #endif
     }
 
     private func copy(_ img: UIImage) {
@@ -358,16 +360,23 @@ struct ImageViewer: View {
         #if DEBUG // `-showViewerDecodeDelay`: legacy stress; `-showViewerDecodeDuringPan`: an event-driven gate.
         let delay = UserDefaults.standard.double(forKey: "showViewerDecodeDelay")
         if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
-        #if os(iOS) || os(visionOS)
         await ImagePagingProbe.shared.beforeDecode(i)
         #endif
-        #endif
-        let image = await ViewerLoader.image(images[i], side: nil)
-        #if DEBUG && (os(iOS) || os(visionOS))
-        ImagePagingProbe.shared.decoded(i, image: image)
-        #endif
-        decoded[i] = image
-        if image == nil, !Task.isCancelled { failed.insert(i) }
+        do {
+            let image = try await ViewerLoader.image(images[i], side: nil)
+            #if DEBUG && (os(iOS) || os(visionOS))
+            ImagePagingProbe.shared.decoded(i, image: image)
+            #endif
+            decoded[i] = image
+            if image == nil, !Task.isCancelled {
+                failed.insert(i)
+                failureReasons[i] = nil
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            failed.insert(i)
+            failureReasons[i] = error.shown
+        }
     }
 
     private func save() async {
@@ -381,7 +390,7 @@ struct ImageViewer: View {
             return
         }
         do {
-            // `@Sendable`: Photos runs the block on its own queue, where main-actor code is a crash (BackgroundCallbackTests).
+            // `@Sendable`: Photos runs the block on its own queue, where main-actor code is a crash (test_apple_background_callbacks.py).
             try await PHPhotoLibrary.shared().performChanges { @Sendable in PHAssetChangeRequest.creationRequestForAsset(from: img) }
             Haptics.success()
             AppModel.shared.toast = Toast(String(localized: "Saved to Photos"), style: .success)
@@ -394,48 +403,21 @@ struct ImageViewer: View {
 
 /// Loads what a `ViewerImage` points at. `side`: the long edge to decode to (a thumbnail), nil for the full picture.
 enum ViewerLoader {
-    @MainActor static func image(_ item: ViewerImage, side: CGFloat?) async -> UIImage? {
+    @MainActor static func image(_ item: ViewerImage, side: CGFloat?) async throws -> UIImage? {
         if let p = item.payload { return await ChatImageLoader.image(p, side: side) }
         if let url = item.url {
             if let side { return await LarkMedia.shared.image(url, size: url.hasPrefix("/") ? larkThumbEdge(points: side / 3) : nil, maxPixel: side) }
             return await LarkMedia.shared.image(url, maxPixel: 4096)
+        }
+        if let f = item.download {
+            // Reply-local files use the same complete download and cwd-aware cache as their thumbnails.
+            return try await ChatImageLoader.image(f, side: side)
         }
         if let f = item.file, AppModel.shared.features(f.group).contains("file_thumb"), let api = AppModel.shared.api(f.group) {
             // Only the file is known: the biggest thumbnail the node draws (1024 px); Open in Files has the original.
             return await FileThumbnails.shared.thumbnail(f, size: 0, modified: nil, side: min(side ?? 1024, 1024), scale: 1, api: api)
         }
         return nil
-    }
-}
-
-/// A web picture in Markdown (`![](https://…)` in an answer, a message, a note): drawn through `LarkMedia`'s cache, a tap
-/// opens it in the viewer. Pages with their own pictures set their own provider (a file's relative images, Feishu
-/// documents); anything not on the web is left to MarkdownUI's default.
-struct WebMarkdownImages: ImageProvider {
-    func makeImage(url: URL?) -> some View { WebMarkdownImage(url: url) }
-}
-
-private struct WebMarkdownImage: View {
-    var url: URL?
-    @State private var open = false
-    @Namespace private var zoom
-
-    var body: some View {
-        if let url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
-            Button { open = true } label: {
-                LarkRemoteImage(url: url.absoluteString, maxPixel: 1600, contentMode: .fit)
-                    .scaledFrame(maxWidth: .infinity, minHeight: Theme.Size.box60, alignment: .leading)
-                    .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .matchedTransitionSource(id: "markdown-image", in: zoom)
-            .accessibilityLabel("Image, tap to enlarge")
-            .fullScreenCover(isPresented: $open) {
-                ImageViewer(urls: [url.absoluteString], index: 0).navigationTransition(.zoom(sourceID: "markdown-image", in: zoom))
-            }
-        } else {
-            DefaultImageProvider.default.makeImage(url: url)
-        }
     }
 }
 
@@ -490,12 +472,29 @@ private struct ViewerThumb: View {
             .overlay {
                 if let picture { Image(uiImage: picture).resizable().scaledToFill() }
             }
-            .task(id: item.id) { picture = await ViewerLoader.image(item, side: 120) }
+            .task(id: item.id) { picture = try? await ViewerLoader.image(item, side: 120) }
     }
 }
 
 private final class Loading {
     var ids: Set<Int> = []
+}
+
+/// Where the viewer's bars and its page are, measured alike in the viewer's own coordinate space (`space`): the top
+/// bar's bottom edge, the bottom bars' top edge (the thumbnails, else the bottom bar), the page as laid out (the safe
+/// part of the screen; it draws past it), and the safe area at its edges.
+nonisolated private struct BarsCover: Equatable, Sendable {
+    static let space = "image-viewer"
+
+    struct Page: Equatable, Sendable {
+        var frame: CGRect
+        var safeArea: EdgeInsets
+    }
+
+    var topBarBottom: CGFloat = 0
+    var bottomBarsTop: CGFloat = 0
+    var page: CGRect = .zero
+    var safeArea = EdgeInsets()
 }
 
 private struct EditTarget: Identifiable {

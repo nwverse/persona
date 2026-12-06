@@ -57,7 +57,7 @@ data class JAction(
     val onClick: () -> Unit,
 )
 
-/** A bottom sheet in the style's shape and surface. Sheets sit above a scrim, so they are always opaque. */
+/** A bottom sheet in the style's shape and surface. Ordinary sheets are opaque; adaptive Settings may clear the full-window container. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun JSheet(
@@ -73,7 +73,15 @@ fun JSheet(
     scrollable: Boolean = false,
     contentPadding: androidx.compose.ui.unit.Dp? = null,
     bottomPadding: androidx.compose.ui.unit.Dp? = null,
+    /** Leave the window-sized container transparent so a page-sized Settings card can supply the only opaque surface. */
+    clearContainer: Boolean = false,
+    /** The page-sized Settings frame already draws the window scrim; do not blend a second one over it. */
+    clearScrim: Boolean = false,
+    /** Marks an intentional blank-tap focus clear, distinct from a presentation-driven focus transfer. */
+    onClearFocus: () -> Unit = {},
     showDragHandle: Boolean = true,
+    /** False disables downward drag dismissal while keeping button, scrim and system Back dismissal intact. */
+    sheetGesturesEnabled: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = PersonaTheme.palette
@@ -81,25 +89,67 @@ fun JSheet(
     val blocked by androidx.compose.runtime.rememberUpdatedState(onBlockedDismiss)
     // Brief's surface is its card grey, the fill of its text fields and chips: on a grey sheet they vanish (no border
     // either), so its sheets are paper like its pages.
-    val container = if (PersonaTheme.style == AppStyle.Brief) palette.background else palette.surfaceOpaque
+    val container = when {
+        clearContainer -> palette.surfaceOpaque.copy(alpha = 0f)
+        PersonaTheme.style == AppStyle.Brief -> palette.background
+        else -> palette.surfaceOpaque
+    }
+    // A window without an activity token (the assistant overlay) draws it in place (InWindowLayers.kt).
+    if (inWindowLayer {
+        InWindowScrim({ if (canDismiss) onDismiss() else blocked?.invoke() }, Alignment.BottomCenter, tag = "in-window-sheet") { height ->
+            Column(
+                modifier.fillMaxWidth().heightIn(max = height * 0.9f).clip(PersonaTheme.shapes.sheetShape).background(container)
+                    .layerSurface()
+                    .then(if (scrollable) Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()) else Modifier)
+                    .padding(horizontal = contentPadding ?: pagePadding).padding(top = Tokens.Space.l, bottom = bottomPadding ?: Tokens.Space.l),
+            ) {
+                InterfaceContent {
+                    androidx.compose.runtime.CompositionLocalProvider(LocalReadingInset provides Tokens.Space.flush, LocalGlassSource provides null) {
+                        title?.let {
+                            Text(it, style = PersonaTheme.type.title, color = palette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(Tokens.Space.m))
+                        }
+                        content()
+                    }
+                }
+            }
+        }
+    }) return
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = skipPartiallyExpanded, confirmValueChange = {
         (it != SheetValue.Hidden || canDismiss).also { ok -> if (!ok) blocked?.invoke() }
     })
     val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val shortcutHelpOwner = androidx.compose.runtime.remember { Any() }
+    val settle = androidx.compose.runtime.remember { SheetSettle() }
+    val densities = currentTextDensities()
     ModalBottomSheet(
         onDismissRequest = { if (canDismiss) onDismiss() }, modifier = modifier,
         sheetState = sheetState,
+        sheetGesturesEnabled = sheetGesturesEnabled,
         shape = PersonaTheme.shapes.sheetShape, containerColor = container, contentColor = palette.ink,
-        scrimColor = palette.scrim, tonalElevation = 0.dp,
+        scrimColor = if (clearScrim) palette.scrim.copy(alpha = 0f) else palette.scrim, tonalElevation = 0.dp,
         dragHandle = if (!showDragHandle) null else ({ Box(Modifier.padding(top = 10.dp.dense, bottom = 6.dp.dense).size(36.dp, 4.dp).clip(CircleShape).background(palette.ink3.copy(alpha = 0.5f))) }),
     ) {
+        RetainedTextDensity(densities) {
+        InterfaceContent {
         // Opaque over a scrim: glass inside the sheet must not sample (and show through) the page behind it.
-        androidx.compose.runtime.CompositionLocalProvider(LocalReadingInset provides 0.dp, LocalGlassSource provides null) {
-        Column(Modifier.fillMaxWidth().dismissKeyboardOnBlankTap()
+        androidx.compose.runtime.CompositionLocalProvider(
+            LocalReadingInset provides 0.dp,
+            LocalGlassSource provides null,
+            LocalSplitDetail provides null,
+            LocalHardwareShortcutHelpOwner provides shortcutHelpOwner,
+        ) {
+        Column(Modifier.fillMaxWidth().hardwareShortcutDismiss({
+            if (canDismiss) onDismiss() else blocked?.invoke()
+        }, shortcutHelpOwner).dismissKeyboardOnBlankTap(onClearFocus)
             // Content that grows once the sheet is open ("Session info" after it loads) would stay where the opening left the
-            // sheet, its rest below the screen and out of reach: settle the sheet again at its new height.
+            // sheet, its rest below the screen and out of reach: settle the sheet again at its new height. Only growth past
+            // the tallest height so far counts (SheetSettle): the keyboard and the sheet's own offset resize the content on
+            // every animation frame, and re-expanding on each of them would fight the keyboard under a focused field.
             .onSizeChanged {
-                if (skipPartiallyExpanded && sheetState.targetValue == SheetValue.Expanded) scope.launch { sheetState.expand() }
+                if (settle.grew(it.height) && skipPartiallyExpanded && sheetState.targetValue == SheetValue.Expanded) {
+                    scope.launch { sheetState.expand() }
+                }
             }
             .then(if (scrollable) Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()) else Modifier).padding(horizontal = contentPadding ?: pagePadding).padding(bottom = bottomPadding ?: 16.dp.dense)) {
             title?.let {
@@ -109,6 +159,26 @@ fun JSheet(
             content()
         }
         }
+        }
+        }
+    }
+    HardwareShortcutHelp(shortcutHelpOwner)
+}
+
+/**
+ * When [JSheet] settles again after its content changes height. Material's sheet pads its whole window by the keyboard
+ * and feeds its own offset back as consumed insets, so while the keyboard slides in or out (and while the sheet moves)
+ * the content shrinks and regrows on every frame; settling on each of those frames restarts the sheet's animation and a
+ * focused field jumps with it. Only content taller than it has been since the sheet opened (it loaded more) settles it.
+ */
+internal class SheetSettle {
+    private var tallest = 0
+
+    /** True once for each height above every height before it. */
+    fun grew(height: Int): Boolean {
+        if (height <= tallest) return false
+        tallest = height
+        return true
     }
 }
 
@@ -172,13 +242,18 @@ fun JActionSheet(
 @Composable
 fun JMenu(
     expanded: Boolean, onDismiss: () -> Unit, actions: List<JAction>, modifier: Modifier = Modifier, offset: DpOffset = DpOffset(0.dp, 4.dp),
+    /** Wrap long labels and subtitles instead of losing their meaning at accessibility text sizes. */
+    multilineActions: Boolean = false,
     content: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
+    val densities = currentTextDensities()
     DropdownMenu(
         expanded, onDismiss, modifier, offset = offset, shape = PersonaTheme.shapes.controlShape,
         containerColor = palette.surfaceOpaque, tonalElevation = 0.dp, shadowElevation = 12.dp,
     ) {
+        RetainedTextDensity(densities) {
+        InterfaceContent {
         content?.let {
             it()
             if (actions.isNotEmpty()) HorizontalDivider(color = palette.line)
@@ -199,19 +274,24 @@ fun JMenu(
                         else -> palette.ink
                     }
                     val label = @Composable {
-                        Text(action.label, style = PersonaTheme.type.body, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(action.label, style = PersonaTheme.type.body, color = ink,
+                            maxLines = if (multilineActions) Int.MAX_VALUE else 1,
+                            overflow = if (multilineActions) TextOverflow.Clip else TextOverflow.Ellipsis)
                     }
                     if (action.subtitle == null) label()
                     else Column {
                         label()
                         Text(action.subtitle, style = PersonaTheme.type.caption, color = if (action.enabled) palette.ink3 else palette.ink3.copy(alpha = MenuTokens.disabledSubtitle),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            maxLines = if (multilineActions) Int.MAX_VALUE else 1,
+                            overflow = if (multilineActions) TextOverflow.Clip else TextOverflow.Ellipsis)
                     }
                 },
                 leadingIcon = action.icon?.let { { JIcon(it, null, size = 20.dp, tint = if (!action.enabled) palette.ink3 else if (action.destructive) palette.danger.dot else palette.ink2) } },
                 trailingIcon = if (action.checked) ({ JIcon(persona.core.designsystem.icons.PhIcons.Check, null, size = 18.dp, tint = palette.ink) }) else null,
                 enabled = action.enabled, onClick = { onDismiss(); action.onClick() },
             )
+        }
+        }
         }
     }
 }
@@ -226,26 +306,71 @@ fun JDialog(
     dismiss: Pair<String, () -> Unit>? = stringResource(R.string.designsystem_cancel) to onDismiss,
     destructive: Boolean = false,
     confirmEnabled: Boolean = true,
+    confirmLoading: Boolean = false,
+    dismissEnabled: Boolean = !confirmLoading,
     content: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
-    androidx.compose.runtime.CompositionLocalProvider(LocalReadingInset provides 0.dp) {
+    val shortcutHelpOwner = androidx.compose.runtime.remember { Any() }
+    val densities = currentTextDensities()
+    val dismissRequest: () -> Unit = if (!dismissEnabled) ({}) else onDismiss
+    // A window without an activity token (the assistant overlay) draws it in place (InWindowLayers.kt).
+    if (inWindowLayer {
+        InWindowScrim(dismissRequest, Alignment.Center, tag = "in-window-dialog") {
+            Column(
+                Modifier.padding(horizontal = Tokens.Space.l).widthIn(max = Tokens.Size.readable).fillMaxWidth()
+                    .clip(PersonaTheme.shapes.panelShape).background(palette.surfaceOpaque).layerSurface()
+                    .padding(Tokens.Space.l),
+                verticalArrangement = Arrangement.spacedBy(Tokens.Space.m),
+            ) {
+                InterfaceContent {
+                    Text(title, style = PersonaTheme.type.title, color = palette.ink)
+                    text?.let { Text(it, style = PersonaTheme.type.callout, color = palette.ink2) }
+                    content?.invoke(this)
+                    Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+                        dismiss?.let { (label, action) -> JButton(label, action, kind = JButtonKind.Quiet, size = JButtonSize.Medium, enabled = dismissEnabled) }
+                        confirm?.let { (label, action) ->
+                            JButton(label, action, kind = if (destructive) JButtonKind.Destructive else JButtonKind.Primary,
+                                size = JButtonSize.Medium, enabled = confirmEnabled, loading = confirmLoading)
+                        }
+                    }
+                }
+            }
+        }
+    }) return
+    androidx.compose.runtime.CompositionLocalProvider(
+        LocalReadingInset provides 0.dp,
+        LocalHardwareShortcutHelpOwner provides shortcutHelpOwner,
+    ) {
     AlertDialog(
-        onDismissRequest = onDismiss, containerColor = palette.surfaceOpaque, shape = PersonaTheme.shapes.panelShape, tonalElevation = 0.dp,
-        title = { Text(title, style = PersonaTheme.type.title, color = palette.ink) },
+        onDismissRequest = dismissRequest, modifier = Modifier.hardwareShortcutDismiss(dismissRequest, shortcutHelpOwner),
+        containerColor = palette.surfaceOpaque, shape = PersonaTheme.shapes.panelShape, tonalElevation = 0.dp,
+        title = { RetainedTextDensity(densities) { InterfaceContent { Text(title, style = PersonaTheme.type.title, color = palette.ink) } } },
         text = if (text == null && content == null) null else ({
-            Column {
-                text?.let { Text(it, style = PersonaTheme.type.callout, color = palette.ink2) }
-                content?.let { Spacer(Modifier.height(if (text == null) 0.dp else 12.dp)); it() }
+            RetainedTextDensity(densities) {
+                InterfaceContent {
+                    Column {
+                        text?.let { Text(it, style = PersonaTheme.type.callout, color = palette.ink2) }
+                        content?.let { Spacer(Modifier.height(if (text == null) 0.dp else 12.dp)); it() }
+                    }
+                }
             }
         }),
         confirmButton = {
-            confirm?.let { (label, action) ->
-                JButton(label, action, kind = if (destructive) JButtonKind.Destructive else JButtonKind.Primary, size = JButtonSize.Medium, enabled = confirmEnabled)
+            RetainedTextDensity(densities) {
+                InterfaceContent {
+                    confirm?.let { (label, action) ->
+                        JButton(label, action, kind = if (destructive) JButtonKind.Destructive else JButtonKind.Primary,
+                            size = JButtonSize.Medium, enabled = confirmEnabled, loading = confirmLoading)
+                    }
+                }
             }
         },
-        dismissButton = dismiss?.let { (label, action) -> { JButton(label, action, kind = JButtonKind.Quiet, size = JButtonSize.Medium) } },
+        dismissButton = dismiss?.let { (label, action) -> {
+            RetainedTextDensity(densities) { InterfaceContent { JButton(label, action, kind = JButtonKind.Quiet, size = JButtonSize.Medium, enabled = dismissEnabled) } }
+        } },
     )
+    HardwareShortcutHelp(shortcutHelpOwner)
     }
 }
 

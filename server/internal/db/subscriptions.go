@@ -2,10 +2,14 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // ---- source subscriptions (#2038, internal/subscriptions) ----
@@ -87,18 +91,106 @@ func (d *DB) CreateSubscription(ctx context.Context, r SubscriptionRow) error {
 // UpdateSubscription writes r over the subscription if it is still at revision prev; false when it is not (or gone).
 // The lease is left as it is.
 func (d *DB) UpdateSubscription(ctx context.Context, r SubscriptionRow, prev int64) (bool, error) {
-	tag, err := d.pool.Exec(ctx, `UPDATE subscriptions SET connector = $2, source = $3, revision = $4, data = $5, updated_at = $6
-		WHERE id = $1 AND revision = $7`, r.ID, r.Connector, r.Source, r.Revision, r.Data, r.UpdatedAt, prev)
-	if err != nil {
-		return false, err
+	var updated bool
+	err := d.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		var old []byte
+		err := tx.QueryRow(ctx, `SELECT data FROM subscriptions WHERE id = $1 AND revision = $2 FOR UPDATE`, r.ID, prev).Scan(&old)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		r.Data, err = subscriptionDataWithReceipts(old, r.Data)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE subscriptions SET connector = $2, source = $3, revision = $4, data = $5, updated_at = $6 WHERE id = $1`,
+			r.ID, r.Connector, r.Source, r.Revision, r.Data, r.UpdatedAt)
+		updated = err == nil
+		return err
+	})
+	return updated && err == nil, err
+}
+
+// Merge only the alert-owned fields using Go's JSON decoder, which also reads
+// the legacy subscription JSON strings Postgres cannot cast to jsonb.
+func subscriptionDataWithReceipts(old, next []byte) ([]byte, error) {
+	var saved struct {
+		Keep map[string]json.RawMessage `json:"keep"`
 	}
-	return tag.RowsAffected() == 1, nil
+	if err := json.Unmarshal(old, &saved); err != nil {
+		return nil, err
+	}
+	keys := []string{"last_sync_p0_at", "last_sync_p1_at"}
+	var receipts map[string]json.RawMessage
+	for _, key := range keys {
+		if value := saved.Keep[key]; value != nil && string(value) != "null" {
+			if receipts == nil {
+				receipts = make(map[string]json.RawMessage)
+			}
+			receipts[key] = value
+		}
+	}
+	if len(receipts) == 0 {
+		return next, nil
+	}
+	var fields, keep map[string]json.RawMessage
+	if err := json.Unmarshal(next, &fields); err != nil {
+		return nil, err
+	}
+	if raw := fields["keep"]; raw != nil {
+		if err := json.Unmarshal(raw, &keep); err != nil {
+			return nil, err
+		}
+	}
+	if keep == nil {
+		keep = make(map[string]json.RawMessage)
+	}
+	maps.Copy(keep, receipts)
+	raw, err := json.Marshal(keep)
+	if err != nil {
+		return nil, err
+	}
+	fields["keep"] = raw
+	return json.Marshal(fields)
+}
+
+// UpdateSubscriptionWithPushes commits notification receipts and pending pushes
+// without changing the subscription's revision or lease.
+func (d *DB) UpdateSubscriptionWithPushes(ctx context.Context, id string, at time.Time, edit func(SubscriptionRow) ([]byte, []assistantwire.Notification, error)) error {
+	return d.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		prior, err := scanSubscription(tx.QueryRow(ctx, `SELECT `+subscriptionCols+` FROM subscriptions WHERE id = $1 FOR UPDATE`, id))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		next, items, err := edit(prior)
+		if err != nil || next == nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE subscriptions SET data = $2 WHERE id = $1`, id, next); err != nil {
+			return err
+		}
+		return insertOutboxPushes(ctx, tx, at, items)
+	})
 }
 
 // DeleteSubscription removes a subscription with its dedup keys and pending items.
 func (d *DB) DeleteSubscription(ctx context.Context, id string) error {
 	_, err := d.pool.Exec(ctx, `DELETE FROM subscriptions WHERE id = $1`, id)
 	return err
+}
+
+// DeleteSubscriptionAt removes it only while it is still at revision prev.
+func (d *DB) DeleteSubscriptionAt(ctx context.Context, id string, prev int64) (bool, error) {
+	tag, err := d.pool.Exec(ctx, `DELETE FROM subscriptions WHERE id = $1 AND revision = $2`, id, prev)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // LeaseSubscription holds id for a run until until, unless a run holds it past now; false when one does (or it is gone).
@@ -132,10 +224,11 @@ func (d *DB) SubscriptionSeen(ctx context.Context, id string, uids []string) (ma
 	return out, rows.Err()
 }
 
-// CommitSubscriptionRun writes a run of subscription id at once: merge turns the stored row's data and revision into
-// the data to keep, the new dedup keys and items are added, the held items of read (uids) marked seen, the old keys
-// pruned, and the lease released. A subscription deleted meanwhile keeps nothing.
-func (d *DB) CommitSubscriptionRun(ctx context.Context, id string, merge func(data []byte, revision int64) ([]byte, error),
+// CommitSubscriptionRun writes a run of subscription id at once: after locking the subscription row, it inserts the
+// candidate dedup keys and calls merge with the UIDs actually claimed so its data, new counts and items agree. The
+// held items of read (uids) are marked seen, the old keys pruned, and the lease released. A subscription deleted
+// meanwhile keeps nothing.
+func (d *DB) CommitSubscriptionRun(ctx context.Context, id string, merge func(data []byte, revision int64, claimed map[string]bool) ([]byte, error),
 	seen []SubscriptionSeenRow, items []SubscriptionItemRow, read []string, now time.Time) error {
 	tx, err := d.pool.Begin(ctx)
 	if err != nil {
@@ -151,23 +244,51 @@ func (d *DB) CommitSubscriptionRun(ctx context.Context, id string, merge func(da
 	if err != nil {
 		return err
 	}
-	kept, err := merge(data, revision)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE subscriptions SET data = $2, lease_until = NULL WHERE id = $1`, id, kept); err != nil {
-		return err
-	}
+	claimed := map[string]bool{}
 	if len(seen) > 0 {
 		uids, hashes := make([]string, len(seen)), make([]string, len(seen))
 		for i, s := range seen {
 			uids[i], hashes[i] = s.UID, s.ContentHash
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO subscription_seen (subscription_id, uid, content_hash, first_seen_at)
+		rows, err := tx.Query(ctx, `INSERT INTO subscription_seen (subscription_id, uid, content_hash, first_seen_at)
 			SELECT $1, u, h, $4 FROM unnest($2::text[], $3::text[]) AS t(u, h)
-			ON CONFLICT (subscription_id, uid) DO NOTHING`, id, uids, hashes, now); err != nil {
+			ON CONFLICT (subscription_id, uid) DO NOTHING RETURNING uid`, id, uids, hashes, now)
+		if err != nil {
 			return err
 		}
+		for rows.Next() {
+			var uid string
+			if err := rows.Scan(&uid); err != nil {
+				rows.Close()
+				return err
+			}
+			claimed[uid] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		candidates := make(map[string]bool, len(seen))
+		for _, k := range seen {
+			candidates[k.UID] = true
+		}
+		// Only candidate UIDs this transaction claimed may produce held items. Callers can still prefilter as a
+		// read optimization, but that stale read is never authoritative across service processes. Low-level items
+		// without a seen candidate keep their legacy behavior (including validation and rollback).
+		fresh := make([]SubscriptionItemRow, 0, len(items))
+		for _, it := range items {
+			if !candidates[it.UID] || claimed[it.UID] {
+				fresh = append(fresh, it)
+			}
+		}
+		items = fresh
+	}
+	kept, err := merge(data, revision, claimed)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE subscriptions SET data = $2, lease_until = NULL WHERE id = $1`, id, kept); err != nil {
+		return err
 	}
 	if len(items) > 0 {
 		// One statement for the run's items: ORDER BY the array position keeps seq in the run's order.
@@ -199,12 +320,14 @@ func (d *DB) CommitSubscriptionRun(ctx context.Context, id string, merge func(da
 }
 
 // SubscriptionItemsQuery picks a subscription's held items: those stored at or after Since, after seq After, at most
-// Limit of them (none: all; oldest first, or the newest Limit when Newest), always returned in seq order.
+// Limit of them (none: all; oldest first, or the newest Limit when Newest), always returned in seq order. UIDs, when
+// set, picks only those (a things recipe's latest answer, #13637).
 type SubscriptionItemsQuery struct {
 	After  int64
 	Since  time.Time
 	Limit  int
 	Newest bool
+	UIDs   []string
 }
 
 // SubscriptionItems are the items held for subscription id that q picks, in seq order (#2039: the Inbox reads the
@@ -218,9 +341,14 @@ func (d *DB) SubscriptionItems(ctx context.Context, id string, q SubscriptionIte
 	if q.Limit > 0 {
 		limit = &q.Limit
 	}
+	var uids []string // none: every uid
+	if q.UIDs != nil {
+		uids = append([]string{}, q.UIDs...)
+	}
 	rows, err := d.pool.Query(ctx, `SELECT seq, uid, data, created_at FROM (
 		SELECT seq, uid, data, created_at FROM subscription_items WHERE subscription_id = $1 AND seq > $2 AND created_at >= $3
-		ORDER BY seq `+order+` LIMIT $4::bigint) AS picked ORDER BY seq`, id, q.After, q.Since, limit)
+		AND ($5::text[] IS NULL OR uid = ANY($5::text[]))
+		ORDER BY seq `+order+` LIMIT $4::bigint) AS picked ORDER BY seq`, id, q.After, q.Since, limit, uids)
 	if err != nil {
 		return nil, err
 	}
@@ -251,9 +379,11 @@ func (d *DB) SubscriptionItem(ctx context.Context, id, uid string) (*Subscriptio
 	return &r, nil
 }
 
-// PruneSubscriptionItems removes subscription id's held items stored before before: the destinations are past them.
-// Their dedup keys stay in subscription_seen, so pulling them again keeps nothing.
-func (d *DB) PruneSubscriptionItems(ctx context.Context, id string, before time.Time) error {
-	_, err := d.pool.Exec(ctx, `DELETE FROM subscription_items WHERE subscription_id = $1 AND created_at < $2`, id, before)
+// PruneSubscriptionItems removes subscription id's held items stored before before, except keep's: the destinations
+// are past them. Their dedup keys stay in subscription_seen, so pulling them again keeps nothing. keep are the rows of
+// a things recipe's latest answer, handed to the Inbox while they are in it however old (#13637).
+func (d *DB) PruneSubscriptionItems(ctx context.Context, id string, before time.Time, keep []string) error {
+	_, err := d.pool.Exec(ctx, `DELETE FROM subscription_items WHERE subscription_id = $1 AND created_at < $2
+		AND NOT (uid = ANY($3::text[]))`, id, before, append([]string{}, keep...))
 	return err
 }

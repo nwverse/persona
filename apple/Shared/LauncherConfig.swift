@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Settings › Model (docs/integrations/launchers.md): every launcher, from each machine's rc file (~/.zshrc, ~/.bashrc), added in
 /// Persona, or the built-in plain claude.
@@ -56,7 +57,7 @@ nonisolated struct LauncherView: Codable, Identifiable, Hashable, Sendable {
     var agent: String?
     /// A managed provider's device scope (docs/integrations/launchers.md "Device scope and on-demand delivery"); all nil
     /// from a hub without `launcher_scope`. `share`: all | selected | none; `scopeMachines`: the computers it runs on
-    /// (selected) or the work computers added to all; `delivery`: on_demand | push; `ownService`: skip | use.
+    /// (selected); `delivery`: on_demand | push; `ownService`: skip | use.
     var share: String?
     var scopeMachines: [String]?
     var delivery: String?
@@ -68,13 +69,17 @@ nonisolated struct LauncherView: Codable, Identifiable, Hashable, Sendable {
     var keyReference: SecretReference?
     /// The computers whose own key is a reference, by computer.
     var machineKeyReferences: [String: SecretReference]?
-    /// Saved before scopes existed: all (work computers too) + push + use, until a scope field is saved.
+    /// Saved before scopes existed: all + push + use, until a scope field is saved.
     var legacyScope: Bool?
     /// A direct API connection's Send Through: the computer whose node sends its requests; nil the hub itself.
     var viaMachine: String?
     var id: String { name }
-    /// What a person reads: the display name, else the name.
-    var title: String { displayName.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } ?? name }
+    /// What a person reads: its display name, the built-in CLI's name on older hubs, or the startup name.
+    var title: String {
+        let label = displayName.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+        return Launcher.traeCLITitle(name: name, source: source, agent: agent, baseURL: baseURL, displayName: label)
+            ?? Launcher.builtinTitle(name: name, displayName: label)
+    }
     var managed: Bool { source == "persona" || source == LegacyNames.product }
     /// A wrapper script on a computer's PATH (#5954) rather than a ~/.zshrc function.
     var pathScript: Bool { source == "path" }
@@ -166,7 +171,9 @@ nonisolated struct AgentModelOption: Decodable, Identifiable, Hashable, Sendable
     var isDefault: Bool?
     /// An ID typed before and remembered on the hub (#1644): listed after the agent's own, and it can be forgotten.
     var custom: Bool?
-    enum CodingKeys: String, CodingKey { case id, name, resolved, custom, isDefault = "default" }
+    /// Other spellings the hub folded into this row (#10365); absent from an older hub.
+    var aliases: [String]?
+    enum CodingKeys: String, CodingKey { case id, name, resolved, custom, aliases, isDefault = "default" }
     var title: String { name ?? id }
 }
 
@@ -192,16 +199,9 @@ nonisolated struct LauncherDetail: Codable, Hashable, Sendable {
     var agentName: String {
         switch agent {
         case "codex": "Codex"
-        case "traex": "TRAEX"
+        case "traex", "traecli", "trae-cli": Session.traeCLIName
         default: "Claude Code"
         }
-    }
-
-    /// 786432 → "786K", 1000000 → "1M".
-    static func tokens(_ n: Int) -> String {
-        if n >= 1_000_000, n % 100_000 == 0 { return String(format: n % 1_000_000 == 0 ? "%.0fM" : "%.1fM", Double(n) / 1_000_000) }
-        if n >= 1_000 { return "\(n / 1_000)K" }
-        return "\(n)"
     }
 }
 
@@ -221,7 +221,7 @@ extension LauncherCheck {
     /// "The request didn't finish" only when nothing answered (a client timeout, no network) or it was cancelled.
     nonisolated static func failed(_ error: any Error) -> LauncherCheck {
         let reason: String?
-        if let api = error as? APIError { reason = api.message.isEmpty ? nil : api.localizedDescription }
+        if let api = error as? APIError { reason = (api.userMessage == nil && api.message.isEmpty) ? nil : api.localizedDescription }
         else { reason = error.shown }
         return LauncherCheck(ok: false, millis: 0, error: reason ?? String(localized: "The request didn't finish"))
     }
@@ -240,6 +240,8 @@ nonisolated struct LauncherInput: Encodable, Sendable {
     var args: [String]
     var apiKey: String?
     var kind: String? = nil
+    /// The runtime an import draft names (`claude`, `codex`, …); nil keeps every existing request unchanged.
+    var agent: String? = nil
     var api: String? = nil
     /// A secret provider's reference in place of `apiKey` (docs/extensions/secret-providers.md "Launcher keys", a hub with
     /// `launcher_secret_references`): the save checks it resolves.
@@ -282,7 +284,7 @@ nonisolated struct LauncherInput: Encodable, Sendable {
     /// Send Through (kind api): a computer's id, "" the hub itself; nil keeps what the hub has.
     var viaMachine: String? = nil
     enum CodingKeys: String, CodingKey {
-        case name, model, args, kind, api, preset, auth, models, headers, env, proxy, effort, assign, share, delivery
+        case name, model, args, kind, agent, api, preset, auth, models, headers, env, proxy, effort, assign, share, delivery
         case scopeMachines = "scope_machines", ownService = "own_service", machineKeys = "machine_keys", viaMachine = "via_machine"
         case apiKeyReference = "api_key_reference", machineKeyReferences = "machine_key_references"
         case displayName = "display_name"
@@ -377,6 +379,24 @@ nonisolated struct LauncherImportResult: Decodable, Hashable, Sendable {
     var updated: [String]?
 }
 
+/// One Agent preset from the model profile in use (`tiers` of GET /api/v1/machines/{id}/launchers): a named way to fill
+/// New Agent's launcher, model and thinking effort for this start. The tier itself is not a session-start field.
+nonisolated struct AgentPreset: Decodable, Hashable, Sendable, Identifiable {
+    var name: String
+    var launcher: String
+    var model: String? = nil
+    var effort: String? = nil
+    var description: String? = nil
+    var orchestrator: OrchestratorConfig? = nil
+    var id: String { name }
+}
+
+/// The model profile whose Agent presets a computer offers.
+nonisolated struct AgentPresetProfile: Decodable, Hashable, Sendable {
+    var id: String
+    var name: String
+}
+
 /// What a machine's launcher picker runs with no pick (`default` of GET /api/v1/machines/{id}/launchers): Model Settings'
 /// effective value for the use.
 nonisolated struct LauncherDefault: Codable, Hashable, Sendable {
@@ -385,6 +405,7 @@ nonisolated struct LauncherDefault: Codable, Hashable, Sendable {
     var model: String?
     var effort: String?
     var runtime: String?
+    var orchestrator: OrchestratorConfig? = nil
 
     /// The launcher's own name (the provider id without `launcher.`).
     var launcher: String? {
@@ -486,9 +507,10 @@ extension APIClient {
         return r.launcher
     }
     /// The models this launcher's agent offers in its /model menu on this machine (the chat's model picker).
-    func launcherModels(machine: String, launcher: String) async throws -> [AgentModelOption] {
+    func launcherModels(machine: String, launcher: String, purpose: String? = nil) async throws -> [AgentModelOption] {
         struct R: Decodable { var models: [AgentModelOption]? }
-        let r: R = try await get("/api/v1/machines/\(machine)/launchers/\(launcher)/models")
+        let client = purpose == "assistant" ? currentAssistantSettings() : self
+        let r: R = try await client.get("/api/v1/machines/\(machine)/launchers/\(launcher)/models", query: purpose.map { ["purpose": $0] } ?? [:])
         return r.models ?? []
     }
     func saveLauncher(_ input: LauncherInput, isNew: Bool) async throws {
@@ -528,14 +550,32 @@ extension APIClient {
     func discoverLauncherModels(_ probe: LauncherProbe) async throws -> LauncherDiscovery {
         try await post("/api/v1/launchers/discover", body: probe, timeout: 45)
     }
-    /// Import from ~/.zshrc: what the machine's claude aliases come to (409 `node_outdated` from a node too old to say).
-    func launcherImportPreview(machine: String) async throws -> LauncherImportPreview {
-        try JSON.decoder.decode(LauncherImportPreview.self,
-                                from: await request("GET", "/api/v1/launchers/import", query: ["machine": machine], timeout: 45))
+    /// Discovers models for a saved API provider (`launcher.<name>`) as a picker list.
+    func discoverSavedProviderModels(name: String) async throws -> LauncherModels {
+        let result = try await discoverLauncherModels(LauncherProbe(name: name))
+        let mapped = (result.models ?? []).map { model in
+            AgentModel(
+                id: model.id,
+                name: model.title,
+                efforts: model.efforts,
+                defaultEffort: model.defaultEffort
+            )
+        }
+        if mapped.isEmpty, let error = result.error, !error.isEmpty {
+            throw APIError(status: 0, message: error)
+        }
+        return LauncherModels(agent: "api", models: mapped, locked: nil, machine: nil)
     }
-    func importLaunchers(machine: String, providers: [String]) async throws -> LauncherImportResult {
-        struct Body: Encodable { var machine: String; var providers: [String] }
-        return try await post("/api/v1/launchers/import", body: Body(machine: machine, providers: providers), timeout: 45)
+    /// Import from ~/.zshrc: what the machine's claude aliases come to (409 `node_outdated` from a node too old to say).
+    func launcherImportPreview(machine: String, alias: String? = nil) async throws -> LauncherImportPreview {
+        var query = ["machine": machine]
+        query["alias"] = alias
+        return try JSON.decoder.decode(LauncherImportPreview.self,
+                                       from: await request("GET", "/api/v1/launchers/import", query: query, timeout: 45))
+    }
+    func importLaunchers(machine: String, providers: [String], alias: String? = nil) async throws -> LauncherImportResult {
+        struct Body: Encodable { var machine: String; var providers: [String]; var alias: String? }
+        return try await post("/api/v1/launchers/import", body: Body(machine: machine, providers: providers, alias: alias), timeout: 45)
     }
 }
 

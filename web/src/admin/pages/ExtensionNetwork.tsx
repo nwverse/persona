@@ -8,6 +8,7 @@ import { Button, cx, Dialog, toast } from "../../ui/atoms";
 import { Switch } from "../../views/settings/SettingsParts";
 import { ago } from "../../lib/format";
 import { allowExtensionHost, errorText, revokeExtensionHost, setExtensionSandbox } from "../api";
+import { useAdminExtensionAssistant } from "../extension-scope";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { AdminIcon } from "../icons";
 import type { AdminExtension } from "../types";
@@ -17,7 +18,14 @@ export function linkedExtension(): string {
   return new URLSearchParams(location.search).get("extension") ?? "";
 }
 
+export function linkedAssistant(): string | undefined {
+  const ids = new URLSearchParams(location.search).getAll("assistant");
+  // Keep empty or repeated selectors invalid, so they cannot select the Hub default.
+  return ids.length ? ids.join(",") : undefined;
+}
+
 export function NetworkBlock({ p, onChanged, linked }: { p: AdminExtension; onChanged: (p: AdminExtension) => void; linked?: boolean }) {
+  const assistantId = useAdminExtensionAssistant();
   const s = p.sandbox;
   const box = useRef<HTMLDivElement>(null);
   const [lit, setLit] = useState(false);
@@ -47,7 +55,7 @@ export function NetworkBlock({ p, onChanged, linked }: { p: AdminExtension; onCh
   const set = async (on: boolean) => {
     setBusy(true);
     try {
-      onChanged(await setExtensionSandbox(p.id, on === (s.default ?? true) ? null : on));
+      onChanged(await setExtensionSandbox(p.id, on === (s.default ?? true) ? null : on, assistantId));
       toast(t(on ? "admin-pages-extensions.sandbox_turned_on" : "admin-pages-extensions.sandbox_turned_off", { name: p.name }), "ok");
       setAsking(false);
     } catch (e) {
@@ -120,6 +128,7 @@ export function hostText(h: { host: string; port?: string }): string {
 
 /** The blocked hosts (with Allow) and the allowed ones (with Revoke), and a field to allow one by hand (#5697). */
 function OwnerHosts({ p, onChanged }: { p: AdminExtension; onChanged: (p: AdminExtension) => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const s = p.sandbox!;
   const allowedHosts = s.owner_allowed ?? [];
   const blocked = (s.egress?.recent_denied ?? []).filter((d) => !allowedHosts.some((a) => a.host === d.target));
@@ -130,7 +139,7 @@ function OwnerHosts({ p, onChanged }: { p: AdminExtension; onChanged: (p: AdminE
     setBusy(host);
     setError("");
     try {
-      onChanged(await allowExtensionHost(p.id, host));
+      onChanged(await allowExtensionHost(p.id, host, assistantId));
       if (typed) setDraft("");
       toast(t("admin-pages-extensions.host_allowed", { host }), "ok", { label: t("admin-pages-extensions.host_undo"), run: () => void revoke(host, true) });
     } catch (e) {
@@ -143,7 +152,7 @@ function OwnerHosts({ p, onChanged }: { p: AdminExtension; onChanged: (p: AdminE
   const revoke = async (host: string, undo = false) => {
     setBusy(host);
     try {
-      onChanged(await revokeExtensionHost(p.id, host));
+      onChanged(await revokeExtensionHost(p.id, host, assistantId));
       if (!undo) toast(t("admin-pages-extensions.host_revoked", { host }), "ok");
     } catch (e) {
       toast(errorText(e), "error");

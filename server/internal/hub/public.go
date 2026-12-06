@@ -27,12 +27,18 @@ type publicState struct {
 	port        int
 	fp          string
 	certificate *tls.Certificate
+	previewCert *tls.Certificate
 	server      *http.Server
 	listener    net.Listener
-	proxy       *proxyPolicy // security.proxy_protocol, read by startPublic
-	proxyLog    proxyLog
-	addresses   addressSource
-	endpoints   []Endpoint
+	// testPlaintext is an already-bound listener injected by a test. serveHTTP takes ownership of it as it does of a
+	// listener it opened itself; nil keeps the production bind unchanged.
+	testPlaintext net.Listener
+	proxy         *proxyPolicy // security.proxy_protocol, read by startPublic
+	proxyLog      proxyLog
+	addresses     addressSource
+	endpoints     []Endpoint
+	pairLAN       []Endpoint
+	mdnsHost      string
 }
 
 func (h *Hub) initHubID(ctx context.Context) error {
@@ -70,6 +76,12 @@ func (h *Hub) startPublic(ctx context.Context) error {
 		return err
 	}
 	if err := h.cfg.checkPlaintextLoopbackOnly(); err != nil {
+		return err
+	}
+	if err := h.cfg.checkPreview(); err != nil {
+		return err
+	}
+	if err := h.cfg.checkSandboxOrigin(); err != nil {
 		return err
 	}
 	proxy, err := h.cfg.Security.ProxyProtocol.policy()
@@ -123,9 +135,12 @@ func (h *Hub) startPublic(ctx context.Context) error {
 		h.public.server.ErrorLog = log.New(&handshakeNoise{logf: h.logf}, "", 0)
 		h.public.server.TLSConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
-			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 				h.public.mu.RLock()
 				defer h.public.mu.RUnlock()
+				if hello != nil && h.public.previewCert != nil && h.previewSNIMatch(hello.ServerName) {
+					return h.public.previewCert, nil
+				}
 				return h.public.certificate, nil
 			},
 		}
@@ -136,8 +151,10 @@ func (h *Hub) startPublic(ctx context.Context) error {
 		h.logf("hub TLS listening on port %d, SPKI SHA-256 %s", port, fp)
 	}
 	port, _ := h.tlsPin()
+	mdnsHost := localPairMDNSHost(ctx)
 	h.public.mu.Lock()
 	h.public.endpoints = collectEndpoints(h.cfg, port, nil, time.Now())
+	h.public.pairLAN, h.public.mdnsHost = nil, mdnsHost
 	h.public.mu.Unlock()
 	h.startDDNS(ctx)
 	if err := h.refreshEndpoints(time.Now()); err != nil {
@@ -170,12 +187,40 @@ func (h *Hub) refreshTLS(now time.Time) error {
 		return fmt.Errorf("load hub TLS identity: %w", err)
 	}
 	h.public.mu.Lock()
-	defer h.public.mu.Unlock()
 	// A replacement key requires a restart and pairing again, never an unnoticed live rotation.
 	if h.public.fp != "" && h.public.fp != fp {
+		h.public.mu.Unlock()
 		return fmt.Errorf("TLS identity key changed; restart the hub and pair devices again")
 	}
 	h.public.certificate, h.public.fp = &cert, fp
+	h.public.mu.Unlock()
+	return h.refreshPreviewTLS()
+}
+
+// refreshPreviewTLS loads or reloads the optional wildcard TLS certificate for *.<preview.domain>.
+// Unlike the hub's pinned identity key, preview certificates are browser-trusted and may rotate keys on renewal.
+func (h *Hub) refreshPreviewTLS() error {
+	p := h.cfg.Preview
+	if p.CertFile == "" && p.KeyFile == "" {
+		return nil
+	}
+	if p.CertFile == "" || p.KeyFile == "" {
+		return fmt.Errorf("preview.cert_file and preview.key_file must be set together")
+	}
+	domain, err := previewDomainOf(p.Domain)
+	if err != nil || domain == "" {
+		return fmt.Errorf("preview.domain is required for preview.cert_file")
+	}
+	cert, _, err := loadTLSFiles(p.CertFile, p.KeyFile)
+	if err != nil {
+		return fmt.Errorf("load preview TLS certificate: %w", err)
+	}
+	if err := cert.Leaf.VerifyHostname("probe." + domain); err != nil {
+		return fmt.Errorf("preview TLS certificate does not cover *.%s: %w", domain, err)
+	}
+	h.public.mu.Lock()
+	h.public.previewCert = &cert
+	h.public.mu.Unlock()
 	return nil
 }
 
@@ -226,15 +271,24 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 		h.shutdown = newShutdownBudget(h.cfg)
 		defer h.shutdown.close()
 	}
+	h.tunnel.graceful.Store(true)
 	var servers []*http.Server
 	var listeners []net.Listener
 	if h.public.listener != nil {
 		listeners = append(listeners, h.public.listener)
 	}
+	injected := h.public.testPlaintext
+	if injected != nil {
+		// Register the injected listener now so every later startup failure closes it. Clear the hook after taking
+		// ownership; serveHTTP uses this same listener below instead of binding its address again.
+		listeners = append(listeners, injected)
+		h.public.testPlaintext = nil
+	}
 	stopSessions, stopTests := func() {}, func() {}
 	defer func() {
 		h.shutdown.start()
 		// Close both listeners before draining any clients, including pending upgrades.
+		h.closeLinkTunnelListener()
 		for _, ln := range listeners {
 			_ = ln.Close()
 		}
@@ -252,6 +306,11 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 					}
 				}()
 			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				h.shutdownLinkTunnel(sctx)
+			}()
 			wg.Wait()
 			return sctx.Err()
 		})
@@ -272,16 +331,24 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 	handler := idleBodies(h.routes()) // a body that stops coming is answered and let go (bodyidle.go)
 	plain := newHubHTTPServer(h.cfg.Listen, handler)
 	plain.BaseContext = func(net.Listener) context.Context { return requestCtx }
+	if p := h.public.proxy; p != nil && p.public {
+		plain.ConnContext = publicProxyConnContext
+	}
 	errs := make(chan error, 2)
 	if srv := h.public.server; srv != nil {
 		srv.Handler = handler
 		srv.BaseContext = plain.BaseContext
+		srv.ConnContext = plain.ConnContext
 		servers = append(servers, srv)
 		go func() { errs <- srv.ServeTLS(h.public.listener, "", "") }()
 	}
-	ln, activated, err := h.listen(plain.Addr)
-	if err != nil {
-		return err
+	ln := injected
+	activated := false
+	if ln == nil {
+		ln, activated, err = h.listen(plain.Addr)
+		if err != nil {
+			return err
+		}
 	}
 	if activated {
 		h.logf("hub: listening on the socket systemd passed (%s): restarts refuse no connection", ln.Addr())
@@ -296,6 +363,9 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 		h.slot.Ready()
 	} else {
 		logUnclaimedInherited(h.logf) // behind the edge, the edge took the passed sockets (hub_edge.go Serve)
+	}
+	if h.upd != nil && h.upd.controlledBoot != nil {
+		h.upd.start(ctx) // a controlled attempt confirms only after the new listeners are ready
 	}
 	select {
 	case <-ctx.Done():
@@ -332,13 +402,17 @@ func (h *Hub) tlsPin() (port int, fp string) {
 	return h.public.port, h.public.fp
 }
 
-// pairCandidates keeps the QR small and never includes plaintext or LAN addresses.
+// pairCandidates is the default Persona Link selection, which excludes plaintext and LAN addresses.
+func (h *Hub) pairCandidates() []string {
+	return pairHTTPSCandidates(h.endpointList())
+}
+
 // Prefer one literal address per family, IPv6 first, when both are available.
 // Names do not guarantee either family; otherwise keep the first two eligible candidates.
-func (h *Hub) pairCandidates() []string {
+func pairHTTPSCandidates(endpoints []Endpoint) []string {
 	var urls []string
 	var ipv6, ipv4 string
-	for _, endpoint := range h.endpointList() {
+	for _, endpoint := range endpoints {
 		if endpoint.Scheme != "https" || endpoint.Kind == "lan" {
 			continue
 		}

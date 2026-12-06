@@ -1,10 +1,17 @@
 // The socket's side of #1574: a drop is invisible inside the grace, a restart retries at once, and a resumed hello
 // refetches nothing while an ordinary one refreshes everything as before.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { appSocketReady, applyMachine, checkSocket, connect, disconnect, getState, onAppSocket, onPrivateUIStream, onHubEvent, reconnectNow, refresh, reset } from "./store";
+import { appSocketReady, applyMachine, checkSocket, connect, disconnect, getState, onAppSocket, onHello, onPrivateUIStream, onHubEvent, reconnectNow, refresh, refreshAssistant, refreshTodos, reset } from "./store";
 import { offlineNow } from "./feedback";
 import { liveEntry, resetLive } from "./live";
 import { messageFeedback } from "./message-send";
+import { clientInstance } from "./device-id";
+
+let firstMessages: Promise<void> | undefined;
+vi.mock("./first-screen-gate", () => ({
+  afterFirstMessages: () => firstMessages ?? Promise.resolve(),
+  isFirstScreenGateOpen: () => firstMessages === undefined,
+}));
 
 class FakeSocket {
   static OPEN = 1;
@@ -39,12 +46,13 @@ class FakeSocket {
 }
 
 const last = () => FakeSocket.all[FakeSocket.all.length - 1];
-const fetched = (fetcher: ReturnType<typeof vi.fn>) => fetcher.mock.calls.map((c) => String(c[0]));
+const fetched = (fetcher: ReturnType<typeof vi.fn>) => fetcher.mock.calls.map((c) => new URL(String(c[0]), "http://hub").pathname);
 
 let fetcher: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   vi.useFakeTimers();
+  firstMessages = undefined;
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);
   vi.stubGlobal("location", { protocol: "http:", host: "hub" });
@@ -69,6 +77,68 @@ function online(features?: string[], receiptVersion?: number) {
   expect(getState().conn).toBe("online");
   return s;
 }
+
+describe("personal Agents on hello", () => {
+  const sources = "/api/v1/agents", prefs = `${sources}/prefs`, sessions = `${sources}/sessions`;
+  const reads = () => fetched(fetcher).filter((path) => [sources, prefs, sessions].includes(path)).sort();
+  const retireLogin = [
+    ["logout", reset],
+    ["a credential change", () => vi.stubGlobal("localStorage", { getItem: () => "replacement-token", setItem: () => {}, removeItem: () => {} })],
+  ] as const;
+  let openGate: () => void;
+
+  beforeEach(() => {
+    firstMessages = new Promise<void>((resolve) => {
+      openGate = () => { firstMessages = undefined; resolve(); };
+    });
+  });
+
+  it("waits for the first messages before reading sources and sessions, and reads prefs at hello", async () => {
+    online(["sessions_list", "agents_page_counts"]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toEqual([prefs]);
+    openGate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toEqual([sources, prefs, sessions]);
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toContain(`${sessions}?summary=1&limit=50&with_counts=1`);
+  });
+
+  it("reads immediately on a non-resumed reconnect after the gate opens", async () => {
+    online();
+    openGate();
+    await vi.advanceTimersByTimeAsync(0);
+    fetcher.mockClear();
+    online();
+    expect(reads()).toEqual([sources, prefs, sessions]);
+  });
+
+  it("schedules only one cold read across non-resumed hellos before the gate opens", async () => {
+    online();
+    online();
+    openGate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toEqual([sources, prefs, prefs, sessions]);
+  });
+
+  it.each(retireLogin)("drops the pending read after %s", async (_reason, retire) => {
+    online();
+    retire();
+    openGate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toEqual([prefs]);
+  });
+
+  it.each(retireLogin)("schedules a new read at hello after %s while the gate is still closed", async (_reason, retire) => {
+    online();
+    retire();
+    fetcher.mockClear();
+    online();
+    expect(reads()).toEqual([prefs]);
+    openGate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toEqual([sources, prefs, sessions]);
+  });
+});
 
 describe("reconnecting", () => {
   it("trusts send receipts only after this socket's authenticated capability hello", () => {
@@ -119,6 +189,17 @@ describe("reconnecting", () => {
       expect(appSocketReady()).toBe(false);
     } finally { offConnection(); offFrames(); }
   });
+  it("runs the hello hooks with that hello's features already in the state", () => {
+    // The desktop's registration (lib/attention-signals.ts) reads them in its hook: an empty list there took a current
+    // hub for one without desktop_unregister and closed this very socket.
+    const seen: string[][] = [];
+    const off = onHello(() => seen.push([...getState().features]));
+    const s = online(["desktop_unregister"]);
+    off();
+    expect(seen).toEqual([["desktop_unregister"]]);
+    expect(s.readyState).toBe(1);
+  });
+
   it("refuses an existing connection after its credential changes", () => {
     online(["extension_ui_stream_v1"]);
     vi.stubGlobal("localStorage", { getItem: () => "changed-token" });
@@ -126,12 +207,12 @@ describe("reconnecting", () => {
   });
   it("first connect sends no resume point; reconnects resume from the last broadcast seen", () => {
     const s = online();
-    expect(s.url).toBe("ws://hub/api/v1/ws?token=tok&features=sessions_list,sessions_delta,session_live,extension_ui_stream_v1,persona_contracts_v1"); // the session list comes as deltas; status lines are pushed
+    expect(s.url).toBe("ws://hub/api/v1/ws?token=tok&features=sessions_list,sessions_list_changes,sessions_delta,session_live,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors"); // the session list comes as deltas; status lines are pushed
     s.push({ type: "todos", event_seq: 6 });
     s.push({ type: "items", machine_id: "m", session_id: "x", items: [] });
     s.drop();
     vi.advanceTimersByTime(600);
-    expect(last().url).toBe("ws://hub/api/v1/ws?token=tok&event_stream=s1&event_seq=6&features=sessions_list,sessions_delta,session_live,extension_ui_stream_v1,persona_contracts_v1");
+    expect(last().url).toBe("ws://hub/api/v1/ws?token=tok&event_stream=s1&event_seq=6&features=sessions_list,sessions_list_changes,sessions_delta,session_live,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors");
   });
 
   it("an ordinary drop stays invisible for 8 s, then shows as before", () => {
@@ -320,14 +401,16 @@ describe("the facts behind the pill (lib/connection.ts)", () => {
 });
 
 describe("a slow refresh() does not put back an older snapshot", () => {
-  type Held = Record<string, ((body: unknown) => void)[]>;
+  type Held = Record<string, ((body: unknown, init?: ResponseInit) => void)[]>;
   /** GETs whose path is in `held` wait until their turn is resolved; the rest answer `answers[path]` (or {}) at once. */
   function holdFetch(held: string[], answers: Record<string, unknown> = {}): Held {
     const turns: Held = Object.fromEntries(held.map((p) => [p, []]));
-    const reply = (body: unknown) => ({ ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify(body) });
+    const reply = (body: unknown, { status = 200, headers }: ResponseInit = {}) => ({
+      ok: status === 200, status, headers: new Headers(headers), text: async () => status === 304 ? "" : JSON.stringify(body),
+    });
     fetcher.mockImplementation(async (url: string) => {
-      const path = String(url).replace(/^.*\/api\/v1/, "");
-      if (turns[path]) return reply(await new Promise((r) => turns[path].push(r)));
+      const path = new URL(String(url), "http://hub").pathname.replace(/^\/api\/v1/, "");
+      if (turns[path]) return new Promise((resolve) => turns[path].push((body, init) => resolve(reply(body, init))));
       return reply(answers[path] ?? {});
     });
     return turns;
@@ -336,6 +419,211 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     for (let i = 0; i < 20; i++) await Promise.resolve();
   };
   const session = (machine_id: string, session_id: string, state: string) => ({ machine_id, session_id, state, title: session_id });
+  const validators = (path: string) => fetcher.mock.calls
+    .filter(([url]) => new URL(String(url), "http://hub").pathname === `/api/v1${path}`)
+    .map(([, init]) => new Headers(init?.headers).get("If-None-Match"));
+  const todoValidators = () => validators("/todos");
+
+  it("lets a fast hello supply the only initial sidebar reads", async () => {
+    online();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(fetched(fetcher).filter((p) => p === "/api/v1/assistant")).toHaveLength(1);
+    expect(fetched(fetcher).filter((p) => p === "/api/v1/todos")).toHaveLength(1);
+  });
+
+  it("shows cold sidebar data before a slow hello and refreshes again on hello", async () => {
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    last().open();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(turns["/assistant"]).toHaveLength(1);
+    expect(turns["/todos"]).toHaveLength(1);
+    turns["/assistant"][0]({ main: "initial" });
+    turns["/todos"][0]({ todos: [{ id: "initial" }] });
+    await settle();
+    expect(getState().assistant?.main).toBe("initial");
+    expect(getState().todos.map((todo) => todo.id)).toEqual(["initial"]);
+    expect(getState().loaded).toBe(false);
+    last().push({ type: "hello" });
+    turns["/assistant"][1]({ main: "current" });
+    turns["/todos"][1]({ todos: [{ id: "current" }] });
+    await settle();
+    expect(getState().assistant?.main).toBe("current");
+    expect(getState().todos.map((todo) => todo.id)).toEqual(["current"]);
+  });
+
+  it("serializes the first hello reads behind their respective cold sidebar reads", async () => {
+    const etag = 'W/"t1-initial"';
+    const assistantETag = 'W/"a1-initial"';
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    last().open();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(todoValidators()).toEqual([null]);
+    expect(turns["/assistant"]).toHaveLength(1);
+    last().push({ type: "hello" });
+    await settle();
+    expect(todoValidators()).toEqual([null]);
+    expect(turns["/assistant"]).toHaveLength(1);
+
+    turns["/todos"][0]({ todos: [{ id: "initial" }] }, { headers: { ETag: etag } });
+    await settle();
+    expect(todoValidators()).toEqual([null, etag]);
+    expect(turns["/assistant"]).toHaveLength(1);
+    const list = getState().todos;
+    expect(list.map((todo) => todo.id)).toEqual(["initial"]);
+    turns["/todos"][1](null, { status: 304 });
+    await settle();
+    expect(getState().todos).toBe(list);
+    expect(getState().todosError).toBeNull();
+
+    turns["/assistant"][0]({ manager: "assistant", main: "initial" }, { headers: { ETag: assistantETag } });
+    await settle();
+    expect(turns["/assistant"]).toHaveLength(2);
+    expect(getState().loaded).toBe(false);
+    expect(validators("/assistant")).toEqual([null, assistantETag]);
+    const initial = getState().assistant;
+    expect(initial?.main).toBe("initial");
+    turns["/assistant"][1](null, { status: 304 });
+    await settle();
+    expect(getState().assistant).toEqual(initial);
+    expect(getState().loaded).toBe(true);
+    expect(todoValidators()).toEqual([null, etag]);
+    expect(turns["/assistant"]).toHaveLength(2);
+  });
+
+  it("re-reads both lists normally when the cold reads fail after hello", async () => {
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    last().open();
+    await vi.advanceTimersByTimeAsync(300);
+    last().push({ type: "hello" });
+    turns["/assistant"][0]({}, { status: 503 });
+    turns["/todos"][0]({}, { status: 503 });
+    await settle();
+    expect(todoValidators()).toEqual([null, null]);
+    expect(turns["/assistant"]).toHaveLength(2);
+    turns["/assistant"][1]({ main: "current" });
+    turns["/todos"][1]({ todos: [{ id: "current" }] });
+    await settle();
+    expect(getState().assistant?.main).toBe("current");
+    expect(getState().todos.map((todo) => todo.id)).toEqual(["current"]);
+    expect(getState().assistantError).toBeNull();
+    expect(getState().todosError).toBeNull();
+  });
+
+  it("discards a cold sidebar read that finishes after a replacement socket's hello read", async () => {
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    last().open();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(turns["/assistant"]).toHaveLength(1);
+    expect(turns["/todos"]).toHaveLength(1);
+    reconnectNow();
+    last().open();
+    last().push({ type: "hello" });
+    expect(turns["/assistant"]).toHaveLength(2);
+    expect(turns["/todos"]).toHaveLength(2);
+    turns["/assistant"][1]({ main: "current" });
+    turns["/todos"][1]({ todos: [{ id: "current" }] });
+    await settle();
+    turns["/assistant"][0]({ main: "old" });
+    turns["/todos"][0]({ todos: [{ id: "old" }] });
+    await settle();
+    expect(getState().assistant?.main).toBe("current");
+    expect(getState().todos.map((todo) => todo.id)).toEqual(["current"]);
+    expect(getState().loaded).toBe(true);
+  });
+
+  it("coalesces passive pre-hello reads with the cold timer, but detaches them on a non-resumed reconnect", async () => {
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    last().open();
+    await vi.advanceTimersByTimeAsync(300);
+    // Passive mounts in the same pre-hello boundary coalesce with the 250ms fallback timer.
+    void refreshAssistant({ coalesce: true }).catch(() => {});
+    void refreshTodos({ coalesce: true });
+    expect(turns["/assistant"]).toHaveLength(1);
+    expect(turns["/todos"]).toHaveLength(1);
+
+    // Non-resumed reconnect issues fresh reads and detaches pre-hello GETs.
+    reconnectNow();
+    last().open();
+    last().push({ type: "hello" });
+    expect(turns["/assistant"]).toHaveLength(2);
+    expect(turns["/todos"]).toHaveLength(2);
+
+    // A passive read mounted after hello must not join the still-in-flight pre-hello GET and overwrite newer state.
+    const postHelloPassive = refreshTodos({ coalesce: true });
+    expect(turns["/todos"]).toHaveLength(3);
+    turns["/assistant"][1]({ main: "post-hello" });
+    turns["/todos"][1]({ todos: [{ id: "post-hello" }] });
+    turns["/todos"][2]({ todos: [{ id: "post-hello" }] });
+    await postHelloPassive;
+    await settle();
+    turns["/assistant"][0]({ main: "pre-hello-stale" });
+    turns["/todos"][0]({ todos: [{ id: "pre-hello-stale" }] });
+    await settle();
+    expect(getState().assistant?.main).toBe("post-hello");
+    expect(getState().todos.map((todo) => todo.id)).toEqual(["post-hello"]);
+  });
+
+  it("retries failed cold sidebar reads on hello", async () => {
+    fetcher.mockImplementation(async () => new Response("{}", { status: 503 }));
+    connect();
+    last().open();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(getState().assistantError).toBeTruthy();
+    expect(getState().todosError).toBeTruthy();
+    holdFetch([], { "/assistant": { main: "recovered" }, "/todos": { todos: [{ id: "recovered" }] } });
+    last().push({ type: "hello" });
+    await settle();
+    expect(getState().assistant?.main).toBe("recovered");
+    expect(getState().todos.map((todo) => todo.id)).toEqual(["recovered"]);
+    expect(getState().assistantError).toBeNull();
+    expect(getState().todosError).toBeNull();
+  });
+
+  it("drops cold sidebar responses after the credential changes", async () => {
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    await vi.advanceTimersByTimeAsync(300);
+    vi.stubGlobal("localStorage", { getItem: () => "other-token" });
+    turns["/assistant"][0]({ main: "old" });
+    turns["/todos"][0]({ todos: [{ id: "old" }] });
+    await settle();
+    expect(getState().assistant).toBeNull();
+    expect(getState().todos).toEqual([]);
+    expect(getState().todosLoaded).toBe(false);
+  });
+
+  it("does not wait for cold reads from a previous credential at hello", async () => {
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    last().open();
+    await vi.advanceTimersByTimeAsync(300);
+    vi.stubGlobal("localStorage", { getItem: () => "other-token" });
+    last().push({ type: "hello" });
+    expect(turns["/assistant"]).toHaveLength(2);
+    expect(turns["/todos"]).toHaveLength(2);
+  });
+
+  it.each([
+    ["disconnect", disconnect],
+    ["a credential change", () => vi.stubGlobal("localStorage", { getItem: () => "other-token" })],
+  ] as const)("drops waiting hello reads after %s", async (_reason, retire) => {
+    const turns = holdFetch(["/assistant", "/todos"]);
+    connect();
+    last().open();
+    await vi.advanceTimersByTimeAsync(300);
+    last().push({ type: "hello" });
+    retire();
+    turns["/assistant"][0]({ main: "initial" });
+    turns["/todos"][0]({ todos: [{ id: "initial" }] });
+    await settle();
+    expect(turns["/assistant"]).toHaveLength(1);
+    expect(turns["/todos"]).toHaveLength(1);
+  });
 
   it("a machines push that comes while GET /machines is out wins over its answer", async () => {
     const turns = holdFetch(["/machines"]);
@@ -437,6 +725,14 @@ describe("client_hello heartbeat", () => {
     expect(hello.device_id).toBeTruthy();
     expect(hello.device_id).toBe(localStorage.getItem("persona.notifyDevice"));
   });
+
+  it("names this tab's instance, matching the REST capability binding", () => {
+    connect();
+    last().open();
+    const hello = last().sent.map((m) => JSON.parse(m)).find((m) => m.type === "client_hello");
+    expect(hello.instance).toBeTruthy();
+    expect(hello.instance).toBe(clientInstance);
+  });
 });
 
 describe("keeping a quiet connection (app_ping)", () => {
@@ -477,5 +773,246 @@ describe("keeping a quiet connection (app_ping)", () => {
     idle(80_000);
     expect(pings(s)).toEqual([]);
     expect(FakeSocket.all.length).toBeGreaterThan(sockets);
+  });
+});
+
+describe("stale HTTP upgrade probe races (#15754)", () => {
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+  };
+
+  function deferResponse() {
+    let resolve!: (r: Response) => void;
+    const promise = new Promise<Response>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  it("ignores a stale 5xx health probe settling after WS hello reconnect", async () => {
+    const health = deferResponse();
+    fetcher.mockImplementation((url: string) => {
+      if (String(url).endsWith("/api/v1/health")) return health.promise;
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+
+    connect();
+    last().drop(1006); // failed upgrade triggers probeEdge -> /api/v1/health
+    vi.advanceTimersByTime(600);
+    const recovered = last();
+    recovered.open();
+    recovered.push({ type: "hello", server_version: "v1", event_stream: "s1", event_seq: 1, resumed: true });
+    expect(getState().conn).toBe("online");
+    expect(getState().link.lastError).toBeUndefined();
+
+    // Late 503 from the earlier failed attempt must not poison state.link.lastError while online.
+    health.resolve(
+      new Response(JSON.stringify({ error: "stale gateway timeout" }), {
+        status: 503,
+        statusText: "Service Unavailable",
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await settle();
+    expect(getState().link.lastError).toBeUndefined();
+  });
+
+  it("ignores a stale probeCredential failure settling after WS hello reconnect", async () => {
+    const machines = deferResponse();
+    fetcher.mockImplementation((url: string) => {
+      if (String(url).endsWith("/api/v1/health")) return Promise.resolve(new Response("{}", { status: 200 }));
+      if (String(url).endsWith("/api/v1/machines")) return machines.promise;
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+
+    connect();
+    last().drop(1006); // /health returns 200 -> starts probeCredential GET /machines
+    await settle();
+    expect(fetched(fetcher)).toContain("/api/v1/machines");
+
+    vi.advanceTimersByTime(600);
+    const recovered = last();
+    recovered.open();
+    recovered.push({ type: "hello", server_version: "v1", event_stream: "s1", event_seq: 1, resumed: true });
+    expect(getState().conn).toBe("online");
+    expect(getState().link.lastError).toBeUndefined();
+
+    // Late 503 ApiError from the earlier probeCredential must not poison state.link.lastError.
+    machines.resolve(
+      new Response(JSON.stringify({ error: "stale credential probe failure" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await settle();
+    expect(getState().link.lastError).toBeUndefined();
+  });
+
+  it("ignores a stale 5xx health probe settling after disconnect() and reset()", async () => {
+    const health = deferResponse();
+    fetcher.mockImplementation((url: string) => {
+      if (String(url).endsWith("/api/v1/health")) return health.promise;
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+
+    connect();
+    last().drop(1006);
+    disconnect();
+    reset();
+
+    health.resolve(
+      new Response(JSON.stringify({ error: "old hub error" }), {
+        status: 502,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await settle();
+    expect(getState().link.lastError).toBeUndefined();
+  });
+
+  it("ignores a stale probe settling after the credential token changes", async () => {
+    const health = deferResponse();
+    fetcher.mockImplementation((url: string) => {
+      if (String(url).endsWith("/api/v1/health")) return health.promise;
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+
+    connect();
+    last().drop(1006);
+    vi.stubGlobal("localStorage", { getItem: () => "new-hub-token", setItem: () => {}, removeItem: () => {} });
+
+    health.resolve(
+      new Response(JSON.stringify({ error: "old token error" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await settle();
+    expect(getState().link.lastError).toBeUndefined();
+  });
+
+  it("allows a new disconnect episode to probe even while a superseded probe from before hello is still hanging", async () => {
+    const health1 = deferResponse();
+    const health2 = deferResponse();
+    let healthCalls = 0;
+    fetcher.mockImplementation((url: string) => {
+      if (String(url).endsWith("/api/v1/health")) {
+        healthCalls++;
+        return healthCalls === 1 ? health1.promise : health2.promise;
+      }
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+
+    // Episode 1 fails -> starts health1 (still hanging).
+    connect();
+    const firstSock = last();
+    firstSock.drop(1006);
+    expect(healthCalls).toBe(1);
+
+    // Reconnect succeeds with hello -> supersedes health1.
+    vi.advanceTimersByTime(600);
+    const live = last();
+    expect(live).not.toBe(firstSock);
+    live.open();
+    live.push({ type: "hello", server_version: "v1", event_stream: "s1", event_seq: 1, resumed: true });
+    expect(getState().conn).toBe("online");
+
+    // Episode 2: live socket drops, then the reconnect attempt fails upgrade while health1 is STILL unresolved.
+    live.drop(1006);
+    vi.advanceTimersByTime(600);
+    const retrySock = last();
+    expect(retrySock).not.toBe(live);
+    retrySock.drop(1006);
+    expect(healthCalls).toBe(2);
+
+    // Episode 2 probe reports fresh error.
+    health2.resolve(
+      new Response(JSON.stringify({ error: "fresh outage error" }), {
+        status: 502,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await settle();
+    expect(getState().link.lastError).toBe("fresh outage error");
+
+    // Stale health1 finally resolves with an old error — must not overwrite Episode 2's fresh error.
+    health1.resolve(
+      new Response(JSON.stringify({ error: "ancient outage error" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await settle();
+    expect(getState().link.lastError).toBe("fresh outage error");
+  });
+
+  it("does not launch probeCredential when a stale 200 health settles after hello", async () => {
+    const health = deferResponse();
+    fetcher.mockImplementation((url: string) => {
+      if (String(url).endsWith("/api/v1/health")) return health.promise;
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+
+    connect();
+    const firstSock = last();
+    firstSock.drop(1006);
+    vi.advanceTimersByTime(600);
+    const live = last();
+    expect(live).not.toBe(firstSock);
+    live.open();
+    live.push({ type: "hello", server_version: "v1", event_stream: "s1", event_seq: 1, resumed: true });
+    fetcher.mockClear();
+
+    health.resolve(new Response("{}", { status: 200 }));
+    await settle();
+    expect(fetched(fetcher)).not.toContain("/api/v1/machines");
+  });
+
+  it("ignores a stale 200 probeCredential settling during a later outage so fresh lastError stays intact", async () => {
+    const machines1 = deferResponse();
+    let healthCalls = 0;
+    let machineCalls = 0;
+    fetcher.mockImplementation((url: string) => {
+      if (String(url).endsWith("/api/v1/health")) {
+        healthCalls++;
+        if (healthCalls === 1) return Promise.resolve(new Response("{}", { status: 200 }));
+        return Promise.resolve(new Response(JSON.stringify({ error: "episode 2 error" }), { status: 502, headers: { "Content-Type": "application/json" } }));
+      }
+      if (String(url).endsWith("/api/v1/machines")) {
+        machineCalls++;
+        if (machineCalls === 1) return machines1.promise;
+        return Promise.resolve(new Response("{}", { status: 200 }));
+      }
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+
+    // Episode 1: /health -> 200, starts probeCredential GET /machines (machines1).
+    connect();
+    const firstSock = last();
+    firstSock.drop(1006);
+    await settle();
+    expect(machineCalls).toBe(1);
+
+    // Reconnect succeeds (hello resumed -> no refresh GET /machines), then drops again into Episode 2.
+    vi.advanceTimersByTime(600);
+    const live = last();
+    expect(live).not.toBe(firstSock);
+    live.open();
+    live.push({ type: "hello", server_version: "v1", event_stream: "s1", event_seq: 1, resumed: true });
+
+    live.drop(1006);
+    vi.advanceTimersByTime(600);
+    last().drop(1006); // Episode 2 /health returns 502 -> sets lastError = "episode 2 error"
+    await settle();
+    expect(getState().link.lastError).toBe("episode 2 error");
+
+    // Stale Episode 1 probeCredential resolves 200 OK — must NOT clear Episode 2's fresh lastError.
+    machines1.resolve(new Response(JSON.stringify({ machines: [] }), { status: 200 }));
+    await settle();
+    expect(getState().link.lastError).toBe("episode 2 error");
+
+    // disconnect() clears stale lastError so a later connect() starts clean.
+    disconnect();
+    expect(getState().link.lastError).toBeUndefined();
   });
 });

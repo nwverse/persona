@@ -1,5 +1,6 @@
 package persona.android.ui
 
+import persona.feature.inbox.forPages
 import persona.android.AppText
 import persona.android.R
 import android.app.Application
@@ -46,10 +47,13 @@ class ShellSession(
     val phone: PhoneToolsRuntime? = null,
     val demo: DemoHub? = null,
     val agentsWiring: persona.feature.agents.AgentsWiring = persona.feature.agents.AgentsWiring.Empty,
+    val listAdapter: persona.core.data.AgentListAdapter = persona.core.data.AgentListAdapters.create(),
     /** Launchers, "Reconnect", "Redeploy" and the engine of the hub's machines; null in demo mode. */
     val machines: MachineManagement? = null,
-    /** The hub's voice extensions (voice chat); null in demo mode. */
-    val voice: VoiceExtensions? = null,
+    /** Each carried module's part of this pairing, by module id (Modules.kt); none in demo mode. */
+    val modules: Map<String, persona.core.moduleapi.ModuleServices> = emptyMap(),
+    /** The paired hub's hello features, which switch feature-gated modules on and off; none in demo mode. */
+    val features: StateFlow<Set<String>> = MutableStateFlow(emptySet()),
     /** The phone's hub groups; a demo has none. */
     val groups: HubGroups = HubGroups.None,
     val tasks: persona.core.domain.tasks.TasksStore? = null,
@@ -58,6 +62,21 @@ class ShellSession(
     val hubAddresses: () -> List<String> = { emptyList() },
     /** "Add computer" and "Confirm computer" (docs/assistant/onboarding.md 4.2); null in demo mode. */
     val computers: ComputerPairing? = null,
+    /** The selected hub group's suffix in the merged session list; null for the primary group and demo. */
+    val knowledgeNamespace: String? = null,
+    /** Saved prompts use only the selected group's socket and transport. */
+    val savedPromptsConnection: OkHttpHubConnection? = null,
+    /** Latest reported host abilities from `GET /machines/{mid}/panes` (#17053). */
+    val hostAbilities: StateFlow<persona.core.domain.engines.HostAbilitiesSnapshot> =
+        MutableStateFlow(persona.core.domain.engines.HostAbilitiesSnapshot.EMPTY),
+    /** Hub-synced sidebar page arrangement (`/api/v1/navigation`), cached per hub group. */
+    val sidebarNavigation: SidebarNavigationStore? = null,
+    /** Hub-relayed canonical counts views (`counts_view`), scoped to the selected hub group. */
+    val countsViews: CountsViewStore? = null,
+    /** Selected hub group assistant management API (`GET`/`PUT /api/v1/assistant`); null in demo mode. */
+    val assistantManagement: AssistantManagement? = null,
+    /** Selected hub group review & second-opinion API; null in demo mode. */
+    val review: ReviewApi? = null,
 ) {
     val agents = object : AgentsDependencies {
         override fun sessions() = this@ShellSession.sessions
@@ -70,6 +89,8 @@ class ShellSession(
         override fun tasks() = this@ShellSession.tasks
         override fun hubUpdates() = this@ShellSession.hubUpdates
         override fun machines() = this@ShellSession.machines
+        override fun listAdapter() = this@ShellSession.listAdapter
+        override fun hostAbilities() = this@ShellSession.hostAbilities
     }
 }
 
@@ -102,7 +123,7 @@ class AppServices @Inject constructor(
     private val mergedMetrics = shell.metrics { stack ->
         val route = stack.connection.route.value ?: return@metrics null
         HttpMachineMetricsApi(route.endpoint.url, stack.connection.token, stack.connection.http.client,
-            isCurrent = { stack.current && stack.connection.route.value == route })
+            isCurrent = { stack.current && stack.connection.route.value == route }, cache = stack.metricSnapshots)
     }
     private val mutableSession = MutableStateFlow<ShellSession?>(null)
     val session = mutableSession.asStateFlow()
@@ -112,6 +133,8 @@ class AppServices @Inject constructor(
         localize = { it.resolve(app) })
     var automation = false
         set(value) { field = value; if (value) mutableSession.value?.phone?.close() }
+    /** The core's audio broker over Android's audio focus (#13847): who owns the microphone and the speaker. */
+    val audioFocus = persona.core.moduleapi.AudioBroker(persona.android.platform.AndroidAudioFocus(app))
     /** Debug captures only: a pretend fold posture (see LaunchInput.posture). */
     val posture = androidx.compose.runtime.mutableStateOf<String?>(null)
 
@@ -129,20 +152,9 @@ class AppServices @Inject constructor(
                 val knowledgeState = MutableStateFlow<KnowledgeRepository?>(null)
                 val knowledgeConnection = object : KnowledgeConnection { override val current = knowledgeState.asStateFlow() }
                 fun current() = app.hub.value === hub
-                // Like metrics: each call follows the live route with the pairing's pinned client and token.
-                val voice = object : VoiceExtensions {
-                    private fun api(): VoiceExtensions {
-                        if (!current()) throw CancellationException("Pairing changed")
-                        val address = socket.route.value?.endpoint?.url ?: throw HubFailure(HubError.NoNetwork)
-                        return HttpVoiceExtensions(address, hub.api.token, socket.http.client, ::current,
-                            legacy = { "extensions" !in socket.serverFeatures.value })
-                    }
-                    override suspend fun voiceExtension() = api().voiceExtension()
-                    override suspend fun voices(extensionId: String, model: String?) = api().voices(extensionId, model)
-                    override suspend fun models(extensionId: String) = api().models(extensionId)
-                    override suspend fun modelChoice(extensionId: String) = api().modelChoice(extensionId)
-                    override fun connect(extensionId: String, listener: VoiceSocketListener) = api().connect(extensionId, listener)
-                }
+                // Each carried module's part of this pairing (Modules.kt); its calls follow the live route with the pairing's
+                // pinned client and active route's token, like metrics.
+                val moduleServices = persona.android.Modules.carried.services(moduleHubFor(data.scope.path, hub, ::current))
                 val phoneTransport = data.credentials.deviceId?.let { HubPhoneToolsTransport(socket) }
                 val phone = phoneTransport?.let {
                     PhoneToolsRuntime(app, data.scope, requireNotNull(data.credentials.deviceId), socket, it, data.coroutineScope,
@@ -152,20 +164,37 @@ class AppServices @Inject constructor(
                 val boundInteractions = object : InteractionCenter by interactions {
                     override suspend fun resolve(id: String, resolution: Resolution) { resolveOutcome(id, resolution) }
                     override suspend fun resolveOutcome(id: String, resolution: Resolution) =
-                        try { interactions.resolveOutcome(id, resolution) }
+                        resolveOutcome(id, resolution, handoffCard = false)
+                    override suspend fun resolveOutcome(id: String, resolution: Resolution, handoffCard: Boolean) =
+                        try { interactions.resolveOutcome(id, resolution, handoffCard) }
                         catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) { feedback.failure(error, true); throw error }
+                        catch (error: Exception) { answerFailure(error); throw error }
+                    override suspend fun resolveOccurrence(interaction: Interaction, resolution: Resolution, handoffCard: Boolean) =
+                        try { interactions.resolveOccurrence(interaction, resolution, handoffCard) }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (error: Exception) { answerFailure(error); throw error }
+
+                    private fun answerFailure(error: Exception) {
+                        // Codex delivery has its own card status and a closure notice from the center.
+                        if (error !is CodexAnswerGoneException && error !is CodexAnswerUnconfirmedException) feedback.failure(error, true)
+                    }
                 }
-                // Its to-dos show from the last read until the hub answers (#4533), as the group's chat bindings' do.
-                val tasksStore = persona.core.domain.tasks.TasksStore(persona.core.hub.HttpTasksApi(socket), runtime, data.coroutineScope,
-                    ListSnapshotStore(File(data.noBackupDirectory, "lists")).todoCache())
+                // Share the group stack's single TasksStore so shell badges, To-dos and chat cards never run
+                // duplicate concurrent /api/v1/todos reads for the same hub. A new hub builds a new GroupStack
+                // and TasksStore, so todosReady still starts false mid-switch (#5110).
+                val stack = resolveHubStack(stacks.stacks, data)
+                if (app.hub.value !== hub) return@collectLatest
+                val tasksStore = stack.tasks
                 // Files, chat actions and machine metrics go to the group of the machine they name (one group: this hub).
                 mutableSession.value = ShellSession(data.scope.path, runtime, sessions, chats, boundInteractions, sender,
                     assistant, inbox, preferences, HubTerminalTransport(socket), shell.files, mergedMetrics,
                     knowledgeConnection, shell.actions, phone, agentsWiring = agentsWiring, machines = machineManagement,
-                    voice = voice, groups = hubGroups, tasks = tasksStore, hubUpdates = hubUpdates,
+                    modules = moduleServices, features = socket.serverFeatures, groups = hubGroups, tasks = tasksStore, hubUpdates = hubUpdates,
                     hubAddresses = { listOf(data.credentials.hubAddress) + data.credentials.candidateAddresses + socket.knownAddresses() },
-                    computers = computers)
+                    computers = computers, listAdapter = app.agentListAdapter, knowledgeNamespace = stack.namespace,
+                    savedPromptsConnection = socket, hostAbilities = shell.hostAbilities, sidebarNavigation = stack.sidebarNavigation,
+                    countsViews = stack.countsViews, assistantManagement = stack.bindings.assistantManagement,
+                    review = stack.bindings.review)
                 try {
                     coroutineScope {
                         launch {
@@ -186,6 +215,7 @@ class AppServices @Inject constructor(
                         awaitCancellation()
                     }
                 } finally {
+                    moduleServices.values.forEach { it.close() }
                     knowledgeState.value = null
                     socket.phoneMessageHandler = null
                     phone?.close()
@@ -240,7 +270,8 @@ class AppServices @Inject constructor(
         val conversations = RealAssistantRepository(demo.inboxConnection, local.sessions, scope, snapshots, localPreferences)
         mode.edit().putBoolean("demo", true).apply()
         mutableSession.value = ShellSession(demo.hubScope.path, demo, local.sessions, local.chats, local.interactions,
-            messages, conversations, localInbox, AgentsPreferences(listPreferences, localPreferences), demo = demo)
+            messages, conversations, localInbox.forPages(), AgentsPreferences(listPreferences, localPreferences), demo = demo,
+            sidebarNavigation = SidebarNavigationRepository(api = null, connection = null, scope = scope, snapshots = snapshots))
         scope.launch { demo.notices.collect { feedback.notice(it) } }
         scope.launch {
             try { awaitCancellation() }
@@ -274,6 +305,8 @@ class AppServices @Inject constructor(
         override val events = runtime.events
         override fun subscribe(key: SessionKey, epoch: String?, after: Int, size: TerminalSize?, takeover: Boolean) =
             routed(key).let { (terminal, plain) -> terminal.subscribe(plain, epoch, after, size, takeover) }
+        override fun subscribeFit(key: SessionKey, epoch: String?, after: Int, size: TerminalSize, takeover: Boolean) =
+            routed(key).let { (terminal, plain) -> terminal.subscribeFit(plain, epoch, after, size, takeover) }
         override fun unsubscribe(key: SessionKey) {
             runCatching { routed(key) }.getOrNull()?.let { (terminal, plain) -> terminal.unsubscribe(plain) }
         }
@@ -284,6 +317,29 @@ class AppServices @Inject constructor(
             routed(key).let { (terminal, plain) -> terminal.keys(plain, keys, text) }
     }
 }
+
+/** Builds the [persona.core.moduleapi.ModuleHub] view passed to carried modules for a hub pairing. */
+internal fun moduleHubFor(
+    identity: String,
+    hub: persona.android.data.Hub,
+    isCurrent: () -> Boolean,
+): persona.core.moduleapi.ModuleHub {
+    val socket = hub.connection
+    return object : persona.core.moduleapi.ModuleHub {
+        override val identity = identity
+        override val features = socket.serverFeatures
+        override val token: String get() = socket.token
+        override val http = socket.http.client
+        override fun address() = socket.route.value?.endpoint?.url
+        override fun isCurrent() = isCurrent()
+    }
+}
+
+/** Wait for the [persona.android.di.GroupStack] built for [data] so [AppServices] reuses its single TasksStore. */
+internal suspend fun resolveHubStack(
+    stacks: Flow<List<persona.android.di.GroupStack>>,
+    data: ScopedHubData,
+): persona.android.di.GroupStack = stacks.mapNotNull { list -> list.firstOrNull { it.data === data } }.first()
 
 /** What was built for the last route, while the connection has none (reconnecting); a new route builds anew. */
 internal fun <R : Any> Flow<HubRoute?>.followingLastRoute(build: (HubRoute) -> R): Flow<R> = filterNotNull().map(build)
@@ -297,6 +353,9 @@ internal class OnlyWithRoute(private val delegate: KnowledgeRepository, private 
     override suspend fun search(query: String) = routed { delegate }.search(query)
     override suspend fun entry(kind: KnowledgeKind, id: String) = routed { delegate }.entry(kind, id)
     override suspend fun update(kind: KnowledgeKind, id: String, update: KnowledgeUpdate) = routed { delegate }.update(kind, id, update)
+    override suspend fun handOff(id: String, request: MeetingHandoffRequest) = routed { delegate }.handOff(id, request)
+    override suspend fun topicsCurationEnabled() = routed { delegate }.topicsCurationEnabled()
+    override suspend fun setTopicsCurationEnabled(enabled: Boolean) = routed { delegate }.setTopicsCurationEnabled(enabled)
 }
 
 @Module

@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.Flow
 import persona.core.contracts.AgentState
 import persona.core.contracts.CoreText
 import persona.core.contracts.CoreText.Key
+import persona.core.contracts.api.AgentsDisplayRowStyle
 
 // How the Agents list draws its agents (iOS `AgentRowStyles.swift`, #4338 A9): one of three row styles with the agent's
 // latest words, or Compact List, one line each. One choice, kept in the two stored values iOS keeps it in: the row style,
@@ -29,17 +30,26 @@ enum class AgentRowStyle {
 enum class AgentListDisplay(
     /** The row style it keeps; Compact List keeps the one chosen before it. */
     val style: AgentRowStyle?,
+    /** Contract wire enum for `GET/PUT /api/v1/agents/display-settings` (`row_style`, #18851/#18770). */
+    val displayWire: AgentsDisplayRowStyle,
 ) {
-    Avatar(AgentRowStyle.Avatar),
-    TwoLines(AgentRowStyle.TwoLines),
-    Cards(AgentRowStyle.Cards),
+    Avatar(AgentRowStyle.Avatar, AgentsDisplayRowStyle.Avatar),
+    TwoLines(AgentRowStyle.TwoLines, AgentsDisplayRowStyle.Compact),
+    Cards(AgentRowStyle.Cards, AgentsDisplayRowStyle.Cards),
     /** One line per agent: its mark, its state, the title and the time. */
-    CompactList(null);
+    CompactList(null, AgentsDisplayRowStyle.List);
 
     companion object {
         val Default = Avatar
         /** The display the two stored values make (iOS `init(style:list:)`): Compact List while [list], else the [style]. */
         fun of(style: AgentRowStyle, list: Boolean): AgentListDisplay = if (list) CompactList else entries.first { it.style == style }
+        /** Maps a validated contract [AgentsDisplayRowStyle] value to this domain display choice. */
+        fun fromDisplayWire(value: AgentsDisplayRowStyle): AgentListDisplay = when (value) {
+            AgentsDisplayRowStyle.Avatar -> Avatar
+            AgentsDisplayRowStyle.Compact -> TwoLines
+            AgentsDisplayRowStyle.Cards -> Cards
+            AgentsDisplayRowStyle.List -> CompactList
+        }
     }
 }
 
@@ -90,11 +100,12 @@ val AgentListDisplay.rowParts: AgentRowParts get() = when (this) {
 /**
  * The state in words, plain (iOS `Session.stateLabel`): Waiting in the background, Working (Background) while a workflow runs
  * ([isBackgroundWorking]), else the state's own name: Needs you, Working, Unread, Seen, Not running (offline) or Unknown.
- * Never Awaiting reply, which needs to know whether the agent is muted ([stateWord]). A chat's header says it too.
+ * Never Awaiting reply or Just finished, which need to know whether the agent is muted ([stateWord]). A chat's header says it too.
  */
 val AgentSession.stateLabel: CoreText get() = CoreText.of(when {
     waitsInBackground -> Key.StateBackgroundWaiting
     isBackgroundWorking -> Key.StateWorkingBackground
+    phase == persona.core.contracts.generated.AgentPhase.Error -> Key.StateError
     else -> when (state) {
         AgentState.NeedsYou -> Key.StateNeedsYou
         AgentState.Working -> Key.StateWorking
@@ -105,15 +116,34 @@ val AgentSession.stateLabel: CoreText get() = CoreText.of(when {
     }
 })
 
-/** [stateLabel], and Awaiting reply for a seen one that asks you (not when [muted]; iOS `Session.stateLabel(muted:)`). */
-fun AgentSession.stateWord(muted: Boolean): CoreText = if (asksYou && !muted) CoreText.of(Key.StateAwaitingReply) else stateLabel
+/**
+ * [stateLabel], and Awaiting reply for a seen one that asks you, Just finished for one nobody has seen yet (#9786), neither
+ * when [muted] (iOS `Session.stateLabel(muted:)`).
+ */
+fun AgentSession.stateWord(muted: Boolean): CoreText = when {
+    muted -> stateLabel
+    phase == persona.core.contracts.generated.AgentPhase.Error -> reasonWord ?: stateLabel
+    asksYou -> CoreText.of(Key.StateAwaitingReply)
+    showsJustFinished -> CoreText.of(Key.StateJustFinished)
+    else -> stateLabel
+}
 
 /**
- * State Cards' word at the card's foot (iOS `cardRow`): its [stateWord], every state but Seen (Awaiting reply, Waiting in
- * the background, Working (Background), Not running and Unknown included); none for a Seen one or a muted one.
+ * State Cards' word at the card's foot (iOS `cardRow`): its [stateWord], every state but Seen (Awaiting reply, Just finished,
+ * Waiting in the background, Working (Background), Not running and Unknown included); none for a Seen one or a muted one.
  */
 fun AgentSession.cardStateWord(muted: Boolean): CoreText? =
-    if (muted || state == AgentState.Idle && !asksYou) null else stateWord(muted)
+    if (seenPlace != null) CoreText.of(CoreText.Key.StateIdle)
+    else if (muted || state == AgentState.Idle && phase != persona.core.contracts.generated.AgentPhase.Error && !asksYou &&
+        !showsJustFinished) null else stateWord(muted)
+
+enum class AgentSeenRows {
+    Stay, Leave;
+
+    companion object {
+        fun fromPreference(value: String?): AgentSeenRows = entries.firstOrNull { it.name == value } ?: Stay
+    }
+}
 
 /**
  * Where the list's display is kept (iOS `AgentListDisplayChoice`): the Agents page's ⋯ › Display and Settings › Interface
@@ -122,4 +152,20 @@ fun AgentSession.cardStateWord(muted: Boolean): CoreText? =
 interface AgentListDisplaySettings {
     val display: Flow<AgentListDisplay>
     suspend fun setDisplay(value: AgentListDisplay)
+    val seenRows: Flow<AgentSeenRows>
+    suspend fun setSeenRows(value: AgentSeenRows)
+    /** Selected hub's `use_herdr_tab_name` setting; null while unsupported (older hub) or unread. */
+    val useHerdrTabName: Flow<Boolean?> get() = kotlinx.coroutines.flow.flowOf(null)
+    /** Refreshes the selected hub's display settings. */
+    suspend fun refreshHerdrTabName() {}
+    /** Saves `use_herdr_tab_name` on the selected hub and caches the acknowledged value. */
+    suspend fun setUseHerdrTabName(enabled: Boolean) {
+        throw UnsupportedOperationException("Updating use_herdr_tab_name is unsupported")
+    }
+    /** Selected hub's `hide_agent_introduced_unread` setting; null while unsupported (older hub) or unread. */
+    val hideAgentIntroducedUnread: Flow<Boolean?> get() = kotlinx.coroutines.flow.flowOf(null)
+    /** Saves `hide_agent_introduced_unread` on the selected hub and caches the acknowledged value. */
+    suspend fun setHideAgentIntroducedUnread(enabled: Boolean) {
+        throw UnsupportedOperationException("Updating hide_agent_introduced_unread is unsupported")
+    }
 }

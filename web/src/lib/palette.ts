@@ -3,7 +3,7 @@
 // other modules add commands through (`registerContextCommands`). Pure apart from the small store.
 import { t } from "../i18n";
 import { useSyncExternalStore } from "react";
-import { chordParts, SCOPE_LABEL, SHORTCUTS, DIGITS, type Bindings, type Platform } from "./shortcuts";
+import { chordParts, DIGITS, type Bindings, type LabeledShortcutDef, type Platform, type ShortcutScope } from "./shortcuts";
 import type { Route } from "./router";
 import type { PaneState, TermSpace } from "./terminals";
 import type { AgentSurface } from "./agent-kind";
@@ -130,6 +130,9 @@ export interface AppCommandInput {
   run: (id: string, digit?: number) => void;
   /** The machines, in the order ⌘1–9 counts them. */
   machines: { id: string; name: string }[];
+  /** Localized commands and scope headings, supplied by the lazy palette's shortcut-labels.ts. */
+  shortcuts: readonly LabeledShortcutDef[];
+  scopeLabels: Readonly<Record<ShortcutScope, string>>;
   /** Commands that have no shortcut ("New agent…"). */
   extra?: PaletteCommand[];
   platform?: Platform;
@@ -138,10 +141,10 @@ export interface AppCommandInput {
 /** The registered commands with their chords, grouped by where they work; the machine command becomes one per machine. */
 export function appCommands(input: AppCommandInput): PaletteCommand[] {
   const out: PaletteCommand[] = [];
-  for (const def of SHORTCUTS) {
+  for (const def of input.shortcuts) {
     if (!input.available(def.id)) continue;
     const chord = input.bindings[def.id] ?? def.chord;
-    const section = SCOPE_LABEL[def.scope];
+    const section = input.scopeLabels[def.scope];
     if (chord.endsWith(`+${DIGITS}`)) {
       input.machines.slice(0, 9).forEach((m, i) => {
         out.push({ id: `app:${def.id}:${i + 1}`, title: t("lib-palette.switch_machine", { name: m.name }), section, icon: def.icon, chord: chord.replace(DIGITS, String(i + 1)), keywords: t("lib-palette.machine_keywords"), run: () => input.run(def.id, i + 1) });
@@ -156,21 +159,22 @@ export function appCommands(input: AppCommandInput): PaletteCommand[] {
 /** The keycaps of a command's chord ([] without one). */
 export const commandKeys = (c: Pick<PaletteCommand, "chord">, platform?: Platform): string[] => (c.chord ? chordParts(c.chord, platform) : []);
 
-function score(c: PaletteCommand, words: string[]): number {
-  const title = c.title.toLowerCase();
-  const joined = words.join(" ");
-  if (title.startsWith(joined)) return 100;
-  if (title.includes(joined)) return 80;
-  const hay = [c.section, c.keywords, c.id].join(" ").toLowerCase();
-  return words.every((w) => title.includes(w) || hay.includes(w)) ? 40 : 0;
+/** Shared name/metadata matching for commands and immediate chat previews. Query is already lowercased. */
+export function matchPaletteWords(title: string, query: string, context: string): number {
+  if (!query) return 1;
+  const name = title.toLowerCase();
+  if (name.startsWith(query)) return 100;
+  if (name.includes(query)) return 80;
+  const hay = context.toLowerCase();
+  return query.split(/\s+/).every((word) => name.includes(word) || hay.includes(word)) ? 40 : 0;
 }
 
 /** The commands that match what is typed after `>`, the best first (the order they came in otherwise); all of them when nothing is typed. */
 export function filterCommands(commands: readonly PaletteCommand[], text: string): PaletteCommand[] {
-  const words = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  if (!words.length) return [...commands];
+  const query = text.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!query) return [...commands];
   return commands
-    .map((c, i) => ({ c, i, s: score(c, words) }))
+    .map((c, i) => ({ c, i, s: matchPaletteWords(c.title, query, [c.section, c.keywords, c.id].join(" ")) }))
     .filter((x) => x.s > 0)
     .sort((a, b) => b.s - a.s || a.i - b.i)
     .map((x) => x.c);
@@ -185,6 +189,8 @@ export interface MachinePanes {
   spaces: readonly TermSpace[];
   /** Session ids of the machine: an agent pane that is one of them is found as a conversation, not twice. */
   sessionIds: ReadonlySet<string>;
+  /** A host there keeps the computer's home space (`abilities.home_space`): ⌘K offers the Terminal page on it. Unset: not said. */
+  homeSpace?: boolean;
 }
 
 export interface TerminalHit {
@@ -236,7 +242,8 @@ export function terminalHits(machines: readonly MachinePanes[], query: string): 
             agent: p.agent,
             surface: p.surface,
             state: p.state,
-            to: { name: "terminal", mid: m.mid, id: p.id },
+            // a shell of My terminals opens on the Terminal page (/shell)
+            to: sp.home ? { name: "shell", mid: m.mid, id: p.id } : { name: "terminal", mid: m.mid, id: p.id },
             score: s,
           });
         }
@@ -266,6 +273,7 @@ export interface PlaceInput {
   key: string;
   title: string;
   icon: IconName;
+  navIconUrl?: string;
   to: Route;
   /** More words that find it, space-separated (inbox mail lark…). */
   words?: string;

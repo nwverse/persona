@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -30,12 +32,6 @@ func storedEvents(st *workMemStore) []db.WorkEvent {
 	st.wmu.Lock()
 	defer st.wmu.Unlock()
 	return append([]db.WorkEvent(nil), st.events...)
-}
-
-func testEvents(s *Service) []db.WorkEvent {
-	s.work.mu.Lock()
-	defer s.work.mu.Unlock()
-	return append([]db.WorkEvent(nil), s.work.testEvents...)
 }
 
 // eventsOf are the details of events of kind, by to-do.
@@ -200,7 +196,7 @@ func TestWorkStatsCountReworkAfterJudgedDone(t *testing.T) {
 	// An acceptance after the judge's done is no rework.
 	s2, f2, other := newSupervisedService(t)
 	waitsForReview(t, s2, f2, other.ID, "做完了，PR 已合并")
-	reviewTask(t, s2, other.ID, map[string]any{"verdict": "accepted", "note": "核对过了"})
+	reviewTask(t, s2, other.ID, map[string]any{"verdict": "accepted", "note": "核对过了", "checks": completeReviewChecks(todoNow(s2, other.ID))})
 	if n := len(eventsOf(testEvents(s2), reviewReworkEvent)); n != 0 {
 		t.Fatalf("an acceptance recorded %d reworks", n)
 	}

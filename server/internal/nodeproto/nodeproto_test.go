@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -38,5 +39,131 @@ func TestContractImportsNothing(t *testing.T) {
 				t.Errorf("%s imports %d packages: the node contract imports nothing", name, len(f.Imports))
 			}
 		}
+	}
+}
+
+// The lane table is one list per lane: no name on two, none twice, and the node_lanes_v1 capability announced with it.
+func TestLaneTable(t *testing.T) {
+	seen := map[string]string{}
+	for lane, names := range map[string][]string{"control": ControlLane, "bulk": BulkLane} {
+		for _, n := range names {
+			if n == "" {
+				t.Fatalf("%s: an empty name", lane)
+			}
+			if other, ok := seen[n]; ok {
+				t.Fatalf("%s is on %s and %s", n, other, lane)
+			}
+			seen[n] = lane
+		}
+	}
+	if !slices.Contains(Announced, NodeLanes) {
+		t.Fatalf("%s is not announced", NodeLanes)
+	}
+}
+
+func TestValidScratchID(t *testing.T) {
+	valid := []string{
+		"todo_1234567890abcdef",
+		"t1",
+		"Task-Alpha_01",
+		"0",
+		strings.Repeat("a", 96),
+	}
+	for _, id := range valid {
+		if !ValidScratchID(id) {
+			t.Errorf("ValidScratchID(%q) = false, want true", id)
+		}
+	}
+	invalid := []string{
+		"",
+		".",
+		"..",
+		"../assistant",
+		"..\\assistant",
+		"todo/sub",
+		"todo\\sub",
+		".persona-managed",
+		"-leading-dash",
+		"_leading_underscore",
+		"todo.with.dot",
+		"todo with space",
+		"todo\x00null",
+		"todo:colon",
+		strings.Repeat("a", 97),
+	}
+	for _, id := range invalid {
+		if ValidScratchID(id) {
+			t.Errorf("ValidScratchID(%q) = true, want false", id)
+		}
+	}
+}
+
+func TestScratchWorkspaceCapabilityAnnounced(t *testing.T) {
+	if !slices.Contains(Announced, ScratchWorkspace) {
+		t.Fatalf("Announced lacks %q", ScratchWorkspace)
+	}
+}
+
+func TestRepoAdaptersCapabilityRequiresLocalRegistration(t *testing.T) {
+	if slices.Contains(Announced, RepoAdapters) || slices.Contains(Required, RepoAdapters) {
+		t.Fatalf("%q must depend on a node's local adapter registration", RepoAdapters)
+	}
+}
+
+// node_instance_v1 is announced: every node built from this code reports its instance in node.info.
+func TestNodeInstanceIsAnnounced(t *testing.T) {
+	if !slices.Contains(Announced, NodeInstance) {
+		t.Fatalf("Announced lacks %q", NodeInstance)
+	}
+	if slices.Contains(Required, NodeInstance) {
+		t.Fatalf("%q is required: managers must keep driving nodes from before it", NodeInstance)
+	}
+}
+
+func TestCodexReadOnlyNetworkCapabilityAnnouncedAndOptional(t *testing.T) {
+	if !slices.Contains(Announced, CodexReadOnlyNetwork) {
+		t.Fatalf("Announced lacks %q", CodexReadOnlyNetwork)
+	}
+	if slices.Contains(Required, CodexReadOnlyNetwork) {
+		t.Fatalf("%q is required: managers must keep driving older nodes without it", CodexReadOnlyNetwork)
+	}
+}
+
+// The hot-update names are stable and never in Announced or Required: a node adds them only behind its local switch.
+func TestReservedHotUpdateCapabilitiesAreNotAnnounced(t *testing.T) {
+	if !slices.Equal(Reserved, []string{"node_runner_v1", "node_hot_update_v1"}) {
+		t.Fatalf("reserved names changed: %v (names are never renamed or reused)", Reserved)
+	}
+	for _, c := range Reserved {
+		if slices.Contains(Announced, c) {
+			t.Errorf("switch-gated capability %q is announced unconditionally", c)
+		}
+		if slices.Contains(Required, c) {
+			t.Errorf("reserved capability %q is required", c)
+		}
+	}
+}
+
+// session_host_v1 is optional for rolling upgrades and never in Announced: a node adds it only
+// behind its exit-handover gate (node.Node.capabilities), so a node that cannot hand over never claims it.
+func TestSessionHostCapabilityOptionalAndGated(t *testing.T) {
+	if SessionHost != "session_host_v1" {
+		t.Fatalf("SessionHost = %q, want session_host_v1", SessionHost)
+	}
+	if slices.Contains(Required, SessionHost) {
+		t.Fatalf("%q is required: managers must keep driving older nodes without it", SessionHost)
+	}
+	if slices.Contains(Announced, SessionHost) {
+		t.Fatalf("%q must not be in Announced: only a node that hands over announces it", SessionHost)
+	}
+}
+
+// The home space (#24420) is announced with its method and the params both ends read.
+func TestPaneHomeSpaceIsAnnounced(t *testing.T) {
+	if !slices.Contains(Announced, PaneHomeSpace) || slices.Contains(Required, PaneHomeSpace) {
+		t.Fatalf("Announced %v, Required %v: want %q announced and not required", Announced, Required, PaneHomeSpace)
+	}
+	if MethodPanesHome != "panes.home" || PaneHomeSpace != "pane_home_space" {
+		t.Fatalf("names changed: %q %q", MethodPanesHome, PaneHomeSpace)
 	}
 }

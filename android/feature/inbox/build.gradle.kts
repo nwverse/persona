@@ -9,17 +9,31 @@ android {
     namespace = "persona.feature.inbox"
     // The translation views and the triage banner are rendered on the JVM (Robolectric's native graphics) for their
     // screenshots.
-    testOptions { unitTests { isIncludeAndroidResources = true } }
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all {
+                // Recycle the test worker every 40 classes under a bounded 1.5 GiB heap so Robolectric resource/theme
+                // tables and screenshot state (#9053) do not accumulate into Full GC stalls, and fail fast on OOM.
+                it.maxHeapSize = "1536m"
+                it.forkEvery = 40
+                it.jvmArgs("-XX:+ExitOnOutOfMemoryError")
+            }
+        }
+    }
 }
 
 dependencies {
+    api(project(":core:inbox"))
     implementation(project(":core:chatlist"))
     implementation(project(":core:contracts"))
     implementation(project(":core:hub"))
     implementation(project(":core:domain"))
     implementation(project(":core:designsystem"))
     implementation(project(":core:navigation"))
+    implementation(project(":core:moduleapi"))
     implementation(libs.androidx.lifecycle.compose)
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:${libs.versions.lifecycle.get()}")
     implementation(libs.androidx.activity)
     implementation(libs.coroutines.android)
     implementation(libs.serialization.json)

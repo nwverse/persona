@@ -14,20 +14,14 @@ import (
 )
 
 func TestAssistantUnselectedModeStartsBypass(t *testing.T) {
-	f := sdkTest(t)
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "", "", sdkExec(proto.AssistantRuntimeAgentSDK))
+	f := cliTest(t)
+	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "", "", cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
-	var start struct {
-		Options struct{ PermissionMode string }
-	}
-	if err := json.Unmarshal([]byte(f.file("start.json")), &start); err != nil {
-		t.Fatal(err)
-	}
-	if start.Options.PermissionMode != proto.ModeBypass {
-		t.Fatalf("startup mode = %q, want bypassPermissions", start.Options.PermissionMode)
+	if argv := f.file("cli-argv"); !strings.Contains(argv, "--permission-mode "+proto.ModeBypass) {
+		t.Fatalf("startup args %q, want --permission-mode bypassPermissions", argv)
 	}
 	if err := f.n.setModes(context.Background(), id, "default", ""); err != nil {
 		t.Fatal(err)
@@ -49,14 +43,23 @@ func TestAssistantBypassCommandGate(t *testing.T) {
 		cards               int
 	}{
 		{"read", proto.ModeBypass, "ex GET /health", true, false, "allow", 0},
-		{"authorized write", proto.ModeBypass, "ex POST /notes '{}'", true, false, "allow", 0},
-		{"compound command", proto.ModeBypass, "for value in one; do ex POST /notes '{}'; done", true, false, "allow", 0},
+		{"ordinary gate write asks", proto.ModeBypass, "ex POST /notes '{}'", true, false, "deny", 1},
+		{"compound write asks", proto.ModeBypass, "for value in one; do ex POST /notes '{}'; done", true, false, "deny", 1},
+		// Every Lark write asks the owner in bypass (#22539), ordinary routes and the ones the action tables miss alike;
+		// reads, gate-confirmed ones included, and the gate's own self-only allows still run without a card.
+		{"calendar write asks", proto.ModeBypass, `ex POST /calendar/events '{"summary":"x"}'`, true, false, "deny", 1},
+		{"todo change asks", proto.ModeBypass, "ex PATCH /todos/example '{}'", true, false, "deny", 1},
+		{"urgent asks", proto.ModeBypass, "ex POST /messages/example/urgent '{}'", true, false, "deny", 1},
+		{"batch forward asks", proto.ModeBypass, "ex POST /messages/forward-many '{}'", true, false, "deny", 1},
+		{"video send asks", proto.ModeBypass, "ex POST /conversations/example/videos '{}'", true, false, "deny", 1},
+		{"gate-confirmed read", proto.ModeBypass, "ex GET /links/open", true, false, "allow", 0},
+		{"self-only allow", proto.ModeBypass, "ex POST /conversations/example/read-position '{}'", true, false, "allow", 0},
 
 		{"incident env read redirect filter", proto.ModeBypass, "NO_COLOR=1 NO_PROGRESS=1 lark-cli docs +fetch --doc-id example > /tmp/doc.json | jq '.data'", true, false, "allow", 0},
 		{"incident without risk metadata", proto.ModeBypass, "NO_COLOR=1 NO_PROGRESS=1 lark-cli docs +fetch --doc-id example > /tmp/doc.json | jq '.data'", true, false, "allow", 0},
-		{"CLI ordinary write", proto.ModeBypass, "lark-cli docs +create --title example", true, false, "allow", 0},
+		{"CLI ordinary write", proto.ModeBypass, "lark-cli docs +create --title example", true, false, "deny", 1},
 		{"CLI send", proto.ModeBypass, "lark-cli im +messages-send --as user --text hello", true, false, "deny", 1},
-		{"CLI bot send", proto.ModeBypass, "lark-cli im +messages-send --as bot --text hello", true, false, "allow", 0},
+		{"CLI bot send", proto.ModeBypass, "lark-cli im +messages-send --as bot --text hello", true, false, "deny", 1},
 		{"CLI bot delete", proto.ModeBypass, "lark-cli drive files delete --as bot --file-token example", true, false, "deny", 1},
 		{"CLI native send", proto.ModeBypass, "lark-cli im messages create --text hello", true, false, "deny", 1},
 		{"CLI reply", proto.ModeBypass, "lark-cli im +messages-reply --text hello", true, false, "deny", 1},
@@ -68,7 +71,7 @@ func TestAssistantBypassCommandGate(t *testing.T) {
 		{"gate send", proto.ModeBypass, "ex POST /conversations/example/messages '{}'", true, false, "deny", 1},
 		{"gate delete", proto.ModeBypass, "ex DELETE /files/example", true, false, "deny", 1},
 		{"loop read", proto.ModeBypass, "for value in one; do NO_COLOR=1 lark-cli docs +fetch --doc-id example | head; done", true, false, "allow", 0},
-		{"loop ordinary write", proto.ModeBypass, "for value in one; do lark-cli docs +create --title example; done", true, false, "allow", 0},
+		{"loop ordinary write", proto.ModeBypass, "for value in one; do lark-cli docs +create --title example; done", true, false, "deny", 1},
 		{"loop send", proto.ModeBypass, "for value in one; do lark-cli im +messages-send --text hello; done", true, false, "deny", 1},
 		{"substitution read", proto.ModeBypass, "echo $(lark-cli api GET /open-apis/docx/v1/documents/example)", true, false, "deny", 1},
 		{"substitution send", proto.ModeBypass, "echo $(lark-cli im +messages-send --text hello)", true, false, "deny", 1},
@@ -92,6 +95,7 @@ func TestAssistantBypassCommandGate(t *testing.T) {
 		{"credential guard", proto.ModeBypass, "echo $EXAMPLE_TOKEN", true, false, "deny", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			needsLarkGateForCommand(t, tc.command)
 			n := codexTestNode(t)
 			fh := withFakeHub(t, n)
 			const sid = "11111111-1111-4111-8111-111111111111"
@@ -114,7 +118,7 @@ func TestAssistantBypassCommandGate(t *testing.T) {
 			n.mu.Unlock()
 			n.persistModes(sid, tc.mode, "")
 			if tc.health {
-				n.gates().markHealth(sid)
+				n.gates().markSpace(sid)
 			}
 			fh.mu.Lock()
 			fh.answer = func(proto.Interaction) proto.Resolution {
@@ -134,7 +138,7 @@ func TestAssistantBypassCommandGate(t *testing.T) {
 			if tc.assistant && tc.mode == proto.ModeBypass && tc.cards > 0 {
 				for _, card := range fh.interactions() {
 					if len(card.AlwaysKeys) != 0 {
-						t.Fatalf("hard boundary offers Always: %v", card.AlwaysKeys)
+						t.Fatalf("bypass card offers Always: %v", card.AlwaysKeys)
 					}
 				}
 			}
@@ -173,10 +177,10 @@ func TestAssistantBypassPreservesRuntimeSelection(t *testing.T) {
 }
 
 func TestAssistantBypassResumePersistsDefault(t *testing.T) {
-	fakeCodexHome(t, testThread)
-	n := codexTestNode(t)
-	withFakeHub(t, n)
+	n, trace := offlineCodexProcessTest(t, testThread)
+	n.configureCodex(proto.CodexConfig{})
 	cwd := t.TempDir()
+	writeOfflineAssistantHeader(t, n.home, testThread, cwd, nil)
 	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: cwd})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -184,6 +188,7 @@ func TestAssistantBypassResumePersistsDefault(t *testing.T) {
 	if _, err := n.assistantSend(ctx, testThread, "", "", "next", nil, "", ""); err != nil {
 		t.Fatal(err)
 	}
+	requireOfflineCodexFrame(t, trace, "thread-resume", map[string]string{"threadId": testThread})
 	st, _ := n.state.get(testThread)
 	if st.AppMode != proto.ModeBypass {
 		t.Fatalf("resumed AppMode = %q, want bypassPermissions", st.AppMode)
@@ -226,7 +231,9 @@ func TestAssistantBypassNewCodexThreadPolicy(t *testing.T) {
 	}
 }
 
-func TestAssistantBypassGateReportsPermissionMode(t *testing.T) {
+// In bypass a proxied Lark write goes only with the one-use grant the owner's answer leaves (#22539): nothing before the
+// card, nothing after a refusal, once after an Allow (recorded as the card's, not the permission mode's).
+func TestAssistantBypassGateWriteTakesOnlyTheCardsGrant(t *testing.T) {
 	api := newFakeAPI(t)
 	n, hub, _ := ledgerNode(t, api.URL)
 	n.state = newState()
@@ -241,18 +248,41 @@ func TestAssistantBypassGateReportsPermissionMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	decision, reason, err := n.larkCheck(context.Background(), sid, t.TempDir(), `ex POST /notes/example '{"text":"example"}'`, proto.Interaction{SessionID: sid})
-	if err != nil || decision != "allow" {
-		t.Fatalf("gate = %s %s %v", decision, reason, err)
+	const command, url, body = `ex POST /notes/example '{"text":"example"}'`, "/api/v1/notes/example", `{"text":"example"}`
+	if code, _ := send(t, "POST", base+url, body); code != http.StatusForbidden {
+		t.Fatalf("write before any card: status %d", code)
 	}
-	if code, _ := send(t, "POST", base+"/api/v1/notes/example", `{"text":"example"}`); code != http.StatusOK {
-		t.Fatalf("proxy status = %d", code)
+	answer := func(allow bool) {
+		hub.mu.Lock()
+		hub.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &allow} }
+		hub.mu.Unlock()
+	}
+	answer(false)
+	if decision, reason, err := n.larkCheck(context.Background(), sid, t.TempDir(), command, proto.Interaction{SessionID: sid, ExpiresAt: time.Now().Add(time.Minute)}); err != nil || decision != "deny" {
+		t.Fatalf("refused card: gate = %s %s %v", decision, reason, err)
+	}
+	if code, _ := send(t, "POST", base+url, body); code != http.StatusForbidden {
+		t.Fatalf("write after a refusal: status %d", code)
+	}
+	answer(true)
+	decision, reason, err := n.larkCheck(context.Background(), sid, t.TempDir(), command, proto.Interaction{SessionID: sid, ExpiresAt: time.Now().Add(time.Minute)})
+	if err != nil || decision != "allow" {
+		t.Fatalf("allowed card: gate = %s %s %v", decision, reason, err)
+	}
+	hub.mu.Lock()
+	cards := append([]proto.Interaction(nil), hub.cards...)
+	hub.mu.Unlock()
+	if len(cards) != 2 || len(cards[1].AlwaysKeys) != 0 {
+		t.Fatalf("cards = %d, the last offering Always %v", len(cards), cards[len(cards)-1].AlwaysKeys)
+	}
+	if code, _ := send(t, "POST", base+url, body); code != http.StatusOK {
+		t.Fatalf("write after an Allow: status %d", code)
 	}
 	reports := hub.reportList(t, 1)
-	if reports[0].SessionID != sid || reports[0].LetThrough != (proto.LarkLetThrough{Kind: proto.LarkThroughBypass}) {
+	if reports[0].SessionID != sid || reports[0].LetThrough.Kind != proto.LarkThroughCard {
 		t.Fatalf("report = %+v", reports[0])
 	}
-	if code, _ := send(t, "POST", base+"/api/v1/notes/example", `{"text":"example"}`); code != http.StatusForbidden {
+	if code, _ := send(t, "POST", base+url, body); code != http.StatusForbidden {
 		t.Fatalf("reused grant status = %d", code)
 	}
 }
@@ -343,13 +373,13 @@ func TestAssistantBypassReviewCommands(t *testing.T) {
 		{"raw delete", `lark-cli api DELETE /drive/files/example --as bot`, 1},
 		{"delete semantic prefix", `lark-cli api POST /drive/files/batch_delete --as bot`, 1},
 		{"actor flag is text", `lark-cli im +messages-send --text --as bot`, 1},
-		{"last actor bot", `lark-cli im +messages-send --as user --as=bot --text hello`, 0},
-		{"documented bot reply", `lark-cli im +messages-reply --as bot --text hello`, 0},
+		{"last actor bot", `lark-cli im +messages-send --as user --as=bot --text hello`, 1}, // every write asks (#22539)
+		{"documented bot reply", `lark-cli im +messages-reply --as bot --text hello`, 1},
 		{"incident shape", `NO_COLOR=1 NO_PROGRESS=1 lark-cli docs +fetch --doc-id example > /tmp/doc.json | jq '.data'`, 0},
 		{"cleaned tmp path", `lark-cli docs +fetch > /tmp/sub/../doc.json 2>&1 | jq . > /tmp/filtered.json`, 0},
 		{"raw read", `lark-cli api GET /open-apis/im/v1/messages`, 0},
-		{"ordinary API write", `lark-cli api POST /docx/v1/documents --data '{}'`, 0},
-		{"ordinary write", `lark-cli docs +create --title example`, 0},
+		{"ordinary API write", `lark-cli api POST /docx/v1/documents --data '{}'`, 1},
+		{"ordinary write", `lark-cli docs +create --title example`, 1},
 		{"ordinary non CLI", `git status; rm -rf build; tee output.txt`, 0},
 		{"known shell read", `sh -c 'lark-cli docs +fetch | jq .'`, 0},
 	} {
@@ -358,6 +388,7 @@ func TestAssistantBypassReviewCommands(t *testing.T) {
 }
 
 func TestAssistantBypassCodexUnknownCommand(t *testing.T) {
+	needsLarkGate(t)
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	cwd := t.TempDir()
@@ -472,7 +503,7 @@ func TestAssistantBypassCLIControls(t *testing.T) {
 		`$C im +messages-send --text hello`,
 		`$(printf '%s' "$C") im +messages-send --text hello`,
 		"`printf '%s' \"$C\"` im +messages-send --text hello",
-		`lark-cli docs +fetch --doc-id "$DOCUMENT"`,
+		`lark-cli docs +create --title "$DOCUMENT"`, // a read with a variable flag value runs (#8119); a write is confirmed whole
 		`lark-cli im +messages-send --text hello < /home/me/message.txt`,
 		`echo hi > "/tmp/$(lark-cli im +messages-send --text hello)"`,
 		`$C im +messages-send --text hello <<< input`,
@@ -614,6 +645,7 @@ func TestAssistantBypassShellNames(t *testing.T) {
 
 func assertAssistantBypassClassification(t *testing.T, command string, cards int, gates ...proto.CommandGate) {
 	t.Helper()
+	needsLarkGateForCommand(t, command)
 
 	for _, adapter := range []string{"claude", "codex"} {
 		t.Run(adapter, func(t *testing.T) {
@@ -629,7 +661,11 @@ func assertAssistantBypassClassification(t *testing.T, command string, cards int
 			}
 			n.larkCfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
 			// Seed metadata without starting the CLI or executing the classified commands.
-			n.larkRisks = map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write"}
+			n.larkRisks = map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write", "\x00im messages get": larkCLIMissing}
+			// The login shell's PATH: what the assistant's Bash resolves programs in, which this process's own PATH
+			// may lack (#12483). No shell is asked in tests.
+			n.larkPATH = []string{"/opt/login/bin"}
+			n.larkPATHAt = time.Now()
 			n.noteModes(testThread, proto.ModeBypass, "")
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 			decision, want := "", "allow"
@@ -663,6 +699,162 @@ func assertAssistantBypassClassification(t *testing.T, command string, cards int
 			t.Logf("classification only: %s decision=%s cards=%d; want %s/%d", adapter, decision, len(fh.interactions()), want, cards)
 			if decision != want || len(fh.interactions()) != cards {
 				t.Fatalf("decision=%s cards=%d; want %s/%d", decision, len(fh.interactions()), want, cards)
+			}
+		})
+	}
+}
+
+func TestAssistantBypassRespectsConfiguredAllowRules(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		command   string
+		gateRules []proto.LarkRule
+		cliRules  []proto.LarkRule
+		health    bool
+		healthCwd bool
+		want      string
+		cards     int
+	}{
+		{
+			name:    "configured conversation send allow",
+			command: `ex POST /conversations/allowed_chat/messages '{"text":"hi"}'`,
+			gateRules: []proto.LarkRule{
+				{Method: "POST", Path: "/conversations/allowed_chat/messages", Action: "allow"},
+			},
+			want:  "allow",
+			cards: 0,
+		},
+		{
+			name:    "configured message replies allow",
+			command: `ex POST /messages/msg_123/replies '{"text":"reply"}'`,
+			gateRules: []proto.LarkRule{
+				{Method: "POST", Path: "/messages/*/replies", Action: "allow"},
+			},
+			want:  "allow",
+			cards: 0,
+		},
+		{
+			name:    "configured CLI send allow",
+			command: `lark-cli im +messages-send --as user --text hello`,
+			cliRules: []proto.LarkRule{
+				{Method: "CLI", Path: "/im/+messages-send", Action: "allow"},
+			},
+			want:  "allow",
+			cards: 0,
+		},
+		{
+			name:    "unlisted conversation still confirms",
+			command: `ex POST /conversations/other_chat/messages '{"text":"hi"}'`,
+			gateRules: []proto.LarkRule{
+				{Method: "POST", Path: "/conversations/allowed_chat/messages", Action: "allow"},
+			},
+			want:  "deny",
+			cards: 1,
+		},
+		{
+			name:    "unlisted deletion still confirms",
+			command: `ex POST /messages/msg_123/recall '{}'`,
+			gateRules: []proto.LarkRule{
+				{Method: "POST", Path: "/messages/*/replies", Action: "allow"},
+			},
+			want:  "deny",
+			cards: 1,
+		},
+		{
+			name:    "health session overrides configured allow",
+			command: `ex POST /conversations/allowed_chat/messages '{"text":"hi"}'`,
+			gateRules: []proto.LarkRule{
+				{Method: "POST", Path: "/conversations/allowed_chat/messages", Action: "allow"},
+			},
+			health: true,
+			want:   "deny",
+			cards:  1,
+		},
+		{
+			name:    "health execution directory overrides configured allow",
+			command: `ex POST /conversations/allowed_chat/messages '{"text":"hi"}'`,
+			gateRules: []proto.LarkRule{
+				{Method: "POST", Path: "/conversations/allowed_chat/messages", Action: "allow"},
+			},
+			healthCwd: true,
+			want:      "deny",
+			cards:     1,
+		},
+		{
+			name:    "configured ordinary write allow",
+			command: `ex POST /calendar/events '{"summary":"x"}'`,
+			gateRules: []proto.LarkRule{
+				{Method: "POST", Path: "/calendar/events", Action: "allow"},
+			},
+			want:  "allow",
+			cards: 0,
+		},
+		{
+			name:    "unconfigured ordinary write still confirms",
+			command: `ex POST /calendar/events '{"summary":"x"}'`,
+			gateRules: []proto.LarkRule{
+				{Method: "POST", Path: "/conversations/allowed_chat/messages", Action: "allow"},
+			},
+			want:  "deny",
+			cards: 1,
+		},
+		{
+			name:    "configured CLI ordinary write allow",
+			command: `lark-cli docs +create --title example`,
+			cliRules: []proto.LarkRule{
+				{Method: "CLI", Path: "/docs/+create", Action: "allow"},
+			},
+			want:  "allow",
+			cards: 0,
+		},
+		{
+			name:    "explicit deny before allow still denies without card",
+			command: `ex POST /conversations/allowed_chat/messages '{"text":"hi"}'`,
+			gateRules: []proto.LarkRule{
+				{Method: "POST", Path: "/conversations/allowed_chat/messages", Action: "deny"},
+				{Method: "POST", Path: "/conversations/*/messages", Action: "allow"},
+			},
+			want:  "deny",
+			cards: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			needsLarkGateForCommand(t, tc.command)
+			n := codexTestNode(t)
+			fh := withFakeHub(t, n)
+			const sid = "22222222-2222-4222-8222-222222222222"
+			cfg := olCfg(tc.gateRules...)
+			cfg.Rules = tc.cliRules
+			cfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
+			n.mu.Lock()
+			n.larkCfg, n.larkCfgAt = cfg, time.Now().Add(time.Hour)
+			n.procs[sid] = &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})}
+			n.mu.Unlock()
+			n.persistModes(sid, proto.ModeBypass, "")
+			if tc.health {
+				n.gates().markSpace(sid)
+			}
+			fh.mu.Lock()
+			fh.answer = func(proto.Interaction) proto.Resolution {
+				no := false
+				return proto.Resolution{Allow: &no}
+			}
+			fh.mu.Unlock()
+			cwd := t.TempDir()
+			if tc.healthCwd {
+				cwd = "/home/me/.persona/health"
+			}
+			decision, reason, err := n.larkCheck(context.Background(), sid, cwd, tc.command,
+				proto.Interaction{SessionID: sid, Cwd: "/home/me/.persona/assistant", ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil || decision != tc.want || len(fh.interactions()) != tc.cards {
+				t.Fatalf("decision=%q reason=%q err=%v cards=%d, want %q/%d", decision, reason, err, len(fh.interactions()), tc.want, tc.cards)
+			}
+			if tc.cards > 0 {
+				for _, card := range fh.interactions() {
+					if len(card.AlwaysKeys) != 0 {
+						t.Fatalf("bypass card offers Always: %v", card.AlwaysKeys)
+					}
+				}
 			}
 		})
 	}

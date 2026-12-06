@@ -7,15 +7,18 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/connector/imessage"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -55,6 +58,7 @@ const imessageChatsPage = `{"chats":[{"id":"imessage-0123456789ab","name":"张�
 // The app reads a Mac's Messages through the hub: status with its steps, conversations, messages; the hub passes
 // the pages along, refuses what is not a conversation id, and turns the node's failures into codes the app acts on.
 func TestIMessageThroughTheHub(t *testing.T) {
+	needsIMessageModule(t)
 	h := newTestManager(t)
 	h.connectors = connector.NewRegistry(nil)
 	var logs bytes.Buffer
@@ -99,7 +103,7 @@ func TestIMessageThroughTheHub(t *testing.T) {
 		}
 		return nil, fmt.Errorf("unexpected %s", method)
 	})
-	h.cfg.IMessage = &imessage.Config{Machine: "mac"}
+	h.cfg.IMessage = &imessagewire.Config{Machine: "mac"}
 	if err := h.addIMessage(*h.cfg.IMessage); err != nil {
 		t.Fatal(err)
 	}
@@ -167,13 +171,14 @@ func TestIMessageThroughTheHub(t *testing.T) {
 
 // An old node, and a Mac that is not connected.
 func TestIMessageOldOrOfflineMac(t *testing.T) {
+	needsIMessageModule(t)
 	h := newTestManager(t)
 	h.connectors = connector.NewRegistry(nil)
 	mux := h.routes()
 	m, _ := imessageNode(t, h, func(method string, _ json.RawMessage) (any, error) {
 		return nil, &rpc.Error{Message: "unknown method " + method}
 	})
-	if err := h.addIMessage(imessage.Config{Machine: "mac"}); err != nil {
+	if err := h.addIMessage(imessagewire.Config{Machine: "mac"}); err != nil {
 		t.Fatal(err)
 	}
 	h.imessage().Check(context.Background())
@@ -193,6 +198,7 @@ func TestIMessageOldOrOfflineMac(t *testing.T) {
 
 // "Hand to Persona": on unless the user turned it off; the choice is kept and applied at once.
 func TestIMessageAISwitch(t *testing.T) {
+	needsIMessageModule(t)
 	h := newTestManager(t)
 	h.store = newMemStore() // the choice is kept
 	h.connectors = connector.NewRegistry(nil)
@@ -200,7 +206,7 @@ func TestIMessageAISwitch(t *testing.T) {
 	imessageNode(t, h, func(method string, _ json.RawMessage) (any, error) {
 		return json.RawMessage(`{"connectors":[{"id":"imessage","status":"ok"}]}`), nil
 	})
-	if err := h.addIMessage(imessage.Config{Machine: "mac"}); err != nil {
+	if err := h.addIMessage(imessagewire.Config{Machine: "mac"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, out := call(t, mux, "GET", "/api/v1/imessage", h.cfg.Token, ""); out["ai"] != true {
@@ -217,7 +223,7 @@ func TestIMessageAISwitch(t *testing.T) {
 	}
 	// A restart reads the choice back.
 	h.connectors = connector.NewRegistry(nil)
-	if err := h.addIMessage(imessage.Config{Machine: "mac"}); err != nil {
+	if err := h.addIMessage(imessagewire.Config{Machine: "mac"}); err != nil {
 		t.Fatal(err)
 	}
 	if h.imessage().AI() {
@@ -232,6 +238,7 @@ func TestIMessageAISwitch(t *testing.T) {
 // connectors.archives / connectors.changes) as chat imessage-<the conversation's hash>, senders as the hash of their
 // number: no number in an id; the cursor moves on.
 func TestIMessageArchive(t *testing.T) {
+	needsIMessageModule(t)
 	h := newTestManager(t)
 	h.store = newMemStore()
 	h.connectors = connector.NewRegistry(nil)
@@ -247,7 +254,7 @@ func TestIMessageArchive(t *testing.T) {
 		}
 		return nil, fmt.Errorf("unexpected %s", method)
 	})
-	if err := h.addIMessage(imessage.Config{Machine: "mac"}); err != nil {
+	if err := h.addIMessage(imessagewire.Config{Machine: "mac"}); err != nil {
 		t.Fatal(err)
 	}
 	h.imessage().Check(context.Background())
@@ -262,11 +269,11 @@ func TestIMessageArchive(t *testing.T) {
 	}
 	var archives assistantwire.Archives
 	_ = json.Unmarshal(ask(assistantwire.ConnectorsArchives, map[string]any{}), &archives)
-	if !slices.ContainsFunc(archives.Archives, func(a assistantwire.ArchiveSource) bool { return a.ID == imessage.ID }) {
+	if !slices.ContainsFunc(archives.Archives, func(a assistantwire.ArchiveSource) bool { return a.ID == imessagewire.ID }) {
 		t.Fatalf("archives %+v", archives)
 	}
 	var res assistantwire.ChangesResult
-	_ = json.Unmarshal(ask(assistantwire.ConnectorsChanges, map[string]any{"id": imessage.ID, "cursor": "", "fence_version": assistantwire.ArchiveFenceV1}), &res)
+	_ = json.Unmarshal(ask(assistantwire.ConnectorsChanges, map[string]any{"id": imessagewire.ID, "cursor": "", "fence_version": assistantwire.ArchiveFenceV1}), &res)
 	if res.Next != "9" || len(res.Batches) != 1 {
 		t.Fatalf("changes %+v", res)
 	}
@@ -274,7 +281,7 @@ func TestIMessageArchive(t *testing.T) {
 	if b.Chat.ID != "0123456789ab" || b.Chat.Name != "张三" || b.Chat.Kind != "dm" || len(b.Messages) != 2 {
 		t.Fatalf("batch %+v", b)
 	}
-	if m := b.Messages[0]; m.SenderID != imessage.PersonKey("+15550100") || m.SenderName != "张三" || m.Mine {
+	if m := b.Messages[0]; m.SenderID != imessagePersonKey("+15550100") || m.SenderName != "张三" || m.Mine {
 		t.Fatalf("their message %+v", m)
 	}
 	if !b.Messages[1].Mine {
@@ -290,6 +297,7 @@ func TestIMessageArchive(t *testing.T) {
 // (kb.forget) and the inbox's iMessage items (inbox.forget), both the assistant's in this process, go; the counts are
 // theirs.
 func TestIMessageDelete(t *testing.T) {
+	needsIMessageModule(t)
 	h := newTestManager(t)
 	h.store = newMemStore()
 	h.connectors = connector.NewRegistry(nil)
@@ -302,18 +310,29 @@ func TestIMessageDelete(t *testing.T) {
 	imessageNode(t, h, func(method string, _ json.RawMessage) (any, error) {
 		return json.RawMessage(`{"connectors":[{"id":"imessage","status":"ok"}]}`), nil
 	})
-	if err := h.addIMessage(imessage.Config{Machine: "mac"}); err != nil {
+	if err := h.addIMessage(imessagewire.Config{Machine: "mac"}); err != nil {
 		t.Fatal(err)
 	}
 
-	if code, out := call(t, mux, "DELETE", "/api/v1/imessage/data", h.cfg.Token, ""); code != 409 || out["code"] != "ai_on" {
-		t.Fatalf("while on: %d %v", code, out)
+	for _, path := range []string{"/api/v1/imessage/data", "/api/v1/connectors/imessage/data", "/api/v1/connectors/imessage/archive"} {
+		if code, out := call(t, mux, "DELETE", path, h.cfg.Token, ""); code != 409 || out["code"] != "ai_on" {
+			t.Errorf("%s while on: %d %v", path, code, out)
+		}
 	}
 	if n := len(a.got(assistantwire.MethodKBForget)) + len(a.got(assistantwire.MethodInboxForget)); n != 0 {
 		t.Fatal("deleted while on")
 	}
+	if !h.connectors.Enabled(imessagewire.ID) || !h.connectors.Feeds(imessagewire.ID, connector.FeedArchive) {
+		t.Fatal("a rejected delete switched off the connector or its archive")
+	}
+	// An uncertain startup or switch can temporarily disable runtime reads
+	// while the durable AI preference is still on.
+	h.imessage().SetAI(false)
+	if code, out := call(t, mux, "DELETE", "/api/v1/connectors/imessage/data", h.cfg.Token, ""); code != 409 || out["code"] != "ai_on" {
+		t.Fatalf("while still saved as on: %d %v", code, out)
+	}
 	call(t, mux, "PUT", "/api/v1/imessage/settings", h.cfg.Token, `{"ai":false}`)
-	code, out := call(t, mux, "DELETE", "/api/v1/imessage/data", h.cfg.Token, "")
+	code, out := call(t, mux, "DELETE", "/api/v1/connectors/imessage/data", h.cfg.Token, "")
 	if code != 200 || out["chats"] != 1.0 || out["people"] != 1.0 || out["inbox"] != 1.0 {
 		t.Fatalf("delete: %d %v", code, out)
 	}
@@ -322,9 +341,118 @@ func TestIMessageDelete(t *testing.T) {
 			t.Errorf("%s: %s", m, got)
 		}
 	}
+	if code, out := call(t, mux, "DELETE", "/api/v1/connectors/imessage/archive", h.cfg.Token, ""); code != 200 || out["inbox"] != 0.0 {
+		t.Fatalf("archive delete: %d %v", code, out)
+	}
+	if got := len(a.got(assistantwire.MethodInboxForget)); got != 1 {
+		t.Fatalf("archive delete also cleared the Inbox (%d total calls)", got)
+	}
 	// The assistant away: its part is not deleted, the app is told to try again.
 	a.on(assistantwire.MethodKBForget, func(json.RawMessage) (any, error) { return nil, errAssistantOffline })
 	if code, out := call(t, mux, "DELETE", "/api/v1/imessage/data", h.cfg.Token, ""); code != 503 {
 		t.Fatalf("assistant away: %d %v", code, out)
 	}
+}
+
+func TestIMessageGenericDeleteWaitsForAdmittedArchive(t *testing.T) {
+	needsIMessageModule(t)
+	synctest.Test(t, func(t *testing.T) {
+		h := newTestManager(t)
+		h.store = newMemStore()
+		h.connectors = connector.NewRegistry(nil)
+		a := forgettingAssistant(h)
+		if err := h.addIMessage(imessagewire.Config{Machine: "mac"}); err != nil {
+			t.Fatal(err)
+		}
+		ctx := t.Context()
+		gen, err := h.imessageArchive.snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token := randomHex(16)
+		if err := h.imessageArchive.begin(ctx, gen, token); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h.imessageArchive.end(context.Background(), token) })
+		// Simulate an interrupted AI-off request after the switch reached storage.
+		if err := h.store.PutSetting(ctx, imessageAIKey, false); err != nil {
+			t.Fatal(err)
+		}
+		mux := h.routes()
+		deleted := make(chan int, 1)
+		go func() {
+			code, _ := call(t, mux, "DELETE", "/api/v1/connectors/imessage/data", h.cfg.Token, "")
+			deleted <- code
+		}()
+		synctest.Wait()
+		select {
+		case code := <-deleted:
+			t.Fatalf("deletion returned %d with an admitted archive write", code)
+		default:
+		}
+		if len(a.got(assistantwire.MethodKBForget)) != 0 {
+			t.Fatal("cleanup started while an admitted archive write was active")
+		}
+		if err := h.imessageArchive.end(ctx, token); err != nil {
+			t.Fatal(err)
+		}
+		if code := <-deleted; code != 200 {
+			t.Fatalf("after the archive drained: %d", code)
+		}
+	})
+}
+
+func TestIMessageDedicatedDeleteCanRetryAfterCancellation(t *testing.T) {
+	needsIMessageModule(t)
+	synctest.Test(t, func(t *testing.T) {
+		h := newTestManager(t)
+		h.store = newMemStore()
+		h.connectors = connector.NewRegistry(nil)
+		a := forgettingAssistant(h)
+		if err := h.addIMessage(imessagewire.Config{Machine: "mac"}); err != nil {
+			t.Fatal(err)
+		}
+		ctx := t.Context()
+		gen, err := h.imessageArchive.snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token := randomHex(16)
+		if err := h.imessageArchive.begin(ctx, gen, token); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h.imessageArchive.end(context.Background(), token) })
+		// An interrupted off request can leave an admitted write draining after saving the preference.
+		if err := h.store.PutSetting(ctx, imessageAIKey, false); err != nil {
+			t.Fatal(err)
+		}
+		const path = "/api/v1/imessage/data"
+		requestCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		req := httptest.NewRequestWithContext(requestCtx, http.MethodDelete, path, nil)
+		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+		w := httptest.NewRecorder()
+		mux := h.routes()
+		finished := make(chan struct{})
+		go func() {
+			mux.ServeHTTP(w, req)
+			close(finished)
+		}()
+		synctest.Wait()
+		if !h.imessageArchive.revoked.Load() {
+			t.Fatal("delete did not reach the archive fence")
+		}
+		cancel()
+		<-finished
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "imessage_archive_pending") ||
+			len(a.got(assistantwire.MethodKBForget)) != 0 {
+			t.Fatalf("canceled delete reached cleanup or lost the retry response: %d %s", w.Code, w.Body)
+		}
+		if err := h.imessageArchive.end(ctx, token); err != nil {
+			t.Fatal(err)
+		}
+		if code, out := call(t, mux, http.MethodDelete, path, h.cfg.Token, ""); code != http.StatusOK {
+			t.Fatalf("retry after the archive drained: %d %v", code, out)
+		}
+	})
 }

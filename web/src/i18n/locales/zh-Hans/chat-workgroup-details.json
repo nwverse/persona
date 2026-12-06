@@ -1,0 +1,12 @@
+{
+  "summary_reads_other": "读取 {count} 个文件",
+  "summary_edits_other": "编辑 {count} 处",
+  "summary_cmds_other": "运行 {count} 条命令",
+  "summary_searches_other": "搜索 {count} 次",
+  "summary_agents_other": "{count} 个子 Agent",
+  "summary_other_other": "{count} 项操作",
+  "summary_sep": "、",
+  "cluster_read_other": "连续读取 {count} 个文件",
+  "cluster_search_other": "连续搜索 {count} 次",
+  "cluster_command_other": "连续运行 {count} 条命令"
+}

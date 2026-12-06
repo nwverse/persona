@@ -24,22 +24,26 @@ func (s *Service) channelsNow(ctx context.Context) ([]channel.View, error) {
 		return out, nil
 	}
 	c.mu.Unlock()
-	return s.channelsFresh(ctx)
+	list, err := s.channelsFresh(ctx)
+	return list.Channels, err
+}
+
+type channelTransportList struct {
+	Channels        []channel.View                     `json:"channels"`
+	TargetOverrides map[string]*channel.TargetOverride `json:"target_overrides"`
 }
 
 // channelsFresh is the hub's list of the channels now (the app's pages: a switch just changed shows at once).
-func (s *Service) channelsFresh(ctx context.Context) ([]channel.View, error) {
+func (s *Service) channelsFresh(ctx context.Context) (channelTransportList, error) {
 	c := &s.chans
-	var res struct {
-		Channels []channel.View `json:"channels"`
-	}
+	var res channelTransportList
 	if err := s.appCall(ctx, AppChannels, ChannelsList, map[string]any{}, &res); err != nil {
-		return nil, err
+		return channelTransportList{}, err
 	}
 	c.mu.Lock()
 	c.list, c.listAt = res.Channels, time.Now()
 	c.mu.Unlock()
-	return res.Channels, nil
+	return res, nil
 }
 
 // forgetChannelList: a switch or binding changed: the next look asks the hub again.
@@ -63,7 +67,7 @@ func (s *Service) pluginChannelNow(ctx context.Context, id string) (channel.View
 		return channel.View{}, false, err
 	}
 	for _, v := range list {
-		if v.ID == id && v.Source == channel.SourcePlugin && v.Kind == channel.KindIM {
+		if v.ID == id && v.Source == channel.SourcePlugin && (v.Kind == channel.KindIM || v.Kind == channel.KindMention) {
 			return v, true, nil
 		}
 	}
@@ -89,38 +93,72 @@ func withRequestLang(r *http.Request) *http.Request {
 
 // channelList is every channel as the app sees it: the hub's list with what is the assistant's filled in.
 func (s *Service) channelList(ctx context.Context) ([]channel.View, error) {
+	s.chans.routingMu.Lock()
+	defer s.chans.routingMu.Unlock()
 	list, err := s.channelsFresh(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]channel.View, len(list))
-	for i, v := range list {
-		out[i] = s.filledChannel(ctx, v)
+	out := make([]channel.View, len(list.Channels))
+	for i, v := range list.Channels {
+		out[i], _, err = s.channelViewWithRevision(ctx, v)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
 
+func (s *Service) channelPrefsSnapshot(ctx context.Context, id string) (channelPrefs, bool) {
+	c := &s.chans
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s.loadChannelsLocked(ctx)
+	return c.prefsForUpdate(id), c.loaded
+}
+
+func (s *Service) channelViewWithRevision(ctx context.Context, v channel.View) (channel.View, channelPrefs, error) {
+	prefs, loaded := s.channelPrefsSnapshot(ctx, v.ID)
+	if !loaded && !channelReadOnly(v) {
+		return channel.View{}, channelPrefs{}, errChannelsUnread
+	}
+	v = s.channelWithPrefs(ctx, v, prefs)
+	v.Revision = channelRevision(v, prefs)
+	return v, prefs, nil
+}
+
 // filledChannel is v with its target, and a plugin channel's features.
 func (s *Service) filledChannel(ctx context.Context, v channel.View) channel.View {
+	prefs, _ := s.channelPrefsSnapshot(ctx, v.ID)
+	return s.channelWithPrefs(ctx, v, prefs)
+}
+
+func (s *Service) channelWithPrefs(ctx context.Context, v channel.View, prefs channelPrefs) channel.View {
 	switch {
 	case v.ID == channel.Feishu:
 		t := s.feishuChannelTarget(ctx)
 		v.Target = &t
-	case v.Source == channel.SourcePlugin && v.Kind == channel.KindIM && v.Installed:
-		c := &s.chans
-		c.mu.Lock()
-		s.loadChannelsLocked(ctx)
-		pref := s.channelPrefLocked(v.ID)
+	case v.Source == channel.SourcePlugin && (v.Kind == channel.KindIM || v.Kind == channel.KindMention) && v.Installed:
 		t := channel.Target{Kind: channel.TargetMain}
-		if pref.Target != nil {
-			t = *pref.Target
+		if v.Kind == channel.KindMention {
+			t.Kind = channel.TargetNew
 		}
-		features := channel.PluginFeatures(s.botLang(ctx), v.Capabilities, pref.Features)
-		c.mu.Unlock()
+		if prefs.Target != nil {
+			t = *prefs.Target
+		}
 		if t.Kind == channel.TargetConversation && t.Title == "" {
 			t.Title = s.conversationTitle(ctx, t.MachineID, t.SessionID)
 		}
-		v.Target, v.Features = &t, features
+		v.Target = &t
+		v.ThreadMode = prefs.ThreadMode.ForDisplay(v.Capabilities.Threads)
+		v.ThreadIdleHours = prefs.ThreadIdleHours
+		if v.Kind == channel.KindIM {
+			features := prefs.Features
+			if features == nil {
+				features = channel.DefaultFeatures
+			}
+			v.Features = channel.PluginFeatures(s.botLang(ctx), v.Capabilities, features)
+		}
 	}
 	return v
 }
@@ -134,50 +172,89 @@ func (s *Service) conversationTitle(ctx context.Context, machine, session string
 	return conversationName(c, s.settings(ctx).Main)
 }
 
-func (s *Service) channelView(ctx context.Context, id string) (channel.View, bool, error) {
-	list, err := s.channelList(ctx)
+type channelRead struct {
+	view      channel.View
+	prefs     channelPrefs
+	overrides map[string]*channel.TargetOverride
+}
+
+func (s *Service) channelView(ctx context.Context, id string) (channelRead, bool, error) {
+	s.chans.routingMu.Lock()
+	defer s.chans.routingMu.Unlock()
+	return s.channelViewLocked(ctx, id)
+}
+
+// channelViewLocked reads the settings and override hints while routingMu is held.
+func (s *Service) channelViewLocked(ctx context.Context, id string) (channelRead, bool, error) {
+	list, err := s.channelsFresh(ctx)
 	if err != nil {
-		return channel.View{}, false, err
+		return channelRead{}, false, err
 	}
-	for _, v := range list {
+	for _, v := range list.Channels {
 		if v.ID == id {
-			return v, true, nil
+			view, prefs, err := s.channelViewWithRevision(ctx, v)
+			return channelRead{view: view, prefs: prefs, overrides: list.TargetOverrides}, true, err
 		}
 	}
-	return channel.View{}, false, nil
+	return channelRead{}, false, nil
 }
 
 func (s *Service) channelDetail(ctx context.Context, id string) (channel.Detail, bool, error) {
-	v, ok, err := s.channelView(ctx, id)
+	read, ok, err := s.channelView(ctx, id)
 	if err != nil || !ok {
 		return channel.Detail{}, ok, err
 	}
-	d := channel.Detail{View: v}
-	switch id {
+	return s.channelDetailFrom(ctx, read), true, nil
+}
+
+func (s *Service) channelDetailFrom(ctx context.Context, read channelRead) channel.Detail {
+	v := read.view
+	d := channel.Detail{
+		View:           v,
+		Conversations:  slices.Clone(read.prefs.Recent),
+		TargetOverride: read.targetOverride(),
+		SettingsURL:    legacyChannelSettingsURL(v),
+	}
+	switch v.ID {
 	case channel.Feishu:
-		d.SettingsURL = "settings/connectors/feishu-bot"
-		d.Waiting = s.channelWaiting(id)
-		d.Waiting.Asks = s.feishuCardsWaiting()
+		d.Waiting = s.channelWaiting(v.ID)
+		d.Waiting.Asks = s.larkModule().CardsWaiting()
 	case channel.App:
 	default:
-		if v.Source == channel.SourcePlugin && v.Plugin != "" {
-			d.SettingsURL = "settings/plugins/" + v.Plugin
-		}
-		d.Waiting = s.channelWaiting(id)
+		d.Waiting = s.channelWaiting(v.ID)
 	}
-	c := &s.chans
-	c.mu.Lock()
-	s.loadChannelsLocked(ctx)
-	if p := c.prefs[id]; p != nil {
-		d.Conversations = slices.Clone(p.Recent)
-	}
-	c.mu.Unlock()
 	for i := range d.Conversations {
 		if t := s.conversationTitle(ctx, d.Conversations[i].MachineID, d.Conversations[i].SessionID); t != "" {
 			d.Conversations[i].Title = t
 		}
 	}
-	return d, true, nil
+	return d
+}
+
+func (r channelRead) targetOverride() *channel.TargetOverride {
+	v := r.view
+	if channelReadOnly(v) || v.Target == nil {
+		return nil
+	}
+	plugin := v.Source == channel.SourcePlugin && v.Installed
+	if mode := r.prefs.ThreadMode; plugin && mode != "" {
+		switch mode {
+		case channel.ThreadModePerGroupAndTopic:
+			return &channel.TargetOverride{Mode: channel.TargetOverrideGroupsAndTopics}
+		case channel.ThreadModePerTopic:
+			return &channel.TargetOverride{Mode: channel.TargetOverrideTopics}
+		default:
+			return nil
+		}
+	}
+	if hint := r.overrides[v.ID]; hint != nil {
+		return hint
+	}
+	// A missing map is an older manager. A map without an entry explicitly clears the transport hint.
+	if r.overrides == nil && plugin && v.Capabilities.Threads {
+		return &channel.TargetOverride{Mode: channel.TargetOverrideThreads}
+	}
+	return nil
 }
 
 // isAssistantConversation: session on machine is one of the assistant's conversations, as the hub lists it.

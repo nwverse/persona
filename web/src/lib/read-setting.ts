@@ -54,13 +54,24 @@ export function refreshReadSetting(): Promise<void> {
   return loading;
 }
 
+// Writes on their way. A read started meanwhile may have reached the hub before the write did, so its answer is not
+// taken, whatever its order: the switch is read again once the last write settled.
+let writing = 0;
+let readAfterWrite = false;
+
 async function readSwitch(): Promise<void> {
+  if (writing > 0) {
+    readAfterWrite = true;
+    return;
+  }
   const mine = ++rev;
+  const current = () => mine === rev && writing === 0;
   try {
     const r = await api<{ manual?: boolean; can_write?: boolean }>("/read-settings");
-    if (mine === rev) set({ manual: r.manual === true, known: true, canWrite: r.can_write === true, supported: true });
+    if (current()) set({ manual: r.manual === true, known: true, canWrite: r.can_write === true, supported: true });
+    else if (writing > 0) readAfterWrite = true;
   } catch (e) {
-    if (e instanceof ApiError && e.status === 404 && mine === rev) set({ manual: false, known: true, canWrite: false, supported: false });
+    if (e instanceof ApiError && e.status === 404 && current()) set({ manual: false, known: true, canWrite: false, supported: false });
     // anything else: keep what we had, the next hello asks again
   }
 }
@@ -69,6 +80,7 @@ async function readSwitch(): Promise<void> {
 export async function setManualRead(on: boolean): Promise<void> {
   const before = state;
   const mine = ++rev;
+  writing++;
   set({ ...state, manual: on });
   try {
     const r = await api<{ manual?: boolean; can_write?: boolean }>("/read-settings", { method: "PUT", json: { manual: on } });
@@ -76,12 +88,19 @@ export async function setManualRead(on: boolean): Promise<void> {
   } catch (e) {
     if (mine === rev) set(before);
     throw e;
+  } finally {
+    writing--;
+    if (writing === 0 && readAfterWrite) {
+      readAfterWrite = false;
+      void refreshReadSetting();
+    }
   }
 }
 
-// another browser or device changed it; the switch is the default manager's, as the workflow board's
+// another browser or device changed it
 onHubEvent("read_settings", (e) => {
-  if (typeof e.manual !== "boolean" || !defaultKnown() || !fromDefaultManager(e)) return;
+  // the hub's own switch (#7703) comes without a manager; a manager's would count only as the default's
+  if (typeof e.manual !== "boolean" || (e.manager !== undefined && (!defaultKnown() || !fromDefaultManager(e)))) return;
   rev++;
   set({ ...state, manual: e.manual });
 });
@@ -113,4 +132,6 @@ export function resetReadSettingForTest() {
   loading = null;
   again = false;
   rev = 0;
+  writing = 0;
+  readAfterWrite = false;
 }

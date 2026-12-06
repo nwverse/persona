@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "task-core.schema.json",
+  "title": "Core Task list",
+  "description": "The flat list contract for single-task execution and supervision (#19908). Each row is addressable by its manager and task ID.",
+  "x-out": {
+    "go": "server/internal/assistantwire/task_core_gen.go",
+    "swift": "apple/Packages/PersonaWire/Sources/PersonaWire/TaskCoreWire.swift",
+    "kotlin": "android/core/contracts/src/main/kotlin/persona/core/contracts/generated/TaskCoreWire.kt",
+    "ts": "web/src/lib/task-core-wire.ts",
+    "arkts": "harmony/entry/src/main/ets/models/TaskCoreWire.ets"
+  },
+  "x-guard": ["rust"],
+  "x-decode": "strict",
+  "$defs": {
+    "TaskID": {
+      "type": "string",
+      "minLength": 1,
+      "x-id": "TaskID",
+      "description": "An opaque task ID within its owning manager."
+    },
+    "TaskManagerID": {
+      "type": "string",
+      "minLength": 1,
+      "x-id": "TaskManagerID",
+      "description": "The ID of the manager that owns a task, as given by the hub roster."
+    },
+    "TaskTitle": {
+      "type": "string",
+      "x-text": "TaskTitle",
+      "description": "The task's display title."
+    },
+    "TaskPageCursor": {
+      "type": "string",
+      "minLength": 1,
+      "x-id": "TaskPageCursor",
+      "description": "An opaque token for the next page of the same query."
+    },
+    "CoreTaskPhase": {
+      "type": "string",
+      "x-enum": "closed",
+      "x-unknown": "count",
+      "enum": ["idle", "working", "waiting", "needs_you", "pending_review", "done", "cancelled"],
+      "description": "The manager's execution and supervision projection. Idle is open without active work, needs_you requires a user action, and pending_review is awaiting review. Done and cancelled are terminal."
+    },
+    "CoreTaskIdleReason": {
+      "type": "string",
+      "x-enum": "closed",
+      "x-unknown": "count",
+      "enum": ["not_started", "queued", "start_failed", "finished", "stopped", "computer_offline"],
+      "description": "Why an idle task is idle (#24266). not_started: no Agent has worked on it; queued: its start waits for a computer or a workspace; start_failed: its Agent did not start, past the 48 hours it waited on the owner; finished: an Agent finished a turn on it and nobody closed it yet; stopped: its Agents stopped and nothing brings them back (nobody is working on it); computer_offline: its Agent's computer is not connected."
+    },
+    "CoreTaskIdle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {
+        "reason": {"$ref": "#/$defs/CoreTaskIdleReason"},
+        "since": {"type": "string", "format": "date-time", "description": "Since when, from what the manager stores: the failure, the queue's start, the Agents' last recorded activity. Absent when nothing stored says."}
+      },
+      "description": "Why an idle task is idle, worked out by the manager."
+    },
+    "TaskSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "manager", "title", "phase", "updated_at"],
+      "properties": {
+        "id": {"$ref": "#/$defs/TaskID"},
+        "manager": {"$ref": "#/$defs/TaskManagerID"},
+        "title": {"$ref": "#/$defs/TaskTitle"},
+        "phase": {"$ref": "#/$defs/CoreTaskPhase"},
+        "updated_at": {"type": "string", "format": "date-time"},
+        "wait": {"$ref": "task-wait.schema.json#/$defs/CoreTaskWait", "description": "The manager-selected wait when one is known."},
+        "idle": {"$ref": "#/$defs/CoreTaskIdle", "description": "Why the task is idle, on an idle task when the manager knows. Absent on other phases and from older managers: a client then shows the phase alone."}
+      }
+    },
+    "TaskListCounts": {
+      "type": "object",
+      "description": "Server-computed counts over the matching, visible tasks before pagination. Needs you is part of open.",
+      "additionalProperties": false,
+      "required": ["open", "closed", "needs_you"],
+      "properties": {
+        "open": {"type": "integer", "minimum": 0},
+        "closed": {"type": "integer", "minimum": 0},
+        "needs_you": {"type": "integer", "minimum": 0}
+      }
+    },
+    "TaskList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tasks", "counts"],
+      "properties": {
+        "tasks": {"type": "array", "items": {"$ref": "#/$defs/TaskSummary"}},
+        "counts": {"$ref": "#/$defs/TaskListCounts"},
+        "next_cursor": {"$ref": "#/$defs/TaskPageCursor", "description": "Omitted on the last page."}
+      }
+    }
+  }
+}

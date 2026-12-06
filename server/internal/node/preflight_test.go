@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // preflightHome is a home with Claude Code's directory (settings, a skill linked from elsewhere, a link to nothing) and
@@ -191,6 +193,24 @@ func TestPreflightDenied(t *testing.T) {
 	}
 }
 
+func TestPreflightSymlinkLoopHint(t *testing.T) {
+	home, claude, work := preflightHome(t)
+	linkA := filepath.Join(claude, "skills", "loop-a")
+	linkB := filepath.Join(home, "loop-b")
+	symlink(t, linkB, linkA)
+	symlink(t, linkA, linkB)
+	c := pathPreflight(context.Background(), preflightItems(claude, []string{work}), testPreflightEnv(home))
+	if c.Status != DoctorFail {
+		t.Fatalf("status %s: %+v", c.Status, c)
+	}
+	if !strings.Contains(c.Detail, "too many levels of symbolic links") || !strings.Contains(c.Detail, "每个 Claude 启动时") {
+		t.Errorf("detail = %q", c.Detail)
+	}
+	if !strings.Contains(c.Hint, "循环指向") || strings.Contains(c.Hint, "网络盘") {
+		t.Errorf("hint = %q", c.Hint)
+	}
+}
+
 // The words for a Mac: which program gets Full Disk Access depends on what started the node, and which folder to
 // move out of on where the blocked path is.
 func TestPreflightCheckWordsOnAMac(t *testing.T) {
@@ -344,7 +364,7 @@ func TestDoctorAsksTheNodeForThePreflight(t *testing.T) {
 	if strings.Contains(c.Detail, "没有回答") {
 		t.Errorf("detail %q", c.Detail)
 	}
-	none := preflightFromNode(filepath.Join(e.n.home, "none.sock"), e.n.home, e.opts.ClaudeConfigDir)(context.Background())
+	none := preflightFromNode(filepath.Join(e.n.home, "none.sock"), e.n.home, e.opts.ClaudeConfigDir)(context.Background(), i18n.Default)
 	if none.Name != pathAccessCheck || !strings.Contains(none.Detail, "没有 node 回答这项检查（没在运行") {
 		t.Errorf("%+v", none)
 	}
@@ -407,7 +427,7 @@ func TestDoctorRunsThePreflightOnce(t *testing.T) {
 	e.healthy(t)
 	os.Remove(filepath.Join(e.opts.Dir, "mcp.json"))
 	runs := 0
-	e.opts.Preflight = func(context.Context) DoctorCheck {
+	e.opts.Preflight = func(context.Context, i18n.Lang) DoctorCheck {
 		runs++
 		return DoctorCheck{Name: pathAccessCheck, Status: DoctorFail, Detail: "blocked"}
 	}
@@ -457,6 +477,30 @@ func TestPreflightChildMode(t *testing.T) {
 	}
 }
 
+func TestPreflightChildProtocolStaysByteIdentical(t *testing.T) {
+	home, claude, _ := preflightHome(t)
+	want := strings.Join([]string{preflightHello, "start\t1", "ok\t1", "start\t2", "none\t2", "start\t3", "ok\t3",
+		"link\t3.1\t" + filepath.Join(claude, "skills", "old") + "\t" + filepath.Join(home, "gone"), "start\t3.1", "none\t3.1",
+		"link\t3.2\t" + filepath.Join(claude, "skills", "review") + "\t" + filepath.Join(home, "dotfiles", "skills", "review"), "start\t3.2", "ok\t3.2"}, "\n") + "\n"
+	for _, locale := range []string{"en", "zh-Hans", "ja", "fr", "LANG=en_US.UTF-8"} {
+		t.Run(locale, func(t *testing.T) {
+			for _, key := range []string{"PERSONA_LANG", "LC_ALL", "LC_MESSAGES", "LANG"} {
+				t.Setenv(key, "")
+			}
+			if locale == "LANG=en_US.UTF-8" {
+				t.Setenv("LANG", "en_US.UTF-8")
+			} else {
+				t.Setenv("PERSONA_LANG", locale)
+			}
+			var out strings.Builder
+			preflightChild([]string{"d:" + claude, "f:" + filepath.Join(claude, "nope.json"), "l:" + filepath.Join(claude, "skills")}, &out)
+			if out.String() != want {
+				t.Fatalf("child protocol changed:\n%q\nwant:\n%q", out.String(), want)
+			}
+		})
+	}
+}
+
 // A program at the child's path that is not one (an older personad there) says nothing: that is not "all readable".
 func TestPreflightChildThatSaysNothing(t *testing.T) {
 	home, claude, _ := preflightHome(t)
@@ -478,5 +522,84 @@ func TestPreflightCutShortBlamesNoRead(t *testing.T) {
 	c := preflightCheck(o, items, preflightEnv{goos: "darwin", stall: preflightStall})
 	if c.Status != DoctorWarn || !slices.ContainsFunc(c.Items, func(s string) bool { return strings.Contains(s, "读得太久") }) {
 		t.Errorf("%+v", c)
+	}
+}
+
+// On macOS, TCC cannot grant Full Disk Access to a #! shell wrapper script in a LaunchAgent plist.
+// fullDiskAccessProgram resolves past the wrapper to the Mach-O executable (or the script's interpreter),
+// and preflightCheck guides pointing launchd directly at the Mach-O binary or granting access to the interpreter.
+func TestPreflightLaunchAgentShebangWrapperFDAHint(t *testing.T) {
+	home := t.TempDir()
+	agentsDir := mkdir(t, filepath.Join(home, "Library", "LaunchAgents"))
+	binDir := mkdir(t, filepath.Join(home, ".persona", "bin"))
+	wrapper := filepath.Join(binDir, "start-node.sh")
+	macho := filepath.Join(binDir, "persona-node")
+	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexec \""+macho+"\" node --attach\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(macho, []byte("\xcf\xfa\xed\xfeplaceholder-macho"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plist := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.persona.node</string>
+  <key>ProgramArguments</key><array><string>` + wrapper + `</string></array>
+</dict></plist>`
+	if err := os.WriteFile(filepath.Join(agentsDir, "com.persona.node.plist"), []byte(plist), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := fullDiskAccessProgram("launchd", home, "com.persona.node", macho); got != macho {
+		t.Fatalf("fullDiskAccessProgram with Mach-O exe = %q, want %q", got, macho)
+	}
+	if got := fullDiskAccessProgram("launchd", home, "com.persona.node", ""); got != "/bin/sh" {
+		t.Fatalf("fullDiskAccessProgram without exe = %q, want /bin/sh", got)
+	}
+	if got := fullDiskAccessProgram("launchd", home, "com.persona.node", wrapper); got != "/bin/sh" {
+		t.Fatalf("fullDiskAccessProgram with script exe = %q, want /bin/sh", got)
+	}
+
+	// Non-shebang LaunchAgent binary still resolves to the plist program directly.
+	plistBin := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.persona.binary</string>
+  <key>ProgramArguments</key><array><string>` + macho + `</string></array>
+</dict></plist>`
+	if err := os.WriteFile(filepath.Join(agentsDir, "com.persona.binary.plist"), []byte(plistBin), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := fullDiskAccessProgram("launchd", home, "com.persona.binary", "/other/personad"); got != macho {
+		t.Fatalf("fullDiskAccessProgram for Mach-O plist = %q, want %q", got, macho)
+	}
+
+	fda, fdaWrapper, fdaInterp := fullDiskAccessInfo("launchd", home, "com.persona.node", macho)
+	if fda != macho || fdaWrapper != wrapper || fdaInterp != "/bin/sh" {
+		t.Fatalf("fullDiskAccessInfo = (%q, %q, %q), want (%q, %q, /bin/sh)", fda, fdaWrapper, fdaInterp, macho, wrapper)
+	}
+	items := []preflightItem{{kind: "dir", path: filepath.Join(home, "Documents", "app"), role: preflightRoleWorkDir}}
+	denied := preflightOutcome{results: []preflightResult{{item: 0, path: items[0].path, state: "denied",
+		msg: "open " + items[0].path + ": operation not permitted"}}}
+	env := preflightEnv{goos: "darwin", home: home, via: "launchd", exe: macho, fda: fda, fdaWrapper: fdaWrapper, fdaInterp: fdaInterp}
+	for _, tc := range []struct {
+		lang i18n.Lang
+		want []string
+	}{
+		{i18n.En, []string{macho, wrapper, "/bin/sh", "#!"}},
+		{i18n.ZhHans, []string{macho, wrapper, "/bin/sh", "#!"}},
+		{i18n.Ja, []string{macho, wrapper, "/bin/sh", "#!"}},
+	} {
+		c := preflightCheckIn(denied, items, env, tc.lang)
+		if c.Status != DoctorWarn {
+			t.Errorf("%s: status = %s, want warn", tc.lang, c.Status)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(c.Hint, w) {
+				t.Errorf("%s: hint %q missing %q", tc.lang, c.Hint, w)
+			}
+		}
+		// Must not recommend granting FDA to the wrapper script as the launchd program.
+		if strings.Contains(c.Hint, i18n.T(tc.lang, "node-doctor.full_disk_access_launchd", i18n.Args{"program": wrapper})) {
+			t.Errorf("%s: hint recommended granting FDA to #! wrapper script: %q", tc.lang, c.Hint)
+		}
 	}
 }

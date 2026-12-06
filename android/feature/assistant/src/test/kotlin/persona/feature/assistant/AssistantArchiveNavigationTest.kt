@@ -5,12 +5,18 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.navigation3.runtime.NavKey
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,8 +83,10 @@ class AssistantArchiveNavigationTest {
     }
 
     private fun archiveFirst() {
-        rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
+        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
         rule.onNodeWithText("归档").performClick()
+        rule.onNode(hasText("归档这个常驻对话？") and hasAnyAncestor(isDialog())).assertExists()
+        rule.onNode(hasText("归档") and hasAnyAncestor(isDialog())).performClick()
         rule.onNodeWithText("对话列表").assertExists()
     }
 
@@ -87,9 +95,26 @@ class AssistantArchiveNavigationTest {
         archiveFirst()
         rule.onAllNodesWithText(first.title!!).assertCountEquals(0)
         rule.onNodeWithText(second.title!!).assertExists()
+        rule.onNodeWithText("chat:main").assertExists()
         archiveFirst()
         rule.onAllNodesWithText(second.title!!).assertCountEquals(0)
+        rule.onNodeWithText("chat:main").assertExists()
         assertEquals(listOf(first.key, second.key), hub.archived)
+        assertTrue(navigations.isEmpty())
+    }
+
+    @Test fun archivingAnotherConversationKeepsTheActiveOne() {
+        val hub = show(first)
+        rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
+        rule.onNodeWithText("归档").performClick()
+        rule.onNode(hasText("归档这个常驻对话？") and hasAnyAncestor(isDialog())).assertExists()
+        rule.onNode(hasText("归档") and hasAnyAncestor(isDialog())).performClick()
+        assertEquals(listOf(second.key), hub.archived)
+        rule.onNode(hasText(first.title!!) and hasAnyAncestor(isDialog())).assertExists()
+        rule.onAllNodesWithText(second.title!!).assertCountEquals(0)
+        rule.onNodeWithText("已归档（1）").assertExists()
+        rule.onNodeWithText("chat:a").assertExists()
+        rule.onAllNodesWithText("chat:main").assertCountEquals(0)
         assertTrue(navigations.isEmpty())
     }
 
@@ -104,13 +129,29 @@ class AssistantArchiveNavigationTest {
         }
     }
 
-    // There is no home page (#4339 C11): the main conversation takes the archived one's place.
-    @Test fun archivingTheActiveConversationOpensTheMainOneWithoutClosingTheList() {
+    // Archiving only hides the row. The open conversation stays put; a later Back still goes to Main.
+    @Test fun archivingTheActiveConversationKeepsItOpenWithoutClosingTheList() {
         val hub = show(first)
         archiveFirst()
         rule.onAllNodesWithText(first.title!!).assertCountEquals(0)
-        archiveFirst()
-        assertEquals(listOf(first.key, second.key), hub.archived)
+        rule.onNodeWithText("已归档（1）").assertExists()
+        assertEquals(listOf(first.key), hub.archived)
+        rule.onNodeWithText("chat:a").assertExists()
+        rule.onAllNodesWithText("chat:main").assertCountEquals(0)
+        rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
+        rule.onNodeWithText("chat:a").assertExists()
+        rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
+        rule.onAllNodesWithText("chat:a").assertCountEquals(0)
+        rule.onNodeWithText("chat:main").assertExists()
+        assertTrue(navigations.isEmpty())
+    }
+
+    @Test fun endingTheActiveConversationStillOpensTheMainOneWithoutClosingTheList() {
+        val hub = show(first)
+        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
+        rule.onNodeWithText("结束…").performClick()
+        rule.onNodeWithText("结束对话").performClick()
+        assertEquals(listOf(first.key), hub.ended)
         rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
         rule.onAllNodesWithText("chat:a").assertCountEquals(0)
         rule.onNodeWithText("chat:main").assertExists()
@@ -121,8 +162,11 @@ class AssistantArchiveNavigationTest {
         val hub = show(first)
         hub.fail = true
         archiveFirst()
-        rule.onNodeWithText(first.title!!).assertExists()
+        rule.onNode(hasText(first.title!!) and hasAnyAncestor(isDialog())).assertExists()
         rule.onNodeWithText("归档失败").assertExists()
+        rule.onNodeWithText("chat:a").assertExists()
+        assertTrue(hub.archived.isEmpty())
+        assertTrue(navigations.isEmpty())
         rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
         rule.onNodeWithText("chat:a").assertExists()
         rule.onNodeWithContentDescription("对话列表").performClick()
@@ -135,7 +179,7 @@ class AssistantArchiveNavigationTest {
 
     @Test fun theMainConversationStillHasNoArchiveAction() {
         show()
-        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
+        rule.onNodeWithTag("sidebar-header-main").performTouchInput { longClick() }
         rule.onAllNodesWithText("归档").assertCountEquals(0)
     }
 
@@ -143,17 +187,20 @@ class AssistantArchiveNavigationTest {
         override val assistant = MutableStateFlow(AssistantSnapshot(main.key, listOf(main, first, second), leaders = listOf(first.sessionId, second.sessionId)))
         override val outbox = MutableStateFlow(emptyList<OutboxMessage>())
         val archived = mutableListOf<SessionKey>()
+        val ended = mutableListOf<SessionKey>()
         var fail = false
         override suspend fun archiveConversation(session: SessionKey) {
             check(!fail) { "归档失败" }
             archived += session
         }
+        override suspend fun archivedConversations(): List<Session> =
+            listOf(first, second).filter { it.key in archived }.map { it.copy(archived = true) }
         override suspend fun refresh() {
             assistant.value = assistant.value.copy(conversations = assistant.value.conversations.filter { it.key !in archived })
         }
         override suspend fun warm() = Unit
         override suspend fun send(session: SessionKey, text: String, clientMessageId: String, clearDraft: String?) = error("Unexpected send")
-        override suspend fun endConversation(session: SessionKey) = error("Unexpected end")
+        override suspend fun endConversation(session: SessionKey) { ended += session }
         override suspend fun tasks(): List<ScheduledTask> = emptyList()
         override suspend fun saveTask(task: ScheduledTask) = error("Unexpected save")
         override suspend fun deleteTask(id: String) = error("Unexpected delete")

@@ -27,6 +27,7 @@ class PhoneToolsRuntime(
     /** Test seam: replaces the platform backend so the runtime's concurrency can be exercised without Android
      * system providers. Defaults to the real `AndroidPhoneTools.execute`. */
     executeOverride: (suspend (String, kotlinx.serialization.json.JsonObject) -> PhoneToolResult)? = null,
+    prepareConfirmationOverride: (suspend (String, kotlinx.serialization.json.JsonObject) -> PhonePreparedConfirmation)? = null,
 ) : AutoCloseable {
     private val job = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + job + Dispatchers.Main.immediate)
@@ -39,16 +40,16 @@ class PhoneToolsRuntime(
     private val backend = AndroidPhoneTools(context) { visibility.value }
     private val outbox = PhoneToolResultOutbox()
     private val inFlight = Semaphore(MAX_IN_FLIGHT)
-    private fun available() = !automation && connection.state.value == ConnectionState.Online && (visibility.value || resident.value)
+    private fun available() = !automation && connection.currentHello.value != null && (visibility.value || resident.value)
     val registry = PhoneToolRegistry({ settings.enabled.value }, ::available, { visibility.value }, permissions::allowed,
-        confirmations::confirm, executeOverride ?: backend::execute)
+        confirmations::confirm, executeOverride ?: backend::execute, prepareConfirmationOverride ?: backend::prepareConfirmation)
 
     init {
         require(deviceId.isNotBlank())
         scope.launch {
-            connection.state.collectLatest { state ->
+            connection.currentHello.collectLatest { hello ->
                 transport.discardPending()
-                if (state != ConnectionState.Online) {
+                if (hello == null) {
                     transport.register(deviceId, deviceName, simulator, emptyList())
                     return@collectLatest
                 }
@@ -59,7 +60,8 @@ class PhoneToolsRuntime(
                 coroutineScope {
                     launch {
                         combine(settings.enabled, visibility, resident, permissionRevision) { _, _, _, _ -> registry.enabledSpecs() }
-                            .distinctUntilChanged().collect { specs -> transport.register(deviceId, deviceName, simulator, specs) }
+                            .distinctUntilChanged()
+                            .collectLatest { specs -> registerWithRetry(specs) }
                     }
                     transport.calls.collect { call ->
                         // Acquire the permit *inside* the collector, before launching: the transport channel
@@ -119,5 +121,16 @@ class PhoneToolsRuntime(
         confirmations.close(); outbox.close(); job.cancel(); transport.discardPending()
     }
 
-    private companion object { const val MAX_IN_FLIGHT = 8 }
+    private suspend fun registerWithRetry(specs: List<PhoneToolSpec>) {
+        if (transport.register(deviceId, deviceName, simulator, specs)) return
+        for (backoffMs in REGISTER_RETRY_BACKOFF_MILLIS) {
+            delay(backoffMs)
+            if (transport.register(deviceId, deviceName, simulator, specs)) return
+        }
+    }
+
+    private companion object {
+        const val MAX_IN_FLIGHT = 8
+        val REGISTER_RETRY_BACKOFF_MILLIS = longArrayOf(250L, 500L, 1_000L)
+    }
 }

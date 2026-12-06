@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -34,9 +36,13 @@ func (f *dirsNode) handle(_ context.Context, method string, params json.RawMessa
 		var c map[string]json.RawMessage
 		_ = json.Unmarshal(params, &c)
 		f.configure = append(f.configure, c)
-		if raw, ok := c["claude_dirs_blocked"]; ok {
-			f.blocked = nil
-			_ = json.Unmarshal(raw, &f.blocked)
+		// Like the node (node.go node.configure): absent or null leaves the patterns as they are.
+		var p struct {
+			Blocked *[]string `json:"claude_dirs_blocked"`
+		}
+		_ = json.Unmarshal(params, &p)
+		if p.Blocked != nil {
+			f.blocked = *p.Blocked
 		}
 		return map[string]any{}, nil
 	case "sessions.list":
@@ -131,8 +137,9 @@ func TestBlockClaudeDirs(t *testing.T) {
 	f.mu.Lock()
 	last := f.configure[len(f.configure)-1]
 	f.mu.Unlock()
-	if string(last["claude_dirs"]) != `["/home/me/.config/cc/work"]` || string(last["claude_dirs_blocked"]) != `["~/.automation/*"]` {
-		t.Fatalf("node told %s / %s", last["claude_dirs"], last["claude_dirs_blocked"])
+	if string(last["claude_dirs"]) != `["/home/me/.config/cc/work"]` || string(last["claude_config_dirs"]) != `[]` ||
+		string(last["claude_dirs_blocked"]) != `["~/.automation/*"]` {
+		t.Fatalf("node told %s / %s / %s", last["claude_dirs"], last["claude_config_dirs"], last["claude_dirs_blocked"])
 	}
 	// The answer lists every directory, blocked ones marked, the configured one too.
 	dirs, _ := out["dirs"].([]any)
@@ -166,6 +173,51 @@ func TestBlockClaudeDirs(t *testing.T) {
 	}
 	if ids := listedIDs(m); !slices.Equal(ids, []string{"bot", "work"}) {
 		t.Fatalf("unblocked sessions %v", ids)
+	}
+}
+
+// Lifting the last pattern tells the node [] (null would leave it blocking): the directory reads unblocked, its
+// sessions are listed again, on the next connection too.
+func TestUnblockLastClaudeDir(t *testing.T) {
+	_, _, m, mux := dirsHub(t)
+	ctx := context.Background()
+	f := connectDirsNode(t, m)
+	if code, _ := put(t, mux, "/api/v1/machines/m1/claude-dirs/blocked", `{"blocked":["~/.automation/claude-a"]}`); code != 200 {
+		t.Fatalf("block = %d", code)
+	}
+	if ids := listedIDs(m); !slices.Equal(ids, []string{"work"}) {
+		t.Fatalf("blocked sessions %v", ids)
+	}
+
+	code, out := put(t, mux, "/api/v1/machines/m1/claude-dirs/blocked", `{"blocked":[]}`)
+	if code != 200 {
+		t.Fatalf("unblock = %d %v", code, out)
+	}
+	f.mu.Lock()
+	last := f.configure[len(f.configure)-1]
+	f.mu.Unlock()
+	if string(last["claude_dirs_blocked"]) != `[]` {
+		t.Fatalf("node told claude_dirs_blocked %s", last["claude_dirs_blocked"])
+	}
+	if ids := listedIDs(m); !slices.Equal(ids, []string{"bot", "work"}) {
+		t.Fatalf("unblocked sessions %v", ids)
+	}
+	st := m.claudeDirsState(ctx)
+	if len(st.Blocked) != 0 {
+		t.Fatalf("patterns %v", st.Blocked)
+	}
+	for _, d := range st.Dirs {
+		if d.Blocked {
+			t.Fatalf("%s still blocked: %+v", d.Path, st.Dirs)
+		}
+	}
+
+	m.configureNode(ctx, m.peer, nil, true)
+	f.mu.Lock()
+	last = f.configure[len(f.configure)-1]
+	f.mu.Unlock()
+	if string(last["claude_dirs_blocked"]) != `[]` {
+		t.Fatalf("configure on connect: claude_dirs_blocked %s", last["claude_dirs_blocked"])
 	}
 }
 
@@ -259,6 +311,43 @@ func TestConfigureNodeSaysMachineSwitches(t *testing.T) {
 	}
 }
 
+func TestConfigureNodeSendsPersonaSessionFilterToSupportingNode(t *testing.T) {
+	_, _, m, _ := dirsHub(t)
+	f := connectDirsNode(t, m)
+	ctx := context.Background()
+	m.cfg.PersonaStartedSessionsOnly = true
+	m.configureNode(ctx, m.peer, nil, true)
+	m.mu.Lock()
+	m.info.Protocol = nodeproto.Version
+	m.info.Capabilities = []string{nodeproto.PersonaStartedSessionsOnly}
+	m.mu.Unlock()
+	m.configureNode(ctx, m.peer, nil, true)
+	m.cfg.PersonaStartedSessionsOnly = false
+	m.configureNode(ctx, m.peer, nil, true)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	const key = "persona_started_sessions_only"
+	if len(f.configure) != 3 || f.configure[0][key] != nil || string(f.configure[1][key]) != "true" ||
+		string(f.configure[2][key]) != "false" {
+		t.Fatalf("%s in node.configure to old, opted-in and default nodes: %v", key, f.configure)
+	}
+}
+
+func TestConfigureNodeAttestsManagerOwnership(t *testing.T) {
+	_, _, m, _ := dirsHub(t)
+	m.d.opts.ManagerID = "m-abcdef"
+	f := connectDirsNode(t, m)
+	hub := &devicewire.ConnectedReply{Configure: map[string]json.RawMessage{"manager_id": json.RawMessage(`"m-other"`)}}
+	m.configureNode(t.Context(), m.peer, hub, true)
+	m.configureNode(t.Context(), m.peer, nil, false)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	const key = "manager_id"
+	if len(f.configure) != 2 || string(f.configure[0][key]) != `"m-abcdef"` || string(f.configure[1][key]) != "null" {
+		t.Fatalf("%s in owned and refused node.configure: %v", key, f.configure)
+	}
+}
+
 // hub.json machines[].claude_start_dir reaches the node on connect (#1459), and its sessions are looked for there.
 func TestConfigureNodeSaysClaudeStartDir(t *testing.T) {
 	_, _, m, _ := dirsHub(t)
@@ -275,6 +364,49 @@ func TestConfigureNodeSaysClaudeStartDir(t *testing.T) {
 	}
 	if !slices.Contains(m.claudeDirs(ctx), "~/.config/claude-code/profiles/work") {
 		t.Fatalf("not looked in: %v", m.claudeDirs(ctx))
+	}
+}
+
+// node.configure carries the configured subset beside the mixed list, [] rather than null when none is configured,
+// and the same pair on a later reconfigure.
+func TestConfigureNodeSaysExplicitClaudeDirs(t *testing.T) {
+	_, _, m, _ := dirsHub(t)
+	f := connectDirsNode(t, m)
+	ctx := context.Background()
+	m.cfg.ClaudeConfigDirs = nil
+	m.configureNode(ctx, m.peer, nil, true)
+	m.cfg.ClaudeConfigDirs = []string{"~/.config/cc/work"}
+	m.configureNode(ctx, m.peer, nil, true)
+	m.reconfigureClaudeDirs(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.configure) != 3 {
+		t.Fatalf("node.configure calls: %d", len(f.configure))
+	}
+	if string(f.configure[0]["claude_config_dirs"]) != `[]` {
+		t.Fatalf("empty subset is not []: %s", f.configure[0]["claude_config_dirs"])
+	}
+	for _, c := range f.configure[1:] {
+		if string(c["claude_config_dirs"]) != `["~/.config/cc/work"]` {
+			t.Fatalf("configured subset: %s", c["claude_config_dirs"])
+		}
+	}
+}
+
+// hub.json machines[].extra_path reaches the node on connect (#10127); unset it is [], so a list taken out of hub.json
+// is taken out of the node's PATH on the next connect.
+func TestConfigureNodeSaysExtraPath(t *testing.T) {
+	_, _, m, _ := dirsHub(t)
+	f := connectDirsNode(t, m)
+	ctx := context.Background()
+	m.configureNode(ctx, m.peer, nil, true)
+	m.cfg.ExtraPath = []string{"~/.cargo/bin", "/opt/tools/bin"}
+	m.configureNode(ctx, m.peer, nil, true)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.configure) != 2 || string(f.configure[0]["extra_path"]) != `[]` ||
+		string(f.configure[1]["extra_path"]) != `["~/.cargo/bin","/opt/tools/bin"]` {
+		t.Fatalf("extra_path in node.configure: %v", f.configure)
 	}
 }
 
@@ -491,6 +623,13 @@ func TestConfigureKeepsClaudeDirs(t *testing.T) {
 		if got := dirsOf(c); !slices.Equal(got, want) {
 			t.Fatalf("%s: claude_dirs %v, want %v", key, got, want)
 		}
+		explicit := []string{}
+		for _, d := range c["claude_config_dirs"].([]any) {
+			explicit = append(explicit, d.(string))
+		}
+		if !slices.Equal(explicit, []string{"/home/me/.config/cc/work"}) {
+			t.Fatalf("%s: claude_config_dirs %v", key, explicit)
+		}
 	}
 	i := slices.IndexFunc(configures(), func(c map[string]any) bool { _, ok := c["keep_sessions"]; return ok })
 	if i < 0 {
@@ -498,5 +637,8 @@ func TestConfigureKeepsClaudeDirs(t *testing.T) {
 	}
 	if _, ok := configures()[i]["claude_dirs"]; ok {
 		t.Fatalf("a call that only changes what is kept got dirs: %v", configures()[i])
+	}
+	if _, ok := configures()[i]["claude_config_dirs"]; ok {
+		t.Fatalf("a call that only changes what is kept got the explicit subset: %v", configures()[i])
 	}
 }

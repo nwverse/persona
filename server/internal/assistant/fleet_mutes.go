@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,7 +22,7 @@ type Pins struct {
 
 // setMutes takes the hub's mutes (the hello's answer, fleet.mutes).
 func (s *Service) setMutes(p assistantwire.Mutes) {
-	m := Pins{Spaces: nonNil(p.Spaces), Sessions: nonNil(p.Sessions), Allowed: p.Allowed}
+	m := Pins{Spaces: models.NonNil(p.Spaces), Sessions: models.NonNil(p.Sessions), Allowed: p.Allowed}
 	s.fleet.mutesMu.Lock()
 	s.fleet.mutes = &m
 	s.fleet.mutesMu.Unlock()
@@ -41,6 +42,9 @@ func (s *Service) loadMutes(context.Context) Pins {
 
 // muted reports whether pushes about this session are off (the agent or its space is muted).
 func (s *Service) muted(machineID, sessionID string) bool {
+	if s.directoryHiddenSession(machineID, sessionID) {
+		return true
+	}
 	space := ""
 	if sess, ok := s.nodeSession(machineID, sessionID); ok {
 		space = sess.SpaceName

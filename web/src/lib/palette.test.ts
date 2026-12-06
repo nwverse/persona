@@ -20,7 +20,8 @@ import {
   type MachinePanes,
   type PaletteCommand,
 } from "./palette";
-import { bindingsOf, SHORTCUTS } from "./shortcuts";
+import { bindingsOf } from "./shortcuts";
+import { SCOPE_LABEL, SHORTCUTS } from "./shortcut-catalog";
 import { buildTerminalTree, type PanesResponse } from "./terminals";
 import type { Session } from "./types";
 
@@ -113,13 +114,13 @@ describe("context commands (the hook other modules register into)", () => {
 
 describe("registered commands", () => {
   const all = new Set(SHORTCUTS.map((s) => s.id));
-  const base = { bindings: bindingsOf({}), available: (id: string) => all.has(id), run: () => {}, machines: [] as { id: string; name: string }[] };
+  const base = { bindings: bindingsOf({}), available: (id: string) => all.has(id), run: () => {}, machines: [] as { id: string; name: string }[], shortcuts: SHORTCUTS, scopeLabels: SCOPE_LABEL };
 
   it("lists every available command with its chord, grouped by where it works", () => {
     const list = appCommands(base);
     expect(list.map((c) => c.id)).toContain("app:jump");
     const jump = list.find((c) => c.id === "app:jump")!;
-    expect(jump).toMatchObject({ title: "跳转到会话或终端窗格", chord: "Mod+K", section: "全局" });
+    expect(jump).toMatchObject({ title: "前往会话或标签页", chord: "Mod+K", section: "全局" });
     expect(list.find((c) => c.id === "app:right-panel")).toMatchObject({ section: "会话页", chord: "Mod+B" });
     expect(list.find((c) => c.id === "app:collapse-tree")).toMatchObject({ section: "侧边栏", chord: "Mod+Alt+Shift+Up" });
   });
@@ -141,7 +142,7 @@ describe("registered commands", () => {
     const ran: unknown[][] = [];
     const list = appCommands({ ...base, machines: [{ id: "a", name: "Alpha" }, { id: "b", name: "Beta" }], run: (...a) => void ran.push(a) });
     const machines = list.filter((c) => c.id.startsWith("app:machine:"));
-    expect(machines.map((c) => [c.title, c.chord])).toEqual([["切到电脑：Alpha", "Mod+1"], ["切到电脑：Beta", "Mod+2"]]);
+    expect(machines.map((c) => [c.title, c.chord])).toEqual([["切换到电脑：Alpha", "Mod+1"], ["切换到电脑：Beta", "Mod+2"]]);
     machines[1]!.run();
     expect(ran).toEqual([["machine", 2]]);
     expect(list.some((c) => c.id === "app:machine")).toBe(false);
@@ -255,6 +256,29 @@ describe("terminal panes in ⌘K", () => {
   });
   it("finds nothing on a machine whose panes could not be read", () => {
     expect(terminalHits([], "anything")).toEqual([]);
+  });
+  it("opens a shell of My terminals on the Terminal page, and names its space as the page does", () => {
+    const home: PanesResponse = {
+      hosts: [{
+        ...listing.hosts[0]!,
+        abilities: { home_space: true },
+        workspaces: [{ id: "w9", label: "Persona ~/", number: 3, role: "home", cwd: "/home/me" }],
+        tabs: [{ id: "w9:t1", workspace_id: "w9", label: "shell", number: 1 }, { id: "w9:t2", workspace_id: "w9", label: "notes", number: 2 }],
+        panes: [
+          { pane: "w9:p1", terminal: "pane:w9:p1", tab_id: "w9:t1", workspace_id: "w9", title: "htop", cwd: "/home/me" },
+          { pane: "w9:p2", terminal: "pane:w9:p2", tab_id: "w9:t2", workspace_id: "w9", title: "vim", cwd: "/home/me/notes" },
+        ],
+      }],
+    };
+    const spaces = buildTerminalTree(home, []);
+    const [hit] = terminalHits([{ mid: "m1", machine: "Studio", spaces, sessionIds: new Set() }], "htop");
+    expect(hit).toMatchObject({ to: { name: "shell", mid: "m1", id: "pane:w9:p1" }, trail: "Studio › 我的终端 › shell" });
+    expect(hit!.trail).not.toContain("Persona ~/");
+    // the home folder itself goes unsaid (every shell there starts in it); another directory is named
+    const [first, second] = spaces.find((s) => s.home)!.tabs.map((t) => t.panes[0]!);
+    expect(first!.detail).toBe("");
+    expect(second!.detail).toContain("notes");
+    expect(terminalHits([machine()], "cargo")[0]!.to.name).toBe("terminal");
   });
 });
 

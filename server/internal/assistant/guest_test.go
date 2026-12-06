@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -10,71 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// guestExt is the extensions' tools for the guest tests: a connector's two (lark_agent_reply, lark_chats) and Cua's.
-// mail.attachment requests it is asked are kept in attachments.
-type guestExt struct {
-	called, sent []string
-	attachments  []proto.MailAttachmentRequest
-}
-
-func (e *guestExt) AgentTools(context.Context, bool) (agents, assistantOnly []proto.Tool) {
-	return nil, []proto.Tool{{Name: "computer_run"}, {Name: "lark_chats"}, {Name: "lark_agent_reply"}}
-}
-
-func (e *guestExt) CallTool(_ context.Context, _, _, name string, _ json.RawMessage, _ bool) (proto.ToolResult, bool) {
-	if name == "lark_chats" || name == "lark_agent_reply" || name == "computer_run" {
-		e.called = append(e.called, name)
-		return proto.TextResult("ok "+name, false), true
-	}
-	return proto.ToolResult{}, false
-}
-
-func (e *guestExt) ConnectorTool(name string) bool {
-	return name == "lark_chats" || name == "lark_agent_reply"
-}
-
-func (e *guestExt) AssistantSummary(context.Context, string, string) (string, bool) { return "", false }
-
-func (e *guestExt) AssistantLark(context.Context) (proto.AssistantLark, error) {
-	return proto.AssistantLark{}, nil
-}
-
-func (e *guestExt) AnswerComputerElicit(context.Context, string, json.RawMessage) (map[string]any, error) {
-	return nil, nil
-}
-
-func (e *guestExt) RecordNodeSent(_ context.Context, machine string, params json.RawMessage) (any, error) {
-	e.sent = append(e.sent, machine+" "+string(params))
-	return struct{}{}, nil
-}
-
-func (e *guestExt) MailAttachment(_ context.Context, req proto.MailAttachmentRequest) (proto.MailAttachment, error) {
-	e.attachments = append(e.attachments, req)
-	return proto.MailAttachment{Filename: "statement.pdf", Mime: "application/pdf", Size: 4, Data: []byte("%PDF")}, nil
-}
-
-func guestService(t *testing.T) (*fakeHub, *Service, *guestExt) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.settings = &Settings{MachineID: "server"}
-	s := newTestService(t, f)
-	ext := &guestExt{}
-	s.SetExtensions(ext)
-	return f, s, ext
-}
-
-func postConversation(t *testing.T, s *Service, body string) *httptest.ResponseRecorder {
-	t.Helper()
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations", strings.NewReader(body))
-	r.Header.Set(RoleHeader, "extension")
-	r.Header.Set(ExtensionHeader, "larkext")
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	return w
-}
 
 // A guest conversation (#5195) starts in its own directory, with only its instructions there (none of the assistant's
 // connectors, CLIs or skills prepared), and the node is asked to start it as a guest with its tools; it hands out no
@@ -116,8 +57,8 @@ func TestGuestConversationStart(t *testing.T) {
 	}
 }
 
-// A guest's first tool discovery happens before assistant.send answers on the Agent SDK. Its registered id and
-// declared tools must already exist at that point, not after the node has started a model with an empty list.
+// A guest's first tool discovery can happen before assistant.send answers. Its registered id and declared tools must
+// already exist at that point, not after the node has started a model with an empty list.
 func TestGuestConversationRegistersBeforeDiscovery(t *testing.T) {
 	f, s, _ := guestService(t)
 	devices := newFleetDevs()
@@ -186,11 +127,12 @@ func TestGuestConversationFailedStartForgetsRegistration(t *testing.T) {
 	}
 }
 
-// A guest keeps the purpose's launcher, model and Agent SDK choice. Its
-// no-built-in-tools restriction is the node's, on either runtime.
-func TestGuestConversationKeepsTheSDK(t *testing.T) {
+// A guest keeps the purpose's launcher and model, on Claude Code's CLI: a record an older hub stored with the Agent
+// SDK runtime starts it with no runtime. Its no-built-in-tools restriction is the node's.
+func TestGuestConversationKeepsThePurposesModel(t *testing.T) {
 	f, s, _ := guestService(t)
-	if err := s.saveModelRecord(context.Background(), "lark.agent", 0, ModelBinding{Provider: "launcher.claude", Runtime: proto.AssistantRuntimeAgentSDK}); err != nil {
+	if err := s.store().PutSetting(context.Background(), models.ModelRecordKey("lark.agent"),
+		json.RawMessage(`{"revision":1,"binding":{"provider":"launcher.claude","model":"test-guest","runtime":"agentsdk"}}`)); err != nil {
 		t.Fatal(err)
 	}
 	w := postConversation(t, s, `{"prompt":"search","purpose":"lark.agent","guest":{"tools":["lark_chats"]}}`)
@@ -198,16 +140,11 @@ func TestGuestConversationKeepsTheSDK(t *testing.T) {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 	send := f.sends[len(f.sends)-1]
-	if send["runtime"] != proto.AssistantRuntimeAgentSDK {
+	if _, ok := send["runtime"]; ok {
 		t.Fatalf("guest runtime: %v", send["runtime"])
 	}
-	if send["launcher"] == nil || send["model_fingerprint"] == nil {
+	if send["launcher"] != "claude" || send["model"] != "test-guest" || send["model_fingerprint"] == nil {
 		t.Fatalf("guest lost its model binding: %v", send)
-	}
-	// The purpose's selection reaches the node without changing the guest contract.
-	binding, err := s.resolveModel(context.Background(), "lark.agent")
-	if err != nil || binding.Runtime != proto.AssistantRuntimeAgentSDK {
-		t.Fatalf("main runtime: %q (%v)", binding.Runtime, err)
 	}
 }
 
@@ -222,14 +159,24 @@ func TestGuestConversationRefusals(t *testing.T) {
 		`{"prompt":"x","guest":{"tools":["phone_contacts"]}}`,
 		`{"prompt":"x","guest":{"tools":["lark_agent_reply","lark_agent_reply"]}}`,
 		`{"prompt":"x","main":true,"guest":{"tools":["lark_agent_reply"]}}`,
-		`{"prompt":"x","space":"health","guest":{"tools":["lark_agent_reply"]}}`,
 	} {
 		if w := postConversation(t, s, body); w.Code != http.StatusBadRequest {
 			t.Errorf("%s: %d %s", body, w.Code, w.Body)
 		}
 	}
+	// In the health space: an extension may start nothing there (#12097), and for anyone else a guest is not in a space.
+	inSpace := `{"prompt":"x","space":"health","guest":{"tools":["lark_agent_reply"]}}`
+	if w := postConversation(t, s, inSpace); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "permission_denied") {
+		t.Errorf("an extension's guest in the health space: %d %s", w.Code, w.Body)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations", strings.NewReader(inSpace))
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "neither the main one nor in a space") {
+		t.Errorf("a guest in the health space: %d %s", w.Code, w.Body)
+	}
 	f.noGuest = true
-	w := postConversation(t, s, `{"prompt":"x","guest":{"tools":["lark_agent_reply"]}}`)
+	w = postConversation(t, s, `{"prompt":"x","guest":{"tools":["lark_agent_reply"]}}`)
 	if w.Code == http.StatusOK || !strings.Contains(w.Body.String(), "personad") {
 		t.Fatalf("an old node: %d %s", w.Code, w.Body)
 	}
@@ -324,7 +271,8 @@ func TestGuestConversationContextAndSends(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(params) != 2 || params["text"] != "more" || params["is_main"] != false {
+	if len(params) != 5 || params["text"] != "more" || params["is_main"] != false || params["supervision_instructions"] != "" || params["origin_known"] != true ||
+		params["model_source"] != (modelhttp.Source{Role: "main", Session: "g1"}) {
 		t.Fatalf("a guest's send params: %v", params)
 	}
 }
@@ -369,7 +317,9 @@ func TestGuestRecordUnreadable(t *testing.T) {
 	ft := newFleetTest(t)
 	s := ft.s
 	s.SetExtensions(&guestExt{})
-	ft.st.failSetting = errors.New("database down")
+	// Isolate the guest-record failure: an unreadable deletion ledger separately
+	// refuses conversation access, including an otherwise ordinary conversation.
+	ft.st.FailKey(guestsKey, errors.New("database down"))
 	ctx := context.Background()
 	raw, _ := json.Marshal(map[string]any{"assistant": true, "session_id": "o1", "name": "lark_chats", "args": map[string]any{}})
 	out, _, err := s.NodeRequest(ctx, "mac", "mcp.call", raw)

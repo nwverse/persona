@@ -441,8 +441,9 @@ func TestLauncherSwitchOnTheUsersNextMessage(t *testing.T) {
 		t.Errorf("a tab was opened or closed: %q", got)
 	}
 	starts := typedStarts(f, "w1:p1")
+	// "opus" is the gateway provider's own model for that tier, its default here (#10365).
 	if len(starts) != 1 || !strings.Contains(starts[0], " launch work ") || !strings.Contains(starts[0], "--resume "+sidA) ||
-		!strings.Contains(starts[0], "--model opus") || strings.HasPrefix(starts[0], "cd ") {
+		!strings.Contains(starts[0], "--model glm-5") || strings.HasPrefix(starts[0], "cd ") {
 		t.Fatalf("typed %q", starts)
 	}
 	trace := strings.Join(f.trace("pane.send_keys", "pane.send_input", "agent.prompt"), "\n")
@@ -504,6 +505,9 @@ func TestLauncherSwitchWaitsWhileBusy(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(t, n)
 			}
+			// The fake transcript never takes the prompt, so each send would wait out the whole 2 s grace before it
+			// looks at the input box; the subject here is which launcher the message goes on.
+			withSubmitGrace(t, 10*time.Millisecond)
 			n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
 			f.reset()
 			if err := tell(t, n, "hello", tc.user); err != nil {
@@ -608,6 +612,7 @@ func TestLauncherSwitchFailureRollsBack(t *testing.T) {
 		{"stopped", false, proto.CodeSwitchFailedStopped},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			useSignedInClaudeProbe(t)
 			n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 			n.claudeStart, n.claudeReady = time.Second, time.Second
 			n.noteModel(sidA, "sonnet", "")

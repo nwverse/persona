@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// The `brief` item of a morning or evening routine's conversation (docs/protocol/protocol.md "Tasks and the chat feed", #2320):
 /// the fixed part of a run as the hub worked it out when the run started, the same rows as its Lark card. Hubs since the
@@ -24,22 +25,29 @@ nonisolated struct BriefBody: Decodable, Hashable, Sendable {
         var verdict: String?
         var outcome: String?
         var recommend: String?
+        /// accept: the round's deliverable URL; `link` on the same row is the card/to-do destination, not evidence.
+        var evidenceLink: String?
+        var links: [TodoCardLink]?
         /// waiting, later: the chat it came from (#2320). A hub from before leaves them out.
         var machineID: String?
         var sessionID: String?
         /// A to-do's own decision (`TodoAsk.row`), never a briefing's row: it is held for the next briefing and nothing
         /// was pushed for it (#5803), and the standing rule the hub suggests on it (#5802).
         var forBriefing = false
-        var suggestion: RuleSuggestion?
+        var suggestion: TodoDecisionRuleSuggestion?
 
         enum CodingKeys: String, CodingKey {
-            case id, title, detail, from, nudged, verdict, outcome, recommend
+            case id, title, detail, from, nudged, verdict, outcome, recommend, links
+            case evidenceLink = "evidence_link"
             case waitedS = "waited_s", askedAt = "asked_at", machineID = "machine_id", sessionID = "session_id"
         }
 
         init(id: String, title: String, detail: String? = nil, from: String? = nil, waitedS: Int = 0, nudged: Bool = false,
              askedAt: String? = nil, verdict: String? = nil, outcome: String? = nil, recommend: String? = nil,
-             machineID: String? = nil, sessionID: String? = nil, forBriefing: Bool = false, suggestion: RuleSuggestion? = nil) {
+             machineID: String? = nil, sessionID: String? = nil, forBriefing: Bool = false,
+             suggestion: TodoDecisionRuleSuggestion? = nil, evidenceLink: String? = nil, links: [TodoCardLink]? = nil) {
+            self.evidenceLink = evidenceLink
+            self.links = links
             self.id = id
             self.title = title
             self.detail = detail
@@ -69,6 +77,8 @@ nonisolated struct BriefBody: Decodable, Hashable, Sendable {
             verdict = c.text(.verdict)
             outcome = c.text(.outcome)
             recommend = c.text(.recommend)
+            evidenceLink = c.text(.evidenceLink)
+            links = try? c.decodeIfPresent([TodoCardLink].self, forKey: .links)
             machineID = c.text(.machineID)
             sessionID = c.text(.sessionID)
         }
@@ -101,13 +111,19 @@ nonisolated struct BriefBody: Decodable, Hashable, Sendable {
         var id: String
         var title: String
         var stage: String?
+        /// `code` or `general` (`stage_kind`, #3380); nil from a hub without it.
+        var stageKind: String?
 
-        enum CodingKeys: String, CodingKey { case id, title, stage }
+        enum CodingKeys: String, CodingKey {
+            case id, title, stage
+            case stageKind = "stage_kind"
+        }
 
-        init(id: String, title: String, stage: String? = nil) {
+        init(id: String, title: String, stage: String? = nil, stageKind: String? = nil) {
             self.id = id
             self.title = title
             self.stage = stage
+            self.stageKind = stageKind
         }
 
         init(from decoder: Decoder) throws {
@@ -115,7 +131,11 @@ nonisolated struct BriefBody: Decodable, Hashable, Sendable {
             id = try c.decode(String.self, forKey: .id)
             title = c.text(.title) ?? ""
             stage = c.text(.stage)
+            stageKind = c.text(.stageKind)
         }
+
+        /// The stage its row shows: none for general work, which has no stage bar (as on the web and Android).
+        var shownStage: String? { stageKind == "general" ? nil : stage }
     }
 
     /// One line of the week's recommended setup (#5085, #5804; docs/assistant/assistant.md "Recommended setup"): a

@@ -25,7 +25,7 @@ func TestPluginSkills(t *testing.T) {
 	// The user's own example-notes wins.
 	_ = os.MkdirAll(filepath.Join(user, "example-notes"), 0o755)
 	_ = os.WriteFile(filepath.Join(user, "example-notes", "SKILL.md"), []byte("mine\n"), 0o644)
-	if err := Sync(dir, user, nil, t.Logf); err != nil {
+	if err := Sync(dir, user, Selection{}, t.Logf); err != nil {
 		t.Fatal(err)
 	}
 	if stamp, err := os.ReadFile(filepath.Join(dir, ".persona-extension-skills")); err != nil || string(stamp) != "example-feed=example d1\n" {
@@ -38,7 +38,7 @@ func TestPluginSkills(t *testing.T) {
 		t.Fatal("the user's own wins:", target)
 	}
 	var sources []string
-	for _, s := range List(user, nil) {
+	for _, s := range List(user, Selection{}) {
 		sources = append(sources, s.Name+"/"+s.Source)
 	}
 	if !slices.Contains(sources, "example-feed/plugin") || !slices.Contains(sources, "example-notes/user") || slices.Contains(sources, "example-notes/plugin") {
@@ -53,7 +53,7 @@ func TestPluginSkills(t *testing.T) {
 	if _, err := ApplyPlugins(plugins, []PluginSkill{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := Sync(dir, user, nil, t.Logf); err != nil {
+	if err := Sync(dir, user, Selection{}, t.Logf); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "example-feed")); err == nil {
@@ -82,14 +82,14 @@ func TestPluginSkillAfterTheUsersGoes(t *testing.T) {
 	}
 	_ = os.MkdirAll(filepath.Join(user, "example-feed"), 0o755)
 	_ = os.WriteFile(filepath.Join(user, "example-feed", "SKILL.md"), []byte("mine\n"), 0o644)
-	if err := Sync(dir, user, nil, t.Logf); err != nil {
+	if err := Sync(dir, user, Selection{}, t.Logf); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.RemoveAll(filepath.Join(user, "example-feed")); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if err := Sync(dir, user, nil, t.Logf); err != nil {
+		if err := Sync(dir, user, Selection{}, t.Logf); err != nil {
 			t.Fatal(err)
 		}
 		if b, _ := os.ReadFile(filepath.Join(dir, "example-feed", "SKILL.md")); string(b) != "plugin\n" {
@@ -98,7 +98,7 @@ func TestPluginSkillAfterTheUsersGoes(t *testing.T) {
 	}
 	// A stamp that says it was copied while it is not: copied again.
 	_ = os.RemoveAll(filepath.Join(dir, "example-feed"))
-	if err := Sync(dir, user, nil, t.Logf); err != nil {
+	if err := Sync(dir, user, Selection{}, t.Logf); err != nil {
 		t.Fatal(err)
 	}
 	if !isCopy(filepath.Join(dir, "example-feed")) {
@@ -106,19 +106,20 @@ func TestPluginSkillAfterTheUsersGoes(t *testing.T) {
 	}
 }
 
-// PluginIssues says what WritePlugin would change, without writing; WritePlugin repairs a plugin whose stamp is
-// current but whose files are not.
+// PluginIssues says what WritePlugin would change, without writing; WritePlugin repairs a current version whose stamp
+// is right but whose files are not.
 func TestPluginIssuesAndRepair(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "agent-plugin")
-	if got := PluginIssues(dir); len(got) != 1 || got[0] != "missing" {
+	root := filepath.Join(t.TempDir(), "agent-plugin")
+	if got := PluginIssues(root); len(got) != 1 || got[0] != "missing" {
 		t.Fatalf("no plugin: %v", got)
 	}
-	if err := WritePlugin(dir); err != nil {
+	if err := WritePlugin(root); err != nil {
 		t.Fatal(err)
 	}
-	if got := PluginIssues(dir); len(got) != 0 {
+	if got := PluginIssues(root); len(got) != 0 {
 		t.Fatalf("fresh plugin: %v", got)
 	}
+	dir, v := PluginPath(root), builtinVersion()
 	script := filepath.Join(dir, "skills", "persona-office", "scripts", "office.sh")
 	if err := os.Remove(script); err != nil {
 		t.Fatal(err)
@@ -126,14 +127,14 @@ func TestPluginIssuesAndRepair(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".claude-plugin", "plugin.json"), []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got := PluginIssues(dir)
-	if len(got) != 2 || got[0] != "differs .claude-plugin/plugin.json" || got[1] != "missing skills/persona-office/scripts/office.sh" {
+	got := PluginIssues(root)
+	if len(got) != 2 || got[0] != "differs "+v+"/.claude-plugin/plugin.json" || got[1] != "missing "+v+"/skills/persona-office/scripts/office.sh" {
 		t.Fatalf("damaged plugin: %v", got)
 	}
-	if err := WritePlugin(dir); err != nil { // the stamp is still current: it used to be skipped
+	if err := WritePlugin(root); err != nil { // the stamp is still current: it used to be skipped
 		t.Fatal(err)
 	}
-	if got := PluginIssues(dir); len(got) != 0 {
+	if got := PluginIssues(root); len(got) != 0 {
 		t.Fatalf("after WritePlugin: %v", got)
 	}
 }

@@ -57,6 +57,7 @@ class ExtensionWireTest {
         "MessagingOutgoing" to ExtensionMessagingOutgoing.serializer(),
         // An extension's sign-in (#4507).
         "AuthStatus" to ExtensionAuthStatus.serializer(),
+        "AuthStepParams" to ExtensionAuthStepParams.serializer(),
         "AuthPrompt" to ExtensionAuthPrompt.serializer(),
         // Contract-only native UI streaming (#5956); no renderer or runtime activation.
         "UIContext" to ExtensionUIContext.serializer(),
@@ -67,6 +68,38 @@ class ExtensionWireTest {
         "UIStreamClientEnvelope" to ExtensionUIStreamClientEnvelope.serializer(),
         "UIStreamServerEnvelope" to ExtensionUIStreamServerEnvelope.serializer(),
         "UIPageSnapshot" to ExtensionUIPageSnapshot.serializer(),
+        "SurfaceStreamFrame" to ExtensionSurfaceStreamFrame.serializer(),
+        "SurfaceStreamEnvelope" to ExtensionSurfaceStreamEnvelope.serializer(),
+        "NotificationCategoryItem" to ExtensionNotificationCategoryItem.serializer(),
+        "ScheduleItem" to ExtensionScheduleItem.serializer(),
+        "OffloadRunResult" to ExtensionOffloadRunResult.serializer(),
+        "OffloadInventory" to ExtensionOffloadInventory.serializer(),
+        "OffloadJob" to ExtensionOffloadJob.serializer(),
+        "CloudActionOutcome" to ExtensionCloudActionOutcome.serializer(),
+        "CloudActionParams" to ExtensionCloudActionParams.serializer(),
+        "CloudActionRequest" to ExtensionCloudActionRequest.serializer(),
+        "CloudActionResult" to ExtensionCloudActionResult.serializer(),
+        "CloudAudit" to ExtensionCloudAudit.serializer(),
+        "CloudBindRequest" to ExtensionCloudBindRequest.serializer(),
+        "CloudBindings" to ExtensionCloudBindings.serializer(),
+        "CloudError" to ExtensionCloudError.serializer(),
+        "CloudHosts" to ExtensionCloudHosts.serializer(),
+        "CloudInstance" to ExtensionCloudInstance.serializer(),
+        "CloudInstanceList" to ExtensionCloudInstanceList.serializer(),
+        "CloudInstancesParams" to ExtensionCloudInstancesParams.serializer(),
+        "CloudMachine" to ExtensionCloudMachine.serializer(),
+        "CloudProviders" to ExtensionCloudProviders.serializer(),
+        "CloudSnapshotList" to ExtensionCloudSnapshotList.serializer(),
+        "CloudSnapshots" to ExtensionCloudSnapshots.serializer(),
+        "CodeIntelError" to ExtensionCodeIntelError.serializer(),
+        "CodeIntelHoverResult" to ExtensionCodeIntelHoverResult.serializer(),
+        "CodeIntelLocationsResult" to ExtensionCodeIntelLocationsResult.serializer(),
+        "CodeIntelPositionParams" to ExtensionCodeIntelPositionParams.serializer(),
+        "CodeIntelQuery" to ExtensionCodeIntelQuery.serializer(),
+        "CodeIntelState" to ExtensionCodeIntelState.serializer(),
+        "CodeIntelStatusResult" to ExtensionCodeIntelStatusResult.serializer(),
+        "CodeIntelSymbolsResult" to ExtensionCodeIntelSymbolsResult.serializer(),
+        "CodeIntelligenceItem" to ExtensionCodeIntelligenceItem.serializer(),
     )
 
     @Suppress("UNCHECKED_CAST")
@@ -74,7 +107,8 @@ class ExtensionWireTest {
         val files = examples.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty()
         assertTrue("no examples in ${examples.absolutePath}", files.size > 10)
         for (f in files) {
-            val serializer = types[f.name.substringBefore(".")] as KSerializer<Any?>? ?: fail("no type for ${f.name}") as Nothing
+            val type = f.name.substringBefore(".")
+            val serializer = types[type] as KSerializer<Any?>? ?: fail("no type for ${f.name}") as Nothing
             val raw = json.parseToJsonElement(f.readText())
             val back = json.encodeToJsonElement(serializer, json.decodeFromJsonElement(serializer, raw))
             assertTrue("${f.name} round trip differs:\n$raw\n$back", same(raw, back))

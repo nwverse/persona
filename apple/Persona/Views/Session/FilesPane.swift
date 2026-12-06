@@ -243,16 +243,16 @@ struct FilesPane: View {
             Text(naming == .text ? String(localized: "In “\(FolderEdits.folderName(FilesNavigation.tilde(shown, home: home)))”. It opens once it’s made.")
                                  : String(localized: "In “\(FolderEdits.folderName(FilesNavigation.tilde(shown, home: home)))”."))
         }
-        .alert(trashTitle, isPresented: Binding(get: { !trashing.isEmpty }, set: { if !$0 { trashing = [] } })) {
+        .accessibleConfirmationDialog(trashTitle, isPresented: Binding(get: { !trashing.isEmpty }, set: { if !$0 { trashing = [] } }),
+                                      titleVisibility: .visible, hasCancel: true, presenting: trashing) { names in
             Button("Move to Trash", role: .destructive) {
-                let names = trashing
                 trashing = []
                 selecting = false
                 selection = []
                 edits.trash(names.map(full), cwd: cwd, machine: machine, model: model) { Task { await load() } }
             }
             Button("Cancel", role: .cancel) { trashing = [] }
-        } message: {
+        } message: { _ in
             Text("It goes to the computer’s Trash. You can undo right after, or put it back from the Trash there.")
         }
         .alert(String(localized: "“\(edits.conflictName)” already exists"),
@@ -301,9 +301,6 @@ struct FilesPane: View {
             if let q = d.string(forKey: "showFilesFind") { query = q }
             if let n = d.string(forKey: "showFilesInfo") { info = InfoTarget(path: full(n), entry: listing?.entries.first { $0.name == n }) }
         }
-        #endif
-        #if os(macOS)
-        .pageToolbar { MacRefreshItem(id: [machineID, cwd]) { await load() } } // no pull to refresh on the Mac
         #endif
     }
 
@@ -369,10 +366,6 @@ struct FilesPane: View {
                                 Button { pickingFiles = true } label: { Label("Upload from Files", systemImage: Theme.Icon.upload) }
                             }
                         } label: { tool(Theme.Icon.add) }
-                        #if os(macOS)
-                        .menuStyle(.button)
-                        .menuIndicator(.hidden)
-                        #endif
                         .themedButton()
                         .clipShape(.circle)
                         .accessibilityLabel("New or Upload")
@@ -422,7 +415,7 @@ struct FilesPane: View {
                         crumb(s, current: i == segments.count - 1).id(i)
                     }
                     if !FilesNavigation.writable(shown, home: home), listing != nil {
-                        Chip(text: String(localized: "Read Only"), symbol: Theme.Icon.locked, compact: true)
+                        Chip(text: String(localized: "Read Only"), compact: true)
                             .padding(.leading, Theme.Space.xs)
                             .accessibilityIdentifier("files.readonly")
                     }
@@ -507,11 +500,6 @@ struct FilesPane: View {
                 }
             }
         } label: { tool(Theme.Icon.more) }
-        #if os(macOS)
-        // A Mac menu draws as a pop-up button with its own arrow: the ⋯ was squeezed to two dots inside the circle.
-        .menuStyle(.button)
-        .menuIndicator(.hidden)
-        #endif
         .themedButton()
         .clipShape(.circle)
         .accessibilityLabel("More")

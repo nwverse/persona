@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -11,18 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// ownerSend is what the hub does with the owner's message to conversation id: UserSpoke, then SendParams.
-func ownerSend(t *testing.T, s *Service, id, text string) map[string]any {
-	t.Helper()
-	ctx := context.Background()
-	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: id})
-	params, err := s.SendParams(ctx, SendParams{MachineID: "server", SessionID: id, Params: map[string]any{"text": text}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return params
-}
 
 // seeStatus is the node's list showing conversation id in status.
 func seeStatus(s *Service, f *fakeHub, id, status string) {
@@ -67,7 +57,8 @@ func preemptService(t *testing.T) (*Service, *fakeHub, string) {
 func TestBackgroundRoundKind(t *testing.T) {
 	notice := prompts.RenderTaskNotice(prompts.TaskNotice{Title: "Build", Machine: "server", State: "done", Text: "Built."})
 	wake := prompts.RenderAgentWake(prompts.AgentWake{Attempt: 1, Wait: "the build"})
-	limit := prompts.RenderAgentLimitContinue()
+	limit := prompts.RenderAgentLimitContinue("")
+	fallback := prompts.RenderLimitFallbackContinue("English")
 	for _, tt := range []struct {
 		name, text string
 		source     *proto.MessageSource
@@ -83,8 +74,9 @@ func TestBackgroundRoundKind(t *testing.T) {
 		// Persona going on with the owner's own work is no background round.
 		{"usage limit reset", limit, prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: limit}), ""},
 		{"wake", wake, prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: wake}), ""},
+		{"backup launcher", fallback, prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: fallback}), ""},
 	} {
-		if got := backgroundRoundKind(tt.text, tt.source); got != tt.want {
+		if got := prompts.BackgroundRoundKind(tt.text, tt.source); got != tt.want {
 			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
 		}
 	}
@@ -241,7 +233,7 @@ func TestViewActionPreemptsBackgroundRound(t *testing.T) {
 		t.Fatal(err)
 	}
 	seeStatus(s, f, main, proto.StatusWorking)
-	params, err := s.viewActionParams(ctx, action)
+	params, err := s.viewsComp().ViewActionParams(ctx, action)
 	if err != nil || params["interject_background"] != true {
 		t.Fatalf("a view action in a background round: %v %v", params, err)
 	}
@@ -249,7 +241,7 @@ func TestViewActionPreemptsBackgroundRound(t *testing.T) {
 		t.Fatal("the owner acted and the conversation's pushes are still held")
 	}
 	seeStatus(s, f, main, proto.StatusIdle)
-	if params, err = s.viewActionParams(ctx, action); err != nil || params["interject_background"] != nil {
+	if params, err = s.viewsComp().ViewActionParams(ctx, action); err != nil || params["interject_background"] != nil {
 		t.Fatalf("a view action starting the owner's round: %v %v", params, err)
 	}
 	seeStatus(s, f, main, proto.StatusWorking)
@@ -344,7 +336,7 @@ func TestOwnerPreemptMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	seeStatus(s, f, main, proto.StatusIdle) // that round ended
-	if err := s.call(ctx, "server", DeviceAssistantSend, map[string]any{"session_id": main, "text": prompts.RenderAgentLimitContinue()}, nil); err != nil {
+	if err := s.call(ctx, "server", DeviceAssistantSend, map[string]any{"session_id": main, "text": prompts.RenderAgentLimitContinue("")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	seeStatus(s, f, main, proto.StatusWorking)

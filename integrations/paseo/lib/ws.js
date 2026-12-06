@@ -81,7 +81,8 @@ function hostForHeader(host) {
 
 /**
  * The client end of a WebSocket: 'message' (text), 'close' (code, reason) once, 'error'. Pings are answered; a
- * message over MAX_MESSAGE, a masked server frame or a bad opcode closes it.
+ * message over MAX_MESSAGE, a masked server frame or a bad opcode closes it. local: this end closed it (close(), or a
+ * frame it refused), not the server's close frame nor a socket that ended without one (1006).
  */
 export class WsClient extends EventEmitter {
   constructor(socket, rest) {
@@ -92,14 +93,23 @@ export class WsClient extends EventEmitter {
     this.size = 0
     this.binary = false
     this.closed = false
+    this.local = false
     this.code = 1006
     this.reason = ''
+    this.draining = false
+    this.socketClosed = false
+    this.endTimer = undefined
     socket.setNoDelay?.(true)
     socket.on('data', (chunk) => {
       this.rx.push(chunk)
       this.parse()
     })
-    socket.on('close', () => this.finish())
+    socket.on('close', () => {
+      this.socketClosed = true
+      clearTimeout(this.endTimer)
+      this.endTimer = undefined
+      this.finish()
+    })
     // A reset or a broken pipe ends in 'close' anyway: 'error' only for whoever listens for it.
     socket.on('error', (err) => this.listenerCount('error') > 0 && this.emit('error', err))
     // What came with the handshake's answer is read once the caller has its listeners on (after dialWebSocket's
@@ -117,8 +127,10 @@ export class WsClient extends EventEmitter {
       const b = rx.peek(2)
       const fin = (b[0] & 0x80) !== 0
       const op = b[0] & 0x0f
+      if ((b[0] & 0x70) !== 0) return this.fail(1002, 'unexpected reserved bits')
       if ((b[1] & 0x80) !== 0) return this.fail(1002, 'server frames must not be masked')
       let len = b[1] & 0x7f
+      if (op >= 0x8 && (!fin || len > 125)) return this.fail(1002, 'bad control frame')
       let at = 2
       if (len === 126) {
         if (rx.length < 4) return
@@ -136,9 +148,9 @@ export class WsClient extends EventEmitter {
       rx.take(at)
       const payload = rx.take(len) // a copy of its own
       if (op >= 0x8) {
-        if (!fin || len > 125) return this.fail(1002, 'bad control frame')
         if (op === OP.ping) this.frame(OP.pong, payload)
         else if (op === OP.close) {
+          if (len === 1) return this.fail(1002, 'bad close frame')
           this.code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005
           this.reason = payload.subarray(2).toString('utf8')
           this.frame(OP.close, payload.subarray(0, 2))
@@ -163,7 +175,7 @@ export class WsClient extends EventEmitter {
 
   /** Send a frame (masked, as a client must). */
   frame(op, payload) {
-    if (this.closed || this.socket.destroyed) return false
+    if (this.closed || this.socket.destroyed || this.socket.writableEnded || this.socket.writable === false) return false
     const n = payload.length
     let head
     if (n < 126) {
@@ -182,8 +194,13 @@ export class WsClient extends EventEmitter {
     const mask = randomBytes(4)
     const body = Buffer.from(payload)
     for (let i = 0; i < body.length; i++) body[i] ^= mask[i & 3]
-    this.socket.write(Buffer.concat([head, mask, body]))
-    return true
+    try {
+      this.socket.write(Buffer.concat([head, mask, body]))
+      return true
+    } catch {
+      this.end()
+      return false
+    }
   }
 
   /** Send one text message; false once closed. */
@@ -194,11 +211,18 @@ export class WsClient extends EventEmitter {
   /** Close (a normal closure unless a code says otherwise). */
   close(code = 1000, reason = '') {
     if (this.closed) return
-    const p = Buffer.alloc(2 + Buffer.byteLength(reason))
+    this.local = true
+    let rbuf = Buffer.from(String(reason), 'utf8')
+    if (rbuf.length > 123) {
+      let end = 123
+      while (end > 0 && (rbuf[end] & 0xc0) === 0x80) end--
+      rbuf = rbuf.subarray(0, end)
+    }
+    const p = Buffer.alloc(2 + rbuf.length)
     p.writeUInt16BE(code, 0)
-    p.write(reason, 2)
+    rbuf.copy(p, 2)
     this.code = code
-    this.reason = reason
+    this.reason = rbuf.toString('utf8')
     this.frame(OP.close, p)
     this.end()
   }
@@ -211,13 +235,25 @@ export class WsClient extends EventEmitter {
   end() {
     if (this.closed) return
     this.closed = true
-    this.socket.end()
-    setTimeout(() => this.socket.destroy(), 1000).unref?.()
+    if (!this.socketClosed && !this.socket.destroyed) {
+      try { this.socket.end() } catch {}
+      this.endTimer = setTimeout(() => this.socket.destroy(), 1000)
+      this.endTimer.unref?.()
+    }
     this.finish()
   }
 
   finish() {
     if (this.finished) return
+    if (!this.draining && !this.closed && this.rx.length > 0) {
+      this.draining = true
+      try {
+        this.parse()
+      } finally {
+        this.draining = false
+      }
+      if (this.finished) return
+    }
     this.finished = true
     this.closed = true
     this.emit('close', this.code, this.reason)

@@ -2,13 +2,17 @@ package persona.android.navigation
 
 import androidx.navigation3.runtime.NavKey
 import persona.core.navigation.*
+import persona.feature.inbox.ConnectorThreadRoute
 import persona.feature.inbox.InboxEventRoute
+import persona.feature.inbox.InboxItemDetailRoute
 import persona.feature.inbox.LarkMomentRoute
 import persona.feature.inbox.LarkRoute
 import persona.feature.inbox.MailRoute
 import persona.platform.phonetools.PhoneToolsRoute
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** The list beside a detail pane marks the row of the page the detail shows, whichever way the page was opened. */
@@ -84,7 +88,8 @@ class ShellPanesTest {
         val chat = ChatRoute("machine", "session")
         listOf(
             chat, InteractionRoute(chat, "request"), TerminalRoute("machine", "session"), MachinesRoute, MachineDetailRoute("machine"),
-            LarkRoute("chat", "item", 1), LarkMomentRoute("post-1", "item"), MailRoute("item"), InboxItemRoute("item"), LarkChatRoute("chat"),
+            LarkRoute("chat", "item", 1), LarkMomentRoute("post-1", "item"), MailRoute("item"), MailRoute("item", 3),
+            InboxItemRoute("item"), LarkChatRoute("chat"),
             InboxItemUiRoute("item", "larkext", "event"),
         ).forEach { key -> assertEquals(key.toString(), key, detailOf(listOf(AgentsRoute, key))) }
         // Lists and pages that never sit beside a list mark nothing.
@@ -95,7 +100,7 @@ class ShellPanesTest {
 
     @Test fun settingsPagesTheListMarksOpenBesideIt() {
         // Settings › Assistant and a provider from Settings › Providers: the list's rows compare with these keys.
-        listOf(AssistantSettingsRoute, ModelProviderRoute("example")).forEach { key ->
+        listOf(AssistantSettingsRoute, SavedPromptsRoute, ModelProviderRoute("example")).forEach { key ->
             assertEquals(key.toString(), key, detailOf(listOf(SettingsRoute, key)))
         }
     }
@@ -130,5 +135,28 @@ class ShellPanesTest {
         navigator.back()
         navigator.back()
         assertEquals(space, marked(AppTab.Agents))
+    }
+
+    @Test fun inboxListAndEveryDetailBelongToTheSingleRightStack() {
+        val routes = listOf(
+            InboxRoute, LarkRoute("chat", "item"), LarkMomentRoute("post", "item"), MailRoute("item"),
+            InboxItemRoute("item"), LarkChatRoute("chat"), InboxItemUiRoute("item", "extension", "page"),
+            InboxItemDetailRoute("item"), InboxEventRoute("item"), ConnectorThreadRoute("item"),
+        )
+        routes.forEach { route -> assertTrue(route.toString(), isInboxDestination(route)) }
+        listOf<NavKey>(AssistantRoute, AgentsRoute, SettingsRoute, MachinesRoute, TodoDetailRoute("todo")).forEach { route ->
+            assertFalse(route.toString(), isInboxDestination(route))
+        }
+    }
+
+    @Test fun inboxToastDockFollowsOnlyTheVisibleList() {
+        assertTrue(inboxListVisible(hostShown = true, detailOpen = false, twoPanes = false, listHidden = false))
+        assertFalse(inboxListVisible(hostShown = false, detailOpen = false, twoPanes = false, listHidden = false))
+        assertFalse(inboxListVisible(hostShown = true, detailOpen = true, twoPanes = false, listHidden = true))
+        assertTrue("the list remains the dock beside an item", inboxListVisible(
+            hostShown = true, detailOpen = true, twoPanes = true, listHidden = false))
+        assertFalse(inboxListVisible(hostShown = true, detailOpen = true, twoPanes = true, listHidden = true))
+        assertFalse("a settings sheet owns the foreground", inboxListVisible(
+            hostShown = true, detailOpen = false, twoPanes = false, listHidden = false, settingsOpen = true))
     }
 }

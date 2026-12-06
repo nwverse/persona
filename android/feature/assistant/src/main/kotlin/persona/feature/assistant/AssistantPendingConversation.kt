@@ -39,7 +39,8 @@ internal fun AssistantPendingConversation(
             top = contentPadding.calculateTopPadding() + 12.dp.dense, bottom = contentPadding.calculateBottomPadding() + 16.dp.dense),
         verticalArrangement = Arrangement.spacedBy(12.dp.dense)) {
         if (demo) item { AssistantDemoNotice() }
-        item { StatusLine(assistantStatus(session, messages, receipts = receipts)) }
+        val status = pendingConversationStatus(session, messages, receipts)
+        if (resolveStatusLine(status) != null) item { StatusLine(status) }
         if (messages.isEmpty()) item {
             JEmptyState(stringResource(R.string.assistant_pending_empty_title), emptyDetail ?: stringResource(R.string.assistant_pending_empty_detail))
         }
@@ -51,12 +52,12 @@ internal fun AssistantPendingConversation(
         items(messages, key = { it.clientMessageId }) { message ->
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(4.dp.dense)) {
-                UserBubble(message.text)
-                if (receipts.any { it.clientMessageId == message.clientMessageId && it.processing })
-                    Text(stringResource(persona.core.designsystem.R.string.designsystem_message_processing),
-                        style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+                // A forward (#3901) shows as its card and note, as the conversation will show it, not as its block.
+                if (persona.feature.chat.carriesForward(message.text)) persona.feature.chat.PendingForwardBubble(message.text, message.clientMessageId)
+                else UserBubble(message.text)
+                val pending = message.state.pendingStatus()
+                if (pending != null) PendingBadge(pending)
                 else if (receipts.any { it.clientMessageId == message.clientMessageId && it.state == "sending" }) PendingBadge(PendingStatus.Sending)
-                else message.state.pendingStatus()?.let { PendingBadge(it) }
                 // A refused message says why and offers Retry, not a bubble waiting for ever: a start the hub refused
                 // for a missing step also gets that step's button (docs/assistant/onboarding.md 4.4).
                 if (message.state == DeliveryState.Refused) RefusalCard(message.error, onRefusal, onRetry?.let { retry -> { retry(message) } })

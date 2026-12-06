@@ -1,12 +1,12 @@
 // One compact execution summary per exchange on every conversation style (#2602).
-// The latest assistant text occupies one replace-in-place slot while running; the final text stays there when done.
+// The latest assistant text occupies one replace-in-place slot while collapsed; the final text stays there when done.
 // Older text and every tool/thinking step remain available inside the manually opened summary: opened, it is cindy's
 // timeline (#5155, messageWorkGroups.ts createCompletedWorkGroup): the narration in order, each run of work between two
 // pieces of it an inner summary of its own. Compaction boundaries and unloaded history gaps retain their behavior.
 
 import { t } from "../i18n";
 import { isChildSessionStep } from "./child-cards";
-import type { Step } from "./turns";
+import { toolLabel, type Step } from "./turns";
 import type { Item } from "./types";
 
 export type ToolStep = Extract<Step, { kind: "tool" }>;
@@ -22,6 +22,8 @@ export interface WorkGroupNode {
   id: string;
   /** Its first step's seq: a group inside a fold the reader opened starts open. */
   seq?: number;
+  /** Inner work clock; the outer summary measures the whole exchange. */
+  clock?: "run" | "exchange";
   children: WorkNode[];
   /** The run still going at the end of a live exchange (in a timeline: its last run, with no words after it). */
   live: boolean;
@@ -39,6 +41,10 @@ interface WorkGroupOptions {
   streaming?: boolean;
   /** Stable conversational exchange identity, independent of which text/tool/fold is currently first. */
   identity?: string;
+  /** The exchange ended in an interruption. */
+  interrupted?: boolean;
+  /** Read the tail group's disclosure state when deciding where to show interleaved narration. */
+  isOpen?: (group: WorkGroupNode) => boolean;
 }
 
 /** History that was never loaded between two steps: further apart than this, they do not share a group. */
@@ -54,6 +60,9 @@ export const isWorkflowStep = (s: Step): s is ToolStep => s.kind === "tool" && s
 /** A tool call drawn as an action row (not a subagent card, not a plan card, not a workflow's call). */
 export const isRowStep = (s: Step): s is ToolStep => s.kind === "tool" && !isAgentStep(s) && !isPlanStep(s) && !isWorkflowStep(s);
 const isCompactStep = (s: Step) => s.kind === "notice" && Boolean(s.item.compact);
+/** A Codex visualize fragment is response content, like the answer: Codex promotes it to a first-class
+ *  InlineVisualization timeline entry instead of a tool-trace row, so it stands in the open, never in the summary. */
+const isVisualizationStep = (s: Step) => s.kind === "visualization";
 
 /** The item a step stands for (a tool: its call). */
 function stepItem(s: Step): Item {
@@ -96,6 +105,8 @@ function anchorKey(run: Step[]): string {
   return `${it.seq}.${first.kind === "fold" ? 0 : (it.id.split("#")[1] ?? 0)}`;
 }
 
+export const turnWorkId = (identity: string): string => `work-turn-${identity}`;
+
 function createGroup(run: Step[], next: Step | undefined, live: boolean, prevBoundary: number | null): WorkGroupNode {
   const first = anchorStep(run);
   const anchor = stepStart(first);
@@ -124,17 +135,15 @@ function createGroup(run: Step[], next: Step | undefined, live: boolean, prevBou
 /** cindy's createCompletedWorkGroup: a summary whose steps hold intermediate narration opens to that narration in order,
  *  each maximal run of other steps between two pieces of it an inner group (its clock from the narration before it, or
  *  the turn's start, to the narration after it, else its latest end). Null without narration: the steps stay direct.
- *  `work` is the summary's steps: the latest text (in the slot) is not among them, so it is no boundary. `answer`: that
- *  text when it came after the last run, which is then over and ends there; otherwise, while the turn is live, the last
- *  run is the one still going. */
-function timeline(work: Step[], answer: Step | undefined, turnStart: number | null, live: boolean): WorkNode[] | null {
+ *  A trailing answer stays in the slot and ends the last run. Hoisted narration still defines a clock boundary. */
+function timeline(work: Step[], answer: Step | undefined, turnStart: number | null, live: boolean, hoisted?: Step): WorkNode[] | null {
   if (!work.some(isAnswer)) return null;
   const out: WorkNode[] = [];
   let run: Step[] = [];
   let prev = turnStart;
   // a text without words is no boundary: it goes with the run around it, and alone it is drawn as before (as nothing)
   const flush = (next: Step | undefined, live: boolean) => {
-    if (run.some((s) => s.kind !== "text")) out.push(createGroup(run, next, live, prev));
+    if (run.some((s) => s.kind !== "text")) out.push({ ...createGroup(run, next, live, prev), clock: "run" });
     else out.push(...run.map((step) => ({ kind: "step" as const, step })));
     run = [];
   };
@@ -144,40 +153,53 @@ function timeline(work: Step[], answer: Step | undefined, turnStart: number | nu
       continue;
     }
     flush(s, false);
-    out.push({ kind: "step", step: s });
+    if (s !== hoisted) out.push({ kind: "step", step: s });
     prev = stepStart(s);
   }
   flush(answer, live && !answer);
+  // The latest words can leave a single run with no narration in the disclosure.
+  const visible = out.filter((n) => n.kind === "group" || isAnswer(n.step));
+  if (visible.length === 1 && visible[0].kind === "group") {
+    return out.flatMap((n) => n.kind === "group" ? n.children : [n]);
+  }
   return out;
 }
 
 /** One summary plus one text slot, irrespective of tool kind, text length or Markdown shape.
  *  A streamed text segment supersedes the persisted text, but the persisted words remain inspectable in the summary. */
-function groupTurn(items: Step[], turnStart: number | null, live: boolean, streaming: boolean, identity?: string): WorkNode[] {
+function groupTurn(items: Step[], turnStart: number | null, { live, streaming, identity, interrupted, isOpen }: WorkGroupOptions): WorkNode[] {
   let latest = -1;
-  if (!streaming) items.forEach((s, i) => isAnswer(s) && (latest = i));
+  items.forEach((s, i) => isAnswer(s) && (latest = i));
+  // a visualization after the words is the response itself, not work that came after it
+  const interleaved = latest >= 0 && items.slice(latest + 1).some((s) => s.kind !== "text" && !isVisualizationStep(s));
   const work: Step[] = [];
   const kept: WorkNode[] = [];
   for (let i = 0; i < items.length; i++) {
     const s = items[i];
-    if (i === latest) continue;
-    if (!isCompactStep(s)) work.push(s);
-    else kept.push({ kind: "step", step: s });
+    if (i === latest && !interleaved) continue;
+    if (isCompactStep(s) || isVisualizationStep(s)) kept.push({ kind: "step", step: s });
+    else work.push(s);
   }
   const answer = latest >= 0 ? items[latest] : undefined;
-  const group = work.length ? createGroup(work, answer, live, turnStart) : undefined;
+  const retired = streaming && !interleaved ? answer : undefined;
+  const group = work.length ? createGroup(work, answer, live, turnStart) : retired ? createGroup([retired], undefined, live, turnStart) : undefined;
+  if (group && identity) group.id = turnWorkId(identity);
+  const inTimeline = interleaved && (live || interrupted) && group && isOpen?.(group);
+  const tail = streaming || inTimeline ? undefined : answer;
   if (group) {
     // the latest text ends the last run when nothing but words came after it
-    const answered = answer && items.slice(latest + 1).every((s) => s.kind === "text") ? answer : undefined;
-    const children = timeline(work, answered, turnStart, live);
-    if (identity) group.id = `work-turn-${identity}`;
+    const answered = interleaved ? undefined : answer;
+    const children = timeline(work, answered, turnStart, live, tail);
     if (children) {
       group.children = children;
+      group.clock = "exchange";
       // an outer line without the exchange's key (a part before a compaction or a gap) is known by its first step, as
       // its first inner group is: that one gets a key of its own, so each keeps its own open / closed state
       for (const c of children) if (c.kind === "group" && c.id === group.id) c.id = c.id.replace(/^work-/, "work-run-");
     }
   }
+  // New live words retire the previous text into this same summary. Its existing work rows keep their shape.
+  if (group && retired && work.length) group.children.push({ kind: "step", step: retired });
   // The time runs to the latest end of every step of the exchange, its answer included (#5119): the span the live
   // clock was counting, so it carries on from what that showed (iOS ChatLines.workEnd counts the same). A text written
   // before the last tool result is still the newest text, not where the time stops.
@@ -185,7 +207,7 @@ function groupTurn(items: Step[], turnStart: number | null, live: boolean, strea
     const end = items.reduce((latest, s) => Math.max(latest, stepEnd(s) ?? latest), group.startedAt);
     group.durationMs = Math.max(0, end - group.startedAt);
   }
-  return [...(group ? [group] : []), ...kept, ...(answer ? [{ kind: "step" as const, step: answer }] : [])];
+  return [...(group ? [group] : []), ...kept, ...(tail ? [{ kind: "step" as const, step: tail }] : [])];
 }
 
 /** A thought without words (Claude Code writes most of them so) says nothing: it is no step of the work, as in cindy
@@ -200,7 +222,7 @@ export function workBlocks(steps: Step[], opts: WorkGroupOptions): WorkNode[] {
   let prevEnd = turnStart;
   const flush = (activeTail: boolean) => {
     if (!turn.length) return;
-    out.push(...groupTurn(turn, turnStart, activeTail && opts.live, activeTail && opts.live && Boolean(opts.streaming), activeTail ? opts.identity : undefined));
+    out.push(...groupTurn(turn, turnStart, activeTail ? opts : { live: false }));
     turn = [];
   };
   for (const s of steps) {
@@ -337,8 +359,7 @@ export interface WorkLineState {
 export const workLineOpen = (s: WorkLineState): boolean => s.turnLive ? (s.liveOverride ?? false) : s.remembered;
 export const togglesLiveOverride = (_style: WorkLineStyle, turnLive: boolean): boolean => turnLive;
 export const workLineOpens = (g: WorkGroupNode, _style: WorkLineStyle, _turnLive: boolean): boolean => groupOpens(g);
-/** Opening a summary must reveal every tool call: a timeline's inner groups start open with it (cindy folds them, which
- *  super rule 2 does not allow), each remembering its own choice after that. */
+/** Completed action groups initially open inside the manually opened summary; live groups use their run state. */
 export const nestedLineDefault = (_style: WorkLineStyle): boolean => true;
 
 /** How a duration reads where it ticks (cindy's status bar options): from `0s`, and `1m 0s` rather than `1m`. */
@@ -361,6 +382,20 @@ export function workDuration(msValue: number, opts: { minimumSeconds?: number; a
   return s || opts.alwaysShowRemainder ? t("lib-work-groups.dur_minutes_seconds", { m, s }) : t("lib-work-groups.dur_minutes", { m });
 }
 
+/** A tool call's own elapsed time, from its call timestamp to its result's (#8163). Both are transcript timestamps
+ *  rather than provider-recorded timing; null when either is missing or unparseable, or the result predates the call. */
+export function toolDurationMs(s: ToolStep): number | null {
+  const start = tsMs(s.use.ts);
+  const end = tsMs(s.result?.ts);
+  return start !== null && end !== null && end >= start ? end - start : null;
+}
+
+/** Only reliable spans of at least 30 seconds warrant an action-row duration; unfinished calls do not guess. */
+export function toolDurationLabel(s: ToolStep): string | null {
+  const ms = toolDurationMs(s);
+  return ms !== null && ms >= 30_000 ? workDuration(ms) : null;
+}
+
 /** A finished group's title: "Worked for 1m 5s" ("Work details" without its times), and what it read when that is all
  *  it did directly (an outer timeline's tools are in its inner groups, so it says only how long). */
 export function groupTitle(g: WorkGroupNode): string {
@@ -368,4 +403,44 @@ export function groupTitle(g: WorkGroupNode): string {
   const base = g.durationMs !== undefined ? t("lib-work-groups.worked_for", { duration: workDuration(g.durationMs) }) : t("lib-work-groups.work");
   const ex = explorationSummary(g);
   return ex ? `${base} · ${ex}` : base;
+}
+
+/** A finished nested run whose own children are only thinking steps (no tool, text or nested group).
+ *  Such a run is already a single-line thought row inside the opened trace; giving it the duration
+ *  title ("Worked for 1s") produces a redundant collapsible wrapper directly under a live "Working…"
+ *  capsule (#20097). Live groups keep the live "Working…" label and are excluded. */
+export function isThinkingOnlyGroup(g: WorkGroupNode): boolean {
+  if (g.live || g.children.length === 0) return false;
+  return g.children.every((c) => c.kind === "step" && c.step.kind === "thinking");
+}
+
+/** Non-duration heading for a thinking-only nested run; reuses the Thinking card's trilingual label. */
+export function thinkingOnlyTitle(): string {
+  return t("chat-thinkingcard.thinking");
+}
+
+/** Action kinds in first-seen order; file actions count distinct known paths, other kinds count calls.
+ * Unknown tools keep their existing localized label. Only the first three kinds enter the compact header. */
+export function actionSummary(g: WorkGroupNode): { text: string; icon: string | null } {
+  const kinds = new Map<string, { count: number; paths: Set<string>; icon: string; key?: string; label?: string }>();
+  for (const child of g.children) {
+    if (child.kind !== "step" || child.step.kind !== "tool") continue;
+    const use = child.step.use;
+    const name = use.tool_name ?? "";
+    const kind = name === "Read" ? "read" : ["Edit", "Write", "MultiEdit", "NotebookEdit"].includes(name) ? "edit" : ["Bash", "exec_command", "shell", "PowerShell"].includes(name) ? "run" : ["Grep", "Glob", "WebSearch"].includes(name) ? "search" : name;
+    let entry = kinds.get(kind);
+    if (!entry) {
+      const known = ["read", "edit", "run", "search"].includes(kind);
+      entry = { count: 0, paths: new Set(), icon: known ? (kind === "edit" ? "write" : kind === "run" ? "terminal" : kind) : "tool", ...(known ? { key: `lib-work-groups.actions_${kind}` } : { label: toolLabel(name) }) };
+      kinds.set(kind, entry);
+    }
+    const path = (use.tool_input as Record<string, unknown> | undefined)?.file_path;
+    if ((kind === "read" || kind === "edit") && typeof path === "string" && path) {
+      if (entry.paths.has(path)) continue;
+      entry.paths.add(path);
+    }
+    entry.count++;
+  }
+  const shown = [...kinds.values()].slice(0, 3);
+  return { text: shown.map((k) => (k.key ? t(k.key, { count: k.count }) : k.label)).join(" · "), icon: shown[0]?.icon ?? null };
 }

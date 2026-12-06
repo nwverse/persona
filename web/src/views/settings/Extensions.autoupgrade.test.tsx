@@ -13,7 +13,7 @@ vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof impor
 
 import { resetManagerChoice } from "../../lib/manager-choice";
 import { setRoster } from "../../lib/managers";
-import { Extensions } from "./Extensions";
+import { IntegrationDetail } from "../../test/legacy-integration-detail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -37,7 +37,7 @@ beforeEach(() => {
   setRoster(ROSTER);
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
     if (url.endsWith("/managers")) return reply(ROSTER);
-    if (/\/(plugins|extensions)\/example-ui\/-\/$/.test(url)) return reply(detail);
+    if (/\/(plugins|extensions)\/example-ui\/-\/\?entry_lists=1$/.test(url)) return reply(detail);
     return reply({ error: "not found" }, 404);
   }));
   host = document.createElement("div");
@@ -55,13 +55,13 @@ afterEach(() => {
 
 describe("auto-upgrade switch", () => {
   it.each([
-    { name: "on, its switch on", enabled: true, own: true, paused: undefined, checked: "true", greyed: false, footer: "扩展空闲时自动装上" },
-    { name: "on, its switch off", enabled: true, own: false, paused: undefined, checked: "false", greyed: false, footer: "扩展空闲时自动装上" },
-    { name: "off, its switch on", enabled: false, own: true, paused: "disabled", checked: "true", greyed: true, footer: "恢复你原来的自动升级设置" },
-    { name: "off, its switch off", enabled: false, own: false, paused: "disabled", checked: "false", greyed: true, footer: "恢复你原来的自动升级设置" },
+    { name: "on, its switch on", enabled: true, own: true, paused: undefined, checked: "true", greyed: false, footer: "扩展空闲时自动安装" },
+    { name: "on, its switch off", enabled: true, own: false, paused: undefined, checked: "false", greyed: false, footer: "扩展空闲时自动安装" },
+    { name: "off, its switch on", enabled: false, own: true, paused: "disabled", checked: "true", greyed: true, footer: "恢复原有的自动升级设置" },
+    { name: "off, its switch off", enabled: false, own: false, paused: "disabled", checked: "false", greyed: true, footer: "恢复原有的自动升级设置" },
   ])("$name", async ({ enabled, own, paused, checked, greyed, footer }) => {
     detail = { ...BASE, enabled, status: enabled ? "running" : "disabled", auto_upgrade: own, auto_upgrade_paused: paused };
-    act(() => root.render(<Extensions open="example-ui" onOpen={() => {}} />));
+    act(() => root.render(<IntegrationDetail target={{ kind: "extension", id: "example-ui", manager: "assistant" }} />));
     await flush();
     const sw = host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="自动升级"]')!;
     expect(sw.getAttribute("aria-checked")).toBe(checked);

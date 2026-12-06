@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -42,7 +44,15 @@ type handoffSecretsFake struct {
 func (f *handoffSecretsFake) LauncherSecret(context.Context, string, string, string) (string, error) {
 	return "", nil
 }
+func (f *handoffSecretsFake) RefreshLauncherSecret(context.Context, string, string, string) error {
+	return nil
+}
 func (f *handoffSecretsFake) ForgetLauncherSecrets(string) {}
+func (f *handoffSecretsFake) ChannelSecret(context.Context, string, string) (string, error) {
+	return "", nil
+}
+func (f *handoffSecretsFake) RetainLauncherSecrets(context.Context, func(string, string, string) bool) {
+}
 func (f *handoffSecretsFake) SecretReference(context.Context, string) *extmgr.SecretReferenceView {
 	return nil
 }
@@ -76,7 +86,17 @@ func (f *handoffSecretsFake) HandoffRuleCovers(_ context.Context, ref, launcher,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, r := range f.rules {
-		if r.Reference == ref && r.Launcher == launcher && r.Machine == machine {
+		if r.Kind == "" && r.Reference == ref && r.Launcher == launcher && r.Machine == machine {
+			return true
+		}
+	}
+	return false
+}
+func (f *handoffSecretsFake) FillRuleCovers(_ context.Context, item, site, machine string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, r := range f.rules {
+		if r.Kind == "fill" && r.Reference == item && r.Launcher == site && r.Machine == machine {
 			return true
 		}
 	}
@@ -93,8 +113,11 @@ func (f *handoffSecretsFake) AddHandoffRules(_ context.Context, rules []extmgr.H
 type handoffDevs struct {
 	*fleetDevs
 	mu      sync.Mutex
-	without map[string]bool // nodes that did not announce secret_env
+	without map[string]bool // resident nodes that did not announce secret_env
 	foreign map[string]bool // computers another manager connects
+	older   map[string]bool // nodes from before secret_env_launchers_v1
+	stdio   map[string]bool // nodes the hub starts over ssh for each connection: no resident node
+	pending map[string]bool // those with a resident node they have not reached yet (nodeproto.ResidentPending)
 }
 
 func (d *handoffDevs) Has(id string) bool {
@@ -105,12 +128,16 @@ func (d *handoffDevs) Has(id string) bool {
 }
 
 func (d *handoffDevs) NodeAnnounced(id, capability string) bool {
-	if capability != nodeproto.SecretEnv || !d.Has(id) {
+	if capability != nodeproto.SecretEnv && capability != nodeproto.BrowserSecretFill && capability != nodeproto.SecretEnvLaunchers &&
+		capability != nodeproto.NodeResume && capability != nodeproto.ResidentPending || !d.Has(id) {
 		return false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return !d.without[id]
+	if d.stdio[id] || d.pending[id] || capability == nodeproto.ResidentPending {
+		return capability == nodeproto.ResidentPending && d.pending[id]
+	}
+	return capability == nodeproto.NodeResume || !d.without[id] && !(capability == nodeproto.SecretEnvLaunchers && d.older[id])
 }
 
 // handoffRig is a manager whose Agent computer "box" has a node that stages sealed values with a key of its own.
@@ -135,7 +162,8 @@ func newHandoffRig(t *testing.T) *handoffRig {
 	r.f.devices = []Device{{ID: "server", Name: "Server", Online: true, Reachable: true}, {ID: "box", Name: "Box", Online: true, Reachable: true}}
 	r.f.settings = &Settings{Timezone: "Asia/Shanghai"}
 	r.f.hello.SecretHandoffGate = true
-	r.devs = &handoffDevs{fleetDevs: newFleetDevs(), without: map[string]bool{}, foreign: map[string]bool{}}
+	r.devs = &handoffDevs{fleetDevs: newFleetDevs(), without: map[string]bool{}, foreign: map[string]bool{}, older: map[string]bool{},
+		stdio: map[string]bool{}, pending: map[string]bool{}}
 	r.devs.add("server", "Server")
 	box := r.devs.add("box", "Box")
 	var err error
@@ -374,6 +402,11 @@ func TestHandoffNotApprovedStartsNothing(t *testing.T) {
 			ix := r.card()
 			if c.answer != nil {
 				c.answer(r, ix)
+			} else {
+				// Unseen hand-off cards do not expire until viewed in the app.
+				if !r.s.markInteractionSeen(context.Background(), ix.ID) {
+					t.Fatal("markInteractionSeen returned false")
+				}
 			}
 			answer, errText := r.answer(done)
 			if errText != "" || !strings.Contains(answer, c.want) || !strings.Contains(answer, "No agent was started") {
@@ -392,6 +425,85 @@ func TestHandoffNotApprovedStartsNothing(t *testing.T) {
 	}
 }
 
+// A hand-off card that expired unanswered says how long it waited and, from the hub's answer to its push, why the user
+// may not have seen it: no device could take the push, the settings filtered it, grading held it, or it failed (#14736).
+func TestHandoffExpiredExplainsWaitAndPushOutcome(t *testing.T) {
+	zero, one := 0, 1
+	for _, c := range []struct {
+		name string
+		res  NotifyResult
+		err  error
+		want []string
+	}{
+		{"no reachable device", NotifyResult{OK: true, Devices: &zero, Reason: "no_device"}, nil,
+			[]string{"No device could receive its push notification"}},
+		{"filtered by the device settings", NotifyResult{OK: true, Devices: &zero, Reason: "filtered"}, nil,
+			[]string{"notification settings filtered out its push notification"}},
+		{"held by grading", NotifyResult{OK: true, Held: true, Reason: "quiet_mode"}, nil,
+			[]string{"held back (quiet_mode)", "stayed pending in the app"}},
+		{"the push failed", NotifyResult{}, errors.New("hub push unavailable"),
+			[]string{"could not be delivered", "stayed pending in the app"}},
+		{"delivered and unanswered", NotifyResult{OK: true, Devices: &one}, nil,
+			[]string{"did not respond on iPhone or the web"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newHandoffRig(t)
+			old := handoffCardWait
+			handoffCardWait = 300 * time.Millisecond
+			t.Cleanup(func() { handoffCardWait = old })
+			r.f.mu.Lock()
+			r.f.notifyResult, r.f.refuseNotify = c.res, c.err
+			r.f.mu.Unlock()
+			done := r.start(handoffArgs)
+			ix := r.card()
+			waitFor(t, "the hub's answer to the card's push", func() bool {
+				r.s.fleet.mu.Lock()
+				defer r.s.fleet.mu.Unlock()
+				_, ok := r.s.fleet.handoffPush[ix.ID]
+				return ok
+			})
+			// Unseen hand-off cards do not expire until viewed in the app (owner_card_expiry.go).
+			if !r.s.markInteractionSeen(context.Background(), ix.ID) {
+				t.Fatal("markInteractionSeen returned false")
+			}
+			answer, errText := r.answer(done)
+			if errText != "" || !strings.Contains(answer, `"status":"expired"`) || !strings.Contains(answer, "expired unanswered after ") {
+				t.Fatalf("answer %q, error %q", answer, errText)
+			}
+			for _, want := range c.want {
+				if !strings.Contains(answer, want) {
+					t.Errorf("answer %q missing %q", answer, want)
+				}
+			}
+			r.s.fleet.mu.Lock()
+			_, kept := r.s.fleet.handoffPush[ix.ID]
+			r.s.fleet.mu.Unlock()
+			if kept {
+				t.Error("the push outcome outlived its hand-off")
+			}
+		})
+	}
+}
+
+// Without the hub's answer to its push (none came before the card expired), the message still says how long it waited.
+func TestHandoffExpiredMessageWithoutPushOutcome(t *testing.T) {
+	for _, c := range []struct {
+		waited time.Duration
+		want   string
+	}{
+		{10 * time.Minute, "after 10m."},
+		{time.Hour + 2*time.Minute + 3*time.Second, "after 1h2m3s."},
+		{45 * time.Second, "after 45s."},
+		{300 * time.Millisecond, "after 300ms."},
+		{-time.Second, "after 0s."},
+	} {
+		got := handoffExpiredMessage(c.waited, handoffPushOutcome{}, false)
+		if !strings.Contains(got, c.want) || !strings.Contains(got, "did not respond on iPhone or the web") {
+			t.Errorf("handoffExpiredMessage(%v) = %q, want %q", c.waited, got, c.want)
+		}
+	}
+}
+
 // What cannot take the values is refused before the card: no card, nothing resolved, nothing started.
 func TestHandoffRefusedBeforeTheCard(t *testing.T) {
 	for _, c := range []struct {
@@ -399,7 +511,9 @@ func TestHandoffRefusedBeforeTheCard(t *testing.T) {
 		setup            func(r *handoffRig)
 	}{
 		{"an older hub", handoffArgs, "update the hub", func(r *handoffRig) { r.f.hello.SecretHandoffGate = false }},
-		{"a node without secret_env", handoffArgs, "cannot take secrets now", func(r *handoffRig) { r.devs.without["box"] = true }},
+		{"a node without secret_env", handoffArgs, "Persona Link older than this", func(r *handoffRig) { r.devs.without["box"] = true }},
+		{"no resident node", handoffArgs, "Box has no resident node, so no secret can be handed to an Agent there", func(r *handoffRig) { r.devs.stdio["box"] = true }},
+		{"a resident node not reached yet", handoffArgs, "be handed to an Agent there now. Nothing needs installing", func(r *handoffRig) { r.devs.pending["box"] = true }},
 		{"a computer of another manager", handoffArgs, "not connected by this manager", func(r *handoffRig) { r.devs.foreign["box"] = true }},
 		{"a value instead of a reference", `{"machine":"box","cwd":"/code/app","prompt":"x","secret_env":{"GITHUB_TOKEN":"ghp_plain"}}`, "must be a reference", nil},
 		{"a reserved name", `{"machine":"box","cwd":"/code/app","prompt":"x","secret_env":{"PATH":"op://Dev/x/y1"}}`, "secret_env \"PATH\"", nil},
@@ -441,6 +555,9 @@ func TestHandoffFailuresAfterTheApproval(t *testing.T) {
 	}
 	if r.stages != 0 || len(r.f.starts) != 0 {
 		t.Fatalf("staged %d, started %d", r.stages, len(r.f.starts))
+	}
+	if task := onlyTodo(r.s); task.DoneAt == nil || task.StartError == "" {
+		t.Fatalf("the pre-start failure left an open task without a start error: %+v", task)
 	}
 	r.leaks(answer)
 
@@ -571,7 +688,16 @@ func TestHandoffAMixedNoDeclines(t *testing.T) {
 			r := newHandoffRig(t)
 			done := r.start(handoffArgs)
 			ix := r.card()
-			if w := r.post(ix.ID, body, &assistantwire.HandoffApprover{DeviceID: "d1"}); w.Code != http.StatusOK {
+			approver := &assistantwire.HandoffApprover{DeviceID: "d1"}
+			if body == `{}` {
+				if w := r.post(ix.ID, body, nil); w.Code != http.StatusForbidden {
+					t.Fatalf("empty answer without a vouched-for approver: %d %s", w.Code, w.Body)
+				}
+				if w := r.post(ix.ID, `{"approve":true}`, approver); w.Code != http.StatusBadRequest {
+					t.Fatalf("plan answer on the hand-off: %d %s", w.Code, w.Body)
+				}
+			}
+			if w := r.post(ix.ID, body, approver); w.Code != http.StatusOK {
 				t.Fatalf("the answer: %d %s", w.Code, w.Body)
 			}
 			answer, errText := r.answer(done)
@@ -998,4 +1124,97 @@ func TestHandoffRulesNotForWhatSiriOrTheShareSheetSends(t *testing.T) {
 	if answer, errText := r.answer(r.startIn(self, handoffArgs)); errText != "" || !strings.Contains(answer, "Always rule") {
 		t.Fatalf("the typed message: answer %q, error %q", answer, errText)
 	}
+}
+
+// A launcher script on the computer's PATH and a function or alias of its shell take a hand-off too (#20563, owner
+// decision 2026-12-02); the card says which starts, the script's path or the shell launcher's name, and so does its
+// summary. Another agent's launcher, a runtime's and a node from before still do not.
+func TestHandoffToALauncherScriptOrShellLauncher(t *testing.T) {
+	for _, c := range []struct {
+		launcher, shown string
+		kind            proto.HandoffLauncherKind
+		starts          string
+		arg             string
+	}{
+		{"claude-work", "~/.local/bin/claude-work", proto.HandoffLauncherScript, "starts_script", "path"},
+		{"ca", "ca", proto.HandoffLauncherFunction, "starts_function", "name"},
+		{"cb", "cb", proto.HandoffLauncherAlias, "starts_alias", "name"},
+	} {
+		t.Run(c.launcher, func(t *testing.T) {
+			r := newHandoffRig(t)
+			r.f.zshrc = map[string][]proto.Launcher{}
+			r.f.zshrc["box"] = []proto.Launcher{{Name: "claude-work", Source: "path", Path: "~/.local/bin/claude-work"},
+				{Name: "ca", ShellKind: proto.LauncherShellFunction}, {Name: "cb", Source: "zshrc", ShellKind: proto.LauncherShellAlias}}
+			done := r.start(`{"machine":"box","cwd":"/code/app","prompt":"fix CI","launcher":"` + c.launcher + `","secret_env":{"GITHUB_TOKEN":"op://Dev/GitHub/credential1"}}`)
+			ix := r.card()
+			var in proto.SecretHandoffInput
+			if err := json.Unmarshal(ix.ToolInput, &in); err != nil || in.Launcher != c.shown || in.LauncherKind != c.kind {
+				t.Fatalf("tool input %s", ix.ToolInput)
+			}
+			starts := i18n.T(r.s.lang(context.Background()), "assistant-secret_handoff."+c.starts, i18n.Args{c.arg: c.shown})
+			if !strings.HasSuffix(ix.Summary, starts) || !strings.Contains(starts, c.shown) || strings.Contains(string(ix.ToolInput), "op://") {
+				t.Fatalf("summary %q", ix.Summary)
+			}
+			if w := r.post(ix.ID, `{"allow":false}`, &assistantwire.HandoffApprover{DeviceID: "phone-1"}); w.Code != http.StatusOK {
+				t.Fatalf("deny: %d %s", w.Code, w.Body)
+			}
+			r.answer(done)
+		})
+	}
+	for name, c := range map[string]struct {
+		launcher string
+		setup    func(r *handoffRig)
+		want     string
+	}{
+		"a Codex alias":      {"cx", nil, "only to Claude Code"},
+		"a runtime's":        {"rt", nil, "only to Claude Code"},
+		"one not listed":     {"gone", nil, "gone"},
+		"a node from before": {"ca", func(r *handoffRig) { r.devs.older["box"] = true }, "older than secrets for launcher scripts"},
+		"an unreadable list": {"ca", func(r *handoffRig) { delete(r.f.zshrc, "box") }, "could not be read"},
+		"plain claude stays": {"claude", func(r *handoffRig) { r.devs.older["box"] = true }, ""},
+		"plain codex":        {"codex", nil, "codex"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newHandoffRig(t)
+			r.f.zshrc = map[string][]proto.Launcher{}
+			r.f.zshrc["box"] = []proto.Launcher{{Name: "ca", ShellKind: proto.LauncherShellFunction}, {Name: "cx", Agent: "codex", Source: "zshrc"},
+				{Name: "rt", Source: "zshrc", External: &proto.ExternalLauncher{}}}
+			if c.setup != nil {
+				c.setup(r)
+			}
+			done := r.start(`{"machine":"box","cwd":"/code/app","prompt":"x","launcher":"` + c.launcher + `","secret_env":{"KEY":"op://Dev/x/y1"}}`)
+			if c.want == "" { // the card, as before
+				ix := r.card()
+				var in proto.SecretHandoffInput
+				_ = json.Unmarshal(ix.ToolInput, &in)
+				if in.LauncherKind != proto.HandoffLauncherClaude || in.Launcher != "claude" || !strings.HasSuffix(ix.Summary, i18n.T(r.s.lang(context.Background()), "assistant-secret_handoff.summary", i18n.Args{"count": 1, "agent": in.Agent, "machine": "Box"})) {
+					t.Fatalf("plain claude: %s / %q", ix.ToolInput, ix.Summary)
+				}
+				r.post(ix.ID, `{"allow":false}`, &assistantwire.HandoffApprover{DeviceID: "phone-1"})
+				r.answer(done)
+				return
+			}
+			_, errText := r.answer(done)
+			if !strings.Contains(errText, c.want) || !strings.Contains(errText, "no agent was started") || len(r.s.pendingQuestions()) != 0 {
+				t.Fatalf("error %q, want %q", errText, c.want)
+			}
+		})
+	}
+}
+
+func TestSecretHandoffRejectsSecretRunEnvOnlyScopedApprover(t *testing.T) {
+	r := newHandoffRig(t)
+	done := r.start(`{"machine":"box","cwd":"/code/app","prompt":"x","secret_env":{"KEY":"op://Dev/x/y1"}}`)
+	ix := r.card()
+	envOnly := &assistantwire.HandoffApprover{DeviceID: "phone-1", DeviceName: "iPhone", Scoped: true, SecretRunEnv: true}
+	if w := r.post(ix.ID, `{"allow":true}`, envOnly); w.Code != http.StatusForbidden {
+		t.Fatalf("secret_run_env-only scoped approver on secret_handoff = %d %s, want 403", w.Code, w.Body.String())
+	}
+	if _, pending := r.s.pendingIx(ix.ID); !pending {
+		t.Fatal("refused cross-feature handoff approval consumed the card")
+	}
+	if w := r.post(ix.ID, `{"allow":false}`, envOnly); w.Code != http.StatusOK {
+		t.Fatalf("decline cleanup: %d %s", w.Code, w.Body.String())
+	}
+	r.answer(done)
 }

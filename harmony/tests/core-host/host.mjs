@@ -5,21 +5,15 @@ import { after } from 'node:test';
 import assert from 'node:assert/strict';
 import nodeModule from 'node:module';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { helperPath } from '../support/host-replay.mjs';
+
+export { helperPath };
 
 if (typeof nodeModule.registerHooks !== 'function' || typeof nodeModule.stripTypeScriptTypes !== 'function') {
   throw new Error('The ArkTS core tests load the generated codec with module.registerHooks and ' +
     'module.stripTypeScriptTypes, which need Node.js 22.15 or newer (23.5 or newer on the 23 line). This is ' + process.version + '.');
 }
-export const helperPath = process.env.PERSONA_CORE_HOST_REPLAY;
-if (!helperPath) {
-  throw new Error('PERSONA_CORE_HOST_REPLAY is not set. Build the helper with `cargo build --locked -p persona-core-ohos ' +
-    '--example host_replay` in native/app-core and set the variable to target/debug/examples/host_replay there.');
-}
-if (!existsSync(helperPath)) {
-  throw new Error('PERSONA_CORE_HOST_REPLAY names a file that does not exist: ' + helperPath);
-}
-
 const wireUrl = new URL('../../entry/src/main/ets/core/rustcore/Wire.ts', import.meta.url);
 export const wireSource = readFileSync(wireUrl, 'utf8');
 nodeModule.registerHooks({
@@ -32,7 +26,7 @@ export const wire = await import(wireUrl.href);
 
 // The helper's frames: a u32 little-endian length, a tag byte, then the fields.
 const MAX_FRAME = 16 * 1024 * 1024;
-export const Command = {config: 1, create: 2, dispatch: 3, flush: 4, drain: 5, close: 6, reencode: 7, samples: 8, transport: 9};
+export const Command = {config: 1, create: 2, dispatch: 3, flush: 4, drain: 5, close: 6, reencode: 7, samples: 8, transport: 9, sort: 10, state: 11, projection: 12};
 export const Record = {ok: 1, error: 2, changed: 3, effect: 4, sample: 5, end: 6};
 export const PayloadKind = {latest: 1, newer: 2, reloaded: 3, older: 4, range: 5, frame: 6};
 const WireType = {Action: 1, ChatEvent: 2, ChatPatch: 3, ChatSnapshot: 4, Config: 5, Effect: 6, ListOp: 7, Request: 8, WireBatch: 9, Payload: 10};
@@ -162,7 +156,7 @@ export function at(label, check) {
   }
 }
 
-export class HostCore {
+class HostCore {
   #child;
   #pending = Buffer.alloc(0);
   #records = [];
@@ -269,6 +263,22 @@ export class HostCore {
     const value = await this.#call(Command.transport, Buffer.of(kind), Buffer.from(body, 'utf8'));
     return JSON.parse(Buffer.from(value).toString('utf8'));
   }
+  async sort(input) {
+    const value = await this.#call(Command.sort, Buffer.from(JSON.stringify(input), 'utf8'));
+    return JSON.parse(Buffer.from(value).toString('utf8'));
+  }
+  async state(kind, input) {
+    const body = JSON.stringify({kind, input});
+    const value = await this.#call(Command.state, Buffer.from(body, 'utf8'));
+    return JSON.parse(Buffer.from(value).toString('utf8'));
+  }
+  async projectionJSON(body) {
+    const value = await this.#call(Command.projection, Buffer.from(body, 'utf8'));
+    return JSON.parse(Buffer.from(value).toString('utf8'));
+  }
+  async projection(kind, input) {
+    return this.projectionJSON(JSON.stringify({kind, input}));
+  }
 
   #flag(value) {
     assert.ok(value.length === 1 && value[0] <= 1, 'a flag is one byte, 0 or 1');
@@ -293,16 +303,21 @@ export class HostCore {
     assert.equal(this.#records.length + this.#pending.length + this.#callbacks.length, 0, 'nothing follows the end record');
   }
 
-  kill() { this.#child.kill('SIGKILL'); }
+  kill() {
+    this.#child.kill('SIGKILL');
+    // A test-timeout or an unresponsive helper must also release its stdio handles without waiting for #record().
+    this.#child.stdin.destroy();
+    this.#child.stdout.destroy();
+    this.#child.stderr.destroy();
+    this.#child.unref();
+  }
 }
 
-const cores = [];
 export function startCore() {
   const core = new HostCore(helperPath);
-  cores.push(core);
+  after(() => core.kill());
   return core;
 }
-after(() => { for (const core of cores) core.kill(); });
 
 export function requestObject(request) {
   switch (request.kind) {
@@ -311,7 +326,8 @@ export function requestObject(request) {
     case 'subscribe': return request.since_seq === null ? {kind: request.kind, fold_work: request.fold_work}
       : {kind: request.kind, fold_work: request.fold_work, since_seq: request.since_seq};
     case 'fetch_older': return {kind: request.kind, before_seq: request.before_seq, fold_work: request.fold_work};
-    case 'fetch_range': return {kind: request.kind, from_seq: request.from_seq, through_seq: request.through_seq};
+    case 'fetch_range': return {kind: request.kind, from_seq: request.from_seq, through_seq: request.through_seq,
+      ...(request.fold_id === null ? {} : {fold_id: request.fold_id})};
     default: throw new Error('unknown request: ' + request.kind);
   }
 }

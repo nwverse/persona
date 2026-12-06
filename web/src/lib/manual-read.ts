@@ -3,8 +3,12 @@
 // opening a conversation or an Agent marks it seen as always; on, only the user's Mark as read does. The last answer is
 // kept in localStorage, so a reload does not mark the chat it reopens before the hub has answered again.
 import { useSyncExternalStore } from "react";
+import { BASE } from "./base";
 
-const KEY = "persona.manualRead";
+// One cache per hub served on this origin (its path prefix, as manager-choice.ts keys its own): another hub's last answer
+// is not this one's.
+export const MANUAL_READ_KEY = `persona.manualRead${BASE ? `:${BASE}` : ""}`;
+const KEY = MANUAL_READ_KEY;
 
 function stored(): boolean {
   try {

@@ -1,5 +1,7 @@
 package persona.core.domain.models
 
+import persona.core.contracts.api.AgentModel
+
 /**
  * The unified model panel's data (#5055; the web's `lib/model-panel.ts` from #5032, after Cindy's model selector;
  * docs/web/web.md "Model pill and model panel"): the providers a chat can run on and their models, the setup that runs
@@ -15,6 +17,8 @@ data class PanelModel(
     val description: String? = null,
     /** The concrete model an alias stands for under this provider. */
     val resolved: String? = null,
+    /** Other spellings folded into this row; each still selects it. Empty on an older hub. */
+    val aliases: List<String> = emptyList(),
     /** Thinking efforts it takes, weakest first; empty: no effort control. */
     val efforts: List<String> = emptyList(),
     /** The effort it runs with when none is set: the slider's "Recommended" stop. */
@@ -23,6 +27,10 @@ data class PanelModel(
     val custom: Boolean = false,
     /** It stands for whatever its provider runs when no model is given (a launcher's default entry). */
     val providerDefault: Boolean = false,
+    /** The current Desktop model reports its session value independently of saved choices. */
+    val sessionEffortOnly: Boolean = false,
+    /** Ordered live speed choices offered for this model (#14495); empty on older hubs or when unsupported. */
+    val speeds: List<SpeedOption> = emptyList(),
 )
 
 /** Why a provider's rows can't be picked here, in the words the UI gives each. */
@@ -39,6 +47,8 @@ sealed interface PanelReason {
     data object Busy : PanelReason
     /** The chat's provider is not on its computer any more. */
     data object ProviderGone : PanelReason
+    /** This connection cannot receive separate task follow-up instructions. */
+    data object SupervisionUnavailable : PanelReason
     /** The hub's own words (a provider that can't run Persona chats there). */
     data class Hub(val words: String) : PanelReason
 }
@@ -65,13 +75,27 @@ data class PanelProvider(
 )
 
 /** A setup: what a pick applies, what a favorite or a recent entry keeps. */
-data class PanelConfig(val provider: String, val model: String, val effort: String? = null, val fast: Boolean? = null) {
-    /** Without empty parts: no effort rather than "", no Fast rather than false. */
-    fun clean(): PanelConfig = PanelConfig(provider, model, effort?.takeIf(String::isNotEmpty), fast?.takeIf { it })
+data class PanelConfig(
+    val provider: String,
+    val model: String,
+    val effort: String? = null,
+    val fast: Boolean? = null,
+    val speed: String? = null,
+) {
+    /** Canonical speed id (`standard`, `fast`, `ultrafast`, …), accepting legacy saved `fast = true`. */
+    val effectiveSpeed: String? get() = speed?.takeIf(String::isNotEmpty)?.let(SessionSpeed::speedId)
+        ?: if (fast == true) SessionSpeed.FAST else null
 
-    /** The same setup: provider, model, effort and Fast all alike (an unset part and an empty one are alike). */
+    /** Without empty parts: no effort rather than "", no Fast rather than false, no empty speed. */
+    fun clean(): PanelConfig = PanelConfig(
+        provider, model, effort?.takeIf(String::isNotEmpty), fast?.takeIf { it },
+        speed?.takeIf(String::isNotEmpty)?.let(SessionSpeed::speedId),
+    )
+
+    /** The same setup: provider, model, effort and speed all alike (legacy unset speed equals `standard`). */
     fun same(other: PanelConfig?): Boolean = other != null && provider == other.provider && model == other.model &&
-        effort.orEmpty() == other.effort.orEmpty() && (fast == true) == (other.fast == true)
+        effort.orEmpty() == other.effort.orEmpty() &&
+        (effectiveSpeed ?: SessionSpeed.STANDARD) == (other.effectiveSpeed ?: SessionSpeed.STANDARD)
 }
 
 /** What the chat runs and may switch to right now. */
@@ -105,7 +129,10 @@ enum class PanelScope(val key: String) { Agent("agent"), Assistant("assistant") 
 data class PanelFavorite(val uid: String, val setup: PanelConfig)
 
 /** A model's own setup, changed in its Customize page: what a pick of its row sends instead of the recommended one. */
-data class PanelOverride(val effort: String? = null, val fast: Boolean? = null)
+data class PanelOverride(val effort: String? = null, val fast: Boolean? = null, val speed: String? = null) {
+    val effectiveSpeed: String? get() = speed?.takeIf(String::isNotEmpty)?.let(SessionSpeed::speedId)
+        ?: if (fast == true) SessionSpeed.FAST else null
+}
 
 /** What the panel keeps on the phone for one scope. */
 data class PanelPrefs(
@@ -127,9 +154,13 @@ data class PanelPrefs(
     fun setOverride(provider: String, model: String, patch: PanelOverride): PanelPrefs {
         val key = overrideKey(provider, model)
         val had = overrides[key]
-        val merged = PanelOverride(patch.effort ?: had?.effort, patch.fast ?: had?.fast)
-        val kept = PanelOverride(merged.effort?.takeIf(String::isNotEmpty), merged.fast)
-        return copy(overrides = if (kept.effort == null && kept.fast == null) overrides - key else overrides + (key to kept))
+        val merged = PanelOverride(patch.effort ?: had?.effort, patch.fast ?: had?.fast, patch.speed ?: had?.speed)
+        val kept = PanelOverride(
+            merged.effort?.takeIf(String::isNotEmpty),
+            merged.fast,
+            merged.speed?.takeIf(String::isNotEmpty)?.let(SessionSpeed::speedId),
+        )
+        return copy(overrides = if (kept.effort == null && kept.fast == null && kept.speed == null) overrides - key else overrides + (key to kept))
     }
 
     /** "Reset to recommended": the model's override goes. */
@@ -170,6 +201,17 @@ data class PanelRow(
 ) {
     /** A model of a provider's list (also in Recommended), a favorite's copy, a recent setup, or "Use “…”" for a typed id. */
     enum class Kind { Model, Favorite, Recent, Typed }
+
+    enum class EffortEdit { ReadOnly, Live, Preference }
+
+    fun effortEdit(live: Boolean): EffortEdit = when {
+        model.sessionEffortOnly -> EffortEdit.ReadOnly
+        live -> EffortEdit.Live
+        else -> EffortEdit.Preference
+    }
+
+    val reportsSessionEffort: Boolean get() = current && kind == Kind.Model && model.sessionEffortOnly
+    val shownEffort: String get() = if (reportsSessionEffort) setup.effort.orEmpty() else ModelPanel.shownEffort(setup, model)
 }
 
 data class PanelSection(
@@ -189,34 +231,43 @@ object ModelPanel {
         if (current == null || current.provider != provider.id) return false
         val want = current.model.lowercase()
         if (provider.models.orEmpty().any { it.id.lowercase() == want }) return model.id.lowercase() == want
-        return isCurrentModel(model.id, model.resolved, current.model)
+        return isCurrentModel(model.id, model.resolved, current.model, model.aliases)
     }
 
-    /** Whether a model ([id], the model it stands for [resolved]) is [current], in any case. */
-    fun isCurrentModel(id: String, resolved: String?, current: String?): Boolean {
+    /** Whether a model ([id], the model it stands for [resolved], or a folded [aliases] spelling) is [current], in any case. */
+    fun isCurrentModel(id: String, resolved: String?, current: String?, aliases: List<String> = emptyList()): Boolean {
         val c = current?.lowercase() ?: return false
-        return id.lowercase() == c || resolved?.lowercase() == c
+        return id.lowercase() == c || resolved?.lowercase() == c || aliases.any { it.lowercase() == c }
     }
 
     private fun takes(model: PanelModel, effort: String?) = effort?.takeIf { it.isNotEmpty() && it in model.efforts }
+    private fun takesSpeed(model: PanelModel, speed: String?) = speed?.takeIf { s -> s.isNotEmpty() && model.speeds.any { it.id == s } }
 
     /**
      * The setup a model's row stands for, and what picking it sends. The model that runs now shows what runs (its
      * effort, else its override's unless the chat hasn't started); any other its override's effort, else the effort
-     * running now when it takes it, else none (its own default). Fast only where the model has it: as it runs, or its override.
+     * running now when it takes it, else none (its own default). Speed only where the model offers it: as it runs
+     * (defaulting to `standard` when unreported), or its override.
      */
     fun rowSetup(provider: PanelProvider, model: PanelModel, state: PanelState, override: PanelOverride?): PanelConfig {
         val current = state.current
         val now = runsNow(provider, model, current)
-        val effort = if (now) takes(model, current?.effort) ?: (if (state.starting) null else takes(model, override?.effort))
+        val effort = if (now && model.sessionEffortOnly) current?.effort
+            else if (now) takes(model, current?.effort) ?: (if (state.starting) null else takes(model, override?.effort))
             else takes(model, override?.effort) ?: takes(model, current?.effort)
         val fast = if (now) current?.fast else override?.fast
-        return PanelConfig(provider.id, model.id, effort, fast).clean()
+        val speed = if (now) takesSpeed(model, current?.effectiveSpeed ?: SessionSpeed.STANDARD)
+            else takesSpeed(model, override?.effectiveSpeed)
+        return PanelConfig(provider.id, model.id, effort, fast, speed).clean()
     }
 
-    /** A saved copy as it applies to the model now: an effort it no longer takes is left out. A list not read yet keeps the copy. */
+    /** A saved copy as it applies to the model now: an effort or speed it no longer takes is left out. A list not read yet keeps the copy. */
     fun copySetup(copy: PanelConfig, model: PanelModel, listed: Boolean): PanelConfig =
-        if (!listed) copy.clean() else PanelConfig(copy.provider, model.id, takes(model, copy.effort), copy.fast).clean()
+        if (!listed) copy.clean() else PanelConfig(
+            copy.provider, model.id, takes(model, copy.effort),
+            copy.fast.takeIf { model.speeds.isEmpty() },
+            takesSpeed(model, copy.effectiveSpeed ?: SessionSpeed.STANDARD),
+        ).clean()
 
     /** The effort a setup runs at: its own, else the model's default (the row and the slider show this). */
     fun shownEffort(setup: PanelConfig, model: PanelModel): String = setup.effort ?: model.defaultEffort.orEmpty()
@@ -248,9 +299,9 @@ object ModelPanel {
         else -> rowBlock(row.provider, state) == null && row.model.efforts.isNotEmpty()
     }
 
-    /** The search (every word, any case) over the model's name, id, the model it stands for, its description and the provider's name. */
+    /** The search (every word, any case) over the model's names, folded aliases, description and provider's name. */
     fun matches(provider: PanelProvider, model: PanelModel, query: String): Boolean = matchesWords(
-        listOfNotNull(model.name, model.id, model.resolved, model.description, provider.name), query)
+        listOfNotNull(model.name, model.id, model.resolved, model.description, provider.name) + model.aliases, query)
 
     private fun matchesWords(fields: List<String>, query: String): Boolean {
         val words = query.trim().lowercase().split(Regex("""\s+""")).filter(String::isNotEmpty)
@@ -265,7 +316,7 @@ object ModelPanel {
     private fun resolve(providers: List<PanelProvider>, copy: PanelConfig): Resolved? {
         val provider = providers.firstOrNull { it.id == copy.provider } ?: return null
         val models = provider.models ?: return Resolved(provider, PanelModel(copy.model, copy.model), false)
-        models.firstOrNull { isCurrentModel(it.id, it.resolved, copy.model) }?.let { return Resolved(provider, it, true) }
+        models.firstOrNull { isCurrentModel(it.id, it.resolved, copy.model, it.aliases) }?.let { return Resolved(provider, it, true) }
         if (provider.typable) return Resolved(provider, PanelModel(copy.model, copy.model, custom = true), false)
         return null
     }
@@ -276,7 +327,9 @@ object ModelPanel {
      * started yet), then one group per provider (an emptied group is left out; one whose list is being read shows a
      * spinner). A provider's view: its favorites, then its models. Favorites: the favorites only. Recent: the last setups
      * applied. A search looks through every provider, and a typed model id none of whose models answers is offered as
-     * "Use “…”" in each provider that takes a pick here and takes typed ids.
+     * "Use “…”" in each provider that takes a pick here and takes typed ids. A provider or a model listed twice (Claude
+     * Code lists `default` twice when its settings name it, #9998) is one row, the first: a key used twice in the list
+     * closes the app.
      */
     fun sections(providers: List<PanelProvider>, state: PanelState, chosen: PanelView, query: String, prefs: PanelPrefs): List<PanelSection> {
         val q = query.trim()
@@ -289,12 +342,12 @@ object ModelPanel {
                 val r = resolve(providers, c) ?: return@mapNotNull null
                 val setup = copySetup(c, r.model, r.listed)
                 val starred = prefs.favorites.firstOrNull { f ->
-                    f.setup.provider == setup.provider && isCurrentModel(r.model.id, r.model.resolved, f.setup.model) &&
+                    f.setup.provider == setup.provider && isCurrentModel(r.model.id, r.model.resolved, f.setup.model, r.model.aliases) &&
                         copySetup(f.setup, r.model, r.listed).same(setup)
                 }
                 val now = state.current
                 val current = now != null && runsNow(r.provider, r.model, now) && setup.effort.orEmpty() == now.effort.orEmpty() &&
-                    (setup.fast == true) == (now.fast == true)
+                    (setup.effectiveSpeed ?: SessionSpeed.STANDARD) == (now.effectiveSpeed ?: SessionSpeed.STANDARD)
                 PanelRow("recent:$i", PanelRow.Kind.Recent, r.provider, r.model, setup, starredUid = starred?.uid, current = current)
             }.take(PanelPrefs.RECENT_MAX)
             return if (rows.isEmpty()) emptyList() else listOf(PanelSection("recent", PanelSection.Kind.Recent, rows = rows))
@@ -308,11 +361,11 @@ object ModelPanel {
         if (favorites.isNotEmpty()) out += PanelSection("favorites", PanelSection.Kind.Favorites, rows = favorites)
         if (view == PanelView.Favorites) return out
 
-        val shown = providers.filter(::inView)
+        val shown = providers.filter(::inView).distinctBy { it.id }
         val groups = LinkedHashMap<String, List<PanelRow>>()
         for (p in shown) {
             val models = p.models ?: continue
-            groups[p.id] = models.filter { matches(p, it, q) }.map { m ->
+            groups[p.id] = models.distinctBy { it.id }.filter { matches(p, it, q) }.map { m ->
                 val override = prefs.overrides[PanelPrefs.overrideKey(p.id, m.id)]
                 PanelRow("model:${p.id}\n${m.id}", PanelRow.Kind.Model, p, m, rowSetup(p, m, state, override),
                     current = runsNow(p, m, state.current), customized = override != null)
@@ -342,7 +395,7 @@ object ModelPanel {
             val rows = groups[p.id].orEmpty().toMutableList()
             // only in a provider that takes a pick here, and only when none of its models answers the search by its own words
             if (typed != null && p.typable && p.unavailable == null && !p.locked &&
-                p.models.none { matchesWords(listOfNotNull(it.name, it.id, it.resolved, it.description), q) }) {
+                p.models.none { matchesWords(listOfNotNull(it.name, it.id, it.resolved, it.description) + it.aliases, q) }) {
                 val model = PanelModel(typed, typed, custom = true)
                 rows += PanelRow("typed:${p.id}\n$typed", PanelRow.Kind.Typed, p, model, PanelConfig(p.id, typed))
             }
@@ -357,8 +410,46 @@ object ModelPanel {
      */
     fun typedModelId(query: String): String? = query.trim().takeIf { it.length <= MAX_MODEL_ID && modelId.matches(it) }
 
+    /**
+     * Suggests a valid model ID when [query] appears to be a display name or has outer whitespace, returning `null`
+     * when [query] is blank, already valid without outer whitespace, or cannot form a valid model ID.
+     */
+    fun suggestModelId(query: String, models: List<AgentModel> = emptyList()): String? {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return null
+        if (typedModelId(query) != null && trimmed == query) return null
+
+        val hyphenKey = hyphenateSlugKey(trimmed)
+        for (pass in 0..1) {
+            for (model in models) {
+                val id = model.id
+                if (id.isEmpty() || typedModelId(id) == null) continue
+                val name = model.name.trim()
+                val label = model.label.trim()
+                val matched = if (pass == 0) {
+                    id.equals(trimmed, ignoreCase = true) ||
+                        name.equals(trimmed, ignoreCase = true) ||
+                        label.equals(trimmed, ignoreCase = true)
+                } else {
+                    hyphenKey.isNotEmpty() && (
+                        hyphenKey == id.lowercase() ||
+                            hyphenKey == hyphenateSlugKey(name) ||
+                            hyphenKey == hyphenateSlugKey(label)
+                        )
+                }
+                if (matched) return id
+            }
+        }
+        if (typedModelId(trimmed) != null) return trimmed
+        return hyphenKey.takeIf { it.isNotEmpty() && it != trimmed && typedModelId(it) != null }
+    }
+
+    private fun hyphenateSlugKey(raw: String): String =
+        raw.trim().lowercase().split(whitespace).filter { it.isNotEmpty() }.joinToString("-")
+
     /** `proto.MaxModelIDLen`; the rule's characters are all one byte, so characters count as bytes. */
     private const val MAX_MODEL_ID = 256
+    private val whitespace = Regex("""\s+""")
     // a letter or digit first (or `~` and then one: a gateway's "latest" alias), then letters, digits and `. _ - / : @ [ ]`
     private val modelId = Regex("""^(?:[A-Za-z0-9]|~[A-Za-z0-9])[A-Za-z0-9._:/@\[\]-]*$""")
 }

@@ -6,18 +6,18 @@ import { image } from '@kit.ImageKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import type { ClientModel } from './ClientModel';
 import type { HubRepository } from './HubRepository';
+import { HttpFailure } from '../platform/HubTransport';
 import { LocalStore } from '../platform/LocalStore';
 import { isHubStateKey } from '../core/StorageOwnership';
 import { attachmentExtension, attachmentMimeType, isAttachmentCopyName } from '../core/AttachmentTypes';
-import { ResourceRow, Wire } from './Wire';
+import { ImageLimits, ResourceRow, Wire } from './Wire';
 
-const MAX_ATTACHMENTS: number = 8;
-const MAX_IMAGES: number = 4;
+const MAX_FILES: number = 8;
+const PHOTO_PICKER_MAX: number = 500; // PhotoSelectOptions.maxSelectNumber
 const MAX_FILE_BYTES: number = 32 * 1024 * 1024;
 const MAX_IMAGE_BYTES: number = 64 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: number = 40000000;
-const MAX_IMAGE_EDGE: number = 1600;
-const REQUEST_LIMIT: number = 4 * 1024 * 1024;
+const PICTURE_BODY_ROOM: number = 1024 * 1024;
 const TEXT_LIMIT: number = 100000;
 const COPY_CHUNK_BYTES: number = 256 * 1024;
 const STORE_NAME: string = 'chat-attachments.db';
@@ -61,6 +61,7 @@ export class ChatAttachment {
   @Trace status: string = 'selected';
   @Trace remotePath: string = '';
   @Trace remoteName: string = '';
+  @Trace overflowReason: string = '';
   @Trace revision: number = 0;
 }
 
@@ -93,6 +94,7 @@ export class PreparedAttachmentSend {
   repository: HubRepository | undefined;
   text: string = '';
   images: ChatImagePayload[] = [];
+  overflowNoticeKey: string = '';
   snapshot: AttachmentSendSnapshot = new AttachmentSendSnapshot();
 }
 
@@ -109,12 +111,14 @@ class AttachmentOperation {
   modelTarget: string;
   scope: string;
   generation: number;
+  pairingRevision: number;
   target: string;
   openRevision: number;
   constructor(model: ClientModel, context: common.UIAbilityContext, row: ResourceRow,
     modelTarget: string, scope: string, generation: number, target: string, openRevision: number) {
     this.model = model; this.context = context; this.row = row; this.modelTarget = modelTarget;
     this.scope = scope; this.generation = generation; this.target = target; this.openRevision = openRevision;
+    this.pairingRevision = model.pairingRevision();
   }
 }
 
@@ -150,7 +154,6 @@ export class ChatAttachments {
     return snapshot;
   }
   private static storedSnapshot(raw: string, target: string): AttachmentSendSnapshot {
-    if (raw.length > 4096) throw new Error('chat_attachment_selection_changed');
     const data = Wire.parse(raw), snapshot = new AttachmentSendSnapshot();
     snapshot.target = Wire.text(data, 'target'); snapshot.selectionRevision = Wire.number(data, 'selectionRevision');
     const owner = JSON.parse(target) as string[], scope = JSON.parse(owner[0]) as string[], parts = JSON.parse(snapshot.target) as string[];
@@ -160,7 +163,6 @@ export class ChatAttachments {
       if (!/^[a-zA-Z0-9-]{1,96}$/.test(id) || !Number.isSafeInteger(revision) || revision < 1) throw new Error('chat_attachment_selection_changed');
       snapshot.attachments.push(new AttachmentRevision(id, revision));
     }
-    if (snapshot.attachments.length > MAX_ATTACHMENTS) throw new Error('chat_attachment_selection_changed');
     return snapshot;
   }
   static async commitStoredSnapshot(context: common.UIAbilityContext, raw: string, target: string, valid: () => boolean = (): boolean => true): Promise<void> {
@@ -187,6 +189,8 @@ export class ChatAttachments {
   private selectionRevision: number = 0;
   private opened: boolean = false;
   private restoring: boolean = false;
+  private demoMode: boolean = false;
+  private demoDirectory: string = '';
   private storageDirectory: string = '';
   private storage: LocalStore | undefined;
   private storageOpening: Promise<LocalStore> | undefined;
@@ -194,6 +198,7 @@ export class ChatAttachments {
 
   private key(target: string): string { return 'attachments:' + target; }
   private ownedDirectory(context: common.UIAbilityContext): string { return context.filesDir + '/chat-attachments'; }
+  private demoCacheDirectory(context: common.UIAbilityContext): string { return context.cacheDir + '/demo-annotations'; }
 
   private async openStorage(context: common.UIAbilityContext): Promise<LocalStore> {
     if (this.storage) return this.storage;
@@ -289,6 +294,41 @@ export class ChatAttachments {
     }
   }
 
+  /** Bind an ephemeral Demo attachment list backed by cacheDir/demo-annotations/. */
+  openDemo(model: ClientModel, context: common.UIAbilityContext, row: ResourceRow): void {
+    this.openRequestRevision++;
+    this.resetDemoState();
+    this.opened = false;
+    ChatAttachments.instances.delete(this);
+    this.restoring = false;
+    this.openRevision++;
+    this.busy = false;
+    this.picking = false;
+    this.errorKey = '';
+    this.demoMode = true;
+    this.model = model;
+    this.context = context;
+    this.row = row;
+    this.scope = model.scope();
+    this.modelTarget = model.target();
+    this.target = model.target(row);
+    this.demoDirectory = this.demoCacheDirectory(context);
+  }
+
+  /** Clear ephemeral Demo annotations and remove their cache files. */
+  clearDemo(): void {
+    this.resetDemoState();
+  }
+
+  private resetDemoState(): void {
+    if (this.demoMode) {
+      for (const item of this.attachments) this.removeDemoCopy(item.localPath);
+      this.attachments = [];
+    }
+    this.demoMode = false;
+    this.demoDirectory = '';
+  }
+
   /** Detach immediately; every visible mutation is already persisted before publication. */
   async close(): Promise<void> {
     this.openRequestRevision++;
@@ -297,6 +337,7 @@ export class ChatAttachments {
 
   private async detachCurrent(): Promise<void> {
     // Invalidate every picker/upload operation before yielding to storage I/O.
+    this.resetDemoState();
     this.opened = false;
     ChatAttachments.instances.delete(this);
     this.restoring = false;
@@ -339,10 +380,6 @@ export class ChatAttachments {
     const operation = this.capture();
     if (!operation || this.busy) return;
     const currentImages = this.attachments.filter((item: ChatAttachment) => item.kind === 'image').length;
-    if (currentImages >= MAX_IMAGES || this.attachments.length >= MAX_ATTACHMENTS) {
-      this.errorKey = 'chat_attachment_limit_reached';
-      return;
-    }
     this.busy = true;
     this.errorKey = '';
     let stagedPath: string = '';
@@ -350,7 +387,9 @@ export class ChatAttachments {
     try {
       const options = new photoAccessHelper.PhotoSelectOptions();
       options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
-      options.maxSelectNumber = Math.min(MAX_IMAGES - currentImages, MAX_ATTACHMENTS - this.attachments.length);
+      // Keep the picker available when all inline slots are used. Another photo can travel as a file.
+      const remaining = operation.model.imageLimits(operation.row).perMessage - currentImages;
+      options.maxSelectNumber = Math.min(PHOTO_PICKER_MAX, Math.max(1, remaining));
       this.picking = true;
       const selected = await new photoAccessHelper.PhotoViewPicker().select(options);
       if (this.current(operation)) this.picking = false;
@@ -368,8 +407,6 @@ export class ChatAttachments {
         } finally { result.close(); }
         if (!this.current(operation)) return;
         if (!asset || asset.photoType !== photoAccessHelper.PhotoType.IMAGE || asset.uri !== photoUri) throw new Error('chat_attachment_image_unsupported');
-        if (this.attachments.filter((item: ChatAttachment) => item.kind === 'image').length >= MAX_IMAGES ||
-          this.attachments.length >= MAX_ATTACHMENTS) throw new Error('chat_attachment_limit_reached');
         const item = new ChatAttachment();
         item.id = util.generateRandomUUID(); item.kind = 'image'; item.name = this.cleanName(asset.displayName || 'image');
         item.localPath = this.pathFor(item.id, item.name); stagedPath = item.localPath;
@@ -380,11 +417,9 @@ export class ChatAttachments {
         if (!this.current(operation)) { this.removeOwnedCopy(item.localPath); stagedPath = ''; return; }
         item.mime = info.mime; item.width = info.width; item.height = info.height;
         item.revision = ++this.selectionRevision;
-        const next = this.attachments.concat([item]);
         const storage = await this.openStorage(operation.context);
         if (!this.current(operation)) { this.removeOwnedCopy(item.localPath); stagedPath = ''; return; }
         const saved = await this.changeDraft(operation.target, storage, (draft: AttachmentDraft): void => {
-          if (draft.attachments.length >= MAX_ATTACHMENTS || item.kind === 'image' && draft.attachments.filter((entry: ChatAttachment) => entry.kind === 'image').length >= MAX_IMAGES) throw new Error('chat_attachment_limit_reached');
           item.revision = Math.max(draft.selectionRevision + 1, item.revision); draft.selectionRevision = item.revision;
           draft.attachments = draft.attachments.concat([item]);
         });
@@ -402,7 +437,6 @@ export class ChatAttachments {
   async editPhoto(id: string): Promise<void> {
     const operation = this.capture(), original = this.attachments.find((item: ChatAttachment) => item.id === id);
     if (!operation || this.busy || !original || original.kind !== 'image') return;
-    if (this.attachments.length >= MAX_ATTACHMENTS || this.attachments.filter((item: ChatAttachment) => item.kind === 'image').length >= MAX_IMAGES) { this.errorKey = 'chat_attachment_limit_reached'; return; }
     this.busy = true; this.picking = true; this.errorKey = ''; let staged = '';
     try {
       const uri = await new Promise<string>((resolve, reject): void => {
@@ -421,7 +455,6 @@ export class ChatAttachments {
       item.mime = info.mime; item.width = info.width; item.height = info.height;
       const storage = await this.openStorage(operation.context); if (!this.current(operation)) return;
       const saved = await this.changeDraft(operation.target, storage, (draft: AttachmentDraft): void => {
-        if (draft.attachments.length >= MAX_ATTACHMENTS || draft.attachments.filter((entry: ChatAttachment) => entry.kind === 'image').length >= MAX_IMAGES) throw new Error('chat_attachment_limit_reached');
         item.revision = draft.selectionRevision + 1; draft.selectionRevision = item.revision; draft.attachments.push(item);
       });
       staged = ''; if (this.current(operation)) { this.selectionRevision = saved.selectionRevision; this.attachments = saved.attachments; }
@@ -462,9 +495,6 @@ export class ChatAttachments {
     if (!this.receivedOwnerCurrent(operation, expectedTarget, expectedScope, expectedGeneration, expectedHub)) return;
     if (!data.byteLength || data.byteLength > MAX_IMAGE_BYTES) { this.errorKey = 'chat_attachment_image_too_large'; return; }
     if (mime !== 'image/jpeg' && mime !== 'image/png') { this.errorKey = 'chat_attachment_image_unsupported'; return; }
-    if (this.attachments.length >= MAX_ATTACHMENTS || this.attachments.filter((item: ChatAttachment) => item.kind === 'image').length >= MAX_IMAGES) {
-      this.errorKey = 'chat_attachment_limit_reached'; return;
-    }
 
     this.busy = true;
     this.picking = true;
@@ -522,9 +552,6 @@ export class ChatAttachments {
       item.height = resultInfo.height;
       if (!ownerCurrent()) return;
       const saved = await this.changeDraft(operation.target, storage, (draft: AttachmentDraft): void => {
-        if (draft.attachments.length >= MAX_ATTACHMENTS ||
-          draft.attachments.filter((entry: ChatAttachment) => entry.kind === 'image').length >= MAX_IMAGES)
-          throw new Error('chat_attachment_limit_reached');
         item.revision = draft.selectionRevision + 1;
         draft.selectionRevision = item.revision;
         draft.attachments = draft.attachments.concat([item]);
@@ -544,11 +571,15 @@ export class ChatAttachments {
     }
   }
 
+  private fileSlots(attachments: ChatAttachment[]): number {
+    return Math.max(0, MAX_FILES - attachments.filter((item: ChatAttachment) => item.kind === 'file').length);
+  }
+
   /** Open the native document picker. Files are copied locally now and uploaded only by prepareSend. */
   async chooseFiles(): Promise<void> {
     const operation = this.capture();
     if (!operation || this.busy) return;
-    if (this.attachments.length >= MAX_ATTACHMENTS) {
+    if (this.fileSlots(this.attachments) === 0) {
       this.errorKey = 'chat_attachment_limit_reached';
       return;
     }
@@ -557,14 +588,13 @@ export class ChatAttachments {
     let stagedPath: string = '';
     try {
       const options = new picker.DocumentSelectOptions();
-      options.maxSelectNumber = MAX_ATTACHMENTS - this.attachments.length;
+      options.maxSelectNumber = this.fileSlots(this.attachments);
       this.picking = true;
       const uris = await new picker.DocumentViewPicker(operation.context).select(options);
       if (this.current(operation)) this.picking = false;
       if (!this.current(operation)) return;
       for (const uri of uris) {
         if (!this.current(operation)) return;
-        if (this.attachments.length >= MAX_ATTACHMENTS) throw new Error('chat_attachment_limit_reached');
         const info = fileIo.statSync(uri);
         if (info.size <= 0) throw new Error('chat_attachment_file_read_failed');
         if (info.size > MAX_FILE_BYTES) throw new Error('chat_attachment_file_too_large');
@@ -577,11 +607,10 @@ export class ChatAttachments {
         item.previewUri = '';
         item.status = 'selected';
         item.revision = ++this.selectionRevision;
-        const next = this.attachments.concat([item]);
         const storage = await this.openStorage(operation.context);
         if (!this.current(operation)) { this.removeOwnedCopy(item.localPath); stagedPath = ''; return; }
         const saved = await this.changeDraft(operation.target, storage, (draft: AttachmentDraft): void => {
-          if (draft.attachments.length >= MAX_ATTACHMENTS || item.kind === 'image' && draft.attachments.filter((entry: ChatAttachment) => entry.kind === 'image').length >= MAX_IMAGES) throw new Error('chat_attachment_limit_reached');
+          if (this.fileSlots(draft.attachments) === 0) throw new Error('chat_attachment_limit_reached');
           item.revision = Math.max(draft.selectionRevision + 1, item.revision); draft.selectionRevision = item.revision;
           draft.attachments = draft.attachments.concat([item]);
         });
@@ -595,8 +624,77 @@ export class ChatAttachments {
     } finally { if (this.current(operation)) { this.busy = false; this.picking = false; } }
   }
 
+  /** Attach validated local/shared URIs dropped onto the composer (SuperHub / system drag-and-drop). */
+  async addDroppedUris(uris: readonly string[]): Promise<number> {
+    const operation = this.capture();
+    if (!operation || this.busy || uris.length === 0) return 0;
+    this.busy = true;
+    this.errorKey = '';
+    let stagedPath: string = '';
+    let addedCount = 0;
+    try {
+      for (const uri of uris) {
+        if (!this.current(operation)) return addedCount;
+        const name = this.pickedName(uri);
+        const id = util.generateRandomUUID();
+        const localPath = this.pathFor(id, name);
+        stagedPath = localPath;
+        const copied = this.copyIntoSandbox(uri, localPath, MAX_IMAGE_BYTES);
+        const item = new ChatAttachment();
+        item.id = id;
+        item.name = name;
+        item.localPath = localPath;
+        item.size = copied.size;
+        item.status = 'selected';
+        try {
+          const decoded = await this.inspectImage(localPath);
+          item.kind = 'image';
+          item.mime = decoded.mime;
+          item.width = decoded.width;
+          item.height = decoded.height;
+          item.previewUri = fileUri.getUriFromPath(localPath);
+        } catch (_) {
+          if (copied.size > MAX_FILE_BYTES) throw new Error('chat_attachment_file_too_large');
+          item.kind = 'file';
+          item.mime = attachmentMimeType(name);
+          item.previewUri = '';
+        }
+        if (!this.current(operation)) { this.removeOwnedCopy(item.localPath); stagedPath = ''; return addedCount; }
+        const storage = await this.openStorage(operation.context);
+        if (!this.current(operation)) { this.removeOwnedCopy(item.localPath); stagedPath = ''; return addedCount; }
+        const saved = await this.changeDraft(operation.target, storage, (draft: AttachmentDraft): void => {
+          if (item.kind === 'file' && this.fileSlots(draft.attachments) === 0) throw new Error('chat_attachment_limit_reached');
+          item.revision = Math.max(draft.selectionRevision + 1, ++this.selectionRevision);
+          draft.selectionRevision = item.revision;
+          draft.attachments = draft.attachments.concat([item]);
+        });
+        stagedPath = '';
+        if (!this.current(operation)) return addedCount;
+        this.selectionRevision = saved.selectionRevision;
+        this.attachments = saved.attachments;
+        addedCount++;
+      }
+      return addedCount;
+    } catch (error) {
+      if (stagedPath) this.removeOwnedCopy(stagedPath);
+      if (this.current(operation)) this.errorKey = this.errorKeyFor(error, 'chat_attachment_pick_failed');
+      return addedCount;
+    } finally {
+      if (this.current(operation)) this.busy = false;
+    }
+  }
+
   /** Remove one selected item and only its copy inside this model's own attachment directory. */
   async remove(id: string): Promise<void> {
+    if (this.demoMode) {
+      if (this.busy) return;
+      const removed = this.attachments.find((item: ChatAttachment) => item.id === id);
+      if (!removed) return;
+      this.attachments = this.attachments.filter((item: ChatAttachment) => item.id !== removed.id);
+      this.removeDemoCopy(removed.localPath);
+      this.errorKey = '';
+      return;
+    }
     const operation = this.capture();
     if (!operation || this.busy) return;
     const removed = this.attachments.find((item: ChatAttachment) => item.id === id);
@@ -614,80 +712,219 @@ export class ChatAttachments {
     finally { if (this.current(operation)) this.busy = false; }
   }
 
-  /** Prepare images and upload files for this exact target. Uploads are explicit and never auto-retried if uncertain. */
-  async prepareSend(text: string): Promise<PreparedAttachmentSend> {
+  /** Attach or replace an image attachment from rendered annotation bytes (supports live and Demo modes). */
+  async attachAnnotatedImageBytes(data: ArrayBuffer, mime: string, name: string, replaceId?: string): Promise<ChatAttachment | undefined> {
+    if (this.busy) return undefined;
+    if (!data || !data.byteLength) {
+      this.errorKey = 'chat_attachment_file_read_failed';
+      return undefined;
+    }
+    if (data.byteLength > MAX_IMAGE_BYTES) {
+      this.errorKey = 'chat_attachment_image_too_large';
+      return undefined;
+    }
+    if (mime !== 'image/png' && mime !== 'image/jpeg') {
+      this.errorKey = 'chat_attachment_image_unsupported';
+      return undefined;
+    }
+    const clean = this.cleanName(name || (mime === 'image/png' ? 'annotated.png' : 'annotated.jpg'));
+    if (this.demoMode || this.model?.demo) {
+      const host = this.context;
+      if (!host) return undefined;
+      if (!this.demoDirectory) this.demoDirectory = this.demoCacheDirectory(host);
+      this.demoMode = true;
+      this.busy = true;
+      this.errorKey = '';
+      let stagedPath = '';
+      try {
+        const id = util.generateRandomUUID();
+        const localPath = this.demoDirectory + '/' + id + '.' + attachmentExtension(clean);
+        stagedPath = localPath;
+        const size = this.writeBytesToDirectory(data, localPath, this.demoDirectory, MAX_IMAGE_BYTES);
+        const info = await this.inspectImage(localPath);
+        if (!this.demoMode) {
+          this.removeDemoCopy(localPath);
+          stagedPath = '';
+          return undefined;
+        }
+        const item = new ChatAttachment();
+        item.id = id;
+        item.kind = 'image';
+        item.name = clean;
+        item.localPath = localPath;
+        item.previewUri = fileUri.getUriFromPath(localPath);
+        item.mime = info.mime;
+        item.width = info.width;
+        item.height = info.height;
+        item.size = size;
+        item.status = 'selected';
+        item.revision = ++this.selectionRevision;
+        stagedPath = '';
+        if (replaceId) {
+          const idx = this.attachments.findIndex((entry: ChatAttachment) => entry.id === replaceId);
+          if (idx >= 0) {
+            const oldPath = this.attachments[idx].localPath;
+            const next = this.attachments.slice();
+            next[idx] = item;
+            this.attachments = next;
+            this.removeDemoCopy(oldPath);
+            return item;
+          }
+        }
+        this.attachments = this.attachments.concat([item]);
+        return item;
+      } catch (error) {
+        if (stagedPath) this.removeDemoCopy(stagedPath);
+        this.errorKey = this.errorKeyFor(error as Object, 'chat_attachment_image_unsupported');
+        return undefined;
+      } finally {
+        this.busy = false;
+      }
+    }
+
     const operation = this.capture();
-    if (!operation || this.busy) throw new Error('chat_attachment_target_unavailable');
+    if (!operation) return undefined;
+    this.busy = true;
+    this.errorKey = '';
+    let stagedPath = '';
+    let replacedOldPath = '';
+    try {
+      const id = util.generateRandomUUID();
+      const localPath = this.pathFor(id, clean);
+      stagedPath = localPath;
+      const size = this.writeOwnedBytes(data, localPath, MAX_IMAGE_BYTES);
+      const info = await this.inspectImage(localPath);
+      if (!this.current(operation)) return undefined;
+      const item = new ChatAttachment();
+      item.id = id;
+      item.kind = 'image';
+      item.name = clean;
+      item.localPath = localPath;
+      item.previewUri = fileUri.getUriFromPath(localPath);
+      item.mime = info.mime;
+      item.width = info.width;
+      item.height = info.height;
+      item.size = size;
+      item.status = 'selected';
+      const storage = await this.openStorage(operation.context);
+      if (!this.current(operation)) return undefined;
+      const saved = await this.changeDraft(operation.target, storage, (draft: AttachmentDraft): void => {
+        if (replaceId) {
+          const idx = draft.attachments.findIndex((entry: ChatAttachment) => entry.id === replaceId);
+          if (idx >= 0) {
+            replacedOldPath = draft.attachments[idx].localPath;
+            item.revision = Math.max(draft.selectionRevision + 1, ++this.selectionRevision);
+            draft.selectionRevision = item.revision;
+            draft.attachments = draft.attachments.map((entry: ChatAttachment, i: number) => i === idx ? item : entry);
+            return;
+          }
+        }
+        item.revision = Math.max(draft.selectionRevision + 1, ++this.selectionRevision);
+        draft.selectionRevision = item.revision;
+        draft.attachments = draft.attachments.concat([item]);
+      });
+      stagedPath = '';
+      if (replacedOldPath) this.removeOwnedCopy(replacedOldPath);
+      if (!this.current(operation)) return undefined;
+      this.selectionRevision = saved.selectionRevision;
+      this.attachments = saved.attachments;
+      return saved.attachments.find((entry: ChatAttachment) => entry.id === item.id) || item;
+    } catch (error) {
+      if (this.current(operation)) this.errorKey = this.errorKeyFor(error as Object, 'chat_attachment_image_unsupported');
+      return undefined;
+    } finally {
+      if (stagedPath) this.removeOwnedCopy(stagedPath);
+      if (this.current(operation)) this.busy = false;
+    }
+  }
+
+  /** Read raw bytes of an existing image/file attachment in the app sandbox or Demo cache. */
+  readAttachmentBytes(id: string): ArrayBuffer | undefined {
+    const item = this.attachments.find((entry: ChatAttachment) => entry.id === id);
+    if (!item || !item.localPath) return undefined;
+    if (!this.ownedPath(item.localPath) && !this.demoOwnedPath(item.localPath)) return undefined;
+    try {
+      return this.readSandboxFile(item.localPath, MAX_IMAGE_BYTES);
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  /** Prepare images and upload files for this exact target. Uploads are explicit and never auto-retried if uncertain. */
+  async prepareSend(text: string, admit?: () => boolean): Promise<PreparedAttachmentSend> {
+    const operation = this.capture();
+    if (!operation || this.busy || admit && !admit()) throw new Error('chat_attachment_target_unavailable');
     if (!operation.model.canSend()) throw new Error('chat_attachment_offline');
     const repository = operation.model.repo();
     this.busy = true;
     this.errorKey = '';
     const selected = this.attachments.map((item: ChatAttachment) => new AttachmentRevision(item.id, item.revision));
     try {
-    const storage = await this.openStorage(operation.context);
-    const latest = await this.changeDraft(operation.target, storage, (_draft: AttachmentDraft): void => {});
-    if (!this.connected(operation, repository) || selected.length !== latest.attachments.length ||
-      !selected.every((item: AttachmentRevision) => latest.attachments.some((saved: ChatAttachment) => saved.id === item.id && saved.revision === item.revision))) {
-      if (this.current(operation)) this.busy = false;
-      throw new Error('chat_attachment_selection_changed');
-    }
-    const captured = this.attachments.map((item: ChatAttachment) => this.copyAttachment(item));
-    const snapshot = new AttachmentSendSnapshot();
-    snapshot.target = operation.target; snapshot.selectionRevision = this.selectionRevision;
-    snapshot.attachments = captured.map((item: ChatAttachment) => new AttachmentRevision(item.id, item.revision));
-      const uploaded: ChatAttachment[] = [];
-      for (const item of captured) {
-        if (item.kind !== 'file') { uploaded.push(item); continue; }
-        const current = this.attachments.find((candidate: ChatAttachment) => candidate.id === item.id && candidate.revision === item.revision);
-        if (!current) throw new Error('chat_attachment_selection_changed');
-        if (current.status === 'unknown' || current.status === 'uploading' || (current.status === 'ready' && !current.remotePath))
-          throw new Error('chat_attachment_upload_unknown');
-        if (current.status === 'ready' && current.remotePath) { uploaded.push(this.copyAttachment(current)); continue; }
-        if (!this.connected(operation, repository)) throw new Error('chat_attachment_offline');
-        const bytes = this.readOwnedFile(current.localPath, MAX_FILE_BYTES);
-        const uploading = this.copyAttachment(current); uploading.status = 'uploading';
-        await this.replaceItemAndSave(operation, uploading);
-        if (!this.connected(operation, repository)) {
-          if (this.current(operation)) await this.replaceItemAndSave(operation, current);
-          throw new Error('chat_attachment_offline');
-        }
-        let receipt: Record<string, Object>;
-        try {
-          const path = '/api/v1/machines/' + encodeURIComponent(operation.row.machine) + '/files?name=' +
-            encodeURIComponent(current.name) + '&dest=' + (Wire.text(operation.row.data(), 'space') === 'health' ? 'health' : 'terminal');
-          receipt = await repository.upload(path, bytes, (): boolean => this.connected(operation, repository));
-        } catch (error) {
-          if (!this.current(operation)) throw new Error('scope_changed');
-          const failed = this.copyAttachment(current);
-          failed.status = this.uncertain(error) ? 'unknown' : 'failed';
-          await this.replaceItemAndSave(operation, failed);
-          if (failed.status === 'unknown') throw new Error('chat_attachment_upload_unknown');
-          throw this.asError(error, 'chat_attachment_upload_failed');
-        }
+      if (this.byteLength(text) > TEXT_LIMIT) throw new Error('chat_attachment_request_too_large');
+      const storage = await this.openStorage(operation.context);
+      const storageEpoch = storage.revision(this.key(operation.target));
+      const latest = await this.changeDraft(operation.target, storage, (_draft: AttachmentDraft): void => {});
+      if (!this.connected(operation, repository) || selected.length !== latest.attachments.length ||
+        !selected.every((item: AttachmentRevision) => latest.attachments.some((saved: ChatAttachment) => saved.id === item.id && saved.revision === item.revision))) {
+        throw new Error('chat_attachment_selection_changed');
+      }
+      const snapshot = new AttachmentSendSnapshot();
+      snapshot.target = operation.target; snapshot.selectionRevision = latest.selectionRevision;
+      snapshot.attachments = selected;
+      const limits = operation.model.imageLimits(operation.row);
+      const imagePayloads: ChatImagePayload[] = [];
+      const filePaths: string[] = [];
+      let base64Room = limits.requestBytes - PICTURE_BODY_ROOM;
+      let countOverflow = false, sizeOverflow = false;
+      for (const item of latest.attachments) {
+        if (admit && !admit()) throw new Error('chat_attachment_target_unavailable');
         if (!this.connected(operation, repository)) throw new Error('scope_changed');
-        const remotePath = Wire.text(receipt, 'path');
-        const remoteName = Wire.text(receipt, 'name');
-        if (!this.absoluteRemotePath(remotePath) || !remoteName) {
-          const unknown = this.copyAttachment(current); unknown.status = 'unknown';
-          await this.replaceItemAndSave(operation, unknown);
-          throw new Error('chat_attachment_upload_unknown');
+        if (item.kind === 'image') {
+          // Reevaluate unsent photos against this selection and the hub's current limits.
+          if (item.status === 'selected' || item.status === 'failed') {
+            const overCount = imagePayloads.length >= limits.perMessage;
+            let encoded: EncodedAttachmentImage | undefined;
+            if (!overCount && base64Room >= 4) {
+              encoded = await this.encodeImage(item, limits);
+            } else {
+              // Even if the budget skips encoding, only a verified photo can take the overflow path.
+              const original = await this.inspectImage(item.localPath);
+              if (original.mime !== item.mime) throw new Error('chat_attachment_image_unsupported');
+            }
+            const fits = encoded !== undefined && 4 * Math.ceil(encoded.data.byteLength / 3) <= base64Room;
+            const reason = overCount ? 'count' : fits ? '' : 'bytes';
+            if (item.overflowReason !== reason) {
+              item.overflowReason = reason;
+              await this.replaceItemAndSave(operation, item);
+            }
+            if (fits && encoded) {
+              const base64 = new util.Base64Helper().encodeToStringSync(new Uint8Array(encoded.data));
+              imagePayloads.push(new ChatImagePayload(encoded.mime, base64));
+              base64Room -= base64.length;
+              continue;
+            }
+          }
+          // A ready item keeps the cause it was uploaded for: an inline-impossible photo (no upload_attachment
+          // feature) has no reason and must not gain a false "too large" notice on every retry (review P1).
+          if (item.overflowReason === 'count') countOverflow = true;
+          else if (item.overflowReason === 'bytes') sizeOverflow = true;
         }
-        const ready = this.copyAttachment(current); ready.status = 'ready'; ready.remotePath = remotePath; ready.remoteName = remoteName;
-        await this.replaceItemAndSave(operation, ready);
-        uploaded.push(ready);
+        filePaths.push(await this.uploadAttachment(item, operation, repository, storage, storageEpoch, admit));
       }
       if (!this.connected(operation, repository)) throw new Error('scope_changed');
-      const filePaths = uploaded.filter((item: ChatAttachment) => item.kind === 'file').map((item: ChatAttachment) => item.remotePath);
+      if (admit && !admit()) throw new Error('chat_attachment_target_unavailable');
       const messageText = this.appendPaths(text, filePaths);
-      const selectedImages = uploaded.filter((item: ChatAttachment) => item.kind === 'image');
-      const imagePayloads = await this.encodeImages(selectedImages, messageText, operation);
-      if (!this.connected(operation, repository)) throw new Error('scope_changed');
+      if (this.byteLength(messageText) > TEXT_LIMIT || this.requestBytes(messageText, imagePayloads) > limits.requestBytes)
+        throw new Error('chat_attachment_request_too_large');
       if (snapshot.attachments.length !== this.attachments.length || !snapshot.attachments.every((item: AttachmentRevision) =>
         this.attachments.some((selected: ChatAttachment) => selected.id === item.id && selected.revision === item.revision))) throw new Error('chat_attachment_selection_changed');
       const prepared = new PreparedAttachmentSend();
       prepared.target = operation.target; prepared.modelTarget = operation.modelTarget; prepared.scope = operation.scope;
       prepared.generation = operation.generation; prepared.row = operation.row; prepared.repository = repository;
       prepared.text = messageText; prepared.images = imagePayloads; prepared.snapshot = snapshot;
+      if (countOverflow && sizeOverflow) prepared.overflowNoticeKey = 'chat_attachment_photos_count_size_as_files';
+      else if (countOverflow) prepared.overflowNoticeKey = 'chat_attachment_photos_count_as_files';
+      else if (sizeOverflow) prepared.overflowNoticeKey = 'chat_attachment_photos_size_as_files';
       return prepared;
     } catch (error) {
       if (this.current(operation)) this.errorKey = this.errorKeyFor(error, 'chat_attachment_send_failed');
@@ -754,9 +991,13 @@ export class ChatAttachments {
     try { return operation.model.repo() === repository; } catch (_) { return false; }
   }
 
+  private ensureDirectory(directory: string): void {
+    try { fileIo.statSync(directory); }
+    catch (_) { fileIo.mkdirSync(directory, true); }
+  }
+
   private ensureStorageDirectory(): void {
-    try { fileIo.statSync(this.storageDirectory); }
-    catch (_) { fileIo.mkdirSync(this.storageDirectory, true); }
+    this.ensureDirectory(this.storageDirectory);
   }
 
   private pathFor(id: string, name: string): string { return this.storageDirectory + '/' + id + '.' + attachmentExtension(name); }
@@ -765,15 +1006,26 @@ export class ChatAttachments {
     return !!this.storageDirectory && path.startsWith(this.storageDirectory + '/') && isAttachmentCopyName(path.substring(this.storageDirectory.length + 1));
   }
 
+  private demoOwnedPath(path: string): boolean {
+    return !!this.demoDirectory && path.startsWith(this.demoDirectory + '/') && isAttachmentCopyName(path.substring(this.demoDirectory.length + 1));
+  }
+
   private removeOwnedCopy(path: string): void {
     if (!this.ownedPath(path)) return;
     try { fileIo.unlinkSync(path); } catch (_) { /* An already removed attachment copy is safe. */ }
   }
 
-  private writeOwnedBytes(data: ArrayBuffer, destination: string, limit: number): number {
-    if (!this.ownedPath(destination) || !data.byteLength) throw new Error('chat_attachment_file_read_failed');
+  private removeDemoCopy(path: string): void {
+    if (!this.demoOwnedPath(path)) return;
+    try { fileIo.unlinkSync(path); } catch (_) { /* An already removed demo attachment copy is safe. */ }
+  }
+
+  private writeBytesToDirectory(data: ArrayBuffer, destination: string, directory: string, limit: number): number {
+    if (!directory || !destination.startsWith(directory + '/') || !isAttachmentCopyName(destination.substring(directory.length + 1)) || !data.byteLength) {
+      throw new Error('chat_attachment_file_read_failed');
+    }
     if (data.byteLength > limit) throw new Error('chat_attachment_image_too_large');
-    this.ensureStorageDirectory();
+    this.ensureDirectory(directory);
     let outputFd = -1;
     try {
       const output = fileIo.openSync(destination, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
@@ -788,9 +1040,14 @@ export class ChatAttachments {
       }
       return offset;
     } catch (error) {
-      this.removeOwnedCopy(destination);
+      try { fileIo.unlinkSync(destination); } catch (_) {}
       throw this.asError(error as Object, 'chat_attachment_file_read_failed');
     } finally { if (outputFd >= 0) fileIo.closeSync(outputFd); }
+  }
+
+  private writeOwnedBytes(data: ArrayBuffer, destination: string, limit: number): number {
+    if (!this.ownedPath(destination) || !data.byteLength) throw new Error('chat_attachment_file_read_failed');
+    return this.writeBytesToDirectory(data, destination, this.storageDirectory, limit);
   }
 
   private copyIntoSandbox(source: string, destination: string, limit: number): CopiedFile {
@@ -827,6 +1084,10 @@ export class ChatAttachments {
 
   private readOwnedFile(path: string, limit: number): ArrayBuffer {
     if (!this.ownedPath(path)) throw new Error('chat_attachment_file_read_failed');
+    return this.readSandboxFile(path, limit);
+  }
+
+  private readSandboxFile(path: string, limit: number): ArrayBuffer {
     const stat = fileIo.statSync(path);
     if (!Number.isSafeInteger(stat.size) || stat.size <= 0) throw new Error('chat_attachment_file_read_failed');
     if (stat.size > limit) throw new Error('chat_attachment_file_too_large');
@@ -861,63 +1122,117 @@ export class ChatAttachments {
     } finally { await source?.release(); }
   }
 
-  private async encodeImages(items: ChatAttachment[], text: string, operation: AttachmentOperation): Promise<ChatImagePayload[]> {
-    if (this.byteLength(text) > TEXT_LIMIT) throw new Error('chat_attachment_request_too_large');
-    if (items.length === 0) {
-      if (this.requestBytes(text, []) >= REQUEST_LIMIT) throw new Error('chat_attachment_request_too_large');
-      return [];
+  private async uploadAttachment(item: ChatAttachment, operation: AttachmentOperation, repository: HubRepository,
+    storage: LocalStore, epoch: number, admit?: () => boolean): Promise<string> {
+    if (item.status === 'unknown' || item.status === 'uploading' || (item.status === 'ready' && !item.remotePath))
+      throw new Error('chat_attachment_upload_unknown');
+    if (item.status === 'ready') return item.remotePath;
+    const valid = (): boolean => (!admit || admit()) && this.connected(operation, repository);
+    if (!valid()) throw new Error('chat_attachment_offline');
+    const limit = item.kind === 'image' ? MAX_IMAGE_BYTES : MAX_FILE_BYTES;
+    const bytes = this.readOwnedFile(item.localPath, limit);
+    const uploading = this.copyAttachment(item); uploading.status = 'uploading';
+    await this.replaceItemAndSave(operation, uploading);
+    let receipt: Record<string, Object>;
+    try {
+      if (!valid()) throw new Error('chat_attachment_offline');
+      const path = '/api/v1/machines/' + encodeURIComponent(operation.row.machine) + '/files?name=' +
+        encodeURIComponent(item.name);
+      const features = operation.model.features;
+      let destination = 'terminal';
+      if (Wire.text(operation.row.data(), 'space') === 'health') destination = 'health';
+      else if (item.kind === 'image') destination = !features.length || features.includes('upload_attachment') ? 'attachment' : '';
+      try {
+        receipt = await repository.upload(destination ? path + '&dest=' + destination : path, bytes, valid, limit);
+      } catch (error) {
+        // A hub predating chat uploads can reject the destination before accepting any bytes.
+        if (destination !== 'attachment' || !(error instanceof HttpFailure) || error.status !== 400 ||
+          error.code !== 'unknown_upload_destination' || error.resultUnknown || error.resultPending || !valid()) {
+          throw error instanceof Error ? error : this.asError(error, 'chat_attachment_upload_failed');
+        }
+        receipt = await repository.upload(path, bytes, valid, limit);
+      }
+    } catch (error) {
+      const failed = this.copyAttachment(item);
+      failed.status = this.uncertain(error) ? 'unknown' : 'failed';
+      await this.settleUpload(operation, repository, storage, epoch, failed);
+      if (failed.status === 'unknown') throw new Error('chat_attachment_upload_unknown');
+      throw this.asError(error, 'chat_attachment_upload_failed');
     }
-    const mimeList = items.map((item: ChatAttachment) => item.mime);
-    const empty = mimeList.map((mime: string) => new ChatImagePayload(mime, ''));
-    const availableBase64Chars = REQUEST_LIMIT - 1 - this.requestBytes(text, empty);
-    const totalRawBudget = Math.floor(Math.max(0, availableBase64Chars - items.length * 4) * 3 / 4);
-    if (totalRawBudget <= 0) throw new Error('chat_attachment_request_too_large');
-    const result: ChatImagePayload[] = [];
-    let remaining = totalRawBudget;
-    for (let index = 0; index < items.length; index++) {
-      if (!this.current(operation)) throw new Error('scope_changed');
-      const item = items[index];
-      const itemBudget = Math.floor(remaining / (items.length - index));
-      const encoded = await this.encodeImage(item, itemBudget);
-      if (!this.current(operation)) throw new Error('scope_changed');
-      const base64 = new util.Base64Helper().encodeToStringSync(new Uint8Array(encoded.data));
-      const payload = new ChatImagePayload(encoded.mime, base64);
-      result.push(payload);
-      remaining -= encoded.data.byteLength;
-      if (remaining < 0) throw new Error('chat_attachment_request_too_large');
-    }
-    if (this.requestBytes(text, result) >= REQUEST_LIMIT) throw new Error('chat_attachment_request_too_large');
-    return result;
+    const ready = this.copyAttachment(item);
+    ready.remotePath = Wire.text(receipt, 'path'); ready.remoteName = Wire.text(receipt, 'name');
+    ready.status = this.absoluteRemotePath(ready.remotePath) && ready.remoteName ? 'ready' : 'unknown';
+    await this.settleUpload(operation, repository, storage, epoch, ready);
+    if (ready.status !== 'ready') throw new Error('chat_attachment_upload_unknown');
+    return ready.remotePath;
   }
 
-  private async encodeImage(item: ChatAttachment, byteBudget: number): Promise<EncodedAttachmentImage> {
-    let source: image.ImageSource | undefined;
+  /** The same native decoder, size ceiling and JPEG packing used for newly picked pictures. */
+  static async forwardImage(bytes: ArrayBuffer): Promise<ChatImagePayload> {
+    const fallback = new ImageLimits();
+    const encoded = await ChatAttachments.encodeSource(image.createImageSource(bytes), '',
+      Math.floor((fallback.requestBytes - 200000) * 0.70 / fallback.perMessage), fallback.maxSide);
+    if (!encoded) throw new Error('chat_attachment_image_unsupported');
+    return new ChatImagePayload(encoded.mime, new util.Base64Helper().encodeToStringSync(new Uint8Array(encoded.data)));
+  }
+
+  private async encodeImage(item: ChatAttachment, limits: ImageLimits): Promise<EncodedAttachmentImage | undefined> {
+    const source = image.createImageSource(item.localPath);
+    let info: image.ImageInfo;
+    try {
+      info = await source.getImageInfo();
+    } catch (_) {
+      await source.release().catch((): void => {});
+      throw new Error('chat_attachment_image_unsupported');
+    }
+    if (info.mimeType !== 'image/jpeg' && info.mimeType !== 'image/png' || info.mimeType !== item.mime ||
+      info.size.width <= 0 || info.size.height <= 0 || info.size.width * info.size.height > MAX_IMAGE_PIXELS) {
+      await source.release().catch((): void => {});
+      throw new Error('chat_attachment_image_unsupported');
+    }
+    const maxDimension = Math.max(info.size.width, info.size.height);
+    if (maxDimension <= limits.maxSide && item.size <= limits.imageBytes) {
+      const data = this.readOwnedFile(item.localPath, limits.imageBytes);
+      await source.release().catch((): void => {});
+      return { mime: info.mimeType, data: data };
+    }
+    // encodeSource owns and releases the source. It resolves to undefined only for a valid photo whose
+    // packed bytes still exceed the inline budget; decode/pack failures reject instead of becoming a file.
+    return ChatAttachments.encodeSource(source, item.mime, limits.imageBytes, limits.maxSide);
+  }
+
+  private static async encodeSource(source: image.ImageSource, expectedMime: string, byteBudget: number,
+    maxSide: number = 1600): Promise<EncodedAttachmentImage | undefined> {
     let packer: image.ImagePacker | undefined;
     let pixels: image.PixelMap | undefined;
     try {
-      source = image.createImageSource(item.localPath);
       const info = await source.getImageInfo();
-      if (info.mimeType !== 'image/jpeg' && info.mimeType !== 'image/png') throw new Error('chat_attachment_image_unsupported');
-      if (info.mimeType !== item.mime || info.size.width <= 0 || info.size.height <= 0 || info.size.width * info.size.height > MAX_IMAGE_PIXELS)
+      if (expectedMime && (expectedMime !== 'image/jpeg' && expectedMime !== 'image/png' || info.mimeType !== expectedMime))
+        throw new Error('chat_attachment_image_unsupported');
+      if (info.size.width <= 0 || info.size.height <= 0 || info.size.width * info.size.height > MAX_IMAGE_PIXELS)
         throw new Error('chat_attachment_image_unsupported');
       const maxDimension = Math.max(info.size.width, info.size.height);
-      let edge = Math.min(MAX_IMAGE_EDGE, maxDimension);
-      let quality = 75;
       packer = image.createImagePacker();
-      for (let attempt = 0; attempt < 12; attempt++) {
-        const scale = Math.min(1, edge / maxDimension);
+      const edge = Math.min(maxSide, maxDimension);
+      const attempts = edge > 1280 ? 3 : 2;
+      let packed = false;
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        const scale = (attempt === 2 ? 1280 : edge) / maxDimension;
         const desired: AttachmentImageSize = {
           width: Math.max(1, Math.round(info.size.width * scale)),
           height: Math.max(1, Math.round(info.size.height * scale))
         };
         pixels = await source.createPixelMap({ desiredSize: desired });
-        const data = await packer.packToData(pixels, { format: info.mimeType, quality: quality });
+        const data = await packer.packToData(pixels, { format: 'image/jpeg', quality: attempt === 0 ? 75 : 60 });
         await pixels.release(); pixels = undefined;
-        if (data.byteLength > 0 && data.byteLength <= byteBudget) return { mime: info.mimeType, data: data };
-        if (info.mimeType === 'image/jpeg' && quality > 45) quality -= 10;
-        else { edge = Math.max(96, Math.floor(edge * 0.75)); quality = 75; }
+        if (data.byteLength > 0) {
+          packed = true;
+          if (data.byteLength <= byteBudget) return { mime: 'image/jpeg', data: data };
+        }
       }
-      throw new Error('chat_attachment_request_too_large');
+      if (!packed) throw new Error('chat_attachment_image_unsupported');
+      // A picked photo that packs but cannot meet the hub's inline byte limit goes back as its untouched file.
+      return undefined;
     } catch (error) {
       if (error instanceof Error && error.message.startsWith('chat_attachment_')) throw error;
       throw new Error('chat_attachment_image_unsupported');
@@ -933,8 +1248,9 @@ export class ChatAttachments {
   private requestBytes(text: string, images: ChatImagePayload[]): number {
     const body = Wire.payload(['text', 'client_msg_id'], [text, '00000000-0000-0000-0000-000000000000']);
     if (images.length > 0) body['images'] = images.map((item: ChatImagePayload): Object =>
-      Wire.payload(['mime', 'data'], [item.mime, item.data]));
-    return this.byteLength(JSON.stringify(body));
+      Wire.payload(['mime', 'data'], [item.mime, '']));
+    // Base64 needs no JSON escaping. Count it without making another full copy of the message.
+    return this.byteLength(JSON.stringify(body)) + images.reduce((sum: number, item: ChatImagePayload) => sum + item.data.length, 0);
   }
 
   private appendPaths(text: string, paths: string[]): string {
@@ -993,7 +1309,7 @@ export class ChatAttachments {
     copy.id = item.id; copy.kind = item.kind; copy.name = item.name; copy.localPath = item.localPath;
     copy.previewUri = item.previewUri; copy.mime = item.mime; copy.size = item.size; copy.width = item.width;
     copy.height = item.height; copy.status = item.status; copy.remotePath = item.remotePath;
-    copy.remoteName = item.remoteName; copy.revision = item.revision;
+    copy.remoteName = item.remoteName; copy.overflowReason = item.overflowReason; copy.revision = item.revision;
     return copy;
   }
 
@@ -1001,13 +1317,32 @@ export class ChatAttachments {
     if (!this.current(operation)) throw new Error('scope_changed');
     const storage = await this.openStorage(operation.context);
     if (!this.current(operation)) throw new Error('scope_changed');
-    const saved = await this.changeDraft(operation.target, storage, (draft: AttachmentDraft): void => {
-      const found = draft.attachments.some((item: ChatAttachment) => item.id === replacement.id && item.revision === replacement.revision);
+    await this.changeDraft(operation.target, storage, (draft: AttachmentDraft): void => {
+      const found = draft.attachments.find((item: ChatAttachment) => item.id === replacement.id && item.revision === replacement.revision);
       if (!found) throw new Error('chat_attachment_selection_changed');
+      if (found.status !== 'selected' && found.status !== 'failed') throw new Error('chat_attachment_selection_changed');
       draft.attachments = draft.attachments.map((item: ChatAttachment) => item.id === replacement.id && item.revision === replacement.revision ? replacement : item);
     });
-    if (!this.current(operation)) throw new Error('scope_changed');
-    this.attachments = saved.attachments;
+    // changeDraft has published the marker to the views that still own it. The caller now either uploads or settles it.
+  }
+
+  /** Settle only the captured file revision, even after its view has detached. */
+  private async settleUpload(operation: AttachmentOperation, repository: HubRepository, storage: LocalStore,
+    epoch: number, replacement: ChatAttachment): Promise<void> {
+    const valid = (): boolean => {
+      if (!storage.accepts(this.key(operation.target), epoch) ||
+        operation.model.target(operation.row) !== operation.modelTarget) return false;
+      // A reconnect before dispatch still leaves a retryable local draft under the same pairing.
+      if (replacement.status === 'failed' && operation.model.scope() === operation.scope &&
+        operation.model.pairingRevision() === operation.pairingRevision) return true;
+      if (!operation.model.owns(operation.generation, operation.scope)) return false;
+      try { return operation.model.repo() === repository; } catch (_) { return false; }
+    };
+    await this.changeDraft(operation.target, storage, (draft: AttachmentDraft): void => {
+      if (!draft.attachments.some((item: ChatAttachment) => item.id === replacement.id && item.revision === replacement.revision))
+        throw new Error('chat_attachment_selection_changed');
+      draft.attachments = draft.attachments.map((item: ChatAttachment) => item.id === replacement.id && item.revision === replacement.revision ? replacement : item);
+    }, valid);
   }
 
   private async changeDraft(target: string, storage: LocalStore, change: (draft: AttachmentDraft) => void, admit: () => boolean = (): boolean => true): Promise<AttachmentDraft> {
@@ -1044,13 +1379,31 @@ export class ChatAttachments {
     let raw = '';
     if (attachments.length > 0) {
       const rows = attachments.map((item: ChatAttachment): Object => Wire.payload(
-        ['id', 'kind', 'name', 'localPath', 'previewUri', 'mime', 'size', 'width', 'height', 'status', 'remotePath', 'remoteName', 'revision'],
+        ['id', 'kind', 'name', 'localPath', 'previewUri', 'mime', 'size', 'width', 'height', 'status', 'remotePath', 'remoteName', 'overflowReason', 'revision'],
         [item.id, item.kind, item.name, item.localPath, item.previewUri, item.mime, item.size, item.width, item.height,
-          item.status, item.remotePath, item.remoteName, item.revision]));
+          item.status, item.remotePath, item.remoteName, item.overflowReason, item.revision]));
       const record = Wire.payload(['target', 'selectionRevision', 'attachments'], [target, revision, rows]);
       raw = JSON.stringify(record);
+      if (raw.length > Wire.maxBytes) throw new Error('chat_attachment_limit_reached');
     }
     await this.queueDraftWrite(target, raw, storage, epoch, admit);
+  }
+
+  /** Pack a pasted PixelMap from the system pasteboard as PNG and attach it cleanly inside sandbox storage. */
+  async attachPastedPixelMap(pixelMap: Object): Promise<boolean> {
+    const pm = pixelMap as image.PixelMap;
+    if (!pm) return false;
+    const packer = image.createImagePacker();
+    try {
+      const pngBytes = await packer.packToData(pm, { format: 'image/png', quality: 92 });
+      const attached = await this.attachAnnotatedImageBytes(pngBytes, 'image/png', 'pasted.png');
+      return !!attached;
+    } catch (error) {
+      this.errorKey = this.errorKeyFor(error as Object, 'chat_attachment_image_unsupported');
+      return false;
+    } finally {
+      try { await packer.release(); } catch (_) {}
+    }
   }
 
   private decodeDraft(raw: string, target: string): AttachmentDraft {
@@ -1065,14 +1418,15 @@ export class ChatAttachments {
       item.localPath = Wire.text(value, 'localPath'); item.previewUri = Wire.text(value, 'previewUri');
       item.mime = Wire.text(value, 'mime'); item.size = Wire.number(value, 'size'); item.width = Wire.number(value, 'width');
       item.height = Wire.number(value, 'height'); item.status = Wire.text(value, 'status', 'selected');
-      item.remotePath = Wire.text(value, 'remotePath'); item.remoteName = Wire.text(value, 'remoteName'); item.revision = Wire.number(value, 'revision');
+      item.remotePath = Wire.text(value, 'remotePath'); item.remoteName = Wire.text(value, 'remoteName');
+      item.overflowReason = Wire.text(value, 'overflowReason'); item.revision = Wire.number(value, 'revision');
       if (!item.id || !['image', 'file'].includes(item.kind) || !this.ownedPath(item.localPath) || !item.name || item.revision <= 0)
         throw new Error('chat_attachment_storage_unavailable');
       if (item.kind === 'image' && !['image/jpeg', 'image/png'].includes(item.mime)) throw new Error('chat_attachment_storage_unavailable');
       if (!['selected', 'uploading', 'ready', 'unknown', 'failed'].includes(item.status)) item.status = 'unknown';
       return item;
     });
-    if (draft.attachments.length > MAX_ATTACHMENTS || draft.attachments.filter((item: ChatAttachment) => item.kind === 'image').length > MAX_IMAGES)
+    if (draft.attachments.filter((item: ChatAttachment) => item.kind === 'file').length > MAX_FILES)
       throw new Error('chat_attachment_storage_unavailable');
     return draft;
   }

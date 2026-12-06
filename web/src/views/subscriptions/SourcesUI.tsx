@@ -5,25 +5,65 @@
 // under a way back to it.
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
+import { ExternalSourceSettingsEntry } from "../../features/external-sources/ExternalSourceSettingsEntry";
+import { BUILTIN_MANAGER, useKnownDefault, useShownManager } from "../../lib/manager-choice";
+import { managerOf } from "../../lib/managers";
+import { ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { lazyPage } from "../../lib/lazy-page";
 import { useInboxSourcesGraphShown } from "../../lib/subscriptions";
 import { SUBSCRIPTIONS_UI } from "../../lib/subscriptions-ui";
+import { ExtensionOwnerScope } from "../../lib/extension-owner";
 import { Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { askAssistant, ExtensionUI } from "../settings/ExtensionView";
+import { InboxForwardSetting } from "../settings/InboxForwardSetting";
+import { useScopedAssistant } from "../settings/integrations/useScopedAssistant";
+import { SubscriptionSections } from "./SubscriptionSections";
 
 // The relationship view and its layout are a chunk of their own, loaded when it is first shown.
 const SourcesGraphView = lazyPage(() => import("./SourcesGraph").then((m) => m.SourcesGraphView));
 
-/** `onGraph`: the relationship view is shown or not (the page around it widens for it). */
-export function SourcesUI({ title, state, onGraph }: { title: string; state?: string; onGraph?: (shown: boolean) => void }) {
-  const name = usePersona().name;
+/** `onGraph`: the relationship view is shown or not (the page around it widens for it).
+ *  `initialView`: defaults to `"list"` for legacy Settings › Inbox Sources; `"graph"` opens directly on SourcesGraph.
+ *  `listOnly`: embeds only the declarative sources list without the inner View switcher or trailing rules/connected work (used by integrations_v2 Data Flow). */
+type SourcesProps = {
+  title: string;
+  state?: string;
+  onGraph?: (shown: boolean) => void;
+  onOpenSource?: (page: string) => void;
+  initialView?: "list" | "graph";
+  manager?: string;
+  listOnly?: boolean;
+};
+
+export function SourcesUI(props: SourcesProps) {
+  const defaultId = useKnownDefault();
+  const owner = props.manager ?? (defaultId || BUILTIN_MANAGER);
+  const { client, roster } = useScopedAssistant(ownedAssistant(owner), "subscriptions", props.state ?? "");
+  const shown = useShownManager();
+  const personaName = usePersona().name;
+  const name = managerOf(roster, owner)?.name || (shown === owner ? personaName : "");
+  return <ScopedSourcesUI key={client.key} {...props} client={client} name={name} />;
+}
+
+function ScopedSourcesUI({
+  title,
+  state,
+  onGraph,
+  onOpenSource,
+  initialView = "list",
+  listOnly = false,
+  name,
+  client,
+}: SourcesProps & { client: ScopedAssistantClient; name: string }) {
+  const manager = client.managerId;
   const context = useMemo(() => ({ assistant: name }), [name]);
   // A page opened on one source or extension keeps to it: no switch there.
-  const offered = useInboxSourcesGraphShown() && !state;
-  const [graph, setGraph] = useState(false);
+  const graphShown = useInboxSourcesGraphShown();
+  const offered = !listOnly && graphShown && !state;
+  const [graph, setGraph] = useState(initialView === "graph");
   const [opened, setOpened] = useState<string | null>(null);
   const [depth, setDepth] = useState(1);
   // Leaving (another Settings tab) gives the page its usual width back.
@@ -31,19 +71,29 @@ export function SourcesUI({ title, state, onGraph }: { title: string; state?: st
   useEffect(() => {
     reported.current = onGraph;
   });
-  useEffect(() => () => reported.current?.(false), []);
+  useEffect(() => {
+    if (offered && initialView === "graph") reported.current?.(true);
+    return () => reported.current?.(false);
+  }, [offered, initialView]);
   const show = (on: boolean, page: string | null = null) => {
     setGraph(on);
     setOpened(page);
     onGraph?.(on && !page);
   };
+  // The reserved id scopes what a graph's `key` keeps (lib/extension-owner.tsx): these pages' graphs keep their own
+  // pan, zoom and folds, apart from any extension's page that shares a key.
   const pages = (first?: string) => (
-    <ExtensionUI key={first ?? ""} extension={SUBSCRIPTIONS_UI} ui="pages" title={title} bare state={first} context={context} onDepth={setDepth} />
+    <ExtensionOwnerScope owner={SUBSCRIPTIONS_UI}>
+      <ExtensionUI key={first ?? ""} extension={SUBSCRIPTIONS_UI} ui="pages" title={title} bare manager={manager} client={client} state={first} context={context} onDepth={setDepth}
+        renderSections={SubscriptionSections} />
+    </ExtensionOwnerScope>
   );
-  if (!offered) return pages(state);
+  const connectedWork = !state && <ExternalSourceSettingsEntry manager={manager} />;
+  if (listOnly) return <div data-settings-group="inbox-sources">{pages(state)}</div>;
+  if (!offered) return <div data-settings-group="inbox-sources">{pages(state)}{!state && <InboxForwardSetting manager={manager} />}{connectedWork}</div>;
   if (graph && opened)
     return (
-      <div>
+      <div data-settings-group="inbox-sources">
         <button type="button" onClick={() => show(true)} className="mb-3 inline-flex h-8 items-center gap-1 rounded-control px-1.5 text-[13px] font-medium text-accent hover:bg-hover">
           <Icon name="chevronLeft" size={13} stroke={2.2} />
           {t("subscriptions.view_graph")}
@@ -52,7 +102,7 @@ export function SourcesUI({ title, state, onGraph }: { title: string; state?: st
       </div>
     );
   return (
-    <div>
+    <div data-settings-group="inbox-sources">
       {(graph || depth <= 1) && (
         <div className="mb-4 flex">
           <Segmented
@@ -70,11 +120,17 @@ export function SourcesUI({ title, state, onGraph }: { title: string; state?: st
         <>
           <p className="mb-4 px-1 text-[13px] text-ink-2">{t("subscriptions.graph_lead")}</p>
           <Suspense fallback={<Loading />}>
-            <SourcesGraphView assistant={name} onOpen={(page) => show(true, page)} onAsk={askAssistant} />
+            <SourcesGraphView assistant={name} client={client} onOpen={onOpenSource ?? ((page) => show(true, page))} onAsk={(text) => askAssistant(text, manager)} />
           </Suspense>
+          <InboxForwardSetting manager={manager} />
+          {connectedWork}
         </>
       ) : (
-        pages()
+        <>
+          {pages()}
+          {depth <= 1 && <InboxForwardSetting manager={manager} />}
+          {depth <= 1 && connectedWork}
+        </>
       )}
     </div>
   );

@@ -1,6 +1,7 @@
 // A launcher's quota at its gateway (GET /api/v1/launchers/{name}/quota, docs/integrations/launchers.md "Quota"), as a quota extension
 // read it, and how its numbers read (iOS LauncherQuotaSection / QuotaText).
-import { currentLanguage, formatDate, formatNumber, t } from "../i18n";
+import { formatDate, t } from "../i18n";
+import { formatTokens } from "./tokens";
 
 export interface QuotaWindow {
   label: string;
@@ -70,15 +71,10 @@ export function quotaTone(ratio: number, exhausted?: boolean): QuotaTone {
   return "accent";
 }
 
-/** 12K, 340M (Chinese counts in units of ten thousand and a hundred million). */
+/** A quota's request or credit count, in the token format (12K, 340M) so a quota line never mixes 万 with K
+ *  (docs/design/DESIGN_SYSTEM.md "Token counts"). Token counts themselves go through formatTokens. */
 export function quotaCount(v: number): string {
-  const short = (x: number) => x.toFixed(1).replace(/\.0$/, "");
-  const a = Math.abs(v);
-  // English has no units of ten thousand / a hundred million: it reads 12K, 210.6M
-  if (a >= 1e4 && currentLanguage() === "en") return formatNumber(v, { notation: "compact", maximumFractionDigits: 1 });
-  if (a >= 1e8) return t("lib-quota.count_1e8", { n: short(v / 1e8) });
-  if (a >= 1e4) return t("lib-quota.count_1e4", { n: short(v / 1e4) });
-  return v.toFixed(0);
+  return formatTokens(v);
 }
 
 export function quotaMoney(v: number): string {
@@ -93,7 +89,7 @@ export function quotaAmount(w: QuotaWindow): string {
       case "usd":
         return `$${quotaMoney(w.used)} / $${quotaMoney(w.limit)}`;
       case "tokens":
-        return t("lib-quota.amount_tokens", { used: quotaCount(w.used), limit: quotaCount(w.limit) });
+        return t("lib-quota.amount_tokens", { used: formatTokens(w.used), limit: formatTokens(w.limit) });
       case "requests":
         return t("lib-quota.amount_requests", { used: quotaCount(w.used), limit: quotaCount(w.limit) });
       case "credits":
@@ -105,7 +101,7 @@ export function quotaAmount(w: QuotaWindow): string {
 }
 
 export function quotaUsage(u: QuotaUsage): string {
-  let s = t("lib-quota.usage", { requests: quotaCount(u.requests), tokens: quotaCount(u.tokens) });
+  let s = t("lib-quota.usage", { requests: quotaCount(u.requests), tokens: formatTokens(u.tokens) });
   if (u.cost_usd !== undefined) s += ` · $${quotaMoney(u.cost_usd)}`;
   return s;
 }
@@ -137,7 +133,7 @@ export function weeklyQuota(answer: LauncherQuotaAnswer | undefined): WeeklyQuot
   const windows = [...(q.budget ?? []), ...(q.pools ?? []).flatMap((p) => p.windows ?? [])];
   let found: { window: QuotaWindow; used: number } | undefined;
   for (const w of windows) {
-    if (!/week|周|週/i.test(w.label)) continue;
+    if (!/^(?:7d|1w)$|week|周|週/i.test(w.label.trim())) continue;
     let used = w.used_ratio !== undefined && Number.isFinite(w.used_ratio) ? w.used_ratio : undefined;
     if (used === undefined && w.used !== undefined && w.limit !== undefined && Number.isFinite(w.used) && w.used >= 0 && Number.isFinite(w.limit) && w.limit > 0) used = w.used / w.limit;
     if (used === undefined) {

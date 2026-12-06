@@ -1,7 +1,6 @@
 import BeautifulUI
 import SwiftUI
 
-#if os(iOS) || os(visionOS)
 /// The iPhone's ChatGPT-style shell (docs/apple/ios.md「New shell」): no tab bar. Assistant (the Persona assistant) and Agents (the Agents
 /// list) are two pages under the top switch, both kept alive like tabs (switching keeps each one's place); the drawer
 /// slides both aside; Inbox / Scheduled Tasks / Knowledge / Machines push onto Assistant; Settings is a sheet.
@@ -10,10 +9,13 @@ import SwiftUI
 /// rows…): `.assistant` / `.chats` pick the page, `.mail` opens the inbox on Assistant, `.settings` the sheet.
 struct ShellView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.foldNavigation) private var foldNav
+    @Environment(\.builtTree) private var builtTree
+    @Environment(\.shownTree) private var shownTree
     /// Opens on the app's tab: the page behind is built when it is first selected or dragged in. `selectedTabNow`: this
     /// runs each time `RootView`'s body builds the struct, and reading the observed tab there made that body follow it.
     @State private var shell = ShellState(page: ShellState.index(for: AppModel.shared.selectedTabNow),
-                                          pageCount: LarkHomePreference.shared.shows ? 3 : 2)
+                                          pageCount: MessagesPreference.shared.shows ? 3 : 2)
     /// Where the system puts its bars down the side (iPhone Duo's outer display, the inner one on its side): the top
     /// bars are the side rail there (`ShellSideRail`); nil on every other iPhone.
     @State private var railEdge: HorizontalEdge?
@@ -28,20 +30,29 @@ struct ShellView: View {
             .environment(\.shell, shell)
             .environment(\.shellRailEdge, railEdge)
             .readsVerticalBarEdge($railEdge)
-            .sheet(isPresented: $model.shellSettings) {
+            .sheet(isPresented: $model.shellSettings, onDismiss: { model.consumePendingLinkSheet() }) {
                 // The sheet outlives RootView's rebuild for a new look: it takes the look as its identity too, or Appearance's
                 // sample and everything else drawn with the static tokens keeps the old colors.
                 SettingsView()
                     .environment(\.shell, shell)
                     .id(model.look)
             }
-            .onChange(of: LarkHomePreference.shared.shows, initial: true) { _, enabled in
+            .onChange(of: MessagesPreference.shared.shows, initial: true) { _, enabled in
                 shell.setPageCount(enabled ? 3 : 2)
             }
             // The shell takes the app's tab as it is set (`ShellState.route`): not an onChange here, which was skipped now
             // and then (docs/apple/shell.md).
             .onAppear {
                 shell.attach(to: model)
+                if let agent = foldNav?.consumeSidebarAgent(tree: builtTree, shown: shownTree),
+                   model.openChat == nil, model.openPersonalAgent == nil {
+                    shell.select(1, animated: false)
+                    model.openChat = agent
+                } else if MessagesPreference.shared.shows,
+                          foldNav?.pendingMessagesPlace(tree: builtTree, shown: shownTree) == true {
+                    foldNav?.claimAssistantWithoutRestore(tree: builtTree, shown: shownTree)
+                    shell.select(2, animated: false)
+                }
                 #if DEBUG
                 // `-showToasts "<at>:<info|success|error>:<words>;…"`: toasts at those seconds after launch (UI tests of the
                 // status row: one after another, over the link's state).
@@ -75,9 +86,11 @@ struct ShellView: View {
                 if shell.agentsBuilt {
                     ChatsView()
                         .modifier(ShellPageSlide(shell: shell, index: 1))
+                        // A chat under the Agents page's rail keeps its buttons clear of the tab bar (iPhone Duo, #9837).
+                        .modifier(SideColumnScope(own: true))
                 }
-                if LarkHomePreference.shared.shows, shell.feishuBuilt {
-                    LarkConversationsView()
+                if MessagesPreference.shared.shows, shell.messagesBuilt {
+                    MessagesView()
                         .modifier(ShellPageSlide(shell: shell, index: 2))
                 }
             }
@@ -109,11 +122,26 @@ struct ShellView: View {
                          drawer: shell.drawer,
                          openInbox: { go(.inbox) },
                          openTodos: { go(.todos) },
+                         onOverview: { go(.overview) },
                          onMachines: { go(.machines) },
                          onOpenExtension: { go(.extensionPage($0)) },
                          openHealth: { go(.health) },
-                         openRecordingsPage: openRecordingsPage)
+                         openSpace: { go(.space($0)) },
+                         openNewSpace: { go(.newSpace) },
+                         openRecordingsPage: openRecordingsPage,
+                         openStarred: openStarredPage)
+            // Keep the drawer's route closures out of the page strip's opaque type (#6735, #12249).
+            .stackSegment()
     }
+
+    private var openStarredPage: (() -> Void)? {
+        #if os(iOS)
+        { go(.starred) }
+        #else
+        nil
+        #endif
+    }
+
 
     /// The drawer's Recordings: the page, which shows the recording running, else Record to start one.
     private var openRecordingsPage: (() -> Void)? {
@@ -203,7 +231,7 @@ private struct ShellMovingBar: View {
     let pager: ShellPager
 
     var body: some View {
-        if let railEdge, pager.moving || pager.lingering {
+        if let railEdge, pager.standsIn(rail: true) {
             movingRail(railEdge)
         } else if pager.moving || pager.lingering {
             let p = Double(min(CGFloat(pager.pageCount - 1), max(0, pager.position)))
@@ -216,7 +244,7 @@ private struct ShellMovingBar: View {
                         .opacity(max(0, 1 - p) * (model.assistantCurrent == nil ? 0.4 : 1))
                     ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Session [Chats View 58e21b]"), id: "shell-moving-agents-new") {}
                         .opacity(max(0, 1 - abs(p - 1)))
-                    ShellCircleButton(symbol: Theme.Icon.settings, label: String(localized: "Lark Settings"), id: "shell-moving-feishu-settings") {}
+                    ShellCircleButton(symbol: Theme.Icon.settings, label: String(localized: "messages.settings.button", defaultValue: "Messages Settings", comment: "Button opening Settings › Messages"), id: "shell-moving-feishu-settings") {}
                         .opacity(max(0, p - 1))
                 }
             }
@@ -249,8 +277,7 @@ private struct ShellMovingBar: View {
                         .opacity(max(0, 1 - p) * (model.assistantCurrent == nil ? 0.4 : 1))
                     ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Session [Chats View 58e21b]"), id: "shell-moving-agents-new") {}
                         .opacity(max(0, 1 - abs(p - 1)))
-                    ShellCircleButton(symbol: Theme.Icon.settings, label: String(localized: "Lark Settings"), id: "shell-moving-feishu-settings") {}
-                        .opacity(max(0, p - 1))
+                    // Messages' slot is the system's search; Lark Settings is at the column's top there (#9837).
                 }
             }
             .allowsHitTesting(false)
@@ -262,4 +289,3 @@ private struct ShellMovingBar: View {
         .accessibilityHidden(true)
     }
 }
-#endif

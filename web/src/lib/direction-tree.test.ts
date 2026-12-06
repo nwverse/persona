@@ -65,6 +65,66 @@ describe("direction tree", () => {
     const planned = normalizeTree({ directions: [{ id: "c", counts: { planned: 2 }, tasks: [{ id: "p", title: "P", state: "planned" }] }] }).directions[0];
     expect(planned.tasks?.[0].state).toBe("planned");
     expect(planned.counts).toEqual(counts(0, 0, 0, 0, 2));
+    // responsible (#12712) is preserved when valid and omitted when malformed or absent
+    const withResp = normalizeTree({
+      directions: [{
+        id: "d",
+        counts: { working: 1 },
+        tasks: [
+          { id: "r1", title: "R1", state: "working", responsible: { kind: "session", name: " ops-watch ", machine_id: " box-1 ", session_id: " s-1 " } },
+          { id: "r2", title: "R2", state: "working", responsible: { kind: "invalid", name: "x" } },
+          { id: "r3", title: "R3", state: "working", responsible: { kind: "person", name: "   " } },
+        ],
+      }],
+    }).directions[0];
+    expect(withResp.tasks?.[0].responsible).toEqual({ kind: "session", name: "ops-watch", machine_id: "box-1", session_id: "s-1" });
+    expect("responsible" in (withResp.tasks?.[1] ?? {})).toBe(false);
+    expect("responsible" in (withResp.tasks?.[2] ?? {})).toBe(false);
+  });
+
+  it("normalizes external metadata without turning a direction id or an incomplete pair into a target", () => {
+    const tree = normalizeTree({ directions: [
+      { id: "outside", name: "Outside", external: true, machine_id: "mac", session_id: "agent-7" },
+      { id: "targetless", name: "Targetless", external: true, machine_id: "mac" },
+      { id: "malformed", name: "Malformed", external: true, machine_id: 7, session_id: " " },
+      { id: "conversation", name: "Conversation", external: false, machine_id: "hub", session_id: "conversation" },
+      { id: "main", secretary: true, external: true, machine_id: "hub", session_id: "main" },
+    ] });
+    expect(tree.directions.map((d) => ({ id: d.id, external: d.external, machine_id: d.machine_id, session_id: d.session_id }))).toEqual([
+      { id: "outside", external: true, machine_id: "mac", session_id: "agent-7" },
+      { id: "targetless", external: true, machine_id: "mac", session_id: undefined },
+      { id: "malformed", external: true, machine_id: undefined, session_id: undefined },
+      { id: "conversation", external: undefined, machine_id: undefined, session_id: undefined },
+      { id: "main", external: undefined, machine_id: undefined, session_id: undefined },
+    ]);
+    // Complete and incomplete pairs become only the routes asserted in SidebarLeaders.test.tsx.
+  });
+
+  it("normalizes direction filed sessions leniently and omits them on secretary or empty lists", () => {
+    const tree = normalizeTree({
+      directions: [
+        {
+          id: "lead-a",
+          name: "Product",
+          counts: {},
+          sessions: [
+            { machine_id: "mac", session_id: "s1", title: "Migration", source: "owner", at: "2026-12-04T08:00:00Z", state: "working" },
+            { machine_id: "hub", session_id: "c1", title: 42, source: null, at: "", state: "needs_you" },
+            { machine_id: "", session_id: "bad" },
+            { machine_id: "mac" },
+            null,
+          ],
+        },
+        { id: "lead-b", name: "Infra", counts: {}, sessions: [] },
+        { id: "main", secretary: true, counts: {}, sessions: [{ machine_id: "mac", session_id: "s2", title: "Ignored", source: "owner", state: "working" }] },
+      ],
+    });
+    expect(tree.directions[0].sessions).toEqual([
+      { machine_id: "mac", session_id: "s1", title: "Migration", source: "owner", at: "2026-12-04T08:00:00Z", state: "working" },
+      { machine_id: "hub", session_id: "c1", title: "", source: "", state: "needs_you" },
+    ]);
+    expect("sessions" in tree.directions[1]).toBe(false);
+    expect("sessions" in tree.directions[2]).toBe(false);
   });
 
   it("groups by direction only with a leader; the secretary's group shows only with a leader and a task", () => {
@@ -81,10 +141,10 @@ describe("direction tree", () => {
   });
 
   it("says the words of the contract", () => {
-    expect(directionStateName("needs_you")).toBe("等你");
+    expect(directionStateName("needs_you")).toBe("需要你");
     expect(directionStateName("review")).toBe("待验收");
     expect(directionStateName("stuck")).toBe("卡住");
-    expect(directionStateName("working")).toBe("在做");
+    expect(directionStateName("working")).toBe("进行中");
     expect(directionStateName("planned")).toBe("未开始");
     expect(DIRECTION_STATE_TONE.planned).toBe("text-ink-3");
     expect(directionTitle(TREE.directions[2])).toBe("书记官");

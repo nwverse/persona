@@ -1,18 +1,24 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ---- POST /api/v1/inbox/{id}/suggestion ----
@@ -28,14 +34,20 @@ type suggestionReq struct {
 	Version int     `json:"version"`
 	Action  string  `json:"action"`
 	Text    *string `json:"text"`
+	// Changes is the exact document-move selection a legacy mirror confirmation made. Nil preserves the card's stored
+	// selection; a non-nil empty slice explicitly deselects every stored move.
+	Changes *[]DocChange `json:"changes,omitempty"`
 	// Due is a to-do suggestion's due time as the user left it (a day or a moment, "" none); absent keeps the suggestion's.
-	Due      *string `json:"due"`
-	ClientID string  `json:"client_id"`
+	Due            *string         `json:"due"`
+	Section        *string         `json:"section,omitempty"`
+	ClientID       string          `json:"client_id"`
+	SelectedSender proto.SenderKey `json:"selected_sender,omitempty"`
 }
 
 var (
-	errSuggestionStale = i18n.ErrEnglish("inbox-errors.suggestion_stale")
-	errAnswerOnly      = i18n.ErrEnglish("inbox-errors.answer_only")
+	errSuggestionStale    = i18n.ErrEnglish("inbox-errors.suggestion_stale")
+	errReplyTargetChanged = i18n.ErrEnglish("assistant-inbox.reply_target_changed")
+	errAnswerOnly         = i18n.ErrEnglish("inbox-errors.answer_only")
 )
 
 func (s *Service) inboxSuggestionRoutes() {
@@ -59,8 +71,19 @@ func (s *Service) inboxSuggestionRoutes() {
 			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.suggestion_action"))
 			return
 		}
+		if in.SelectedSender != "" && !ownFullDevice(r) {
+			apierr.Write(w, http.StatusForbidden, errAnswerOnly)
+			return
+		}
 		it, err := s.actOnSuggestion(r.Context(), r.PathValue("id"), in, fullRole(r))
 		l := i18n.OfWriter(w)
+		writeWithItem := func(status int, code, key string) {
+			body := map[string]any{"code": code, "error": i18n.T(l, key), "retryable": false, "delivered": "none"}
+			if it.ID != "" {
+				body["item"] = it
+			}
+			apierr.WriteBody(w, status, body)
+		}
 		switch {
 		case errors.Is(err, errNoInboxItem):
 			apierr.Write(w, http.StatusNotFound, err)
@@ -68,16 +91,34 @@ func (s *Service) inboxSuggestionRoutes() {
 			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "suggestion_stale", "error": i18n.T(l, "assistant-inbox.suggestion_stale"), "item": it})
 		case errors.Is(err, errInboxItemDone):
 			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "inbox_item_done", "error": i18n.T(l, "assistant-inbox.item_done"), "retryable": false, "delivered": "none"})
+		case errors.Is(err, errInboxInvalidSender):
+			writeWithItem(http.StatusBadRequest, "invalid_sender_selection", "assistant-outbound.invalid_sender_selection")
+		case errors.Is(err, errInboxSenderChanged):
+			writeWithItem(http.StatusConflict, "outbound_sender_changed", "assistant-outbound.scope_changed")
 		case errors.Is(err, errAnswerOnly):
 			apierr.Write(w, http.StatusForbidden, err)
+		case errors.Is(err, errInboxTodoSection):
+			apierr.Write(w, http.StatusBadRequest, err)
 		case errors.Is(err, errMailReplyTargetChanged):
-			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "mail_reply_target_changed", "error": i18n.T(l, "assistant-inbox.mail_target_changed"), "retryable": false, "delivered": "none"})
-		case replyInDoubt(err):
-			body := apierr.LocalizedBody(http.StatusBadGateway, assistantwire.CodeAssistantInDoubt, err, i18n.OfWriter(w))
-			body["delivered"], body["retryable"] = "unknown", false
-			apierr.WriteBody(w, http.StatusBadGateway, body)
+			writeWithItem(http.StatusConflict, "mail_reply_target_changed", "assistant-inbox.mail_target_changed")
+		case errors.As(err, new(errSuggestion)):
+			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "handoff_target_unavailable", "error": err.Error(), "retryable": false, "delivered": "none", "item": it})
+		case errors.Is(err, errReplyPolicyBlocked):
+			writeWithItem(http.StatusConflict, assistantwire.CodeInboxReplyPolicyBlocked, "assistant-inbox.reply_policy_blocked")
+		case err != nil && s.writeInboxSendError(w, r, "suggestion", r.PathValue("id"), err, it):
+			// in doubt (delivered unknown), or why nothing was sent (#9125)
 		case err != nil:
-			apierr.Write(w, http.StatusBadGateway, err)
+			switch {
+			case errors.Is(err, db.ErrConversationDeleted):
+				err = &rpc.Error{Code: "conversation_deleted", Message: err.Error(), Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
+			case errors.Is(err, ErrNoDevice):
+				err = &rpc.Error{Code: assistantwire.CodeNoDevice, Message: err.Error(), Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}
+			}
+			status, body := apierr.NodeSendError(w, err)
+			if it.ID != "" {
+				body["item"] = it
+			}
+			apierr.WriteBody(w, status, body)
 		default:
 			apierr.WriteJSON(w, it)
 		}
@@ -88,7 +129,163 @@ func (s *Service) inboxSuggestionRoutes() {
 // instruction at version 0 is also accepted when no suggestion is current. full is false for an answer-only device
 // (the watch): it may only confirm a reply or a conclusion, as text.
 func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionReq, full bool) (InboxItem, error) {
-	enabled := s.inboxConfig(ctx).Agent.Enabled
+	if in.SelectedSender != "" {
+		if !full {
+			return InboxItem{}, errAnswerOnly
+		}
+		if in.Action != suggestConfirm || !validSelectedSenderKey(in.SelectedSender) {
+			return InboxItem{}, errInboxInvalidSender
+		}
+	}
+	inboxCfg := s.inboxConfig(ctx)
+	haveFreshCfg := false
+	var preVeto *InboxReplyPolicySnapshot
+	var vetoErr error
+	if in.Action == suggestConfirm {
+		b := &s.inbox
+		b.mu.Lock()
+		it := b.items[id]
+		unlockListed := func(err error) (InboxItem, error) {
+			out := it.listed()
+			b.mu.Unlock()
+			return out, err
+		}
+		policyConfirm, policyReply, edited := false, false, false
+		var itemData replyPolicyItemData
+		if it != nil {
+			g := currentSuggestion(it)
+			if g != nil && g.Kind == SuggestReply && !g.Handback && g.Version == in.Version {
+				if a := suggestionAttempt(it, g.Version); a != nil && (a.Status == suggestionSending || a.Status == suggestionUnknown) {
+					return unlockListed(unknownSuggestionReply())
+				}
+				if g.ReplyPublicationFailed || g.ReplyPublicationPending {
+					return unlockListed(errInboxNotPersisted)
+				}
+			}
+			if in.SelectedSender != "" && g != nil && g.Version == in.Version {
+				_, eligible := extractInboxOutboundSpec(it)
+				if !eligible || g.Kind != SuggestReply || g.Handback || len(g.Changes) > 0 || (in.Changes != nil && len(*in.Changes) > 0) {
+					return unlockListed(errInboxInvalidSender)
+				}
+			}
+			policyReply = g != nil && g.Kind == SuggestReply && !g.Handback && g.Version == in.Version
+			policyConfirm = g != nil && (g.Kind == SuggestReply || g.Kind == SuggestAgent) && g.Version == in.Version
+			if policyConfirm && in.Text != nil {
+				proposed := strings.TrimSpace(*in.Text)
+				edited = proposed != "" && proposed != g.Text
+				if edited {
+					itemData = snapshotItemForReplyPolicyLocked(it)
+					instruction := it.ReplyInstruction
+					if instruction == nil {
+						instruction = chainReplyInstruction(it.Chain)
+					}
+					itemData = replyPolicyItemWithInstruction(itemData, instruction)
+				}
+			}
+		}
+		b.mu.Unlock()
+		if policyConfirm {
+			// Reply and Agent confirmations use fresh authorization. The edit veto runs before consuming any card or
+			// reserving a send, and a second fresh read closes a policy transition during its model call.
+			freshErr := func(fallback error) error {
+				if !full {
+					return errAnswerOnly
+				}
+				return fallback
+			}
+			checkVisLocked := func(live *InboxItem, vis *assistantwire.InboxVisibilityConfig) (InboxItem, bool) {
+				if live != nil && inboxVisibilityWithMembersExcludedLocked(b, live, vis) {
+					return live.listed(), true
+				}
+				return InboxItem{}, false
+			}
+			checkAgentHandbackDenied := func(gate func(*InboxItem, *InboxSuggestion) error) bool {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				live := b.items[id]
+				g := currentSuggestion(live)
+				return live != nil && g != nil && g.Version == in.Version &&
+					(g.Kind == SuggestAgent || g.Kind == SuggestReply && g.Handback) && gate(live, g) != nil
+			}
+			vetoCfg, err := s.inboxConfigFresh(ctx)
+			if err != nil {
+				return InboxItem{}, freshErr(errReplyPolicyBlocked)
+			}
+			b.mu.Lock()
+			visibilityItem, visibilityDenied := checkVisLocked(b.items[id], vetoCfg.Visibility)
+			b.mu.Unlock()
+			if visibilityDenied {
+				return visibilityItem, errCannotReply
+			}
+			recheckFresh := func(failErr error) (assistantwire.InboxConfig, bool, InboxItem, error) {
+				freshCfg, err := s.inboxConfigFresh(ctx)
+				if err != nil {
+					return assistantwire.InboxConfig{}, false, InboxItem{}, freshErr(failErr)
+				}
+				b.mu.Lock()
+				live := b.items[id]
+				changed := live != nil && replyPolicyItemApplies(freshCfg.ReplyPolicy, live) &&
+					(!replyPolicyItemApplies(vetoCfg.ReplyPolicy, live) || !reflect.DeepEqual(vetoCfg.ReplyPolicy, freshCfg.ReplyPolicy))
+				visItem, visDenied := checkVisLocked(live, freshCfg.Visibility)
+				b.mu.Unlock()
+				if visDenied {
+					return assistantwire.InboxConfig{}, false, visItem, errCannotReply
+				}
+				return freshCfg, changed, InboxItem{}, nil
+			}
+			if legacyReplyPolicyConfig(vetoCfg.ReplyPolicy) {
+				vetoErr = s.vetoEditedReply(ctx, id, in, vetoCfg.ReplyPolicy)
+				freshCfg, configChanged, visItem, err := recheckFresh(errReplyPolicyDenied)
+				if err != nil {
+					return visItem, err
+				}
+				if vetoErr != nil {
+					return InboxItem{}, vetoErr
+				}
+				if configChanged || checkAgentHandbackDenied(func(l *InboxItem, g *InboxSuggestion) error { return replyPolicyActionGate(l, g, freshCfg.ReplyPolicy) }) {
+					return InboxItem{}, errReplyPolicyDenied
+				}
+				inboxCfg, haveFreshCfg = freshCfg, true
+			} else {
+				vetoPolicy := compileReplyPolicy(vetoCfg.ReplyPolicy)
+				b.mu.Lock()
+				vetoApplies := vetoPolicy.appliesToItem(b.items[id])
+				b.mu.Unlock()
+				if edited && vetoApplies {
+					preVeto, vetoErr = s.gateReplyPolicySend(ctx, vetoPolicy, itemData, strings.TrimSpace(*in.Text))
+				}
+				freshCfg, configChanged, visItem, err := recheckFresh(errReplyPolicyBlocked)
+				if err != nil {
+					return visItem, err
+				}
+				freshPolicy := compileReplyPolicy(freshCfg.ReplyPolicy)
+				recordVeto := vetoErr != nil && policyReply && !configChanged && freshPolicy.enabled &&
+					reflect.DeepEqual(vetoCfg.ReplyPolicy, freshCfg.ReplyPolicy)
+				if (vetoErr != nil || configChanged) && !recordVeto {
+					return InboxItem{}, errReplyPolicyBlocked
+				}
+				if vetoErr == nil && checkAgentHandbackDenied(func(l *InboxItem, g *InboxSuggestion) error {
+					return verifyReplyPolicySuggestionLocked(l, g, nil, freshPolicy)
+				}) {
+					return InboxItem{}, errReplyPolicyBlocked
+				}
+				inboxCfg, haveFreshCfg = freshCfg, true
+			}
+		} else if it != nil {
+			// Local to-do/conclusion operations need fresh configuration only when a visibility boundary is configured.
+			// With no such boundary, retain upstream's behavior during a reply-policy configuration outage.
+			freshCfg, err := s.inboxConfigFresh(ctx)
+			if err != nil {
+				if inboxCfg.Visibility != nil {
+					return InboxItem{}, errCannotReply
+				}
+			} else {
+				inboxCfg, haveFreshCfg = freshCfg, true
+			}
+		}
+	}
+	enabled := inboxCfg.Agent.Enabled
+	policy := compileReplyPolicy(inboxCfg.ReplyPolicy)
 	b := &s.inbox
 	b.mu.Lock()
 	it := b.items[id]
@@ -96,19 +293,21 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		b.mu.Unlock()
 		return InboxItem{}, errNoInboxItem
 	}
+	unlockListed := func(err error) (InboxItem, error) {
+		out := it.listed()
+		b.mu.Unlock()
+		return out, err
+	}
 	g := currentSuggestion(it)
 	switch {
 	case !it.open():
 		b.mu.Unlock()
 		return InboxItem{}, errInboxItemDone
-	case g == nil && (in.Version != 0 || in.Action != suggestInstruct):
-		out := it.listed()
-		b.mu.Unlock()
-		return out, errSuggestionStale
-	case g != nil && g.Version != in.Version:
-		out := it.listed()
-		b.mu.Unlock()
-		return out, errSuggestionStale
+	case g == nil && (in.Version != 0 || in.Action != suggestInstruct), g != nil && g.Version != in.Version:
+		return unlockListed(errSuggestionStale)
+	}
+	if inboxVisibilityWithMembersExcludedLocked(b, it, inboxCfg.Visibility) && in.Action != suggestReject {
+		return unlockListed(errCannotReply)
 	}
 	text := ""
 	if g != nil {
@@ -117,13 +316,47 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 	if in.Text != nil && strings.TrimSpace(*in.Text) != "" {
 		text = strings.TrimSpace(*in.Text)
 	}
-	if !full && (g == nil || in.Action != suggestConfirm || g.Kind == SuggestAgent || g.Kind == SuggestTodo || g.Handback || len(g.Changes) > 0 || assistantwire.AsksAgent(text)) {
+	if !full && (g == nil || in.Action != suggestConfirm || g.Kind == SuggestAgent || g.Kind == SuggestTodo || g.Kind == SuggestHandoff || g.Handback || len(g.Changes) > 0 || !haveFreshCfg || inboxCfg.AgentPrefixesUnreadable || assistantwire.AsksAgentWith(text, inboxCfg.AgentPrefixes)) {
 		b.mu.Unlock()
 		return InboxItem{}, errAnswerOnly
+	}
+	if g != nil && in.Action == suggestConfirm && !replySuggestionTargetChanged(it, g) && legacyReplyPolicyConfig(inboxCfg.ReplyPolicy) {
+		if err := replyPolicyActionGate(it, g, inboxCfg.ReplyPolicy); err != nil {
+			return unlockListed(err)
+		}
+	}
+	if g != nil && g.Kind == SuggestReply && in.Action == suggestConfirm && !g.Handback {
+		return s.confirmSuggestionReplyLocked(ctx, it, g, in, inboxCfg.ReplyPolicy, policy, preVeto, vetoErr)
+	}
+	if in.SelectedSender != "" {
+		return unlockListed(errInboxInvalidSender)
+	}
+	ownerPromise := it.Connector != nil && it.Connector.OwnerPromise != nil
+	if ownerPromise && g != nil && g.Kind == SuggestTodo && in.Action == suggestReject {
+		write := beginWrite(it)
+		it.Suggestion = nil
+		b.file(it, time.Now(), "dismissed")
+		b.settle(write)
+		b.mu.Unlock()
+		if s.saveWrites(ctx, []*inboxWrite{write}, "the dismissed promise")[it.ID] {
+			return InboxItem{}, errInboxNotPersisted
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return it.listed(), nil
 	}
 	if g != nil && g.Conversation != nil {
 		resetInboxFollowChecks(it)
 		return s.actOnHandedSuggestion(ctx, it, g, in, text) // it lets b.mu go
+	}
+	var todoFields db.PersonalTodoFieldsEdit
+	if g != nil && g.Kind == SuggestTodo && in.Action == suggestConfirm && !g.Handback {
+		var err error
+		todoFields, err = inboxTodoFields(in.Section)
+		if err != nil {
+			b.mu.Unlock()
+			return InboxItem{}, err
+		}
 	}
 	w := beginWrite(it)
 	resetInboxFollowChecks(it)
@@ -134,37 +367,55 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 	l := b.userLang()
 	edited := g != nil && text != g.Text
 	// The suggestion is taken now, under the lock: a second confirmation of it (another device, a retry) is stale.
+	if g != nil && g.OnDemand && (in.Action == suggestReject || in.Action == suggestInstruct) {
+		rememberRejectedReplyDraft(it, g.Text)
+	}
 	it.Suggestion = nil
+	if in.Action == suggestConfirm || in.Action == suggestReject {
+		it.ReplyInstruction = nil
+	}
 	if it.Agent.State == AgentDrafted {
 		it.Agent.State = AgentSkipped
 	}
 	execute := g != nil && in.Action == suggestConfirm && !g.Handback
 	switch {
 	case in.Action == suggestReject:
+		it.ReplyInstruction = nil
+		if g.OnDemand {
+			it.RejectedReplyDraft = g.Text // legacy single-value field; keep it for stored-row compatibility
+			it.RejectedReplyDrafts = append(it.RejectedReplyDrafts, g.Text)
+		}
 		b.chainAdd(it, rejectedEntry(l, g.Text, now))
+		b.flushInboxWakes(it, now)
 		b.tell(it, inboxNote{Name: prompts.NoteRejected, Text: g.Text}, true, now)
 		b.setHandling(it, HandlingLooking, "", now)
 	case in.Action == suggestInstruct:
 		words := strings.TrimSpace(*in.Text)
 		b.chainAdd(it, instructedEntry(l, words, now))
+		instruction := it.Chain[len(it.Chain)-1]
+		it.ReplyInstruction = &instruction
+		b.flushInboxWakes(it, now)
 		b.tell(it, inboxNote{Name: prompts.NoteInstructed, Text: words}, true, now)
 		b.setHandling(it, HandlingLooking, "", now)
 	case !execute: // handback: the conversation does it
 		b.chainAdd(it, confirmedEntry(l, text, edited, now))
+		b.flushInboxWakes(it, now)
 		b.tell(it, inboxNote{Name: prompts.NoteHandback, Text: text, Edited: edited}, true, now)
 		b.setHandling(it, HandlingLooking, "", now)
 	case g.Kind == SuggestConclusion:
 		b.chainAdd(it, confirmedEntry(l, text, false, now))
 		b.setHandling(it, HandlingDone, "", now)
 		b.file(it, now, "user")
+	case g.Kind == SuggestHandoff:
+		delete(b.listMemo.kept, it.ID)
 	default:
 		b.chainAdd(it, confirmedEntry(l, text, edited, now))
 	}
 	if !enabled && !execute {
-		b.releaseInboxAgent(it, HandlingFailed, i18n.T(b.userLang(), "assistant-inbox_agent.disabled"), now)
+		b.releaseInboxAgent(it, HandlingFailed, i18n.T(b.userLang(), "assistant-inbox_agent.disabled"), now, false)
 		b.settle(w)
 	}
-	last := it.Last
+	last, externalAsked := it.Last, it.ExternalAsked
 	b.mu.Unlock()
 	if !execute || g.Kind == SuggestConclusion {
 		if !enabled && !execute {
@@ -185,12 +436,29 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 	if g.Kind == SuggestAgent {
 		return s.confirmAgent(ctx, it, g, text, edited)
 	}
+	if g.Kind == SuggestHandoff {
+		return s.confirmHandoff(ctx, it, g, text, edited, in.ClientID)
+	}
 	if g.Kind == SuggestTodo {
 		due := g.Due
 		if in.Due != nil {
 			due = strings.TrimSpace(*in.Due)
 		}
-		return s.confirmTodo(ctx, it, text, due)
+		var sourceNote *string
+		if externalAsked != "" && g.SourceOf == externalAsked {
+			sourceNote = &g.Note
+		}
+		out, err := s.confirmTodo(ctx, it, text, due, todoFields, sourceNote)
+		if err != nil {
+			b.mu.Lock()
+			if b.items[id] == it && it.open() && it.Suggestion == nil && it.SuggestSeq == g.Version {
+				// The same card can retry a failed task write. A new
+				// suggestion or any explicit filing has priority.
+				it.Suggestion = g
+			}
+			b.mu.Unlock()
+		}
+		return out, err
 	}
 	return s.confirmReply(ctx, it, g, text, edited, last, in.ClientID)
 }
@@ -201,6 +469,16 @@ func confirmedEntry(l i18n.Lang, text string, edited bool, now time.Time) InboxC
 		key = "assistant-inbox_chain.confirmed_edited"
 	}
 	return InboxChainEntry{Kind: ChainConfirmed, At: now.UTC(), Text: i18n.T(l, key), Detail: text, Edited: edited}
+}
+
+func rememberRejectedReplyDraft(it *InboxItem, text string) {
+	if it == nil || text == "" {
+		return
+	}
+	it.RejectedReplyDraft = text
+	if !slices.Contains(it.RejectedReplyDrafts, text) {
+		it.RejectedReplyDrafts = append(it.RejectedReplyDrafts, text)
+	}
 }
 
 func rejectedEntry(l i18n.Lang, text string, now time.Time) InboxChainEntry {
@@ -227,7 +505,7 @@ func (s *Service) confirmReply(ctx context.Context, it *InboxItem, g *InboxSugge
 		err = errMailReplyTargetChanged
 	} else {
 		// Non-mail suggestions keep their legacy path; new mail suggestions always name a target.
-		_, err = s.replyInboxDo(ctx, it.ID, text, clientID, false, false, g.Changes...)
+		_, err = s.replyInboxDoMentions(ctx, it.ID, text, clientID, false, false, activeReplyMentions(text, g.Mentions), g.Changes...)
 	}
 	b := &s.inbox
 	now := time.Now()
@@ -256,16 +534,33 @@ func (s *Service) confirmAgent(ctx context.Context, it *InboxItem, g *InboxSugge
 	b.mu.Lock()
 	self := it.Agent.SessionID
 	b.mu.Unlock()
-	machine := g.MachineID
-	if machine == "" {
-		machine = s.settings(ctx).MachineID
-	}
-	cwd := g.Cwd
-	if cwd == "" {
-		cwd = "~"
-	}
+	hubMachine := s.settings(ctx).MachineID
+	machine, cwd := cmp.Or(g.MachineID, hubMachine), cmp.Or(g.Cwd, "~")
 	args, _ := json.Marshal(map[string]string{"machine": machine, "cwd": cwd, "prompt": text})
-	res, err := s.runTool(ctx, s.settings(ctx).MachineID, self, "agent_start", args)
+	// Settings resolution can block. Reauthorize the live item and exact suggestion immediately before agent_start.
+	freshCfg, err := s.queryInboxConfig(ctx)
+	if err != nil {
+		err = errReplyPolicyBlocked
+	} else {
+		b.mu.Lock()
+		var legacyErr error
+		if legacyReplyPolicyConfig(freshCfg.ReplyPolicy) {
+			legacyErr = replyPolicyActionGate(it, g, freshCfg.ReplyPolicy)
+		}
+		switch {
+		case inboxVisibilityWithMembersExcludedLocked(b, it, freshCfg.Visibility):
+			err = errCannotReply
+		case legacyErr != nil:
+			err = legacyErr
+		case verifyReplyPolicySuggestionLocked(it, g, nil, compileReplyPolicy(freshCfg.ReplyPolicy)) != nil:
+			err = errReplyPolicyBlocked
+		}
+		b.mu.Unlock()
+	}
+	res := ""
+	if err == nil {
+		res, err = s.runTool(ownerConfirmed(ctx), hubMachine, self, "agent_start", args)
+	}
 	enabled := s.inboxConfig(ctx).Agent.Enabled
 	now := time.Now()
 	b.mu.Lock()
@@ -287,7 +582,7 @@ func (s *Service) confirmAgent(ctx context.Context, it *InboxItem, g *InboxSugge
 		_ = res
 	}
 	if !enabled {
-		b.releaseInboxAgent(it, HandlingFailed, i18n.T(b.userLang(), "assistant-inbox_agent.disabled"), now)
+		b.releaseInboxAgent(it, HandlingFailed, i18n.T(b.userLang(), "assistant-inbox_agent.disabled"), now, false)
 	}
 	out := it.listed()
 	b.mu.Unlock()

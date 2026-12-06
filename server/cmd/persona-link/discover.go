@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/clitext"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/mdns"
 )
@@ -55,15 +57,27 @@ func browseCompatibleHubs(ctx context.Context, d time.Duration) ([]foundHub, err
 					return
 				}
 				port := e.Port
-				if p, err := strconv.Atoi(e.TXT["tls"]); err == nil && p > 0 {
+				if p, err := strconv.Atoi(e.TXT["tls"]); err == nil && p > 0 && p <= 65535 {
 					port = p
 				}
-				h := foundHub{HubID: id, Name: clip(e.TXT["name"], 60), Version: clip(e.TXT["v"], 60)}
+				if port < 1 || port > 65535 {
+					delete(hubs[service], id)
+					return
+				}
+				h := foundHub{
+					HubID:     id,
+					Name:      clip(e.TXT["name"], 60),
+					Version:   clip(e.TXT["v"], 60),
+					Addresses: []string{},
+				}
 				for _, a := range e.Addrs {
-					if a.Is6() && a.Zone() != "" {
-						continue // link-local: only usable with its interface
+					if !a.IsValid() || (a.Is6() && (a.Zone() != "" || a.IsLinkLocalUnicast())) {
+						continue // invalid or link-local: only usable with its interface
 					}
-					h.Addresses = append(h.Addresses, "https://"+net.JoinHostPort(a.Unmap().String(), strconv.Itoa(port)))
+					addr := "https://" + net.JoinHostPort(a.Unmap().String(), strconv.Itoa(port))
+					if !slices.Contains(h.Addresses, addr) {
+						h.Addresses = append(h.Addresses, addr)
+					}
 				}
 				slices.SortStableFunc(h.Addresses, func(a, b string) int { return addressRank(a) - addressRank(b) })
 				if hubs[service] == nil {
@@ -102,16 +116,7 @@ func browseCompatibleHubs(ctx context.Context, d time.Duration) ([]foundHub, err
 		out = append(out, h)
 	}
 	slices.SortFunc(out, func(a, b foundHub) int {
-		if a.Name != b.Name {
-			if a.Name < b.Name {
-				return -1
-			}
-			return 1
-		}
-		if a.HubID < b.HubID {
-			return -1
-		}
-		return 1
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.HubID, b.HubID))
 	})
 	return out, nil
 }
@@ -149,14 +154,14 @@ func discover(e *env, args []string) error {
 			return errUsage
 		}
 		s, err := strconv.ParseFloat(v, 64)
-		if err != nil || s <= 0 || s > 60 {
-			return fmt.Errorf("--wait %q：要 0 到 60 秒", v)
+		if err != nil || !(s > 0 && s <= 60) {
+			return link.NewTextError("link-cli.discover_wait_invalid", nil, i18n.Args{"value": strconv.Quote(v)})
 		}
 		wait, i = time.Duration(s*float64(time.Second)), next
 	}
 	hubs, err := browseHubs(context.Background(), wait)
 	if err != nil {
-		return fmt.Errorf("在局域网里找不了 hub（mDNS）：%w", err)
+		return link.NewTextError("link-cli.discover_failed", err)
 	}
 	if hubs == nil {
 		hubs = []foundHub{}
@@ -168,7 +173,7 @@ func discover(e *env, args []string) error {
 			return err
 		}
 	} else if len(hubs) == 0 {
-		fmt.Fprintf(e.stdout, "%s内局域网里没听到 hub（mDNS；Docker 桥接网络里的 hub 听不到）。\n", duration(wait))
+		fmt.Fprintln(e.stdout, terminalText("link-cli.discover_none", i18n.Args{"duration": duration(wait)}))
 	} else {
 		// What a hub advertises is any LAN host's text, printed above the installer's question: inert, one line per hub.
 		for _, h := range hubs {
@@ -180,7 +185,7 @@ func discover(e *env, args []string) error {
 			if len(h.Addresses) > 0 {
 				addr = " · " + clitext.Inert(h.Addresses[0])
 			}
-			fmt.Fprintf(e.stdout, "hub「%s」%s\n", clitext.Inert(name), addr)
+			fmt.Fprintln(e.stdout, terminalText("link-cli.discover_hub", i18n.Args{"name": clitext.Inert(name), "address": addr}))
 		}
 	}
 	if len(hubs) == 0 {

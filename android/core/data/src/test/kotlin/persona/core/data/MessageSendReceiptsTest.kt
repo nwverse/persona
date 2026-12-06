@@ -11,6 +11,7 @@ import java.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MessageSendReceiptsTest {
+    @get:org.junit.Rule val shadowParity = ShadowParityRule()
     private val key = SessionKey("computer", "chat")
     private val at = Instant.parse("2026-11-12T10:00:00Z")
     private val row = Session(key.machineId, key.sessionId, status = "idle")
@@ -34,6 +35,17 @@ class MessageSendReceiptsTest {
         assertTrue("late receipts cannot resurrect a completed projection", state.receipts.value.isEmpty())
         state.event(event(id = "new-operation", nanos = 3))
         assertTrue(state.receipts.value.single().processing)
+    }
+
+    @Test fun keptReceiptIsTerminalWithoutProcessingOrDelivery() {
+        val state = reducer()
+        state.sessions(listOf(row))
+        state.event(event("kept"))
+        val kept = state.receipts.value.single()
+        assertEquals("kept", kept.state)
+        assertFalse(kept.processing)
+        state.sessions(listOf(row.copy(status = "working", state = "working")))
+        assertTrue(state.receipts.value.isEmpty())
     }
 
     @Test fun anEchoBeforeHttpKeepsReceiptWithoutRestoringTheOutboxBubble() = runTest {
@@ -386,5 +398,25 @@ class MessageSendReceiptsTest {
         advanceTimeBy(3_001)
         runCurrent()
         assertEquals(MessageTransportResult.Accepted, missing.await())
+    }
+
+    @Test fun undeliveredSessionRowClosesMatchingProcessingReceiptWithoutDroppingKept() {
+        val state = reducer()
+        state.event(event("processing", id = "MSG-1"))
+        state.event(event("kept", id = "MSG-2"))
+        assertTrue(state.receipts.value.any { it.clientMessageId == "MSG-1" && it.processing })
+        assertTrue(state.receipts.value.any { it.clientMessageId == "MSG-2" && it.state == "kept" })
+
+        val updated = row.copy(
+            status = "working",
+            state = "working",
+            undelivered = listOf(
+                UndeliveredMessage("msg-1", "Queued 1", state = "waiting", reason = UndeliveredReason.QUEUED),
+                UndeliveredMessage("msg-2", "Queued 2", state = "waiting", reason = UndeliveredReason.QUEUED),
+            ),
+        )
+        state.sessions(listOf(updated))
+        assertFalse("processing receipt owned by Session.undelivered must close", state.receipts.value.any { it.clientMessageId == "MSG-1" })
+        assertTrue("kept receipt stays available for detail refresh triggers", state.receipts.value.any { it.clientMessageId == "MSG-2" && it.state == "kept" })
     }
 }

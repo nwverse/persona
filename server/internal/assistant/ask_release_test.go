@@ -1,25 +1,21 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A waiting ask_user lets go of its turn when a message from elsewhere waits for its conversation (#7392,
 // ask_release.go). All ids are placeholders.
-
-func releaseAfter(t *testing.T, d time.Duration) {
-	t.Helper()
-	old := askReleaseAfter
-	askReleaseAfter = d
-	t.Cleanup(func() { askReleaseAfter = old })
-}
 
 // askHeld has c1x1x1 ask with ask_user (waiting, the default) while its turn runs, and returns the card and where the
 // call's result comes.
@@ -254,11 +250,15 @@ func TestALetGoQuestionsCardOutlivesItsTurnOnTheQueue(t *testing.T) {
 		return false
 	}
 	waitFor(t, "the hub told the card is resumable", shownResumable)
+	underWay := pushesUnderWay()
 	a.s.NodeDetached("mac")
 	if _, up := a.s.pendingIx(ix.ID); !up {
 		t.Fatal("the node's connection ending took the card down")
 	}
-	time.Sleep(50 * time.Millisecond)
+	// NodeDetached returns once its own work is done, but a push it decided on goes out on a goroutine (deliver): every
+	// push still on its way has to land before the count says anything. This relies on NodeDetached deciding its pushes
+	// before it returns; a push handed to another long-lived goroutine (over a channel, say) would not be counted here.
+	waitFor(t, "the pushes under way to land", func() bool { return underWay() == 0 })
 	if n := len(a.f.pushed()); n != 1 {
 		t.Fatalf("%d pushes, want the card's one", n)
 	}
@@ -295,6 +295,35 @@ func TestALetGoQuestionsCardOutlivesItsTurnOnTheQueue(t *testing.T) {
 	waitFor(t, "the question gone once its answer went", func() bool { return len(next.pendingQuestions()) == 0 })
 }
 
+// pushesUnderWay, called just before a call, counts the pushes the call set off that have not reached the hub yet:
+// the goroutines deliver starts to hand one over, notifyInteraction's while it asks Persona Link first, and the ones
+// the calling goroutine started since (a push sent off on one of the call's own). A goroutine is listed from its go
+// statement until it returns, and a "created by" line names the function with the go statement (one with a go statement
+// is never inlined), so once the call has returned and this is 0, every push it set off is in the hub's pushes. The
+// functions are named through method expressions, so renaming one cannot leave this counting nothing.
+func pushesUnderWay() func() int {
+	var pushers []string
+	for _, by := range []any{(*Service).deliver, (*Service).notifyInteraction} {
+		pushers = append(pushers, "\ncreated by "+runtime.FuncForPC(reflect.ValueOf(by).Pointer()).Name()+" in goroutine ")
+	}
+	gs := goroutineStacks()
+	before := map[string]bool{}
+	for _, g := range gs {
+		before[goroutineID(g)] = true
+	}
+	startedHere := " in goroutine " + goroutineID(gs[0]) + "\n" // the calling goroutine is the first
+	return func() int {
+		n := 0
+		for _, g := range goroutineStacks() {
+			pusher := strings.Contains(g, pushers[0]) || strings.Contains(g, pushers[1])
+			if pusher || !before[goroutineID(g)] && strings.Contains(g, startedHere) {
+				n++
+			}
+		}
+		return n
+	}
+}
+
 // askLaterSpokeOrKept: a record of question id is kept among the questions asked without waiting (ask_later.go).
 func (s *Service) askLaterSpokeOrKept(id string) bool {
 	b := &s.askLaters
@@ -306,8 +335,4 @@ func (s *Service) askLaterSpokeOrKept(id string) bool {
 		}
 	}
 	return false
-}
-
-func TestGoldenAskRelease(t *testing.T) {
-	golden(t, "ask_release.tool_result", prompts.RenderQuestionReleased(prompts.QuestionAskedLater{ID: "ix_0a1b2c", Until: "11-08 17:04"}))
 }

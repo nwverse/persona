@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.Interaction
+import persona.core.contracts.JsonCodec
 import persona.core.contracts.Session
 import persona.core.contracts.Todo
 import persona.core.contracts.api.AssistantManagerChoice
@@ -14,7 +15,7 @@ import persona.core.contracts.api.ManagerRoster
 import persona.core.domain.inbox.InboxInteraction
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.sort.AgentPreferences
-import persona.feature.inbox.InboxRecord
+import persona.core.inbox.InboxRecord
 
 /**
  * The shell's counts (Root.kt through [ShellCounts], docs/assistant/managers.md "Clients"): beside the pages only the
@@ -22,6 +23,22 @@ import persona.feature.inbox.InboxRecord
  * button when another assistant than the current one has something waiting.
  */
 class ShellCountsTest {
+    @Test fun foldedChildrenCountOnceEvenBeforeTheParentPageHasLoaded() {
+        val parent = Session("box", "p", state = "idle", children = persona.core.contracts.SessionChildren(2, needsYou = 2))
+        val child = Session("box", "child", state = "needs_you", foldedUnder = "p")
+        val cards = listOf(Interaction("first", "box", "child", foldedUnder = "p"),
+            Interaction("second", "box", "other", foldedUnder = "p"))
+        for (rows in listOf(listOf(parent, child), listOf(child), emptyList())) {
+            val counts = ShellCounts(on(null), rows, AgentPreferences())
+            assertEquals(1, counts.agentsWaiting(cards))
+            assertEquals(1, counts.waiting(roster, cards)["assistant"])
+        }
+        val muted = ShellCounts(on(null), listOf(parent, child), AgentPreferences(sessions = listOf("box/p")))
+        assertEquals(0, muted.agentsWaiting(cards))
+        assertFalse("assistant" in muted.waiting(roster, cards))
+        assertEquals("child", cards.first().sessionId)
+    }
+
     private val roster = ManagerRoster(listOf(
         HubManager("assistant", "助手", online = true, isDefault = true, builtin = true),
         HubManager("m-2", "工作", online = true, inboxNeedsYou = 2),
@@ -79,6 +96,40 @@ class ShellCountsTest {
         assertEquals(1, default.agentsWaiting(cards.filter(default::owned)))
         // A card on no session counts by itself.
         assertEquals(3, work.agentsWaiting(mine + Interaction("c6", "mac", "")))
+    }
+
+    @Test fun directoryHiddenCardsAndTerminalWaitsDoNotCount() {
+        val hidden = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"box","session_id":"hidden","state":"needs_you","hidden_by_directory":true}""",
+        )
+        val hiddenTerminal = hidden.copy(sessionId = "hidden-terminal")
+        val visible = Session("box", "visible", state = "needs_you", manager = "m-2")
+        val rows = listOf(hidden, hiddenTerminal, visible)
+        val pending = listOf(Interaction("hidden-card", "box", "hidden"))
+        val default = ShellCounts(on(null), rows, AgentPreferences())
+        val work = ShellCounts(on("m-2"), rows, AgentPreferences())
+
+        assertFalse(default.countsCard(pending.single()))
+        assertEquals(0, default.agentsWaiting(pending))
+        assertEquals(listOf(visible.key), work.agentRows(emptyList()).map { it.key })
+        assertEquals(mapOf("m-2" to 3), work.waiting(roster, pending))
+        assertFalse(work.othersWaiting(roster, pending))
+    }
+
+    @Test fun foldingCannotMakeAHiddenCardCountUnderItsParentOrReviveAHiddenHome() {
+        val parent = Session("box", "visible", state = "idle")
+        val hiddenSide = Session("box", "hidden-side", state = "needs_you", hiddenByDirectory = true,
+            foldedUnder = parent.sessionId, foldedAs = "side")
+        val hiddenHome = Session("box", "hidden-home", state = "idle", hiddenByDirectory = true)
+        val visibleChild = Session("box", "visible-child", state = "needs_you", foldedUnder = hiddenHome.sessionId)
+        val pending = listOf(
+            Interaction("hidden-side-card", "box", hiddenSide.sessionId, foldedUnder = parent.sessionId),
+            Interaction("visible-child-card", "box", visibleChild.sessionId, foldedUnder = hiddenHome.sessionId),
+        )
+        val counts = ShellCounts(on(null), listOf(parent, hiddenSide, hiddenHome, visibleChild), AgentPreferences())
+
+        assertTrue(counts.agentRows(pending).isEmpty())
+        assertFalse("assistant" in counts.waiting(roster, pending))
     }
 
     /**

@@ -5,13 +5,14 @@
 // nothing. The node checks all three against its screen and stops, changing nothing, when they disagree.
 import { api, ApiError, errorText, sessionPath } from "./api";
 import { t } from "../i18n";
-import { stateOf } from "./format";
+import { activityOf } from "./format";
 import type { Item, Session } from "./types";
 import { stateName } from "./state-labels";
 import { injectedOf } from "./injected";
 import { sourceOf } from "./message-source";
 
 export type RewindRestore = "conversation" | "code_and_conversation";
+export type RewindReason = "rewind" | "edit";
 
 export interface RewindTarget {
   /** The message as the transcript has it (Claude's own words for it, tags and all). */
@@ -20,6 +21,14 @@ export interface RewindTarget {
   occurrence: number;
   /** How many of your messages came after it. */
   promptsAfter: number;
+  /** Exact transcript item ID (`<uuid>#0`), used when supported by the server (#18238). */
+  targetItemId?: string;
+}
+
+export interface RewindRequestOptions {
+  targetItemId?: string;
+  expectedHistory?: string;
+  reason?: RewindReason;
 }
 
 export interface RewindResult {
@@ -29,6 +38,12 @@ export interface RewindResult {
   code_restored: boolean;
   /** Claude's input box was emptied: the message is in the app's composer instead. */
   input_cleared: boolean;
+  /** Archived branch created by the hub before rewinding (#18238). */
+  branch_id?: string;
+  /** Branch group ID linking archived versions with the replacement message (#18238). */
+  branch_group_id?: string;
+  /** New transcript history token after the rewind (#18238). */
+  history?: string;
 }
 
 /** One message of yours, as Claude Code lists it in /rewind: the lines of one transcript entry are one message. */
@@ -57,12 +72,14 @@ export function promptsOf(items: Item[]): Prompt[] {
 }
 
 /** Only the actual last prompt can be recalled. Do not skip image-only, injected or incomplete inputs and rewind
- *  an earlier turn instead. Binary images cannot be restored by the text draft path. */
+ *  an earlier turn instead. Binary images cannot be restored by the text draft path. A last prompt Claude Code took
+ *  back (withdrawn, #24231) is not in its conversation or its /rewind list, and the chat does not draw it: nothing to
+ *  edit (the tab that sent it already has the words back). It still counts in promptsOf, as the node counts it. */
 export function lastEditablePrompt(items: Item[]): Prompt | null {
   const last = promptsOf(items).at(-1);
   if (!last?.raw.trim()) return null;
   const blocks = items.filter((it) => entryOf(it) === entryOf(last));
-  if (blocks.some((it) => it.kind === "image" || it.full_size || it.from || injectedOf(it) || sourceOf(it, null))) return null;
+  if (blocks.some((it) => it.withdrawn || it.kind === "image" || it.full_size || it.from || injectedOf(it) || sourceOf(it, null))) return null;
   return last;
 }
 
@@ -83,12 +100,22 @@ export function rewindTarget(items: Item[], messageId: string): RewindTarget | n
 
 /** Why "Rewind to here" is off for this session ("" when it is on). Short: it is the hint on the menu row. */
 export function rewindBlock(session: Session | undefined, busy: boolean): string {
-  const supported = session?.capabilities?.rewind ?? Boolean(session && !session.source_kind && (!session.agent || session.agent === "claude"));
-  if (!session || session.assistant || !supported) return t("rewind.unsupported");
-  const state = stateOf(session);
-  if (state === "offline" || session.starting) return stateName("offline");
+  const isAssistant = Boolean(session?.assistant);
+  const supported = !session || session.is_subagent || session.session_id.includes("@") || session.guest
+    ? false
+    : isAssistant
+      ? session.capabilities?.rewind === true
+      : (session.capabilities?.rewind ?? Boolean(!session.source_kind && (!session.agent || session.agent === "claude")));
+  if (!session || !supported) return t("rewind.unsupported");
+  const state = activityOf(session);
+  // Headless Assistant conversations release idle processes between turns (state === "offline"); rewind & edit still work (#22457).
+  if (!isAssistant && (state === "offline" || session.starting)) return stateName("offline");
+  if (session.switching) return t("chat-rewind-edit.block_switching");
   if (state === "needs_you" || (session.pending_interactions ?? 0) > 0) return stateName("needs_you");
-  if (busy || state === "working") return stateName("working");
+  if (busy || state === "working" || (isAssistant && session.starting) || session.compaction?.state === "running") return stateName("working");
+  if ((session.queued?.length ?? 0) > (session.queued_relayed ?? 0) || session.pending_input || session.undelivered?.some((m) => m.state === "waiting")) {
+    return t("chat-rewind-edit.block_queued");
+  }
   return "";
 }
 
@@ -96,15 +123,27 @@ export function rewindBlock(session: Session | undefined, busy: boolean): string
 export function rewindFailure(e: unknown): string {
   if (e instanceof ApiError && (e.status === 404 || e.status === 405) && e.code !== "gone") return t("rewind.hub_unsupported");
   if (e instanceof ApiError && e.status === 403) return t("rewind.needs_full_device");
+  if (e instanceof ApiError && e.code === "rewind_before_compact") return t("chat-rewind-edit.error_before_compact");
+  if (e instanceof ApiError && e.code === "rewind_retired_segment") return t("chat-rewind-edit.error_retired_segment");
   return errorText(e);
 }
 
 /** Asks the node to go back to before the message. Rejects with the reason in the error's message. */
-export async function rewindSession(mid: string, sid: string, target: RewindTarget, restore: RewindRestore): Promise<RewindResult> {
+export async function rewindSession(mid: string, sid: string, target: RewindTarget, restore: RewindRestore, opts?: RewindRequestOptions): Promise<RewindResult> {
+  const targetItemId = opts?.targetItemId ?? target.targetItemId;
+  const body: Record<string, unknown> = {
+    prompt: target.prompt,
+    occurrence: target.occurrence,
+    prompts_after: target.promptsAfter,
+    restore,
+  };
+  if (targetItemId) body.target_item_id = targetItemId;
+  if (opts?.expectedHistory) body.expected_history = opts.expectedHistory;
+  if (opts?.reason) body.reason = opts.reason;
   try {
     return await api<RewindResult>(`${sessionPath(mid, sid)}/rewind`, {
       method: "POST",
-      json: { prompt: target.prompt, occurrence: target.occurrence, prompts_after: target.promptsAfter, restore },
+      json: body,
     });
   } catch (e) {
     throw new Error(rewindFailure(e));

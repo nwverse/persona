@@ -9,7 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-// Codex's TUI (codex-cli 0.153 / 0.163, a compatible CLI alike) read off its screen: which view has the keyboard, what its input
+// Codex's TUI (codex-cli 0.153 / 0.163 / 0.172 / 0.174+, a compatible CLI alike) read off its screen: which view has the keyboard, what its input
 // box holds, and the two dialogs Persona answers from the phone — an approval ("Would you like to run the following
 // command?") and request_user_input's question overlay ("Question 1/2"). Layouts are the ones recorded in
 // testdata/codex-*; docs/integrations/codex.md "Questions and approvals".
@@ -34,7 +34,10 @@ type CodexScreen struct {
 	Approval *CodexApprovalDialog
 	Question *CodexQuestionDialog
 	// Queued are the messages waiting to go in once the running step ends ("↳ …" under the input preview).
-	Queued []string
+	Queued     []string
+	Working    bool // the active turn or compaction indicator near the composer
+	Compacting bool // the terminal is compacting context
+	AsyncReady bool // the native queued-question footer offers Shift+Left
 }
 
 // CodexApprovalDialog is "Would you like to …?" with the command, edits or permissions it is about and its options.
@@ -80,7 +83,9 @@ func (o CodexOption) Role() string {
 		if strings.Contains(l, "session") || strings.Contains(l, "conversation") || strings.Contains(l, "these files") {
 			return RoleSession
 		}
-	case strings.HasPrefix(l, "no, and tell codex what to do differently"), strings.HasPrefix(l, "cancel this request"):
+	case strings.HasPrefix(l, "no, and tell codex what to do differently"),
+		strings.HasPrefix(l, "no, and tell trae cli what to do differently"),
+		strings.HasPrefix(l, "cancel this request"):
 		return RoleCancel
 	case strings.HasPrefix(l, "no, continue without"), strings.HasPrefix(l, "no, but continue without"):
 		return RoleDecline
@@ -131,23 +136,67 @@ func (q *CodexQuestionDialog) Selected() *CodexOption {
 // CodexPlaceholder is the empty input box's text: on a screen read without colors it is not a draft.
 const CodexPlaceholder = "Ask Codex to do anything"
 
+// CodexStatusRow: rows are Codex's status row under its box (the model, then " · " and the directory: ~, /… or C:\…),
+// on one row or the rows a narrow pane wrapped it onto. As in codexStatusStart, the first holds the model and its
+// separator. Without its "? for shortcuts" row under it (Codex hides that while the box holds text) a read cannot tell
+// it from a draft line that looks the same, so ReadCodex keeps it in the draft; a caller that knows what the box should
+// hold may set it aside (node codexBoxShows).
+func CodexStatusRow(rows ...string) bool {
+	if len(rows) == 0 {
+		return false
+	}
+	first := strings.TrimSpace(rows[0])
+	if strings.HasPrefix(first, "·") || !strings.Contains(first, " ·") {
+		return false
+	}
+	return codexStatusRE.MatchString(strings.Join(rows, " "))
+}
+
+// CodexStatusWrapRows is how many rows the status row may take once a narrow pane wraps it.
+const CodexStatusWrapRows = codexStatusWrapRows
+
 var (
-	codexOptionRE   = lazyre.New(`^(\s*)(›\s+)?(\d+)\.\s+(\S.*)$`)
-	codexShortcutRE = lazyre.New(`\s+\((?:[a-z]|esc)\)$`)
-	codexQuestionRE = lazyre.New(`^\s*Question (\d+)/(\d+)\b`)
-	codexColumnsRE  = lazyre.New(`^(.*?\S)\s{2,}(\S.*)$`)
-	codexNumberedRE = lazyre.New(`^›\s*\d+\.\s`)
-	codexStatusRE   = lazyre.New(`^\s{2,}\S.*\s·\s(?:~[/\\]|/|[A-Za-z]:[/\\])`)
-	codexWarningRE  = lazyre.New(`\s⚠\s+\d+\s+warnings?\s+·\s+f2 to view$`)
+	codexOptionRE       = lazyre.New(`^(\s*)([›❯]\s+)?(\d+)\.\s+(\S.*)$`)
+	codexShortcutRE     = lazyre.New(`\s+\((?:[a-z]|esc)\)$`)
+	codexQuestionRE     = lazyre.New(`^\s*Question (\d+)/(\d+)\b`)
+	codexColumnsRE      = lazyre.New(`^(.*?\S)\s{2,}(\S.*)$`)
+	codexNumberedRE     = lazyre.New(`^›\s*\d+\.\s`)
+	codexStatusRE       = lazyre.New(`^\s*[^\s›»❯•◦◆✔✗■>─━·].*\s·\s(?:~(?:[/\\]|\s|$)|/|[A-Za-z]:[/\\])`)
+	codexWarningRE      = lazyre.New(`(?:^|\s)⚠\s+\d+\s+warnings?\s+·\s+f2 to view$`)
+	codexGoalHintRE     = lazyre.New(`^(?:pursuing goal|goal achieved|goal paused)\s+\([^)]+\)(?:\s+·.*)?$`)
+	codexDialogFooterRE = lazyre.New(`\b(?:to (?:confirm|cancel)|esc cancel|enter (?:to )?(?:confirm|submit))\b`)
 )
 
+// A TRAE CLI composer can hold a draft beginning with an option number. Its prompt sits directly
+// below the composer rule and ends the screen, apart from an optional model/status line.
+var traexNumberedDraftRE = lazyre.New(`^❯[ \t]+\d+\.(?:[ \t]|$)`)
+var traexSolidRuleRE = lazyre.New(`^[─━]{4,}$`)
+
+func traexNumberedDraft(lines []string) string {
+	if len(lines) < 2 {
+		return ""
+	}
+	last := lines[len(lines)-1]
+	if codexStatusRE.MatchString(last) && !numberedRE.MatchString(last) {
+		lines = withoutBlankTail(lines[:len(lines)-1])
+	}
+	if len(lines) < 2 || !traexNumberedDraftRE.MatchString(lines[len(lines)-1]) {
+		return ""
+	}
+	rule := strings.TrimSpace(lines[len(lines)-2])
+	if !traexSolidRuleRE.MatchString(rule) && !labeledRE.MatchString(rule) {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(lines[len(lines)-1], "❯"))
+}
+
 // ReadCodex reads a Codex screen, best read with its colors: without them a draft the user typed cannot be told from
-// the box's dim placeholder beyond CodexPlaceholder.
+// the box's dim placeholder beyond the known placeholder texts.
 func ReadCodex(screen string) CodexScreen {
 	raw := strings.Split(strings.ReplaceAll(screen, "\r", ""), "\n")
 	plain := make([]string, len(raw))
 	for i, l := range raw {
-		plain[i] = strings.TrimRight(strings.ReplaceAll(Plain(l), " ", " "), " ")
+		plain[i] = strings.TrimRight(strings.ReplaceAll(Plain(l), "\u00a0", " "), " ")
 	}
 	for len(plain) > 0 && strings.TrimSpace(plain[len(plain)-1]) == "" {
 		plain, raw = plain[:len(plain)-1], raw[:len(raw)-1]
@@ -156,23 +205,57 @@ func ReadCodex(screen string) CodexScreen {
 		return CodexScreen{}
 	}
 	last := strings.ToLower(strings.Join(strings.Fields(lastText(plain, 3)), " ")) // a footer the pane wrapped reads whole
-	switch {
-	case strings.Contains(strings.Join(plain[:min(3, len(plain))], "\n"), "T R A N S C R I P T") && strings.Contains(last, "q to quit"):
+	if strings.Contains(strings.Join(plain[:min(3, len(plain))], "\n"), "T R A N S C R I P T") && strings.Contains(last, "q to quit") {
 		return CodexScreen{View: CodexTranscript}
-	case strings.Contains(last, "esc to cancel") && strings.Contains(last, "to confirm"):
-		if a := codexApproval(plain); a != nil {
+	}
+	if draft := traexNumberedDraft(plain); draft != "" {
+		return CodexScreen{View: CodexComposer, Draft: draft}
+	}
+	if codexDialogFooterRE.MatchString(last) || strings.Contains(last, "clear notes") ||
+		strings.Contains(strings.Join(plain[max(0, len(plain)-80):], "\n"), "Implement this plan?") {
+		// Footer-like text above the composer, or in a Markdown quote, does not own the keyboard.
+		live := plain[dialogTop(plain):]
+		rows := strings.Split(lastText(live, 3), "\n")
+		for i, row := range rows {
+			if isBlockquote(row) {
+				rows[i] = ""
+			}
+		}
+		footer := strings.ToLower(strings.Join(strings.Fields(strings.Join(rows, " ")), " "))
+		if a := codexApproval(live); a != nil {
 			return CodexScreen{View: CodexApproval, Approval: a}
 		}
-		return CodexScreen{View: CodexDialog}
-	case strings.Contains(last, "enter to submit") || strings.Contains(last, "clear notes"):
-		if q := codexQuestion(plain); q != nil {
+		if q := codexQuestion(live); q != nil {
 			return CodexScreen{View: CodexQuestion, Question: q}
 		}
-	case strings.Contains(last, "main prompt"):
-		return CodexScreen{View: CodexAsyncPane}
+		if strings.Contains(footer, "confirm") && strings.Contains(footer, "cancel") {
+			return CodexScreen{View: CodexDialog}
+		}
 	}
-	if i := codexBox(plain); i >= 0 {
-		s := CodexScreen{View: CodexComposer, Draft: codexDraft(raw, plain, i, colorless(screen))}
+	if strings.Contains(last, "main prompt") {
+		return CodexScreen{View: CodexAsyncPane, Question: codexAsyncQuestion(plain), Compacting: strings.Contains(strings.Join(plain, "\n"), "Compacting context")}
+	}
+	if i, draftEnd := codexBoxBounds(plain); i >= 0 {
+		footerStart := codexFooterStart(plain, i, draftEnd)
+		s := CodexScreen{View: CodexComposer, Draft: codexDraft(raw, plain, i, draftEnd, footerStart, colorless(screen))}
+		s.Compacting = strings.Contains(strings.Join(plain[max(0, i-30):i], "\n"), "Compacting context")
+		footer := strings.Join(plain[max(0, i-5):i], "\n")
+		s.AsyncReady = strings.Contains(footer, "? 1 question") && (strings.Contains(footer, "⇧← to answer") || strings.Contains(footer, "shift+← to answer"))
+		for _, l := range plain[max(0, i-30):i] {
+			t := strings.TrimSpace(l)
+			body, ok := strings.CutPrefix(t, "• ")
+			if !ok {
+				body, ok = strings.CutPrefix(t, "◦ ")
+			}
+			if ok && (strings.Contains(body, "esc to interrupt") || strings.HasPrefix(body, "Compacting context")) {
+				s.Working = true
+			}
+		}
+		for _, l := range plain[footerStart:] {
+			if strings.Contains(strings.ToLower(l), "tab to queue message") {
+				s.Working = true
+			}
+		}
 		for _, l := range plain[max(0, i-30):i] {
 			if t := strings.TrimSpace(l); strings.HasPrefix(t, "↳ ") {
 				s.Queued = append(s.Queued, strings.TrimPrefix(t, "↳ "))
@@ -197,65 +280,253 @@ func lastText(lines []string, n int) string {
 	return strings.Join(out, "\n")
 }
 
-// codexBox finds the input box: the last row starting with "› " under which every row is indented (footer, popup,
-// the draft's own rows) and none is a picker's selected option. History rows start at the edge ("› " a sent message,
-// "• " the agent), so an older one does not pass for the box.
+// codexBox finds the input box: the last row starting with "› " (or "» " when /goal is active) under which every row is
+// indented (footer, popup, the draft's own rows) and none is a picker's selected option, or Codex 0.174+'s ruled
+// composer framed by column-0 solid rules above an indented or column-0 status/footer. History rows start at the edge
+// ("› " a sent message, "• " the agent), so an older one does not pass for the box.
 func codexBox(plain []string) int {
-	for i := len(plain) - 1; i >= 0; i-- {
-		l := plain[i]
-		if (l != "" && l[0] != ' ' && !strings.HasPrefix(l, "›")) || selectedRE.MatchString(l) {
-			return -1 // history or a picker under any › row: no box on screen
-		}
-		if strings.HasPrefix(l, "› ") || l == "›" {
-			if codexNumberedRE.MatchString(l) {
-				return -1
-			}
-			return i
-		}
-	}
-	return -1
+	i, _ := codexBoxBounds(plain)
+	return i
 }
 
-// codexDraft is the box's text that is not its dim placeholder: the › row and the rows right under it (a draft of
-// several lines), up to the first blank row or the TUI's bottom status. Compact layouts omit the blank separator.
-func codexDraft(raw, plain []string, i int, noColor bool) string {
-	var rows []string
-	end := len(plain)
-	if end > i+1 && codexStatusRE.MatchString(plain[end-1]) && codexWarningRE.MatchString(plain[end-1]) {
-		// 0.166 also draws one status row with a warning and no shortcuts row.
-		end--
-	} else if end > i+2 {
-		last := strings.TrimSpace(plain[end-1])
-		if (strings.HasPrefix(last, "? for shortcuts") || strings.HasPrefix(last, "← for agents · ? for shortcuts")) &&
-			codexStatusRE.MatchString(plain[end-2]) {
-			// Match the status/path and shortcut footer together at the bottom, not model names or hint text
-			// inside a multiline draft. Real text above this pair remains protected from remote input.
-			end -= 2
+// isCodexPromptRow reports whether l starts with Codex's composer prompt glyph (› or /goal mode's »).
+func isCodexPromptRow(l string) bool {
+	return strings.HasPrefix(l, "› ") || l == "›" || strings.HasPrefix(l, "» ") || l == "»"
+}
+
+// trimCodexPrompt strips a single leading Codex composer prompt glyph (› or »).
+func trimCodexPrompt(s string) string {
+	if rest, ok := strings.CutPrefix(s, "›"); ok {
+		return rest
+	}
+	if rest, ok := strings.CutPrefix(s, "»"); ok {
+		return rest
+	}
+	return s
+}
+
+// codexBoxBounds returns the composer's ›/» row and the exclusive end of its draft rows:
+// len(plain) for unruled layouts (0.153–0.172), or the bottom rule index for Codex 0.174+'s ruled layout.
+func codexBoxBounds(plain []string) (prompt, draftEnd int) {
+	for i := len(plain) - 1; i >= 0; i-- {
+		l := plain[i]
+		if (l != "" && l[0] != ' ' && !isCodexPromptRow(l)) || selectedRE.MatchString(l) {
+			break // history, a picker, or a 0.174+ bottom rule / unindented status row
+		}
+		if isCodexPromptRow(l) {
+			if codexNumberedRE.MatchString(l) {
+				return -1, -1
+			}
+			return i, len(plain)
 		}
 	}
-	for k := i; k < end; k++ {
-		if k > i && (strings.TrimSpace(plain[k]) == "" || !strings.HasPrefix(plain[k], "  ")) {
+	return codexRuledBox(plain)
+}
+
+// codexRuledBox recognizes Codex 0.174+'s composer framed by column-0 horizontal rules
+// (──── above ›/» and ──── below the draft) followed by an optional indented or column-0 status/footer.
+func codexRuledBox(plain []string) (prompt, draftEnd int) {
+	minRule := max(0, len(plain)-1-(codexStatusWrapRows+1))
+	bottom := -1
+	for i := len(plain) - 1; i >= minRule; i-- {
+		if selectedRE.MatchString(plain[i]) {
+			return -1, -1
+		}
+		if solidRE.MatchString(plain[i]) {
+			bottom = i
 			break
+		}
+	}
+	if bottom < 1 {
+		return -1, -1
+	}
+	footer := plain[bottom+1:]
+	if len(footer) > 0 && !codexRuledFooter(footer) {
+		return -1, -1
+	}
+	for i := bottom - 1; i >= 0; i-- {
+		l := plain[i]
+		if (l != "" && l[0] != ' ' && !isCodexPromptRow(l)) || selectedRE.MatchString(l) {
+			return -1, -1
+		}
+		if isCodexPromptRow(l) {
+			if codexNumberedRE.MatchString(l) {
+				return -1, -1
+			}
+			hasTopRule := i > 0 && solidRE.MatchString(plain[i-1])
+			if !hasTopRule && !(i == 0 && len(footer) > 0) {
+				return -1, -1
+			}
+			return i, bottom
+		}
+	}
+	return -1, -1
+}
+
+func codexRuledFooter(footer []string) bool {
+	if len(footer) == 0 || len(footer) > codexStatusWrapRows+1 {
+		return false
+	}
+	for _, l := range footer {
+		if strings.TrimSpace(l) == "" || selectedRE.MatchString(l) || isHistory(l) || solidRE.MatchString(l) ||
+			strings.HasPrefix(strings.TrimSpace(l), "◦ ") {
+			return false
+		}
+	}
+	if len(footer) == 1 && codexRuledFooterHint(footer[0]) {
+		return true
+	}
+	if codexRuledStatus(footer) {
+		return true
+	}
+	if len(footer) >= 2 && codexRuledFooterHint(footer[len(footer)-1]) && codexRuledStatus(footer[:len(footer)-1]) {
+		return true
+	}
+	return false
+}
+
+func codexRuledFooterHint(line string) bool {
+	if codexFooterHint(line) {
+		return true
+	}
+	last := strings.ToLower(strings.TrimSpace(line))
+	return last == "← for agents" ||
+		strings.HasPrefix(last, "plan mode") ||
+		last == "? / esc close"
+}
+
+func codexRuledStatus(rows []string) bool {
+	if len(rows) == 0 || len(rows) > codexStatusWrapRows {
+		return false
+	}
+	first := strings.TrimSpace(rows[0])
+	if first == "" || strings.HasPrefix(first, "·") || numberedRE.MatchString(rows[0]) {
+		return false
+	}
+	indented := strings.HasPrefix(rows[0], "  ")
+	joined := rows[0]
+	for _, l := range rows[1:] {
+		if indented && !strings.HasPrefix(l, "  ") {
+			return false
+		}
+		if codexDialogFooterRE.MatchString(strings.ToLower(l)) || footerRE.MatchString(l) {
+			return false
+		}
+		joined += " " + strings.TrimSpace(l)
+	}
+	return codexStatusRE.MatchString(joined)
+}
+
+func codexFooterHint(line string) bool {
+	last := strings.ToLower(strings.TrimSpace(line))
+	return strings.HasPrefix(last, "? for shortcuts") ||
+		strings.HasPrefix(last, "← for agents · ? for shortcuts") ||
+		strings.HasPrefix(last, "tab to queue message") ||
+		strings.HasPrefix(last, "← for agents · tab to queue message") ||
+		codexGoalHintRE.MatchString(last) ||
+		codexWarningRE.MatchString(line)
+}
+
+func codexSingleRowFooter(line string) bool {
+	if !codexStatusRE.MatchString(line) {
+		return false
+	}
+	return codexWarningRE.MatchString(line) || strings.Contains(strings.ToLower(line), " · tab to queue message")
+}
+
+// codexFooterStart returns the index where the composer's recognized footer begins, or len(plain) if none.
+func codexFooterStart(plain []string, i, draftEnd int) int {
+	if draftEnd < len(plain) {
+		return draftEnd + 1
+	}
+	end := len(plain)
+	if end > i+1 && codexSingleRowFooter(plain[end-1]) {
+		// 0.166+ can draw one status row with a warning or active-turn queue hint and no second footer row (#2133).
+		return end - 1
+	}
+	if end > i+2 && codexFooterHint(plain[end-1]) {
+		// Match the status/path and shortcut/queue footer together at the bottom, not model names or hint text
+		// inside a multiline draft. Real text above the footer remains protected from remote input.
+		if s := codexStatusStart(plain, i, end-1); s >= 0 {
+			return s
+		}
+	}
+	return end
+}
+
+// codexDraft is the box's text that is not its dim placeholder: the ›/» row and the rows right under it (a draft of
+// several lines), up to the bottom rule or recognized footer. With an unrecognized footer, stop at the first blank row.
+func codexDraft(raw, plain []string, i, draftEnd, footerStart int, noColor bool) string {
+	var rows []string
+	end := draftEnd
+	if end == len(plain) {
+		end = footerStart
+	}
+	for k := i; k < end; k++ {
+		if k > i {
+			if strings.TrimSpace(plain[k]) == "" {
+				if end == len(plain) {
+					break
+				}
+				rows = append(rows, "")
+				continue
+			}
+			if !strings.HasPrefix(plain[k], "  ") {
+				break
+			}
 		}
 		text := plain[k]
 		if k == i {
-			text = strings.TrimPrefix(text, "›")
+			text = trimCodexPrompt(text)
 		}
 		if !noColor {
 			text = undimmed(raw[k])
 			if k == i {
-				text = strings.TrimPrefix(strings.TrimLeft(text, " "), "›")
+				text = trimCodexPrompt(strings.TrimLeft(text, " "))
 			}
 		}
 		if t := strings.TrimSpace(text); t != "" {
 			rows = append(rows, t)
 		}
 	}
-	draft := strings.Join(rows, "\n")
-	if noColor && draft == CodexPlaceholder {
-		return ""
+	draft := strings.TrimRight(strings.Join(rows, "\n"), "\n")
+	if noColor {
+		// PlainScreen loses dim styling; compare complete placeholder text, including wrapped rows.
+		switch joinWrapped(rows) {
+		case CodexPlaceholder, "Ask a follow-up question":
+			return ""
+		}
 	}
 	return draft
+}
+
+// codexStatusWrapRows is how many rows a status row may take once the pane wraps it (model · path · thread title ·
+// profile on a narrow pane).
+const codexStatusWrapRows = 4
+
+// codexStatusStart is the first row of the status row that ends right above hint, or -1. A status row wider than
+// the pane wraps onto indented rows, so it is matched with those rows joined back, which also covers a wrap that
+// falls before the path. Rows at or above the › row at i are never part of it. The status row starts with the model
+// and its separator, so a row that starts with a separator (a continuation) or has none cannot start it: a draft
+// line such as "some text" above "· /work/example" stays a draft.
+func codexStatusStart(plain []string, i, hint int) int {
+	for k := hint - 1; k > i && k >= hint-codexStatusWrapRows; k-- {
+		t := strings.TrimSpace(plain[k])
+		if t == "" || !strings.HasPrefix(plain[k], "  ") {
+			return -1
+		}
+		if strings.HasPrefix(t, "·") || !strings.Contains(t, " ·") {
+			continue
+		}
+		joined := plain[k]
+		for _, l := range plain[k+1 : hint] {
+			joined += " " + strings.TrimSpace(l)
+		}
+		if codexStatusRE.MatchString(joined) {
+			return k
+		}
+	}
+	return -1
 }
 
 // undimmed is a colored row's text without its dim runs.
@@ -310,9 +581,16 @@ func codexOptions(plain []string, start int, columns bool) (opts []CodexOption, 
 
 // codexApproval reads the approval above the footer: its title, then reason / command / other lines, then the options.
 func codexApproval(plain []string) *CodexApprovalDialog {
+	if codexBox(plain) >= 0 {
+		return nil // a visible composer means any approval title belongs to history
+	}
 	title := -1
 	for i := len(plain) - 1; i >= 0 && i >= len(plain)-80; i-- {
-		if strings.HasPrefix(strings.TrimSpace(plain[i]), "Would you like to") {
+		if codexQuestionRE.MatchString(plain[i]) {
+			return nil // the current question owns the numbered options below it
+		}
+		t := strings.TrimSpace(plain[i])
+		if strings.HasPrefix(t, "Would you like to") || strings.HasPrefix(t, "Do you want to") || t == "Implement this plan?" {
 			title = i
 			break
 		}
@@ -418,4 +696,94 @@ func codexQuestion(plain []string) *CodexQuestionDialog {
 		return nil
 	}
 	return q
+}
+
+// codexFirstOptionRE is a Codex picker's first option, under the cursor or not ("› 1. Switch to …", "  1. Keep …").
+var codexFirstOptionRE = lazyre.New(`^[ \t]*(?:[❯›>][ \t]*)?1\.[ \t]+\S`)
+
+// CodexDialogHead is the first line of the dialog at the bottom of a Codex screen (View CodexDialog: a picker such as
+// "Approaching rate limits", which lists its options under a paragraph of its own): the first line of that paragraph,
+// "" when none shows. DialogHead reads Claude Code's dialogs, framed by rules Codex does not draw, and so would give a
+// line of the conversation above it.
+func CodexDialogHead(screen string) string {
+	if ReadCodex(screen).View != CodexDialog {
+		return ""
+	}
+	lines := dialogLines(screen)
+	lines = lines[dialogTop(lines):]
+	opt := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if codexFirstOptionRE.MatchString(lines[i]) && (!isBlockquote(lines[i]) || angleNumberedCursor(lines, i)) {
+			opt = i
+			break
+		}
+	}
+	i := opt - 1
+	for i >= 0 && strings.TrimSpace(lines[i]) == "" {
+		i--
+	}
+	if opt < 0 || i < 0 {
+		return ""
+	}
+	for i > 0 && strings.TrimSpace(lines[i-1]) != "" {
+		i--
+	}
+	// the dialog's own text is indented; a row at the edge is the conversation's ("• Ran …"): no paragraph of its own
+	if l := lines[i]; l[0] != ' ' {
+		return ""
+	}
+	return strings.TrimSpace(lines[i])
+}
+
+// codexAsyncQuestion only accepts the native single-question choice pane. Unknown
+// layouts and multiple questions remain on the idle fallback. The final Other
+// row is the native inline answer editor.
+func codexAsyncQuestion(plain []string) *CodexQuestionDialog {
+	// Narrow terminal panes wrap the native footer across several rows. Accept
+	// only the known complete footer, never an editor or arbitrary trailing text.
+	footerStart := -1
+	for i := len(plain) - 1; i >= max(0, len(plain)-4); i-- {
+		if strings.HasPrefix(strings.TrimSpace(plain[i]), "enter submit") {
+			footerStart = i
+			break
+		}
+	}
+	if footerStart < 0 {
+		return nil
+	}
+	footer := strings.Join(strings.Fields(strings.Join(plain[footerStart:], " ")), " ")
+	switch footer {
+	case "enter submit ⌃] skip ⇧→ main prompt", "enter submit ^] skip shift+→ main prompt",
+		"enter submit ⌃] skip shift+→ main prompt", "enter submit ^] skip ⇧→ main prompt":
+	default:
+		return nil
+	}
+
+	top := -1
+	for i := len(plain) - 2; i >= 0; i-- {
+		if strings.TrimSpace(plain[i]) == "• Queued follow-up inputs" {
+			top = i + 1
+			break
+		}
+	}
+	if top < 0 {
+		return nil
+	}
+	k := top
+	var rows []string
+	for ; k < len(plain) && !codexOptionRE.MatchString(plain[k]); k++ {
+		if t := strings.TrimSpace(plain[k]); t != "" {
+			rows = append(rows, t)
+		}
+	}
+	opts, end := codexOptions(plain, k, false)
+	if len(rows) == 0 || len(opts) == 0 || end > footerStart {
+		return nil
+	}
+	for _, row := range plain[end:footerStart] {
+		if strings.TrimSpace(row) != "" {
+			return nil
+		}
+	}
+	return &CodexQuestionDialog{Index: 1, Total: 1, Question: joinWrapped(rows), Options: opts}
 }

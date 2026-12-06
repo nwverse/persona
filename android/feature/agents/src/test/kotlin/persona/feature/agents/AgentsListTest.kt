@@ -40,22 +40,27 @@ class AgentsListTest {
         assertNotEquals(agentRangeKey("first/pairing"), agentRangeKey("second/pairing"))
     }
 
-    @Test fun botmuxCountMatchesTheListsOwnFeishuCountInEveryRange() {
-        val live = Session(machineId = "machine", sessionId = "live", status = "working", cwd = "/code/a", paneId = "botmux:1", title = "group a")
-        val old = live.copy(sessionId = "old", status = "offline", paneId = "botmux:2", title = "group b")
-        val elsewhere = live.copy(machineId = "other", sessionId = "elsewhere", paneId = "botmux:3")
+    @Test fun mixedOriginsUseEachHubsSettingForRowsAndCountsAcrossRanges() {
+        val live = Session("machine", "live", state = "working", cwd = "/code/a", paneId = "botmux:1")
+        val old = live.copy(sessionId = "old", status = "offline", state = "offline", paneId = "botmux:2")
+        val other = live.copy(machineId = GroupKeys.machine("machine", "g11111111"), sessionId = "other")
         val pane = live.copy(sessionId = "pane", paneId = "w1:p1")
-        val assistant = live.copy(sessionId = "assistant", assistant = true)
-        val rows = listOf(live, old, elsewhere, pane, assistant).map(::AgentSession)
-        val machines = listOf(Machine("machine"), Machine("other"))
-        for (range in AgentRange.entries) for (settings in listOf(AgentListSettings(), AgentListSettings(machineFilter = "machine"),
-            AgentListSettings(query = "group b"), AgentListSettings(query = "nothing"))) {
-            val prefs = AgentsPreferencesSnapshot(range = range)
-            val expected = scopedAgentList(rows, machines, prefs, settings).counts[AgentQuickFilter.Feishu] ?: 0
-            assertEquals("$range $settings", expected, botmuxCount(rows, prefs, settings.copy(hideBotmux = true)))
+        val history = old.copy(sessionId = "history", paneId = "w1:p2")
+        val sessions = listOf(live, old, other, pane, history)
+        val machines = listOf(Machine(live.machineId), Machine(other.machineId))
+        fun list(range: AgentRange, hidden: Set<String?>, grouping: AgentGrouping = AgentGrouping.Repo): Pair<Set<String>, Int> {
+            val prefs = AgentsPreferencesSnapshot(range = range, hiddenBotmuxHubs = hidden)
+            val result = scopedAgentList(sessions.filterNot(prefs::hides).map(::AgentSession), machines, prefs, AgentListSettings(grouping = grouping))
+            return result.groups.flatMap { it.rows }.map { it.session.sessionId }.toSet() to (result.counts[AgentQuickFilter.Feishu] ?: 0)
         }
-        assertEquals(3, botmuxCount(rows, AgentsPreferencesSnapshot(range = AgentRange.Running), AgentListSettings(hideBotmux = true)))
-        assertEquals(1, botmuxCount(rows, AgentsPreferencesSnapshot(range = AgentRange.History), AgentListSettings(hideBotmux = true)))
+        assertEquals(setOf("other", "pane") to 1, list(AgentRange.Running, setOf(null)))
+        assertEquals(setOf("history") to 0, list(AgentRange.History, setOf(null)))
+        assertEquals(setOf("other", "pane", "history") to 1, list(AgentRange.All, setOf(null)))
+        assertEquals(setOf("live", "other", "pane") to 2, list(AgentRange.Running, emptySet()))
+        assertEquals(setOf("old", "history") to 1, list(AgentRange.History, emptySet()))
+        // Recently Used includes past sessions in its flat timeline. Its origin count follows those rows too.
+        assertEquals(sessions.map { it.sessionId }.toSet() to 3, list(AgentRange.Running, emptySet(), AgentGrouping.Recent))
+        assertFalse(AgentQuickFilter.Feishu in AgentQuickFilter.shown(AgentQuickFilter.Feishu, emptyMap()))
     }
 
     @Test fun missingRequestSourceIsOmittedWhileKnownSourcesRemain() {
@@ -67,6 +72,26 @@ class AgentsListTest {
         assertNull(request.copy(toolName = "mcp__tools__read").sourceLabel(res, AgentsMetadata()))
         assertEquals("来自 MCP 服务器 example-service", request.copy(mcpServerName = "example-service").sourceLabel(res, AgentsMetadata()))
         assertEquals("来自 MCP 服务器 Persona", request.copy(mcpServerName = "persona").sourceLabel(res, AgentsMetadata()))
+    }
+
+    @Test fun aUsageLimitedUnreadSessionStaysUnreadInTheAgentsList() {
+        val resets = Instant.now().plusSeconds(3600).toString()
+        val limited = Session(machineId = "machine", sessionId = "limited", state = "unread", title = "Wait",
+            turnError = "Weekly limit reached", turnErrorKind = "usage_limit", turnErrorResetsAt = resets)
+        val plain = Session(machineId = "machine", sessionId = "plain", state = "unread", title = "Wait")
+        val cut = Session(machineId = "machine", sessionId = "cut", state = "unread", title = "Wait", turnError = "stopped")
+        assertTrue(limited.interrupted)
+        assertTrue(limited.isUsageLimited())
+        assertEquals(plain.agentState, limited.agentState)
+        val settings = AgentListSettings(grouping = AgentGrouping.State, quick = AgentQuickFilter.Unread)
+        fun listed(session: Session) = buildAgentList(listOf(AgentSession(session)), settings = settings).groups.single().visibleRows.single()
+        val limitRow = listed(limited)
+        assertEquals(AgentState.Unread, limitRow.state)
+        assertEquals(listed(plain).state, limitRow.state)
+        assertEquals(listed(cut).state, limitRow.state)
+        // The manager's view puts a usage limit in Error (#15397): the row says so, where a plain unread one says nothing.
+        assertEquals(persona.core.contracts.CoreText.Key.ReasonUsageLimit, limitRow.rowContent().stateWord?.key)
+        assertNull(listed(plain).rowContent().stateWord)
     }
 
     @Test fun idleRowsStayCollapsedUntilExpandedAndRemainHiddenInFoldedGroup() {
@@ -90,7 +115,7 @@ class AgentsListTest {
         val next = buildAgentList(listOf(AgentSession(first.copy(state = "idle")), AgentSession(second)),
             settings = settings.copy(kept = setOf(first.key.path)))
         val retained = retainOpenedRows(next, original, setOf(first.key.path))
-        assertEquals(listOf("state/unread"), retained.groups.map { it.id })
+        assertEquals(listOf("state/done"), retained.groups.map { it.id })
         assertEquals(listOf(first.key.path, second.key.path), retained.groups.single().visibleRows.map { it.id })
         assertEquals(AgentState.Idle, retained.groups.single().visibleRows.first().state)
         assertEquals(1, retained.counts[AgentQuickFilter.Unread])

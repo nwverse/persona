@@ -28,6 +28,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.internal.tls.OkHostnameVerifier
 import java.io.IOException
@@ -71,8 +72,10 @@ class SpkiTrustManager(
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 
     private companion object {
+        private val PinPattern = Regex("[A-Za-z0-9_-]{43}")
+
         fun decodePin(pin: String): ByteArray {
-            require(pin.matches(Regex("[A-Za-z0-9_-]{43}"))) { "Invalid SPKI fingerprint" }
+            require(PinPattern.matches(pin)) { "Invalid SPKI fingerprint" }
             return Base64.getUrlDecoder().decode(pin).also { bytes ->
                 require(bytes.size == 32 && Base64.getUrlEncoder().withoutPadding().encodeToString(bytes) == pin)
             }
@@ -123,9 +126,14 @@ internal fun isAssistantPath(url: HttpUrl): Boolean {
     if (url.queryParameter("space") != null) return false
     val api = apiSegments(url) ?: return false
     // One conversation's routes are not the page's: the hub sends them to the conversation's manager (byConversation),
-    // which naming the page's pick would override.
-    return api.firstOrNull() == "assistant" && !(api.size > 2 && api[1] == "conversations")
+    // which naming the page's pick would override. The tracks, their kinds and what extensions may read are the default
+    // manager's (#13500, docs/assistant/managers.md "Clients"), as the spaces' `?space=` routes are.
+    return api.firstOrNull() == "assistant" && !(api.size > 2 && api[1] == "conversations") &&
+        !(api.size > 1 && api[1] in DefaultManagerAssistantRoutes)
 }
+
+/** `…/api/v1/assistant/<segment>…` routes that are the default manager's whichever assistant the page shows. */
+private val DefaultManagerAssistantRoutes = setOf("tracks", "track-kinds", "extension-trust")
 
 /**
  * The requests that are the current assistant's (docs/assistant/managers.md "Clients"): the assistant page's
@@ -197,9 +205,16 @@ const val PROXY_CERTIFICATE = "proxy_certificate"
 /** Additional VPN ranges must be supplied by the caller; endpoint labels are not trusted. */
 class LocalAddressPolicy(private val isVpnAddress: (InetAddress) -> Boolean = { false }) {
     fun allows(address: InetAddress): Boolean {
+        return address.isLoopbackAddress || address.isLinkLocalAddress || privateAddress(address) || isVpnAddress(address)
+    }
+
+    /** A discovered mDNS name may resolve only to a private peer for plaintext hub traffic. */
+    internal fun allowsCleartextPeer(host: String, address: InetAddress): Boolean =
+        if (host.removeSuffix(".").endsWith(".local")) privateAddress(address) else allows(address)
+
+    private fun privateAddress(address: InetAddress): Boolean {
         val bytes = address.address
-        val ula = bytes.size == 16 && (bytes[0].toInt() and 0xfe) == 0xfc
-        return address.isLoopbackAddress || address.isSiteLocalAddress || address.isLinkLocalAddress || ula || isVpnAddress(address)
+        return address.isSiteLocalAddress || (bytes.size == 16 && (bytes[0].toInt() and 0xfe) == 0xfc)
     }
 }
 
@@ -224,8 +239,16 @@ class HubHttpClient(
      * endpoint stays pinned.
      */
     val systemOrigins: Set<String> = emptySet(),
+    /** Keep-alive for health-probe connections; shorter than the hub's 120 s IdleTimeout to avoid CLOSE-WAIT buildup. */
+    healthKeepAliveMillis: Long = HEALTH_KEEP_ALIVE_MILLIS,
+    /** Keep-alive for main API connections; shorter than the hub's 120 s IdleTimeout so Android closes idle sockets first. */
+    keepAliveMillis: Long = MAIN_KEEP_ALIVE_MILLIS,
 ) : AutoCloseable {
     val client: OkHttpClient
+    internal val mainConnectionPool = ConnectionPool(MAIN_MAX_IDLE_CONNECTIONS, keepAliveMillis, TimeUnit.MILLISECONDS)
+    internal val healthConnectionPool = ConnectionPool(HEALTH_MAX_IDLE_CONNECTIONS, healthKeepAliveMillis, TimeUnit.MILLISECONDS)
+    private val healthClient: OkHttpClient
+    private val clientHeaderValue = "android/$version"
     /** No fingerprint from pairing: HTTPS endpoints are checked against the system CAs and the host name. */
     val systemTrusted: Boolean = fingerprint == null
     private val trust = SpkiTrustManager(fingerprint, pins, if (systemTrusted || systemOrigins.isNotEmpty()) systemTrust() else null)
@@ -264,6 +287,7 @@ class HubHttpClient(
     init {
         val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
         client = OkHttpClient.Builder()
+            .connectionPool(mainConnectionPool)
             .sslSocketFactory(tls.socketFactory, trust)
             .hostnameVerifier { host, session ->
                 val leaf = session.peerCertificates.firstOrNull() as? X509Certificate
@@ -288,6 +312,7 @@ class HubHttpClient(
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .pingInterval(0, TimeUnit.SECONDS)
+            .addInterceptor(persona.core.hub.dev.DevHttpInterceptor())
             .addInterceptor { chain ->
                 val request = chain.request()
                 if (request.url.username.isNotEmpty() || request.url.password.isNotEmpty()) {
@@ -295,7 +320,7 @@ class HubHttpClient(
                 }
                 // The language the app shows, so the hub answers in it (docs/protocol/i18n.md); also on WebSocket upgrades.
                 val builder = request.newBuilder().header("Accept-Language", persona.core.contracts.ClientLanguage.tag)
-                ProtocolCompatibility.clientHeaders.forEach { builder.header(it, "android/$version") }
+                ProtocolCompatibility.clientHeaders.forEach { builder.header(it, clientHeaderValue) }
                 ProtocolCompatibility.operationHeaders.firstNotNullOfOrNull { request.header(it) }?.let { id ->
                     ProtocolCompatibility.operationHeaders.forEach { builder.header(it, id) }
                 }
@@ -310,7 +335,7 @@ class HubHttpClient(
                 if (!url.isHttps) {
                     // WebSocket upgrades skip network interceptors. Freeze the checked DNS
                     // result into the URL so the upgrade cannot resolve to a different peer.
-                    val peer = dns.lookup(url.host).firstOrNull(localAddressPolicy::allows)
+                    val peer = dns.lookup(url.host).firstOrNull { localAddressPolicy.allowsCleartextPeer(url.host, it) }
                         ?: throw HubFailure(HubError.TlsRequired, retryable = false)
                     val authority = url.toString().substringAfter("://").substringBefore('/')
                     builder.url(url.newBuilder().host(peer.hostAddress!!).build()).header("Host", authority)
@@ -341,6 +366,7 @@ class HubHttpClient(
                 chain.proceed(chain.request())
             }
             .build()
+        healthClient = client.newBuilder().connectionPool(healthConnectionPool).build()
     }
 
     /**
@@ -356,10 +382,12 @@ class HubHttpClient(
         expectedPin: String? = null,
     ): Health {
         val url = endpoint.baseUrl().hubUrl("/api/v1/health")
-        // A pool of its own, keeping its one connection a second after the call: with no idle connection allowed, OkHttp
-        // closes it as soon as the body's Content-Length bytes are read, and over HTTP/2 the stream's end can still be on
-        // its way in a frame of its own; the read that waits for it then fails ("Connection failed", #1519).
-        val caller = if (!fresh) client else client.newBuilder().connectionPool(ConnectionPool(1, 1, TimeUnit.SECONDS)).build()
+        // Non-fresh probes use a dedicated short-keep-alive pool (shorter than the hub's 120 s IdleTimeout) so
+        // probed-but-unselected endpoints do not linger in the main 5-minute pool and accumulate CLOSE-WAIT sockets.
+        // Fresh probes use a one-off pool keeping its one connection a second after the call: with no idle connection
+        // allowed, OkHttp closes it as soon as the body's Content-Length bytes are read, and over HTTP/2 the stream's
+        // end can still be on its way in a frame of its own; the read that waits for it then fails ("Connection failed", #1519).
+        val caller = if (!fresh) healthClient else client.newBuilder().connectionPool(ConnectionPool(1, 1, TimeUnit.SECONDS)).build()
         val proxied = systemOrigins.isNotEmpty() && systemTrusts(url)
         val call = try { caller.newCall(Request.Builder().url(url).build()).awaitResponse() }
         catch (error: Exception) {
@@ -392,7 +420,12 @@ class HubHttpClient(
      */
     fun evictConnections() {
         if (closed.get()) return
-        runCatching { client.dispatcher.executorService.execute { client.connectionPool.evictAll() } }
+        val _ = runCatching {
+            client.dispatcher.executorService.execute {
+                client.connectionPool.evictAll()
+                healthConnectionPool.evictAll()
+            }
+        }
     }
 
     private val closed = AtomicBoolean()
@@ -403,8 +436,25 @@ class HubHttpClient(
         // Closing a TLS connection writes close_notify, and callers close from the main thread (pairing's finally):
         // NetworkOnMainThreadException, thrown after the pairing was saved. The dispatcher's thread evicts instead.
         val executor = client.dispatcher.executorService
-        executor.execute { client.connectionPool.evictAll() }
+        executor.execute {
+            client.connectionPool.evictAll()
+            healthConnectionPool.evictAll()
+        }
         executor.shutdown()
+    }
+
+    companion object {
+        /** Max idle connections kept in the main API pool. */
+        const val MAIN_MAX_IDLE_CONNECTIONS = 5
+
+        /** Keep-alive for main API connections; shorter than the hub's 120 s IdleTimeout to prevent CLOSE-WAIT buildup. */
+        const val MAIN_KEEP_ALIVE_MILLIS = 60_000L
+
+        /** Max idle connections kept in the health-probe pool. */
+        const val HEALTH_MAX_IDLE_CONNECTIONS = 5
+
+        /** Keep-alive for health-probe connections; shorter than the hub's 120 s IdleTimeout to prevent CLOSE-WAIT buildup. */
+        const val HEALTH_KEEP_ALIVE_MILLIS = 30_000L
     }
 }
 
@@ -460,9 +510,9 @@ fun HttpUrl.hubResolve(reference: String): HttpUrl? {
 /**
  * Callers parse the response wherever they run, often on the main thread (Android forbids network reads there:
  * NetworkOnMainThreadException), so by default the body is read here on OkHttp's thread. Streaming downloads pass
- * buffered = false and read inside Dispatchers.IO themselves.
+ * buffered = false and read inside Dispatchers.IO themselves. Public for modules' own hub calls (`:module:*`, #13433).
  */
-internal suspend fun Call.awaitResponse(buffered: Boolean = true): Response = suspendCancellableCoroutine { continuation ->
+suspend fun Call.awaitResponse(buffered: Boolean = true): Response = suspendCancellableCoroutine { continuation ->
     continuation.invokeOnCancellation { cancel() }
     enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
@@ -470,7 +520,7 @@ internal suspend fun Call.awaitResponse(buffered: Boolean = true): Response = su
         }
 
         override fun onResponse(call: Call, response: Response) {
-            val ready = if (!buffered) response else try {
+            val ready = if (!buffered) response.cancelCallOnConcurrentClose(call) else try {
                 val body = response.body
                 if (body == null) response
                 else response.newBuilder().body(body.use { it.bytes() }.toResponseBody(body.contentType())).build()
@@ -480,6 +530,50 @@ internal suspend fun Call.awaitResponse(buffered: Boolean = true): Response = su
                 return
             }
             continuation.resume(ready) { _, value, _ -> value.close() }
+        }
+    })
+}
+
+private fun Response.cancelCallOnConcurrentClose(call: Call): Response {
+    val delegate = body ?: return this
+    return newBuilder().body(object : ResponseBody() {
+        override fun contentType() = delegate.contentType()
+        override fun contentLength() = delegate.contentLength()
+        override fun source() = delegate.source()
+        override fun close() {
+            try {
+                delegate.close()
+            } catch (error: RuntimeException) {
+                // Closing an unbuffered HTTP/1.1 body from another thread while source().read() is parked in Okio's
+                // SocketAsyncTimeout throws IllegalStateException("Unbalanced enter/exit") (or NetworkOnMainThreadException
+                // if close attempts a 100 ms socket drain on Android's main thread) before tearing down the socket;
+                // Call.cancel() closes the raw socket or resets the HTTP/2 stream safely from any thread.
+                call.cancel()
+                throw error
+            }
+        }
+    }).build()
+}
+
+/** Consume a bounded response on OkHttp's thread while the awaiting coroutine still owns Call.cancel. */
+internal suspend fun <T> Call.awaitConsumedResponse(consume: (Response) -> T): T = suspendCancellableCoroutine { continuation ->
+    continuation.invokeOnCancellation { cancel() }
+    enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            if (!continuation.isCancelled) continuation.resumeWithException(HubFailure.from(e))
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+            try {
+                val value = response.use {
+                    if (continuation.isCancelled) return
+                    consume(it)
+                }
+                continuation.resumeWith(Result.success(value))
+            } catch (failure: Exception) {
+                if (!continuation.isCancelled)
+                    continuation.resumeWithException(if (failure is IOException) HubFailure.from(failure) else failure)
+            }
         }
     })
 }

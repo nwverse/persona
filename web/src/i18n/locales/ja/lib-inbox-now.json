@@ -1,6 +1,7 @@
 {
   "confirm_reply": "返信の確認待ち",
   "confirm_agent": "Agentの開始待ち",
+  "confirm_handoff": "引き継ぎの確認待ち",
   "decide": "あなたの判断待ち",
   "queued": "AIの順番待ち",
   "looking": "AIが確認中",
@@ -22,5 +23,6 @@
   "done_dismissed": "無視しました",
   "done_muted": "ミュート済み",
   "done_superseded": "新しい項目に置き換え済み",
+  "done_aged_out": "更新がないためアーカイブ済み",
   "tomorrow": "明日"
 }

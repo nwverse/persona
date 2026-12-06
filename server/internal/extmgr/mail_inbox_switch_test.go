@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/mail"
+	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/subscriptions"
 )
 
@@ -14,10 +14,10 @@ import (
 // no account (the manager keeps the mail it has); on again, the next round reads mail at once.
 func TestMailInboxSwitch(t *testing.T) {
 	ctx := context.Background()
-	m := &slowMail{accounts: []mail.MailAccount{{ID: "a", Email: "a@example.com"}}}
+	m := &slowMail{accounts: []mailwire.MailAccount{{ID: "a", Email: "a@example.com"}}}
 	h := newSlowMailHub(t, m)
 	h.store = newKeepStore()
-	if h.readMail(ctx) == nil {
+	if read, _ := h.readMail(ctx); read == nil {
 		t.Fatal("on by default: the round has mail")
 	}
 	b := builtinSources{h}
@@ -30,7 +30,7 @@ func TestMailInboxSwitch(t *testing.T) {
 	if code != 200 || out["inbox"] != false {
 		t.Fatalf("Settings' switch: %d %v", code, out)
 	}
-	if h.readMail(ctx) != nil {
+	if read, _ := h.readMail(ctx); read != nil {
 		t.Error("off, a mail round still read the accounts")
 	}
 	if l := b.List(ctx); *l[0].Inbox {
@@ -50,7 +50,7 @@ func TestMailInboxSwitch(t *testing.T) {
 	if err := b.SetFeed(ctx, "mail", true, true, subscriptions.Actor{}); err != nil {
 		t.Fatal(err)
 	}
-	if !h.inbox.owed.Load() || h.readMail(ctx) == nil {
+	if read, _ := h.readMail(ctx); !h.inbox.owed.Load() || read == nil {
 		t.Error("turned on again: the next round is a full one, with mail")
 	}
 }

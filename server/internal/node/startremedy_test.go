@@ -24,6 +24,7 @@ func keptByAQuestion(t *testing.T, n *Node, f *fakeHerdr, home string) {
 // What the remedying main conversation types (#2570) goes only into a failed start's kept tab, while no agent runs
 // there, and only a short answer: text as is, then the keys.
 func TestStartKeysGoOnlyIntoAKeptTab(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Minute, time.Minute)
@@ -60,6 +61,7 @@ func TestStartKeysGoOnlyIntoAKeptTab(t *testing.T) {
 // A start named with in_pane runs in that kept tab instead of opening another, and takes it over: it is no longer
 // kept. A pane that is not kept gets a new tab.
 func TestStartInAKeptTab(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Second, time.Minute)
@@ -82,5 +84,49 @@ func TestStartInAKeptTab(t *testing.T) {
 	_, _ = request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "claude", "in_pane": "w1:p7"})
 	if got := f.trace("tab.create"); len(got) != 2 {
 		t.Errorf("a pane that is not kept: tabs %v", got)
+	}
+}
+
+// Only one start holds a kept tab at a time; the others are refused until it is released, and a released tab is
+// kept again (startremedy.go).
+func TestKeptTabIsClaimedOnce(t *testing.T) {
+	n, _, _ := herdrNode(t)
+	created := &host.Created{Pane: host.PaneRef{ID: "w1:p2", Kind: host.Herdr}, SlotID: "w1:t2", SpaceID: "w1"}
+	n.mu.Lock()
+	n.keptStarts = map[string]keptStart{
+		"w1:p2": {created: created, until: time.Now().Add(time.Minute)},
+	}
+	n.mu.Unlock()
+	start := make(chan struct{})
+	got := make(chan *keptClaim, 2)
+	for range 2 {
+		go func() {
+			<-start
+			c, err := n.claimKeptTab("w1:p2")
+			if c == nil && rpcCode(err) != "start_tab_taken" {
+				t.Errorf("the second claim: %v", err)
+			}
+			got <- c
+		}()
+	}
+	close(start)
+	var held *keptClaim
+	for range 2 {
+		if c := <-got; c != nil {
+			if held != nil {
+				t.Fatal("kept tab was claimed twice")
+			}
+			held = c
+		}
+	}
+	if held == nil {
+		t.Fatal("kept tab was not claimed")
+	}
+	if _, ok := n.keptStartTab("w1:p2"); ok {
+		t.Error("start.keys could type into a held tab")
+	}
+	held.release()
+	if c, err := n.claimKeptTab("w1:p2"); c == nil || err != nil {
+		t.Errorf("a released tab is not kept again: %v", err)
 	}
 }

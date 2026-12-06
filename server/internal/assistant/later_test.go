@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,33 +37,6 @@ func laterTask(t *testing.T) (*Service, *fakeHub, Todo) {
 // askSupervisor is the agent's call of report_to_supervisor with these arguments.
 func askSupervisor(s *Service, args string) proto.ToolResult {
 	return s.agentTool(context.Background(), "box", "s1abcdef", "report_to_supervisor", json.RawMessage(args))
-}
-
-// reportItems are the report items in conv1's feed, with their bodies decoded.
-func reportItems(t *testing.T, s *Service) []reportBody {
-	t.Helper()
-	items, _, err := s.feed(context.Background(), "conv1", time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out []reportBody
-	for _, it := range items {
-		if it.Kind != feedReport {
-			continue
-		}
-		var b reportBody
-		if err := json.Unmarshal(it.Body, &b); err != nil {
-			t.Fatal(err)
-		}
-		out = append(out, b)
-	}
-	return out
-}
-
-func pendingSignals(s *Service) int {
-	s.supervise.mu.Lock()
-	defer s.supervise.mu.Unlock()
-	return len(s.supervise.pending)
 }
 
 // A question with urgent false wakes nobody: no supervision signal, so no message into the main conversation, and the task
@@ -142,21 +118,21 @@ func TestUrgentOrMissingChangesNothing(t *testing.T) {
 // Nothing shows the queue unless a morning or evening routine would run with facts on: then urgent false is ignored, the
 // report goes as an urgent one, and the answer says so first.
 func TestLaterNeedsABriefingThatListsIt(t *testing.T) {
-	routine := func(id string, enabled, facts bool, repeat string) Task {
-		return Task{ID: id, Title: id, Prompt: "p", Repeat: repeat, Time: "09:00", Enabled: enabled, Facts: facts}
+	routine := func(id string, enabled, facts bool, repeat string) schedule.Task {
+		return schedule.Task{ID: id, Title: id, Prompt: "p", Repeat: repeat, Time: "09:00", Enabled: enabled, Facts: facts}
 	}
 	for _, c := range []struct {
 		name   string
-		tasks  []Task
+		tasks  []schedule.Task
 		queued bool
 	}{
-		{"the morning briefing", []Task{routine("morning", true, true, repeatDaily)}, true},
-		{"only the evening review", []Task{routine("morning", false, true, repeatDaily), routine("evening", true, true, repeatDaily)}, true},
-		{"both switched off", []Task{routine("morning", false, true, repeatDaily), routine("evening", false, true, repeatDaily)}, false},
-		{"a routine without facts", []Task{routine("morning", true, false, repeatDaily)}, false},
+		{"the morning briefing", []schedule.Task{routine("morning", true, true, schedule.RepeatDaily)}, true},
+		{"only the evening review", []schedule.Task{routine("morning", false, true, schedule.RepeatDaily), routine("evening", true, true, schedule.RepeatDaily)}, true},
+		{"both switched off", []schedule.Task{routine("morning", false, true, schedule.RepeatDaily), routine("evening", false, true, schedule.RepeatDaily)}, false},
+		{"a routine without facts", []schedule.Task{routine("morning", true, false, schedule.RepeatDaily)}, false},
 		{"no routine at all", nil, false},
-		{"a task every half hour", []Task{{ID: "morning", Title: "m", Prompt: "p", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true, Facts: true}}, false},
-		{"a daily routine with no time of day", []Task{{ID: "morning", Title: "m", Prompt: "p", Repeat: repeatDaily, Enabled: true, Facts: true}}, false},
+		{"a task every half hour", []schedule.Task{{ID: "morning", Title: "m", Prompt: "p", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, Facts: true}}, false},
+		{"a daily routine with no time of day", []schedule.Task{{ID: "morning", Title: "m", Prompt: "p", Repeat: schedule.RepeatDaily, Enabled: true, Facts: true}}, false},
 	} {
 		s, f, _ := laterTask(t)
 		setTasks(s, c.tasks...)
@@ -284,11 +260,11 @@ func TestLaterHandledStoreFailureIsNotHandled(t *testing.T) {
 	ctx := context.Background()
 	a, _, _ := e.s.laterQueue(ctx, "todo_a", "box", "ag1", "要不要先停写？", e.clk.Now())
 
-	e.st.failPut = errors.New("database unavailable")
+	e.st.FailPuts(errors.New("database unavailable"))
 	if ok, err := e.s.laterHandled(ctx, a.ID, e.clk.Now()); ok || err == nil {
 		t.Fatalf("not written: %v %v, want an error", ok, err)
 	}
-	e.st.failPut = nil
+	e.st.FailPuts(nil)
 	if open := e.s.laterOpen(ctx, e.clk.Now()); len(open) != 1 || open[0].ID != a.ID {
 		t.Fatalf("queue: %+v", open)
 	}
@@ -298,7 +274,7 @@ func TestLaterHandledStoreFailureIsNotHandled(t *testing.T) {
 	}
 
 	fresh := newBoardEnvOn(t, e.st)
-	e.st.failSetting = errors.New("database unavailable")
+	e.st.FailSettings(errors.New("database unavailable"))
 	if ok, err := fresh.s.laterHandled(ctx, a.ID, e.clk.Now()); ok || err == nil {
 		t.Fatalf("not read: %v %v, want an error", ok, err)
 	}

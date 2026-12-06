@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import shutil
 import time
 
 
@@ -18,6 +19,45 @@ def save(path, value):
     temporary.write_text(json.dumps(value, indent=2) + "\n")
     temporary.chmod(0o600)
     temporary.replace(path)
+
+
+def discard_generated_project(worktree, unexpected):
+    """Only the known generated output is disposable, even when an old tag does not ignore it."""
+    worktree = worktree.resolve()
+    prefix = "apple/Persona.xcodeproj/"
+    if any(not path.startswith(prefix) for path in unexpected):
+        return False
+    apple = worktree / "apple"
+    project = worktree / prefix.removesuffix("/")
+    if apple.is_symlink() or project.is_symlink() or not project.is_dir():
+        return False
+    expected = {
+        "project.pbxproj", "project.xcworkspace/contents.xcworkspacedata",
+        "xcshareddata/xcschemes/Persona.xcscheme", "xcshareddata/xcschemes/PersonaVision.xcscheme",
+        "xcshareddata/xcschemes/PersonaWatch.xcscheme",
+    }
+    expected_dirs = {
+        "project.xcworkspace", "xcshareddata", "xcshareddata/xcschemes",
+    }
+    generated = set()
+    for path in project.rglob("*"):
+        if path.is_symlink():
+            return False
+        rel = path.relative_to(project).as_posix()
+        if path.is_dir():
+            if rel not in expected_dirs:
+                return False
+            continue
+        if not path.is_file():
+            return False
+        if any(parent.is_symlink() for parent in path.parents if worktree in parent.parents):
+            return False
+        generated.add(rel)
+    if generated != expected:
+        return False
+    # release.sh regenerates the project from this exact tag. Never trust pre-existing content as source.
+    shutil.rmtree(project)
+    return True
 
 
 def prepare(repo, worktree, commit):
@@ -35,8 +75,10 @@ def prepare(repo, worktree, commit):
             raise ValueError("release worktree belongs to another repository")
         if subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=worktree, stdout=subprocess.DEVNULL).returncode == 0:
             raise ValueError("release worktree must be detached")
-        if run(["git", "status", "--porcelain"], worktree, True):
+        untracked = run(["git", "ls-files", "--others", "--exclude-standard"], worktree, True).splitlines()
+        if untracked and not discard_generated_project(worktree, untracked):
             raise ValueError("release worktree is not clean; refusing to discard changes")
+        run(["git", "diff", "--quiet", "HEAD", "--"], worktree)
         run(["git", "checkout", "--detach", commit], worktree)
     if run(["git", "rev-parse", "HEAD"], worktree, True) != commit:
         raise ValueError("release worktree revision does not match the requested commit")
@@ -50,13 +92,20 @@ def main():
     parser.add_argument("--commit", required=True)
     args = parser.parse_args()
     # The outer operation lock is intentionally retained until wait + membership verification finish.
-    if os.environ.get("PERSONA_OPERATION_RELEASE_LOCKED") != "1":
+    raw_locks = os.environ.get("PERSONA_OPERATION_LOCKS", "").strip()
+    locks = json.loads(raw_locks) if raw_locks else {}
+    if not isinstance(locks, dict):
+        locks = {}
+    if os.environ.get("PERSONA_OPERATION_RELEASE_LOCKED") != "1" and not locks.get("release"):
         lock = Path(__file__).with_name("operation_lock.py")
         return subprocess.call([sys.executable, str(lock), "release", "--", sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
     prepare(args.repo, args.worktree, args.commit)
     args.state_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = args.state_dir / "testflight-checkpoint.json"
     state = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
+    if state.get("commit") == args.commit and state.get("phase") == "complete":
+        print("Already published TestFlight commit=" + args.commit + " build=" + str(state.get("build", "")), flush=True)
+        return 0
     sys.path.insert(0, str(args.worktree / "scripts/release"))
     import asc_testflight as asc
     if state.get("commit") != args.commit:
@@ -67,7 +116,7 @@ def main():
     build = state["build"]
     print("TestFlight commit=" + args.commit + " build=" + build + " phase=" + state["phase"], flush=True)
     found = asc.build_by_version(build)
-    if not found and state["phase"] in ("prepared", "upload_failed"):
+    if not found and state["phase"] in ("prepared", "upload_started", "upload_failed"):
         state["phase"] = "upload_started"
         save(checkpoint, state)
         environment = os.environ.copy()

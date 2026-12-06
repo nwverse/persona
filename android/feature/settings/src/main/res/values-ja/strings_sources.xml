@@ -2,6 +2,9 @@
 <!-- Settings › Connectors / Channels / Model configuration / New model provider / Claude Code settings / Quota (docs/protocol/i18n.md). Same keys in values, values-zh and values-ja. -->
 <resources>
     <string name="settings_src_just_now">たった今</string>
+    <plurals name="settings_src_seconds_ago">
+        <item quantity="other">%1$d秒前</item>
+    </plurals>
     <plurals name="settings_src_minutes_ago">
         <item quantity="other">%1$d分前</item>
     </plurals>
@@ -38,6 +41,7 @@
         <item quantity="other">%1$d項目オン</item>
     </plurals>
     <string name="settings_src_state_connected">接続済み</string>
+    <string name="settings_src_state_starting">起動中</string>
     <string name="settings_src_state_not_configured">未設定</string>
     <string name="settings_src_state_unreachable">接続できません</string>
     <string name="settings_src_state_signed_out">未ログイン</string>
@@ -104,6 +108,9 @@
     <string name="settings_src_lark_quarantined">開けません。Lark ゲートウェイで再試行するか削除してください</string>
     <string name="settings_src_signed_in">ログイン済み</string>
     <string name="settings_src_lark_accounts_caption">ログイン済みのアカウントはすべて受信トレイに入り、「メッセージ」ページで切り替えられます。/agent、アシスタント、ナレッジはデフォルトのアカウントを使います。アカウントの追加やログアウトは Lark ゲートウェイで行います。</string>
+    <string name="settings_src_lark_accounts_caption_default">ログイン済みのアカウントはすべて受信トレイに入ります。「メッセージ」、/agent、アシスタント、ナレッジはデフォルトのアカウントを使います。アカウントの追加やログアウトは Lark ゲートウェイで行います。</string>
+    <string name="settings_src_lark_home_messages">ホームにメッセージを表示</string>
+    <string name="settings_src_lark_home_messages_detail">サイドバーに「メッセージ」を追加し、すべての個人チャットとグループチャットを表示します。受信トレイとアカウントやチャット履歴を共有します。このデバイスでのみ有効です。</string>
     <string name="settings_src_lark_uses_header">PersonaがLarkで行うこと</string>
     <string name="settings_src_lark_use_inbox">受信トレイ</string>
     <string name="settings_src_lark_use_inbox_detail">個人チャット、@メンション、グループ、ドキュメントのメンションをAIが仕分けて返信を下書き</string>
@@ -263,9 +270,35 @@
     <string name="settings_src_model_not_listed">一覧にありません</string>
     <string name="settings_src_model_follow_extension">拡張機能のデフォルトに従う</string>
     <string name="settings_src_model_list_failed">モデル一覧を読み込めませんでした：%1$s</string>
+    <string name="settings_src_model_sheet_note_api">「%1$s」から取得したモデル一覧です。「デフォルト」を選ぶとこのプロバイダーのデフォルトモデルを使います。一覧にないものはIDを直接入力できます。</string>
+    <string name="settings_src_model_invalid_id">モデル ID を入力してください（空白や記号は使えません）。</string>
+    <string name="settings_src_model_use_suggestion">「%1$s」を使う</string>
+    <string name="settings_src_reset_to_default">デフォルトに戻す</string>
     <string name="settings_src_model_form_note">空欄にすると継承に戻ります。保存は設定を変更するだけで、モデルへのリクエストは行いません。チャットでの一時的な選択は引き続きデフォルトより優先されます。</string>
     <string name="settings_src_model_plugin_note">この拡張機能が提供するモデルを選ぶだけで、拡張機能自身のプロバイダーや認証情報は変更しません。</string>
     <string name="settings_src_model_plugin_title">拡張機能のモデル</string>
+    <string name="settings_candidate_title">候補モデル</string>
+    <string name="settings_candidate_extension">拡張機能がリクエストしたリストを使う</string>
+    <string name="settings_candidate_off">この用途のモデルだけを使う</string>
+    <string name="settings_candidate_custom">自分のリストを使う</string>
+    <string name="settings_candidate_order_hint">上から順にモデルを試します。モデルを空欄にすると、プロバイダーの既定モデルを使います。</string>
+    <string name="settings_candidate_number">モデル %1$d</string>
+    <string name="settings_candidate_provider">モデル %1$d のプロバイダー</string>
+    <string name="settings_candidate_model">%1$d 番目のモデル ID</string>
+    <string name="settings_candidate_select">プロバイダーを選択</string>
+    <string name="settings_candidate_up">モデル %1$d を上に移動</string>
+    <string name="settings_candidate_down">モデル %1$d を下に移動</string>
+    <string name="settings_candidate_remove">モデル %1$d を削除</string>
+    <string name="settings_candidate_add">モデルを追加</string>
+    <string name="settings_candidate_count">1～%1$d 個のモデルを選んでください。</string>
+    <string name="settings_candidate_duplicate">同じプロバイダーとモデルの組み合わせは一度だけ指定できます。</string>
+    <string name="settings_candidate_choose_provider">各モデルに利用可能なプロバイダーを指定してください。</string>
+    <string name="settings_candidate_no_providers">この用途で直接呼び出せるプロバイダーがありません。</string>
+    <string name="settings_candidate_requested">拡張機能がリクエストしたリスト（%1$d）</string>
+    <string name="settings_candidate_no_requests">拡張機能はまだモデルリストをリクエストしていません。</string>
+    <string name="settings_candidate_last">最終使用日時 %1$s</string>
+    <string name="settings_candidate_unavailable">利用できません</string>
+    <string name="settings_candidate_model_id">有効なモデル ID を入力してください。空欄にすると、プロバイダーの既定モデルを使います。</string>
     <string name="settings_src_model_restore">継承に戻す</string>
     <string name="settings_src_provider_new">モデルプロバイダーを追加</string>
     <string name="settings_src_provider_new_more">モデルプロバイダーを追加…</string>
@@ -288,8 +321,8 @@
     <string name="settings_src_provider_preset_note">アドレス、接続方法、モデルは拡張機能「%1$s」が提供します。追加後は手動で入力したものと同じように編集できます。</string>
     <string name="settings_src_provider_extension_default">拡張機能のデフォルト</string>
     <string name="settings_src_provider_model_note">用途ごとの選択は「モデル設定」でまとめて管理します。個別に指定しない場合はここのデフォルトを使います。</string>
-    <string name="settings_src_provider_api_note">ハブがモデルに直接リクエストします。仕分け、翻訳、ナレッジ処理などの用途で選べます。</string>
-    <string name="settings_src_provider_launcher_note">お使いのコンピューターでClaude Codeを起動します。チャットやエージェントなどの用途で選べます。</string>
+    <string name="settings_src_provider_api_note">返信の下書き、仕分け、翻訳、ナレッジの整理には、ハブがこの API を直接呼び出します。Agent は起動しません。</string>
+    <string name="settings_src_provider_launcher_note">チャットや Agent では、お使いのコンピューターで Claude Code を起動します。「直接API」のプロバイダーが使えない場合は、ハブがこのランチャーの Messages API のアドレス、キー、既定モデルを使い、Agent を起動せずに返信の下書きや仕分けを行えます。</string>
     <string name="settings_src_provider_base_url_hint">選んだプロトコルに対応するアドレスを入力します。</string>
     <string name="settings_src_provider_small_model">小型モデル（任意）</string>
     <string name="settings_src_provider_same_as_above">デフォルトは上と同じ</string>
@@ -316,6 +349,9 @@
     <string name="settings_src_codex_title">Codexの設定</string>
     <string name="settings_src_codex_demo">体験モードにはコンピューター上のCodexの設定がありません。</string>
     <string name="settings_src_codex_caption">そのマシンの~/.codex/config.tomlのうち、下の項目だけを変更します。ファイル内のほかの設定（モデルプロバイダー、プロジェクトの信頼など）はそのまま残ります。新しいCodexセッションから反映されます。</string>
+    <string name="settings_src_agy_title">Antigravityの設定</string>
+    <string name="settings_src_agy_demo">体験モードにはコンピューター上のAntigravityの設定がありません。</string>
+    <string name="settings_src_agy_caption">そのマシンの~/.gemini/antigravity-cli/settings.jsonのうち、下の項目だけを変更します。新しいAntigravity（agy）セッションから反映されます。</string>
     <string name="settings_src_quota_read_failed">利用枠を読み込めません：%1$s</string>
     <string name="settings_src_quota_title">利用枠</string>
     <string name="settings_src_quota_title_named">利用枠・%1$s</string>
@@ -434,4 +470,32 @@
     <string name="settings_src_mail_outlook_copy_redirect">リダイレクト URI をコピー</string>
     <string name="settings_src_mail_outlook_copied">リダイレクト URI をコピーしました</string>
     <string name="settings_src_mail_outlook_steps">Outlook ログインには Microsoft Entra で自分で登録したアプリを使います（無料、一度だけ。このハブは以後それを使います）：\n1. Microsoft アカウントで entra.microsoft.com を開き、「アプリの登録」→「新規登録」；\n2. サポートされているアカウントの種類は「任意の組織ディレクトリ内のアカウントと個人の Microsoft アカウント」；\n3. リダイレクト URI のプラットフォームは「パブリック クライアント/ネイティブ (モバイルとデスクトップ)」で、上のアドレスを入力；\n4. 「認証」で「パブリック クライアント フローを許可する」を「はい」に；\n5. 「API のアクセス許可」で IMAP.AccessAsUser.All と SMTP.Send（委任）を追加；\n6. 「概要」の「アプリケーション (クライアント) ID」をここに入力。\n詳しくは docs/extensions/mail.md の「Outlook 接入方式」を参照してください。</string>
+    <string name="settings_src_model_origin">参照元</string>
+    <string name="settings_src_model_open_origin">設定を開く</string>
+    <string name="settings_src_model_follow_default_value">デフォルトに従う（%1$s）</string>
+    <string name="settings_src_model_overview_title">現在の適用状況</string>
+    <string name="settings_src_model_overview_main_chat">メインチャット</string>
+    <string name="settings_src_model_overview_scheduled">新規 Persona チャット・定期タスク</string>
+    <string name="settings_src_model_overview_assistant_default">新規 Persona チャット</string>
+    <string name="settings_src_model_overview_new_agent">コーディング・依頼先 Agent</string>
+    <string name="settings_src_model_overview_background">バックグラウンド</string>
+    <string name="settings_src_model_overview_presets">Agent プリセット</string>
+    <string name="settings_src_model_follow_scheme">スキームに従う</string>
+    <string name="settings_src_model_follow_target">「%1$s」に従う</string>
+    <string name="settings_src_model_follow_target_scheme">「%1$s」に従う（%2$s）</string>
+    <string name="settings_src_model_pinned_badge">個別固定</string>
+    <string name="settings_src_model_pinned_reset_done">「%1$s」を既定追従に戻しました</string>
+    <string name="settings_src_orch_planner">プランナーモデル</string>
+    <string name="settings_src_orch_executor">実行モデル</string>
+    <string name="settings_src_orch_planner_short">Planner</string>
+    <string name="settings_src_orch_executor_short">Executor</string>
+    <string name="settings_src_orch_role_effort">思考の深さ</string>
+    <string name="settings_src_orch_hint">この Orchestrator モデルで計画と実行に使うモデルを個別に選びます。推論の深さが複数あるモデルでは段階も選べます。</string>
+    <string name="settings_src_orch_custom_action">カスタムモデル ID を入力…</string>
+    <string name="settings_src_orch_custom_placeholder">モデル ID（省略可）</string>
+    <string name="settings_src_orch_err_recursive">Planner と Executor に Orchestrator モデルは指定できません。</string>
+    <string name="settings_src_orch_err_model_id">Orchestrator ロールモデル ID が無効です。</string>
+    <string name="settings_src_orch_follow_resolved">既定（%1$s）</string>
+    <string name="settings_src_codex_model_ignored">config.toml に保存されたモデル「%1$s」は無効な形式のため Codex で送信できません。有効なモデルを選ぶかデフォルトに戻してください。</string>
+    <string name="settings_src_codex_model_ignored_suggest">config.toml に保存されたモデル「%1$s」は無効な形式のため Codex で送信できません。代わりに「%2$s」を使うかデフォルトに戻してください。</string>
 </resources>

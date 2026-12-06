@@ -5,8 +5,10 @@
 import { useMemo } from "react";
 import { useChosenManager, useShownManager } from "./manager-choice";
 import { installedManagers, managerOf, multiManager, ownerIn, useRoster, type Manager, type ManagerList } from "./managers";
-import { stateCounts, useAgentListStatus, useAgentSessions, useCounts, useFullAgentSessions, type AgentList } from "./sessions";
+import { useHideAgentIntroducedUnread } from "./agents-display";
+import { directoryVisibleCards, stateCounts, useAgentListStatus, useAgentSessions, useCounts, useFullAgentSessions, useServerAgentsBadge, type AgentList } from "./sessions";
 import { useStore } from "./store";
+import { userCards } from "./supervisor-held";
 import type { Session } from "./types";
 
 export interface Scope {
@@ -69,9 +71,9 @@ export function useScopedTodos() {
   return useScoped(useStore((s) => s.todos));
 }
 
-/** The current assistant's pending cards. */
+/** The current assistant's authoritative pending cards. Conversation views read the store directly so they can show copies. */
 export function useScopedInteractions() {
-  return useScoped(useStore((s) => s.interactions));
+  return useScoped(useStore((s) => directoryVisibleCards(s.interactions)));
 }
 
 /** The agents the pages list: the current assistant's with several (from the complete list: the hub's first page
@@ -87,12 +89,17 @@ export function useScopedAgentSessions(): Session[] {
 export function useScopedCounts(): ReturnType<typeof useCounts> {
   const scope = useScope();
   const whole = useCounts();
-  const { sessions } = useFullAgentSessions(scope.several);
-  const interactions = useScopedInteractions().length;
-  return useMemo(
-    () => (scope.several ? { ...stateCounts(scoped(sessions, scope)), interactions, quietCounted: false } : whole),
-    [scope, sessions, interactions, whole],
-  );
+  const { sessions } = useFullAgentSessions(scope.several, true);
+  const allInteractions = useStore((s) => s.interactions);
+  const grading = useStore((s) => s.pushGrading);
+  const hideAgentIntroducedUnread = useHideAgentIntroducedUnread();
+  const interactions = userCards(useScopedInteractions()).length;
+  const serverBadge = useServerAgentsBadge(scope.id);
+  return useMemo(() => {
+    if (!scope.several) return whole;
+    const local = { ...stateCounts(scoped(sessions, scope), allInteractions, grading, hideAgentIntroducedUnread), interactions, quietCounted: false };
+    return serverBadge === undefined ? local : { ...local, needs: serverBadge, badge: serverBadge };
+  }, [scope, sessions, allInteractions, grading, hideAgentIntroducedUnread, interactions, whole, serverBadge]);
 }
 
 /** Whether the agents useScopedAgentSessions and useScopedCounts give are known, from where they come: with several

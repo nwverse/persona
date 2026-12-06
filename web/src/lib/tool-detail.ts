@@ -1,7 +1,7 @@
 // What an opened step shows besides its raw input (iOS ToolViews.swift ToolDetail, Android ToolDetails.kt /
 // ContentPresentation.kt): a Codex patch as a diff, the questions an AskUserQuestion or the assistant's ask_user asked
 // (with what the user picked), and the hub's cut texts (full_size) with the mark it adds where it cut them.
-import type { Op } from "./compare";
+import type { Op } from "./diff-lines";
 import { parseDiff, toolFile } from "./files";
 import type { Interaction } from "./types";
 
@@ -53,13 +53,25 @@ export interface HandoffVariable {
   title: string;
 }
 
-/** A hand-off card's variables, the Agent, the computer, where it runs and the start of what it is asked. */
+/** What a hand-off's Agent starts through (`launcher_kind`, #20563), named on the card as it is. */
+export type HandoffLauncherKind = "provider" | "claude" | "script" | "function" | "alias" | "shell";
+const launcherKinds: readonly string[] = ["provider", "claude", "script", "function", "alias", "shell"];
+
+/** A hand-off card's variables, the Agent, the computer, where it runs and the start of what it is asked; for a browser
+ *  fill (#20352) the website (`site`), for an app's fill the app (`app`, its bundle id `appId`), and for an Agent what
+ *  it starts through (`launcher`, `launcherKind`). */
 export function secretHandoffInput(input: Record<string, unknown> | undefined): {
   variables: HandoffVariable[];
+  store: boolean;
   agent: string;
   machine: string;
   cwd: string;
   prompt: string;
+  site: string;
+  app: string;
+  appId: string;
+  launcher: string;
+  launcherKind: HandoffLauncherKind | "";
 } {
   const raw = Array.isArray(input?.variables) ? input.variables : [];
   const variables = raw.flatMap((v): HandoffVariable[] => {
@@ -68,13 +80,26 @@ export function secretHandoffInput(input: Record<string, unknown> | undefined): 
     const name = s(o.name);
     return name ? [{ name, provider: s(o.provider_name) || s(o.provider), title: s(o.title) }] : [];
   });
-  return { variables, agent: s(input?.agent), machine: s(input?.machine_name), cwd: s(input?.cwd), prompt: s(input?.prompt) };
+  const kind = s(input?.launcher_kind);
+  const launcher = s(input?.launcher);
+  return {
+    variables, store: input?.store_operation === "create" || input?.store_operation === "edit", agent: s(input?.agent), machine: s(input?.machine_name),
+    cwd: s(input?.cwd), prompt: s(input?.prompt), site: s(input?.site), app: s(input?.app), appId: s(input?.app_id), launcher,
+    launcherKind: launcher && launcherKinds.includes(kind) ? (kind as HandoffLauncherKind) : "",
+  };
 }
 
-/** A password card's computer, purpose and commands, the commands exactly as sent. */
-export function secretRunInput(input: Record<string, unknown> | undefined): { machine: string; purpose: string; commands: string[] } {
+/** A command an Agent runs that stopped at a prompt (`command_input`, #14527): the owner types the line it waits for,
+ *  and the line goes straight into the command, never through the model. Its card is views/chat/CommandInputCard.tsx. */
+export function isCommandInput(ix: Pick<Interaction, "kind" | "tool_name">): boolean {
+  return ix.kind === "permission" && ix.tool_name === "command_input";
+}
+
+/** A password card's computer, purpose, delivery and commands, the commands exactly as sent. */
+export function secretRunInput(input: Record<string, unknown> | undefined): { machine: string; purpose: string; delivery: "stdin" | "env"; commands: string[] } {
   const commands = Array.isArray(input?.commands) ? input.commands.filter((c): c is string => typeof c === "string" && c.trim() !== "") : [];
-  return { machine: s(input?.machine_name) || s(input?.machine), purpose: s(input?.purpose), commands };
+  const delivery = input?.delivery === "env" ? "env" : "stdin";
+  return { machine: s(input?.machine_name) || s(input?.machine), purpose: s(input?.purpose), delivery, commands };
 }
 
 /** The questions an AskUserQuestion / ask_user call asked (empty when its input has none). */
@@ -94,13 +119,15 @@ export function toolQuestions(input: Record<string, unknown> | undefined): ToolQ
   });
 }
 
-/** Each question's answer in the hub's ask_user result (`The user answered:\n- <question> → <answer>`); empty when
- *  nobody answered or the text is not the hub's (iOS AskUserAnswers.parse). */
+/** Each question's answer in the hub's ask_user result (`The user answered:\n- <question> → <answer>`) or Claude
+ *  Code's AskUserQuestion result (`User has answered your questions: "<q>"="<a>", …`, #5937); empty when nobody
+ *  answered or the text is neither (iOS AskUserAnswers.parse). */
 export function askUserAnswers(result: string, questions: ToolQuestion[]): Record<string, string> {
-  if (!result.startsWith("The user answered:")) return {};
+  const claude = result.startsWith("User has answered your questions:");
+  if (!claude && !result.startsWith("The user answered:")) return {};
   const marks = questions
     .map((q) => {
-      const mark = `\n- ${q.question} → `;
+      const mark = claude ? `"${q.question}"="` : `\n- ${q.question} → `;
       const at = result.indexOf(mark);
       return at >= 0 ? { q: q.question, at, end: at + mark.length } : null;
     })
@@ -108,7 +135,12 @@ export function askUserAnswers(result: string, questions: ToolQuestion[]): Recor
     .sort((a, b) => a.at - b.at);
   const out: Record<string, string> = {};
   marks.forEach((m, n) => {
-    const answer = result.slice(m.end, n + 1 < marks.length ? marks[n + 1].at : undefined).trim();
+    let answer = result.slice(m.end, n + 1 < marks.length ? marks[n + 1].at : undefined);
+    if (claude) {
+      const close = answer.lastIndexOf('"');
+      answer = close >= 0 ? answer.slice(0, close) : "";
+    }
+    answer = answer.trim();
     if (answer) out[m.q] = answer;
   });
   return out;
@@ -148,7 +180,8 @@ const CUT_MARK = "\n…（已截断"; // i18n-ignore: matches the hub's text
 /** A cut text without the hub's note (the "Show all" button says it instead). */
 export function withoutCutMark(text: string): string {
   const at = text.lastIndexOf(CUT_MARK);
-  return at >= 0 ? text.slice(0, at) : text;
+  if (at < 0) return text;
+  return text.slice(0, at > 0 && text[at - 1] === "\r" ? at - 1 : at);
 }
 
 

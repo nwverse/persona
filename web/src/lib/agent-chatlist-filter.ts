@@ -1,12 +1,14 @@
 import { t } from "../i18n";
-import { agentId, agentName, sessionAgent } from "./agent-kind";
+import { agentId, agentName, isTraeCli, sessionAgent } from "./agent-kind";
 import { modelShort } from "./context-usage";
-import { baseName, failureReason, sessionPreview, sessionTitle, stateOf } from "./format";
+import { baseName, activityOf, failureReason, sessionPreview, sessionTitle, stateOf } from "./format";
 import { machineWithHub } from "./mesh";
 import { isPinned, type AgentPins } from "./pins";
 import { plainMarkdown } from "./plain-markdown";
-import { requestHome } from "./child-sessions";
+import { requestHome, requestHomeMachine } from "./child-sessions";
+import { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters } from "./agent-list-filters";
 import type { AgentState, Interaction, Machine, Session } from "./types";
+import { spaceLabel } from "./space-name";
 
 export type SearchScope = "all" | "title" | "conversation" | "user" | "assistant" | "errors";
 
@@ -34,16 +36,8 @@ export interface AgentDimensionFilters {
   customPlanCode?: string;
 }
 
-export const DEFAULT_DIMENSION_FILTERS: AgentDimensionFilters = {
-  query: "",
-  scope: "all",
-  harnesses: [],
-  projects: [],
-  models: [],
-  machines: [],
-  pinnedOnly: false,
-  searchAsCode: false,
-};
+// Where the first screen reads them (lib/agent-list-filters.ts), so it does not load these rules.
+export { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters };
 
 export interface FacetOption {
   id: string;
@@ -72,6 +66,7 @@ export interface ParsedSearchQuery {
   states: AgentState[];
   pinned?: boolean;
   hasErrors?: boolean;
+  archived?: boolean;
   since?: SinceWindow;
 }
 
@@ -117,6 +112,7 @@ export function getSearchAsCodeProvider(): SearchAsCodeProvider | null {
 /** Normalized harness id for a session (`claude`, `codex`, `opencode`, `pi`, `gemini`, `cursor`, `trae`, or custom). */
 export function sessionHarnessId(s: Session): string {
   const { agent } = sessionAgent(s);
+  if (isTraeCli(agent || s.launcher)) return "traex";
   if (agent) return agentId(agent);
   if (s.launcher) {
     const low = s.launcher.trim().toLowerCase();
@@ -132,11 +128,25 @@ export function sessionHarnessLabel(s: Session): string {
   return agentName(agent || s.launcher, label || s.agent_name);
 }
 
-/** Normalized project name for a session (from repo_root, space_name, workspace_cwd, or cwd). */
+/** Search can also use the CLI's single-word executable, including in a harness operator. */
+function searchableHarnessLabel(s: Session): string {
+  const label = sessionHarnessLabel(s);
+  return isTraeCli(label) ? `${label} · traecli` : label;
+}
+
+const canonicalHarness = (target: string) => isTraeCli(target) ? "traex" : target;
+
+/** TRAE desktop and TRAE CLI share a prefix, so their selectors use exact harness IDs. */
+function matchesHarness(id: string, target: string, label = id): boolean {
+  return target === "trae" || target === "traex" ? id === target : id.includes(target) || label.includes(target);
+}
+
+/** Normalized project name for a session (from repo_root, its space's name as drawn, workspace_cwd, or cwd). */
 export function sessionProjectName(s: Session): string {
   const repo = baseName(s.repo_root);
   if (repo) return repo;
-  if (s.space_name?.trim()) return s.space_name.trim();
+  const space = spaceLabel(s)?.trim();
+  if (space) return space;
   const ws = baseName(s.workspace_cwd);
   if (ws) return ws;
   return baseName(s.cwd) || "";
@@ -154,12 +164,13 @@ export function sessionModelId(s: Session): string {
 
 /** Whether a session has an active error, turn error, start refusal, or blocked state. */
 export function sessionHasError(s: Session, interactions: readonly Interaction[] = []): boolean {
+  if (s.view) return s.view.phase === "error" || s.view.phase === "needs_you";
   if (s.start_error || s.turn_error || failureReason(s) || s.attention_reason) return true;
   if (s.work?.phase === "blocked") return true;
   const st = stateOf(s);
   if (st === "needs_you") return true;
   // a child session's card is its parent's (#5120)
-  return interactions.some((ix) => ix.machine_id === s.machine_id && requestHome(ix) === s.session_id);
+  return interactions.some((ix) => requestHomeMachine(ix) === s.machine_id && requestHome(ix) === s.session_id);
 }
 
 /** Toggle an item in a multi-select facet array (Orca All/multi-select semantics: empty array means All). */
@@ -289,6 +300,10 @@ export function parseSearchQuery(raw: string): ParsedSearchQuery {
           out.hasErrors = true;
           continue;
         }
+        if (low === "archived") {
+          out.archived = true;
+          continue;
+        }
         if (["needs_you", "working", "unread", "idle", "offline"].includes(low)) {
           out.states.push(low as AgentState);
           continue;
@@ -336,13 +351,13 @@ export function scopeHaystacks(s: Session, scope: SearchScope, ctx: EvalContext)
   const errText = [s.start_error, s.turn_error, failureReason(s), s.attention_reason, s.work?.phase === "blocked" ? s.work.line : ""]
     .filter(Boolean)
     .join(" · ");
-  const meta = [s.cwd, s.repo_root, s.branch, s.space_name, s.slot_name, sessionHarnessLabel(s), sessionModelId(s), s.activity]
+  const meta = [s.cwd, s.repo_root, s.branch, spaceLabel(s), s.slot_name, searchableHarnessLabel(s), sessionModelId(s), s.activity]
     .filter(Boolean)
     .join(" · ");
 
   switch (scope) {
     case "title":
-      return [{ role: "title", text: [title, s.space_name, s.slot_name].filter(Boolean).join(" · ") }];
+      return [{ role: "title", text: [title, spaceLabel(s), s.slot_name].filter(Boolean).join(" · ") }];
     case "conversation":
       return [
         { role: "title", text: title },
@@ -368,6 +383,12 @@ export function scopeHaystacks(s: Session, scope: SearchScope, ctx: EvalContext)
     }
   }
 }
+
+/** Whether the unit at `i` is the second of a character made of two (an emoji): a cut just before it would split it. */
+const isLow = (s: string, i: number) => {
+  const c = s.charCodeAt(i);
+  return c >= 0xdc00 && c <= 0xdfff;
+};
 
 /** Build a role-attributed evidence snippet with highlighted match span when a search query is active. */
 export function buildEvidenceSnippet(s: Session, query: string, scope: SearchScope, ctx: EvalContext): EvidenceSnippet | null {
@@ -396,8 +417,10 @@ export function buildEvidenceSnippet(s: Session, query: string, scope: SearchSco
     for (const term of terms) {
       const idx = text.toLowerCase().indexOf(term.toLowerCase());
       if (idx >= 0) {
-        const start = Math.max(0, idx - 28);
-        const end = Math.min(text.length, idx + term.length + 52);
+        let start = Math.max(0, idx - 28);
+        let end = Math.min(text.length, idx + term.length + 52);
+        if (start > 0 && isLow(text, start)) start--;
+        if (end < text.length && isLow(text, end)) end++;
         const before = (start > 0 ? "…" : "") + text.slice(start, idx);
         const match = text.slice(idx, idx + term.length);
         const after = text.slice(idx + term.length, end) + (end < text.length ? "…" : "");
@@ -407,7 +430,8 @@ export function buildEvidenceSnippet(s: Session, query: string, scope: SearchSco
   }
 
   if (scope === "errors" && sessionHasError(s, ctx.interactions)) {
-    const errCandidate = candidates[0]?.text.replace(/\s+/g, " ").trim().slice(0, 90) || sessionPreview(s);
+    const errText = candidates[0]?.text.replace(/\s+/g, " ").trim() ?? "";
+    const errCandidate = errText.slice(0, isLow(errText, 90) ? 91 : 90) || sessionPreview(s);
     if (errCandidate) {
       return { role: "error", roleLabel: roleLabelOf("error"), before: "", match: errCandidate, after: "" };
     }
@@ -476,7 +500,7 @@ export function compileSearchAsCode(
   }
 
   // 3. Detect harnesses from filter pills, operators, or natural language mentions
-  const harnessTargets = new Set<string>([...filters.harnesses.map((h) => h.toLowerCase()), ...parsed.harnesses]);
+  const harnessTargets = new Set<string>([...filters.harnesses.map((h) => h.toLowerCase()), ...parsed.harnesses].map(canonicalHarness));
   for (const h of nl ? ["claude", "codex", "opencode", "pi", "gemini", "cursor", "trae"] : []) {
     if (parsed.terms.some((w) => w.toLowerCase() === h)) harnessTargets.add(h);
   }
@@ -485,8 +509,8 @@ export function compileSearchAsCode(
     clauses.push(list.length === 1 ? `s.harness === ${JSON.stringify(list[0])}` : `${JSON.stringify(list)}.includes(s.harness)`);
     predicates.push((s) => {
       const hid = sessionHarnessId(s).toLowerCase();
-      const hlabel = sessionHarnessLabel(s).toLowerCase();
-      return list.some((target) => hid.includes(target) || hlabel.includes(target));
+      const hlabel = searchableHarnessLabel(s).toLowerCase();
+      return list.some((target) => matchesHarness(hid, target, hlabel));
     });
   }
 
@@ -521,6 +545,12 @@ export function compileSearchAsCode(
     predicates.push((s, ctx) => sessionHasError(s, ctx.interactions));
   }
 
+  // 6b. Archived intent (`is:archived`)
+  if (parsed.archived) {
+    clauses.push("s.archived");
+    predicates.push((s) => Boolean(s.archived));
+  }
+
   // 7. State intent
   const stateTargets = new Set<AgentState>(parsed.states);
   if (nl && /(?:工作中|正在跑|运行中|running|working)/i.test(lowQ)) stateTargets.add("working");
@@ -529,7 +559,7 @@ export function compileSearchAsCode(
   if (stateTargets.size > 0) {
     const list = [...stateTargets];
     clauses.push(list.length === 1 ? `s.state === ${JSON.stringify(list[0])}` : `${JSON.stringify(list)}.includes(s.state)`);
-    predicates.push((s) => list.includes(stateOf(s)));
+    predicates.push((s) => list.includes(activityOf(s)));
   }
 
   // 8. Time window intent (`since:24h` or natural language "最近两天" / "今天" / "本周")
@@ -603,7 +633,7 @@ function evaluateCustomPlanCode(code: string, s: Session, ctx: EvalContext): boo
     project: sessionProjectName(s).toLowerCase(),
     harness: sessionHarnessId(s).toLowerCase(),
     model: sessionModelId(s).toLowerCase(),
-    state: stateOf(s),
+    state: activityOf(s),
     title: sessionTitle(s).toLowerCase(),
     isPinned: isPinned(s, ctx.pins),
     hasErrors: sessionHasError(s, ctx.interactions),
@@ -611,7 +641,7 @@ function evaluateCustomPlanCode(code: string, s: Session, ctx: EvalContext): boo
   for (const m of code.matchAll(/s\.(machine|project|harness|model|state|title)\s*===\s*["']([^"']+)["']/g)) {
     const field = m[1];
     const target = m[2].toLowerCase();
-    if (!String(record[field] ?? "").includes(target)) return false;
+    if (field === "harness" ? !matchesHarness(String(record.harness), canonicalHarness(target)) : !String(record[field] ?? "").includes(target)) return false;
   }
   for (const m of code.matchAll(/\/([^/]+)\/[a-z]*\.test\(s\.(machine|project|harness|model|title)\)/g)) {
     try {
@@ -624,22 +654,6 @@ function evaluateCustomPlanCode(code: string, s: Session, ctx: EvalContext): boo
   if (/\bs\.isPinned\b/.test(code) && !record.isPinned) return false;
   if (/\bs\.hasErrors\b/.test(code) && !record.hasErrors) return false;
   return true;
-}
-
-/** Whether any dimension filter, search query, scope, or Search-as-Code mode is currently active. */
-export function hasActiveDimensionFilters(f: AgentDimensionFilters): boolean {
-  return Boolean(
-    f.query.trim() ||
-      f.scope !== "all" ||
-      f.harnesses.length > 0 ||
-      f.projects.length > 0 ||
-      f.models.length > 0 ||
-      f.machines.length > 0 ||
-      f.pinnedOnly ||
-      f.since ||
-      f.searchAsCode ||
-      f.customPlanCode?.trim(),
-  );
 }
 
 /** Apply all orthogonal dimension filters, search scope, inline operators, and Search-as-Code predicates to `sessions`. */

@@ -5,27 +5,26 @@
 // Like the phone's chat (lib/lark-chat.ts, LarkExtras.tsx): pictures open in the viewer, files download, voice and video
 // play here, a card's buttons press, my messages show who read them, reactions can be put on, an avatar opens the
 // person's card, a group's box can @ people, and what is typed stays as the chat's draft.
-import { ItemManager, ownerHeaders, useItemManager, withManager } from "../../lib/manager-choice";
+import { defaultManager, ItemManager, ownerHeaders, useItemManager, withManager } from "../../lib/manager-choice";
 import { createContext, memo, use, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { api, ApiError, enc, errorText, getToken } from "../../lib/api";
 import { startConversation } from "../../lib/assistant-start";
-import { clock } from "../../lib/format";
-import {
-  cardText, comparePosition, emojiLabel, isDone, mergeMessages, partRuns, withToken, type InboxItem, type LarkMessage,
-  type LarkPage, type LarkPart,
-} from "../../lib/inbox";
+import { clock, safeWebURL } from "../../lib/format";
+import { isSameOriginBlobURL, MEDIA_CTRL_CHARS, safeApiPath } from "../../lib/safe-media-url";
+import { comparePosition, isDone, mergeMessages, withToken, type InboxItem, type LarkMessage, type LarkPage, type LarkPart } from "../../lib/inbox";
+import { cardText, emojiLabel, partRuns } from "../../lib/inbox-page";
 import { LARK_ATTACHMENT_REPLY_FEATURE, LARK_ATTACHMENTS_FEATURE, routeAllowed, type LarkAttachment } from "../../lib/lark-attachments";
 import { larkPath, olAccount } from "../../lib/lark-accounts";
-import { larkAccount } from "../../lib/lark-chats";
+import { larkAccount } from "../../lib/lark-account";
 import {
   cardButtons, chatImages, draftKey, isVoice, loadDraft, mergeAround, reactionsOf, readMark, ReadReceipts, readStates, react,
-  statusOf, toggledReactions, type ReadState,
+  statusOf, toggledReactions, type LarkProfileRef, type ReadState,
 } from "../../lib/lark-chat";
 import { quoteSummary, showsBody, showsHistory, useLarkDisplay, useLarkDisplayState, type LarkMessageDisplay } from "../../lib/lark-display";
 import { keepSameMessages, keepSameStates } from "../../lib/lark-reuse";
 import type { LarkPerson } from "../../lib/lark-people";
 import { canAddPin, changeChatPin, needsRecheck, pinProblemText, type ChatPinTarget } from "../../lib/lark-pins";
-import { firstAtOrAfter, historyProblem, type HistoryProblem, latestOf, nearTop, newMessagesLineAt, OlderPaging, screensFromEnd, showsJumpToLatest, showsJumpUp } from "../../lib/lark-history";
+import { atNewest, firstAtOrAfter, historyProblem, type HistoryProblem, latestOf, nearTop, newMessagesLineAt, OlderPaging, showsJumpToLatest, showsJumpUp } from "../../lib/lark-history";
 import { initialCursor, LarkReadTracker } from "../../lib/lark-read";
 import { clickLink, linkHref, prefetchLink } from "../../lib/links";
 import { isResumed } from "../../lib/reconnect";
@@ -39,7 +38,8 @@ import { Button, cx, Dialog, Loading, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { ImageViewer } from "../chat/ImageViewer";
-import { MessageBar, Monogram } from "./InboxParts";
+import { useOutboundSenderSelection } from "../chat/outbound-sender";
+import { MessageBar, LarkAvatar, useFollowEnd } from "./InboxParts";
 import { LarkEditHistoryDialog } from "./LarkEditHistory";
 import { LarkComposer, type LarkComposerHandle, type LarkReplyTarget } from "./LarkComposer";
 import { CardButtons, FilePart, ProfileDialog, ReactionPicker, Reactions, ReadMarkView, VideoPart, VoicePart } from "./LarkExtras";
@@ -47,6 +47,19 @@ import { newClientID, useLarkOutbox, type LarkOutgoing } from "./LarkOutbox";
 import { LarkPinsDialog } from "./LarkPins";
 import { isSummaryCard, LarkSummaryCard } from "./LarkSummaryCard";
 import { LarkTopicCard, LarkTopicDialog, useTopicReplies } from "./LarkTopicCard";
+import { LarkWriteGate, useLarkWrites } from "./lark-write-gate";
+import {
+  invalidateMessagingSenders,
+  isAlternateMessagingSender,
+  isConfirmedUndeliveredError,
+  outboundAttemptFingerprint,
+  sendMessagingOutbound,
+  shouldInvalidateMessagingSenders,
+  toMessagingOutboundMentions,
+  useMessagingSenders,
+} from "./outbound-senders";
+
+export { LarkWriteGate, useLarkWrites };
 
 const PAGE = 30;
 
@@ -91,6 +104,9 @@ export interface LarkChatRef {
   mention?: string;
   /** The Feishu account the chat is in (`ol_account`, docs/extensions/feishu.md "Multiple accounts"); undefined: the hub's own. */
   account?: number;
+  /** The concrete gateway account ID for /messaging/lark/.../senders & /outbound (including the hub's default account,
+   *  where `account` / `ol_account` is intentionally undefined). */
+  senderAccount?: number;
   /** A group: its box can @ people, my messages show how many read them. */
   group?: boolean;
 }
@@ -101,12 +117,16 @@ export function chatOfItem(item: InboxItem): LarkChatRef {
   const open = !isDone(item);
   const start = open ? item.lark?.start_position : undefined;
   const mention = open ? item.lark?.mention_position : undefined;
+  const account = olAccount(item.lark?.ol_account);
+  const senderAccount = olAccount(item.lark?.account_id) ?? account;
   return { feed: item.lark!.feed_id, title: item.title, topic: item.lark?.is_topic, focus: mention ?? start, unreadFrom: start, mention,
-    account: olAccount(item.lark?.ol_account), group: item.lark?.is_group, manager: item.manager };
+    account, senderAccount, group: item.lark?.is_group, manager: item.manager };
 }
 
 /** The account of the chat a message is drawn in: its thread is read as that account. */
 const ChatAccount = createContext<number | undefined>(undefined);
+/** The concrete gateway account ID for outbound sender selection/dispatch (including the hub's default account). */
+const ChatSenderAccount = createContext<number | undefined>(undefined);
 /** …and its feed, where a thread's pictures and files are sent. */
 const ChatFeed = createContext("");
 
@@ -116,7 +136,7 @@ interface ChatTools {
   feed: string;
   group: boolean;
   openImage: (src: string) => void;
-  openProfile: (who: { id: string; name: string; avatar?: string; bot?: boolean }) => void;
+  openProfile: (who: LarkProfileRef) => void;
   /** Reads the window around a message again (a card button was pressed on it). */
   refresh: (messageID: string) => Promise<void>;
 }
@@ -162,16 +182,23 @@ export function LarkThread(props: LarkThreadProps) {
   // whose Lark the chat is (an inbox item's manager; a chat opened from it is the same one's): every request below names it
   const outer = useItemManager();
   const manager = props.chat.manager ?? outer;
+  // A different manager or account can return the same feed and person IDs. Drop the old profile and member list
+  // before the new owner starts drawing images or fetching that person's details.
+  const owner = JSON.stringify([manager ?? defaultManager(), props.chat.account]);
+  const senderAccount = olAccount(props.chat.senderAccount) ?? olAccount(props.chat.account);
   return (
     <ItemManager.Provider value={manager}>
       <ChatAccount.Provider value={props.chat.account}>
-        <ChatFeed.Provider value={props.chat.feed}><LarkThreadBody {...props} /></ChatFeed.Provider>
+        <ChatSenderAccount.Provider value={senderAccount}>
+          <ChatFeed.Provider value={props.chat.feed}><LarkThreadBody key={owner} {...props} /></ChatFeed.Provider>
+        </ChatSenderAccount.Provider>
       </ChatAccount.Provider>
     </ItemManager.Provider>
   );
 }
 
 function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps) {
+  const readOnly = !useLarkWrites();
   const feed = chat.feed;
   const ol = chat.account;
   const manager = useItemManager();
@@ -196,7 +223,7 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
   }
   const [viewing, setViewing] = useState<string | null>(null);
   const [reacting, setReacting] = useState<LarkMessage | null>(null);
-  const [person, setPerson] = useState<{ id: string; name: string; avatar?: string; bot?: boolean } | null>(null);
+  const [person, setPerson] = useState<LarkProfileRef | null>(null);
   const [direct, setDirect] = useState<{ feed: string; name: string } | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const composer = useRef<LarkComposerHandle>(null);
@@ -217,6 +244,9 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
   const [, setPagingTick] = useState(0);
   const latest = useRef<LarkPage | null>(null);
   const toEnd = useRef(false);
+  // Where the last scroll or placement left the list, and until when a jump's glide of its own is on its way.
+  const atEnd = useRef(false);
+  const gliding = useRef(0);
   const windowGen = useRef(0);
   const [jumpShown, setJumpShown] = useState(false);
   const [jumping, setJumping] = useState(false);
@@ -231,11 +261,37 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
   const topicReplies = useTopicReplies(feed, ol);
   const [openTopic, setOpenTopic] = useState<LarkMessage | null>(null);
   useLarkDisplayState(ol);
+  const senderAccount = useContext(ChatSenderAccount);
+  const accountParam = senderAccount !== undefined ? String(senderAccount) : undefined;
+  const chatKey = `${manager ?? ""}\0${feed}\0${ol ?? ""}`;
+  const chatKeyRef = useRef(chatKey);
+  chatKeyRef.current = chatKey;
+  const sendersEnabled = !readOnly && Boolean(feed);
+  const senders = useMessagingSenders({
+    source: "lark",
+    conversationId: feed,
+    account: accountParam,
+    replyTo: replyTo?.id,
+    thread: false,
+    manager,
+    enabled: sendersEnabled,
+  });
+  const sender = useOutboundSenderSelection({
+    scopeKey: `${manager ?? ""}\0lark\0${feed}\0${accountParam ?? ""}\0${replyTo?.id ?? ""}`,
+    options: senders.options,
+    defaultSender: senders.defaultSender,
+    loading: sendersEnabled && senders.loading,
+  });
+  const alternateSender = isAlternateMessagingSender(sender, "lark");
+  const senderStateRef = useRef({ sender, alternateSender });
+  senderStateRef.current = { sender, alternateSender };
+  const outboundAttemptRef = useRef<{ fingerprint: string; clientId: string } | null>(null);
 
   useEffect(() => {
     let live = true;
     placed.current = false;
     tracker.current = null;
+    outboundAttemptRef.current = null;
     setPage(null);
     setError("");
     setUnavailable(false);
@@ -303,7 +359,7 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
           if (gen !== windowGen.current) return;
           // A list showing its newest message keeps showing it as more come in (iOS larkFollowsEnd).
           const el = scroller.current;
-          const follow = Boolean(el && screensFromEnd(el) < 0.05);
+          const follow = Boolean(el && atNewest(el));
           setPage((cur) => {
             if (!cur) return cur;
             const messages = keepSameMessages(cur.messages, mergeMessages(cur.messages, r.messages ?? []));
@@ -336,30 +392,36 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
     if (toEnd.current) {
       toEnd.current = false;
       el.scrollTop = el.scrollHeight;
-      return;
-    }
-    if (jumpTo.current) {
+    } else if (jumpTo.current) {
       const target = el.querySelector<HTMLElement>(`[data-mid="${CSS.escape(jumpTo.current)}"]`);
       jumpTo.current = null;
       if (target) el.scrollTop = Math.max(0, target.offsetTop - el.clientHeight / 3);
-      return;
-    }
-    if (anchor.current) {
+    } else if (anchor.current) {
       const a = anchor.current;
       anchor.current = null;
       const held = a.id ? el.querySelector<HTMLElement>(`[data-mid="${CSS.escape(a.id)}"]`) : null;
       if (held && a.offset !== undefined) el.scrollTop += held.getBoundingClientRect().top - el.getBoundingClientRect().top - a.offset;
       else el.scrollTop = a.top + (el.scrollHeight - a.height);
-      return;
-    }
-    if (placed.current) return;
-    placed.current = true;
-    const at = firstAtOrAfter(page.messages, land);
-    const target = at ? el.querySelector<HTMLElement>(`[data-mid="${CSS.escape(at.id)}"]`) : null;
-    if (target) el.scrollTop = Math.max(0, target.offsetTop - 64);
-    else el.scrollTop = el.scrollHeight;
-    if (at && focus && comparePosition(at.position, focus) === 0) setFlash((f) => ({ id: at.id, n: (f?.n ?? 0) + 1 }));
+    } else if (!placed.current) {
+      placed.current = true;
+      const at = firstAtOrAfter(page.messages, land);
+      const target = at ? el.querySelector<HTMLElement>(`[data-mid="${CSS.escape(at.id)}"]`) : null;
+      if (target) el.scrollTop = Math.max(0, target.offsetTop - 64);
+      else el.scrollTop = el.scrollHeight;
+      if (at && focus && comparePosition(at.position, focus) === 0) setFlash((f) => ({ id: at.id, n: (f?.n ?? 0) + 1 }));
+    } else return;
+    // a placement counts as where the reader is, before its scroll event says so
+    atEnd.current = atNewest(el);
   }, [page, land, focus]);
+
+  // At its newest message the list keeps it in view when the box gets shorter (the keyboard, a longer draft, a quote over
+  // the box) or the messages grow by themselves (a picture loading), as ChatView does. A placement still to land (an
+  // older page's anchor, a jump, the first one) and a jump's glide are left alone.
+  useFollowEnd(
+    scroller,
+    () => atEnd.current && placed.current && !anchor.current && !jumpTo.current && !toEnd.current && performance.now() >= gliding.current,
+    page !== null,
+  );
 
   const loadNewer = useCallback(async () => {
     const p = pageRef.current;
@@ -424,6 +486,12 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
   useEffect(() => {
     checkScroll();
   }, [page, checkScroll]);
+  // Only a scroll says where the reader is: a page that just grew under a reader at the end still counts as at it.
+  const onScroll = useCallback(() => {
+    const el = scroller.current;
+    if (el) atEnd.current = atNewest(el);
+    checkScroll();
+  }, [checkScroll]);
 
   // The newest messages, kept while the window reaches them, so "Back to latest" goes back without waiting for the hub.
   useEffect(() => {
@@ -464,9 +532,9 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
         if (!kept) return { ...cur, ...r, messages: keepSameMessages(cur.messages, fresh) };
         const have = new Set(cur.messages.map((m) => m.id));
         if (fresh.some((m) => have.has(m.id))) return { ...cur, messages: keepSameMessages(cur.messages, mergeMessages(cur.messages, fresh)) };
-        return box && screensFromEnd(box) < 0.05 ? { ...cur, ...r, messages: keepSameMessages(cur.messages, fresh) } : cur;
+        return box && atNewest(box) ? { ...cur, ...r, messages: keepSameMessages(cur.messages, fresh) } : cur;
       });
-      if (!kept || (box && screensFromEnd(box) < 0.05)) toEnd.current = true;
+      if (!kept || (box && atNewest(box))) toEnd.current = true;
     } catch (e) {
       if (!kept) toast(errorText(e), "error");
     } finally {
@@ -486,6 +554,8 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
     const have = first && !(comparePosition(position, first.position) < 0 && p.has_older) ? firstAtOrAfter(p.messages, position) : undefined;
     const row = have ? el.querySelector<HTMLElement>(`[data-mid="${CSS.escape(have.id)}"]`) : null;
     if (have && row) {
+      // a resize under the glide (the keyboard going away with the tap) does not pull it back to the end
+      gliding.current = performance.now() + 1000;
       el.scrollTo({ top: Math.max(0, row.offsetTop - 64), behavior: scrollBehavior() });
       light(have.id);
       return;
@@ -603,21 +673,87 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
   );
 
   const handleSend = useCallback(async (content: string, attachments: LarkAttachment[], replyTarget?: LarkReplyTarget, mentions?: LarkPerson[]) => {
-    const quote = replyTarget ? { id: replyTarget.id, sender_name: replyTarget.sender_name, text: replyTarget.text } : undefined;
-    const outs = outgoingOf(content, attachments, { replyTo: replyTarget?.id }, quote, undefined, mentions);
-    if (!outs) {
-      refuseAttachments();
+    const { sender: curSender, alternateSender: isAlt } = senderStateRef.current;
+    if (!curSender.canSend) return false;
+    if (!isAlt) {
+      const quote = replyTarget ? { id: replyTarget.id, sender_name: replyTarget.sender_name, text: replyTarget.text } : undefined;
+      const outs = outgoingOf(content, attachments, { replyTo: replyTarget?.id }, quote, undefined, mentions);
+      if (!outs) {
+        refuseAttachments();
+        return false;
+      }
+      setReplyTo(null);
+      // the box is free again at once: the sends go on in the background (#1176)
+      void outbox.send(outs);
+      setTimeout(() => {
+        const el = scroller.current;
+        if (el) el.scrollTop = el.scrollHeight;
+      }, 10);
+      return true;
+    }
+    if (attachments.length > 0) {
+      toast(t("inbox-larkcomposer.attachments_native_only"), "error");
       return false;
     }
-    setReplyTo(null);
-    // the box is free again at once: the sends go on in the background (#1176)
-    void outbox.send(outs);
-    setTimeout(() => {
-      const el = scroller.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    }, 10);
-    return true;
-  }, [outbox]);
+    const selectedSender = curSender.effectiveSelected;
+    if (!selectedSender || !content) return false;
+    const outMentions = toMessagingOutboundMentions(mentions);
+    const fp = outboundAttemptFingerprint({
+      selectedSender,
+      text: content,
+      replyTo: replyTarget?.id,
+      thread: false,
+      mentions: outMentions,
+    });
+    const clientId = outboundAttemptRef.current?.fingerprint === fp
+      ? outboundAttemptRef.current.clientId
+      : newClientID();
+    outboundAttemptRef.current = { fingerprint: fp, clientId };
+    const sendChatKey = chatKey;
+    try {
+      await sendMessagingOutbound("lark", feed, {
+        selected_sender: selectedSender,
+        text: content,
+        client_id: clientId,
+        account: accountParam,
+        reply_to: replyTarget?.id,
+        mentions: outMentions,
+      }, manager);
+      if (chatKeyRef.current !== sendChatKey) return true;
+      outboundAttemptRef.current = null;
+      setReplyTo((cur) => (cur?.id === replyTarget?.id ? null : cur));
+      if (!pageRef.current?.has_newer) {
+        const refreshGen = windowGen.current;
+        void api<LarkPage>(larkPath(`${base}?limit=${PAGE}`, ol, manager))
+          .then((r) => {
+            if (chatKeyRef.current !== sendChatKey || refreshGen !== windowGen.current) return;
+            setPage((cur) => {
+              if (!cur) return cur;
+              const messages = keepSameMessages(cur.messages, mergeMessages(cur.messages, r.messages ?? []));
+              if (messages === cur.messages) return cur;
+              toEnd.current = true;
+              return { ...cur, messages };
+            });
+          })
+          .catch(() => {});
+      }
+      setTimeout(() => {
+        if (chatKeyRef.current !== sendChatKey) return;
+        const el = scroller.current;
+        if (el) el.scrollTop = el.scrollHeight;
+      }, 10);
+      return true;
+    } catch (e) {
+      if (chatKeyRef.current === sendChatKey && isConfirmedUndeliveredError(e)) {
+        outboundAttemptRef.current = null;
+      }
+      if (shouldInvalidateMessagingSenders(e)) {
+        invalidateMessagingSenders("lark", feed, manager);
+      }
+      toast(errorText(e), "error");
+      return false;
+    }
+  }, [accountParam, base, chatKey, feed, manager, ol, outbox]);
 
   // My reaction on or off: shown at once, put back when the hub says no.
   const toggleReaction = useCallback(async (m: LarkMessage, key: string) => {
@@ -634,7 +770,7 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
   }, [ol, manager]);
 
   // the gallery's addresses as the messages draw theirs (with the chat's manager), so the one opened is found in it
-  const images = useMemo(() => chatImages(page?.messages ?? [], (u) => safeURL(u, manager)), [page, manager]);
+  const images = useMemo(() => chatImages(page?.messages ?? [], (u) => safeImageURL(u, manager)), [page, manager]);
   const tools = useMemo<ChatTools>(() => ({
     feed,
     group: Boolean(chat.group),
@@ -657,16 +793,16 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
     <div
       className="flex h-full min-h-0 flex-col"
       onDragOver={(e) => {
-        if (support.files && e.dataTransfer.types.includes("Files")) e.preventDefault();
+        if (!readOnly && support.files && e.dataTransfer.types.includes("Files")) e.preventDefault();
       }}
       onDrop={(e) => {
-        if (!support.files || !e.dataTransfer.files.length) return;
+        if (readOnly || !support.files || !e.dataTransfer.files.length) return;
         e.preventDefault();
         composer.current?.addFiles(e.dataTransfer.files);
       }}
     >
       <div className="relative flex min-h-0 flex-1 flex-col">
-      <div ref={scroller} onScroll={checkScroll} className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={scroller} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-[760px] px-2 py-3 sm:px-4">
           {page.has_older && (
             <OlderHeader auto={autoOlder} loading={paging.current.loading} problem={paging.current.problem} onLoad={() => void loadOlder(true)} />
@@ -684,11 +820,12 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
               {topicGroup && !isSystem(m) ? (
                 <LarkTopicCard
                   topic={m}
+                  account={ol}
                   replies={topicReplies}
                   onOpen={setOpenTopic}
-                  onReply={handleReply}
+                  onReply={readOnly ? undefined : handleReply}
                   onCopy={handleCopy}
-                  onPin={onPinsOpen && !changingPin && !pinRecheck && canAddPin(m) ? setAdding : undefined}
+                  onPin={!readOnly && onPinsOpen && !changingPin && !pinRecheck && canAddPin(m) ? setAdding : undefined}
                   flash={flash?.id === m.id ? flash.n : undefined}
                 >
                   <MessageBody m={m} translateTo={translateTo} />
@@ -698,17 +835,17 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
                 compact={m.id !== firstNew && followsOn(m, page.messages[i - 1])}
                 receipt={m.is_mine ? receipts.get(m.id) : undefined}
                 translateTo={translateTo}
-                onReply={handleReply}
+                onReply={readOnly ? undefined : handleReply}
                 onAskPersona={handleAskPersona}
                 askingPersona={asking}
                 onCopy={handleCopy}
-                onRetry={outbox.retry}
+                onRetry={readOnly ? undefined : outbox.retry}
                 onCheck={outbox.check}
-                onDiscard={outbox.discard}
-                threadAttachments={support.files && support.routed}
-                onPin={onPinsOpen && !changingPin && !pinRecheck ? setAdding : undefined}
-                onReact={setReacting}
-                onToggleReaction={toggleReaction}
+                onDiscard={readOnly ? undefined : outbox.discard}
+                threadAttachments={!readOnly && support.files && support.routed}
+                onPin={!readOnly && onPinsOpen && !changingPin && !pinRecheck ? setAdding : undefined}
+                onReact={readOnly ? undefined : setReacting}
+                onToggleReaction={readOnly ? undefined : toggleReaction}
                 flash={flash?.id === m.id ? flash.n : undefined}
               />}
             </div>
@@ -743,7 +880,7 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
         </div>
       )}
       </div>
-      <LarkComposer
+      {!readOnly && <LarkComposer
         key={dk}
         ref={composer}
         draft={dk}
@@ -754,7 +891,9 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
         onClearReply={() => setReplyTo(null)}
         onSend={handleSend}
         attachments={support.files}
-      />
+        sender={sender}
+        alternateSender={alternateSender}
+      />}
       {viewing && (
         <ImageViewer
           images={(shown >= 0 ? images : [{ id: viewing, src: viewing }]).map((i) => ({ id: i.id, src: i.src, label: t("inbox-larkthread.image_name") }))}
@@ -762,7 +901,7 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
           onClose={() => setViewing(null)}
         />
       )}
-      {reacting && (
+      {!readOnly && reacting && (
         <ReactionPicker
           mine={new Set(reactionsOf(reacting).filter((r) => r.mine).map((r) => r.key.toLowerCase()))}
           onPick={(key) => {
@@ -778,7 +917,7 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
           feed={feed}
           account={ol}
           onClose={() => setPerson(null)}
-          onChat={(f, name) => {
+          onChat={readOnly ? undefined : (f, name) => {
             setPerson(null);
             setDirect({ feed: f, name });
           }}
@@ -787,15 +926,15 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
       {direct && (
         <Dialog open onClose={() => setDirect(null)} title={direct.name} width={680}>
           <div className="-mx-4 -mb-4 h-[min(70vh,640px)] max-sm:h-[70vh]">
-            <LarkThread chat={{ feed: direct.feed, title: direct.name, account: ol }} />
+            <LarkThread chat={{ feed: direct.feed, title: direct.name, account: ol, senderAccount }} />
           </div>
         </Dialog>
       )}
-      {pinsOpen && <LarkPinsDialog feed={feed} topic={topic} account={ol} onClose={closePins} onOpen={openPin} />}
+      {pinsOpen && <LarkPinsDialog feed={feed} topic={topic} account={ol} readOnly={readOnly} onClose={closePins} onOpen={openPin} />}
       {openTopic && <LarkTopicDialog topic={openTopic} account={ol} onClose={() => setOpenTopic(null)} renderMessage={(m) => <Message m={m} nested translateTo={translateTo} />} />}
       {pinThread && <PinThreadDialog target={pinThread} translateTo={translateTo} onClose={() => setPinThread(null)} />}
       <Dialog
-        open={adding !== null}
+        open={!readOnly && adding !== null}
         onClose={() => setAdding(null)}
         title={t("inbox-larkthread.pin_confirm")}
         footer={(
@@ -1130,7 +1269,7 @@ function QuoteLine({ m, display, className = "" }: { m: LarkMessage; display: La
   const q = m.reply_to;
   const manager = useItemManager();
   if (!q) return null;
-  const src = safeURL(q.parts?.find((p) => p.kind === "image")?.url, manager);
+  const src = safeImageURL(q.parts?.find((p) => p.kind === "image")?.url, manager);
   return (
     <p className={`flex items-center gap-1.5 border-l-2 border-line-strong pl-2 text-[12px] text-ink-3 ${className}`}>
       <span className="min-w-0 flex-1 truncate">
@@ -1207,6 +1346,7 @@ const Message = memo(function Message({
   const ol = useContext(ChatAccount);
   const manager = useItemManager();
   const tools = useContext(Tools);
+  const readOnly = !useLarkWrites();
   // only a nested message reads the chat's receipts: the list's rows would all render again on each change
   const state = nested ? use(Receipts).get(m.id) : receipt;
   // read for its change alone: a new day draws the message again, so its time below gains the date
@@ -1258,14 +1398,14 @@ const Message = memo(function Message({
         {!compact && (tools && m.sender_id && !m.is_mine ? (
           <button
             type="button"
-            onClick={() => tools.openProfile({ id: m.sender_id!, name, avatar: m.sender_avatar, bot: m.sender_type === "bot" })}
+            onClick={() => tools.openProfile({ id: m.sender_id!, name, avatar: m.sender_avatar, avatar_url: m.sender_avatar_url, bot: m.sender_type === "bot" })}
             aria-label={t("inbox-larkthread.open_profile", { name })}
             title={t("inbox-larkthread.open_profile", { name })}
             className="block rounded-full transition-opacity hover:opacity-85"
           >
-            <Monogram name={name} size={nested ? 24 : 32} src={m.sender_avatar} />
+            <LarkAvatar name={name} size={nested ? 24 : 32} avatarURL={m.sender_avatar_url} avatar={m.sender_avatar} account={ol} />
           </button>
-        ) : <Monogram name={name} size={nested ? 24 : 32} src={m.sender_avatar} />)}
+        ) : <LarkAvatar name={name} size={nested ? 24 : 32} avatarURL={m.sender_avatar_url} avatar={m.sender_avatar} account={ol} />)}
       </span>
       <div className="min-w-0 flex-1">
         {!compact && (
@@ -1288,7 +1428,7 @@ const Message = memo(function Message({
                 {onDiscard && <button type="button" onClick={() => onDiscard(m)} className="whitespace-nowrap text-ink-3 hover:text-ink hover:underline">{t("inbox-larkthread.discard")}</button>}
               </span>
             )}
-            {m.failed && m.local_state !== "unknown" && (
+            {m.failed && m.local_state !== "unknown" && onRetry && (
               <button
                 type="button"
                 onClick={() => onRetry?.(m)}
@@ -1311,7 +1451,7 @@ const Message = memo(function Message({
         )}
         {history && <LarkEditHistoryDialog message={m} display={display} renderParts={(parts) => <Parts mid={m.id} parts={parts} />} onClose={() => setHistory(false)} />}
         {translateTo && <TranslationLine m={m} target={translateTo} />}
-        <Reactions reactions={reactions} onToggle={onToggleReaction && !m.sending ? (key) => onToggleReaction(m, key) : undefined} />
+        <Reactions reactions={reactions} readOnly={readOnly} onToggle={onToggleReaction && !m.sending ? (key) => onToggleReaction(m, key) : undefined} />
 
         {replies > 0 && !nested && (
           <button type="button" onClick={() => void openThread()} className="mt-1 flex items-center gap-1 text-[11.5px] font-medium whitespace-nowrap text-accent-ink hover:underline">
@@ -1319,7 +1459,7 @@ const Message = memo(function Message({
             {thread ? t("inbox-larkthread.hide_replies") : t("inbox-larkthread.replies", { count: replies })}
           </button>
         )}
-        {thread && <ThreadPanel root={m} thread={thread} setThread={setThread} translateTo={translateTo} attachments={threadAttachments} />}
+        {thread && <ThreadPanel root={m} thread={thread} setThread={setThread} translateTo={translateTo} attachments={threadAttachments} readOnly={readOnly} />}
       </div>
       {compact && mark && <span className="flex shrink-0 self-end pb-1"><ReadMarkView mark={mark} /></span>}
 
@@ -1390,18 +1530,53 @@ const Message = memo(function Message({
 });
 
 /** A thread opened under its first message: the replies, and a box to reply in the thread (iOS LarkThreadView). */
-function ThreadPanel({ root, thread, setThread, translateTo, attachments }: {
+function ThreadPanel({ root, thread, setThread, translateTo, attachments, readOnly = false }: {
   root: LarkMessage;
   thread: LarkMessage[];
   setThread: React.Dispatch<React.SetStateAction<LarkMessage[] | null>>;
   translateTo?: string;
   attachments?: boolean;
+  readOnly?: boolean;
 }) {
   const ol = useContext(ChatAccount);
+  const senderAccount = useContext(ChatSenderAccount);
   const manager = useItemManager();
   const feed = useContext(ChatFeed);
   const threadRef = useRef(thread);
   threadRef.current = thread;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const accountParam = senderAccount !== undefined ? String(senderAccount) : undefined;
+  const sendersEnabled = !readOnly && Boolean(feed);
+  const senders = useMessagingSenders({
+    source: "lark",
+    conversationId: feed,
+    account: accountParam,
+    replyTo: root.id,
+    thread: true,
+    manager,
+    enabled: sendersEnabled,
+  });
+  const sender = useOutboundSenderSelection({
+    scopeKey: `${manager ?? ""}\0lark\0${feed}\0${accountParam ?? ""}\0thread\0${root.id}`,
+    options: senders.options,
+    defaultSender: senders.defaultSender,
+    loading: sendersEnabled && senders.loading,
+  });
+  const alternateSender = isAlternateMessagingSender(sender, "lark");
+  const senderStateRef = useRef({ sender, alternateSender });
+  senderStateRef.current = { sender, alternateSender };
+  const rootIdRef = useRef(root.id);
+  rootIdRef.current = root.id;
+  const outboundAttemptRef = useRef<{ fingerprint: string; clientId: string } | null>(null);
+  useEffect(() => {
+    outboundAttemptRef.current = null;
+  }, [feed, root.id, ol, senderAccount, manager]);
   const outbox = useLarkOutbox(
     feed, ol,
     (fn) => setThread((cur) => fn(cur ?? [])),
@@ -1411,44 +1586,121 @@ function ThreadPanel({ root, thread, setThread, translateTo, attachments }: {
   return (
     <div className="mt-1 border-l-2 border-line pl-1">
       {thread.length
-        ? thread.map((r) => <Message key={r.id} m={r} nested translateTo={translateTo} onRetry={outbox.retry} onCheck={outbox.check} onDiscard={outbox.discard} />)
+        ? thread.map((r) => <Message key={r.id} m={r} nested translateTo={translateTo} onRetry={readOnly ? undefined : outbox.retry} onCheck={outbox.check} onDiscard={readOnly ? undefined : outbox.discard} />)
         : <p className="px-2 py-1 text-[11.5px] text-ink-3">{t("inbox-larkthread.replies_unavailable")}</p>}
-      <LarkComposer
+      {!readOnly && <LarkComposer
         compact
         attachments={attachments}
+        sender={sender}
+        alternateSender={alternateSender}
         placeholder={t("inbox-larkthread.thread_placeholder")}
         onSend={async (text, picked) => {
-          const outs = outgoingOf(text, picked, { replyTo: root.id, thread: true, threadRoot: root.id });
-          if (!outs) {
-            refuseAttachments();
+          const { sender: curSender, alternateSender: isAlt } = senderStateRef.current;
+          if (!curSender.canSend) return false;
+          if (!isAlt) {
+            const outs = outgoingOf(text, picked, { replyTo: root.id, thread: true, threadRoot: root.id });
+            if (!outs) {
+              refuseAttachments();
+              return false;
+            }
+            void outbox.send(outs);
+            return true;
+          }
+          if (picked.length > 0) {
+            toast(t("inbox-larkcomposer.attachments_native_only"), "error");
             return false;
           }
-          void outbox.send(outs);
-          return true;
+          const selectedSender = curSender.effectiveSelected;
+          if (!selectedSender || !text) return false;
+          const sentRoot = root.id;
+          const fp = outboundAttemptFingerprint({
+            selectedSender,
+            text,
+            replyTo: sentRoot,
+            thread: true,
+          });
+          const clientId = outboundAttemptRef.current?.fingerprint === fp
+            ? outboundAttemptRef.current.clientId
+            : newClientID();
+          outboundAttemptRef.current = { fingerprint: fp, clientId };
+          try {
+            await sendMessagingOutbound("lark", feed, {
+              selected_sender: selectedSender,
+              text,
+              client_id: clientId,
+              account: accountParam,
+              reply_to: sentRoot,
+              thread: true,
+            }, manager);
+            if (!mountedRef.current || rootIdRef.current !== sentRoot) return true;
+            outboundAttemptRef.current = null;
+            void api<LarkPage>(larkPath(`/lark/messages/${enc(sentRoot)}/thread?limit=50`, ol, manager))
+              .then((r) => {
+                if (!mountedRef.current || rootIdRef.current !== sentRoot) return;
+                setThread((cur) => (cur ? mergeMessages(cur, r.messages ?? []) : cur));
+              })
+              .catch(() => {});
+            return true;
+          } catch (e) {
+            if (mountedRef.current && rootIdRef.current === sentRoot && isConfirmedUndeliveredError(e)) {
+              outboundAttemptRef.current = null;
+            }
+            if (shouldInvalidateMessagingSenders(e)) {
+              invalidateMessagingSenders("lark", feed, manager);
+            }
+            toast(errorText(e), "error");
+            return false;
+          }
         }}
-      />
+      />}
     </div>
   );
 }
 
+/** Validates a hub `/api/` media path or safe http(s) URL before rendering or opening in a new tab. */
+export function safeMediaURL(src?: string): string | undefined {
+  const trimmed = src?.trim();
+  if (!trimmed || MEDIA_CTRL_CHARS.test(trimmed)) return undefined;
+  return safeApiPath(trimmed) ?? safeWebURL(trimmed);
+}
+
 /** A picture of the hub's (a relative /api/ URL with the token) at full size in a tab of its own. */
 export function openMedia(src: string) {
-  window.open(src, "_blank", "noopener,noreferrer");
+  const safe = safeMediaURL(src);
+  if (!safe) return;
+  window.open(safe, "_blank", "noopener,noreferrer");
+}
+
+function safeImageURL(u?: string, manager?: string) {
+  const trimmed = u?.trim();
+  if (!trimmed || MEDIA_CTRL_CHARS.test(trimmed)) return undefined;
+  if (trimmed.startsWith("/api/")) return safeApiPath(trimmed) ? withToken(withManager(trimmed, manager)) : undefined;
+  return safeWebURL(trimmed);
 }
 
 function safeURL(u?: string, manager?: string) {
-  if (!u) return undefined;
-  if (u.startsWith("/api/")) return withToken(withManager(u, manager));
-  return /^(https?:|mailto:)/i.test(u) ? u : undefined;
+  const media = safeImageURL(u, manager);
+  if (media) return media;
+  const trimmed = u?.trim();
+  if (!trimmed || MEDIA_CTRL_CHARS.test(trimmed) || !/^mailto:/i.test(trimmed)) return undefined;
+  const rest = trimmed.slice("mailto:".length);
+  if (!rest || /^[\\/]/.test(rest)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "mailto:" && !parsed.username && !parsed.password && Boolean(parsed.pathname || parsed.search) ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function LinkText({ url, children }: { url?: string; children: ReactNode }) {
   const manager = useItemManager();
   const safe = safeURL(url, manager);
-  if (!safe) return <>{children}</>;
+  const href = safe ? linkHref(safe) : undefined;
+  if (!safe || !href) return <>{children}</>;
   return (
     <a
-      href={linkHref(safe)}
+      href={href}
       target="_blank"
       rel="noopener noreferrer"
       onClick={(e) => clickLink(e, safe, typeof children === "string" ? children : undefined, manager)}
@@ -1514,12 +1766,13 @@ function pictureBox(meta: Record<string, unknown>): CSSProperties | undefined {
 function Block({ p, mid }: { p: LarkPart; mid?: string }) {
   const meta = p.metadata ?? {};
   const tools = useContext(Tools);
+  const readOnly = !useLarkWrites();
   const ol = useContext(ChatAccount);
   const manager = useItemManager();
   switch (p.kind) {
     case "image": {
       // a picture this page is sending shows its own preview
-      const src = p.url?.startsWith("blob:") ? p.url : safeURL(p.url, manager);
+      const src = p.url && isSameOriginBlobURL(p.url) ? p.url : safeImageURL(p.url, manager);
       return src ? (
         <button type="button" onClick={() => (tools ? tools.openImage(src) : openMedia(src))} aria-label={t("inbox-larkthread.open_image")} className="w-fit">
           <img src={src} alt={t("inbox-larkthread.image")} decoding="async" style={pictureBox(meta)} className="max-h-64 max-w-[min(280px,100%)] rounded-[8px] object-contain shadow-hairline" />
@@ -1527,7 +1780,7 @@ function Block({ p, mid }: { p: LarkPart; mid?: string }) {
       ) : <span className="text-ink-3">{t("inbox-larkthread.image_placeholder")}</span>;
     }
     case "emotion": {
-      const src = safeURL(p.url, manager);
+      const src = safeImageURL(p.url, manager);
       return src ? <img src={src} alt={p.text || t("inbox-larkthread.sticker")} decoding="async" className="size-20 object-contain" /> : <span>{emojiLabel(p.refId ?? "", p.text)}</span>;
     }
     case "file":
@@ -1545,7 +1798,7 @@ function Block({ p, mid }: { p: LarkPart; mid?: string }) {
           {c.title && <p className="text-[13px] font-semibold text-ink">{c.title}</p>}
           {c.lines.map((l, i) => <p key={i} className="text-[12.5px] whitespace-pre-wrap text-ink-2">{l}</p>)}
           {!c.title && !c.lines.length && <p className="text-[12.5px] text-ink-3">{p.text || t("inbox-larkthread.card_placeholder")}</p>}
-          <CardButtons buttons={cardButtons(meta)} messageID={mid && !mid.startsWith("temp-") ? mid : undefined} account={ol} onDone={tools?.refresh} />
+          <CardButtons buttons={cardButtons(meta).filter((b) => !readOnly || Boolean(b.url))} messageID={mid && !mid.startsWith("temp-") ? mid : undefined} account={ol} onDone={tools?.refresh} />
         </div>
       );
     }

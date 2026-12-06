@@ -107,4 +107,37 @@ describe("manual mark as read switch", () => {
     await read;
     expect(getReadSetting().manual).toBe(true);
   });
+
+  it("does not let a read that started after a write, and answers last with the old value, undo the write", async () => {
+    const held = heldHub();
+    const write = setManualRead(true);
+    await settle();
+    const read = refreshReadSetting(); // a hello while the PUT is on its way
+    await settle();
+    // the read waited for the write: only the PUT is out
+    expect(held.map((h) => h.method)).toEqual(["PUT"]);
+    held[0].answer({ manual: true, can_write: true });
+    await write;
+    await read;
+    await settle();
+    // and the switch is read again once the write settled
+    expect(held.map((h) => h.method)).toEqual(["PUT", "GET"]);
+    held[1].answer({ manual: true, can_write: true });
+    await settle();
+    expect(getReadSetting().manual).toBe(true);
+  });
+
+  it("drops a read already out when a write starts, whatever it answers", async () => {
+    const held = heldHub();
+    const read = refreshReadSetting();
+    await settle();
+    const write = setManualRead(true);
+    await settle();
+    held[1].answer({ manual: true, can_write: true });
+    await write;
+    held[0].answer({ manual: false, can_write: true }); // read before the PUT landed, answering last
+    await read;
+    await settle();
+    expect(getReadSetting().manual).toBe(true);
+  });
 });

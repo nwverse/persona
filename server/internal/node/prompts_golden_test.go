@@ -64,7 +64,7 @@ func TestGoldenRuntimeInstructions(t *testing.T) {
 func TestGoldenLostTasksNotice(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-000000000001"
-	n.state.put(id, sessionState{Cwd: "/home/u/.persona/assistant", Tasks: []string{"tail the deploy log", "Sleep 23 minutes"}})
+	n.state.put(id, sessionState{Cwd: filepath.Join(n.home, ".persona", "assistant"), Tasks: []string{"tail the deploy log", "Sleep 23 minutes"}})
 	var got string
 	n.recoverAssistantTasks(func(_, text string) error { got = text; return nil })
 	path := filepath.Join("testdata", "prompts", "lost_tasks.golden")
@@ -102,7 +102,7 @@ func TestGoldenPeerMessage(t *testing.T) {
 // What the phone's Stop writes into the peer inbox of a Claude session outside Persona's terminals (claudebg.go
 // interruptOutside): agents/peer_stop as the user's words of a peer message.
 func TestGoldenPeerStop(t *testing.T) {
-	b, err := peerMessageAt("0d000000-0000-4000-8000-00000000000a", prompts.PeerStop(), peerNow)
+	b, err := peerMessageAt("0d000000-0000-4000-8000-00000000000a", prompts.PeerStop(), peerNow, "")
 	if err != nil {
 		t.Fatal(err)
 	}

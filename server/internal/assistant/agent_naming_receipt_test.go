@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -540,14 +542,10 @@ func TestAgentAutonameReceiptCallerAndExtensionIsolation(t *testing.T) {
 		guestHint           bool
 	}{
 		{"ordinary agent claims assistant", "mac", "target-agent", true, false},
-		{"work machine", "mac", "target-agent", true, false},
 		{"other assistant conversation", "personal", "other-assistant", true, false},
 		{"unknown guest", "personal", "assistant-conversation", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "work machine" {
-				ft.d.machines["mac"].trust = "work"
-			}
 			if tc.name == "other assistant conversation" {
 				allow := true
 				card := receiptRecord("personal", "assistant-conversation", "ix_original", "resolved",
@@ -610,18 +608,17 @@ func TestAgentAutonameReceiptLedgerReadFailureAndCorruption(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newFleetMem()
-			st.vals = map[string][]byte{}
 			if tc.fail {
-				st.failKey(agentNamingKey, errors.New("ledger unavailable"))
+				st.FailKey(agentNamingKey, errors.New("ledger unavailable"))
 			} else {
-				st.vals[agentNamingKey] = []byte(tc.ledger)
+				st.SetRaw(agentNamingKey, []byte(tc.ledger))
 			}
 			s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Logf: testLogf(t)})
 			if _, err := s.autonameReceiptNaming(t.Context(), "mac", "target-agent"); err == nil {
 				t.Fatal("a failed or corrupt ledger was presented as a usable naming snapshot")
 			}
-			if st.puts != 0 {
-				t.Fatalf("a read wrote settings: %d", st.puts)
+			if puts := st.Puts(); puts != 0 {
+				t.Fatalf("a read wrote settings: %d", puts)
 			}
 		})
 	}

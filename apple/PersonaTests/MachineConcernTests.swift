@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The order of Machines (docs/server/machines.md「App」): what needs a look first, otherwise the hub's order.
 @MainActor struct MachineConcernTests {
@@ -15,6 +16,20 @@ import Testing
         #expect(MachineConcern.of(machine("a", mismatch: true), alert: .normal, waiting: 1) == .needsYou)
         #expect(MachineConcern.of(machine("a", mismatch: true), alert: .normal, waiting: 0) == .mismatch)
         #expect(MachineConcern.of(machine("a", mismatch: false), alert: .normal, waiting: 0) == nil)
+    }
+
+    /// A machine problem the node reports (#20496) is a concern at the node's severity, whatever the percentages say.
+    @Test func aMachineProblemIsAConcern() {
+        func level(_ severity: String) -> MetricLevel {
+            let s = MetricSample(t: 0, cpu: 5, memUsed: 1, memTotal: 100, swapUsed: 0, swapTotal: 0, diskUsed: 1, diskTotal: 100,
+                                 problems: [MachineProblem(kind: .processes, severity: MachineProblem.Severity(rawValue: severity) ?? .unknown,
+                                                           used: 2666, limit: 2666)])
+            return MetricAlert.of(s, cores: 8).first?.level ?? .normal
+        }
+        #expect(MachineConcern.of(machine("a"), alert: level("critical"), waiting: 1) == .critical)
+        #expect(MachineConcern.of(machine("a"), alert: level("warning"), waiting: 1) == .warning)
+        // A severity this app doesn't know is no concern of its own.
+        #expect(MachineConcern.of(machine("a"), alert: level("dire"), waiting: 1) == .needsYou)
     }
 
     @Test func mostPressingFirstThenTheHubsOrder() {

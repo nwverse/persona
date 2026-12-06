@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 // Recipe is a pull recipe as the connector protocol defines it (#2037).
@@ -111,17 +112,20 @@ type Subscription struct {
 	UpdatedAt time.Time `json:"updated_at"`
 
 	// Kept, not shown.
-	Tool            string        `json:"-"` // Recipe.Tool, a column of its own
-	ToolFingerprint string        `json:"-"`
-	SourceMin       int           `json:"-"` // the source's min_interval_seconds as last read
-	MaxCallsPerHour int           `json:"-"` // the connector's budget as last read (0: the default)
-	SinceAt         *time.Time    `json:"-"` // the newest item time pulled so far; unchanged between pages
-	Continuation    *Continuation `json:"-"` // the next page and original window, committed with the preceding page
-	LeaseUntil      *time.Time    `json:"-"`
-	ShapeMisses     int           `json:"-"` // runs in a row that pulled items without a title or id
-	SnapshotHash    string        `json:"-"` // the last snapshot's content hash
-	RunState        string        `json:"-"` // the state as runs left it; State is StateOff over it while both switches are off
-	Runs            []Run         `json:"-"`
+	Tool                       string        `json:"-"` // Recipe.Tool, a column of its own
+	ToolFingerprint            string        `json:"-"`
+	SourceMin                  int           `json:"-"` // the source's min_interval_seconds as last read
+	MaxCallsPerHour            int           `json:"-"` // the connector's budget as last read (0: the default)
+	SinceAt                    *time.Time    `json:"-"` // the newest item time pulled so far; unchanged between pages
+	Continuation               *Continuation `json:"-"` // the next page and original window, committed with the preceding page
+	LeaseUntil                 *time.Time    `json:"-"`
+	ShapeMisses                int           `json:"-"` // runs in a row that pulled items without a title or id
+	SnapshotHash               string        `json:"-"` // the last snapshot's content hash
+	syncFailure                connectorwire.SyncHealth
+	syncReconnectSince         time.Time
+	lastSyncP0At, lastSyncP1At time.Time // notification cooldown survives recovery and recipe changes
+	RunState                   string    `json:"-"` // the state as runs left it; State is StateOff over it while both switches are off
+	Runs                       []Run     `json:"-"`
 	// The destinations' marks (#2039, deliver.go): when the Inbox was turned on (its catch-up reaches a day before),
 	// the first terminal page since (the items stored up to it are the catch-up), and when the knowledge base was turned on
 	// (it starts a day before).
@@ -142,6 +146,12 @@ type Subscription struct {
 	// (MigrationID, #6265); nil while it is not. While set the subscription is pulled and its rows go to the Inbox under
 	// the built-in's own source id; its ToInbox stays false, so a manager that does not know Migrated leaves it off.
 	Migrated *time.Time `json:"-"`
+	// Answer is a things recipe's latest answer (#13637): its rows' uids, in its order, taken at AnswerAt. The Inbox
+	// gets exactly those rows, as the built-in's round gets its Collect's; they are kept from pruning while in it.
+	// AnswerAt nil: no answer taken by a build that keeps one (an upgrade, or one an older manager wrote back), and
+	// the Inbox gets each thread's newest row as before until the next run.
+	Answer   []string   `json:"-"`
+	AnswerAt *time.Time `json:"-"`
 }
 
 // Run is one execution, as the subscription's history keeps it (the newest RunsKept).

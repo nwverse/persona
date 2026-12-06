@@ -1,4 +1,4 @@
-Write to the knowledge base: create or change a project (name, project_kind short|long, status, goal, my_role, aliases, link chats / people, code dirs as "<machine>:<path>" so Agents there belong to it, append a timeline `log` line, replace its summary), or tag / annotate a chat, person, doc, meeting, event, recording (a recording's content is the phone's: only its tags, pinned and projects; importance P0–P3, relevance 0–100, tags, note, link projects), or a topic (its points are curated: only its name, note, aliases and tags). Tags set here are kept over the automatic ones. Use it whenever a conversation settles something about a project or person. Two projects that are the same work under two names: `merge_into`; two that were merged but are not: `unmerge` on the one merged away.
+Write settled facts to the KB. Projects: fields below (dirs: `<machine>:<path>` links Agents); merge_into folds a duplicate, unmerge reverses it, each alone. Other kinds take annotations (chats/people: communication_style); recordings (phone-owned) only tags, pinned, projects; topics only name, note, aliases, tags. Explicit tags beat automatic ones. remove_* (ids) permanently unlinks that link. At user's word only: parent ("" = top level); milestone adds (no id), edits or removes (id, remove); result has undo. project_mode/source_urls: reference-only keeps pointers/aliases, details stay at source; full alone restores detail writes.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -11,15 +11,28 @@ Write to the knowledge base: create or change a project (name, project_kind shor
     },
     "id": {
       "type": "string",
-      "description": "id, or a project's name (created when new)"
+      "description": "id or project name (creates if new)"
     },
     "merge_into": {
       "type": "string",
-      "description": "projects only: fold this project into that one (slug or name) when they are the same work; nothing else is changed in the same call"
+      "description": "projects: fold into slug or name"
     },
     "unmerge": {
       "type": "boolean",
-      "description": "projects only: undo the merge that folded this project (slug or name) into another: it is listed again and takes back its chats, people, items and aliases; nothing else is changed in the same call"
+      "description": "projects: undo merge"
+    },
+    "parent": {
+      "type": "string"
+    },
+    "milestone": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "target": { "type": "string", "description": "YYYY-MM-DD" },
+        "state": { "type": "string", "enum": ["open", "accepted", "not_accepted"] },
+        "remove": { "type": "boolean" }
+      }
     },
     "name": {
       "type": "string"
@@ -27,6 +40,16 @@ Write to the knowledge base: create or change a project (name, project_kind shor
     "project_kind": {
       "type": "string",
       "enum": ["short", "long"]
+    },
+    "project_mode": {
+      "type": "string",
+      "enum": ["full", "reference-only"],
+      "description": "user-directed"
+    },
+    "source_urls": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "user-directed; replace; [] clears"
     },
     "status": {
       "type": "string",
@@ -40,6 +63,10 @@ Write to the knowledge base: create or change a project (name, project_kind shor
     },
     "note": {
       "type": "string"
+    },
+    "communication_style": {
+      "type": "string",
+      "description": "chats/people: owner tone; \"\" clears"
     },
     "importance": {
       "type": "string",
@@ -56,11 +83,11 @@ Write to the knowledge base: create or change a project (name, project_kind shor
     },
     "summary": {
       "type": "string",
-      "description": "Markdown, replaces summary.md"
+      "description": "replaces summary.md"
     },
     "log": {
       "type": "string",
-      "description": "one line appended to a project's timeline"
+      "description": "one line appended to project timeline"
     },
     "aliases": {
       "type": "array",
@@ -73,7 +100,7 @@ Write to the knowledge base: create or change a project (name, project_kind shor
       "items": {
         "type": "string"
       },
-      "description": "projects: aliases that are not this project's (another project's name, too generic)"
+      "description": "projects: drop wrong or generic aliases"
     },
     "chats": {
       "type": "array",
@@ -81,7 +108,19 @@ Write to the knowledge base: create or change a project (name, project_kind shor
         "type": "string"
       }
     },
+    "remove_chats": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "people": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "remove_people": {
       "type": "array",
       "items": {
         "type": "string"

@@ -3,11 +3,13 @@
 // `?view=chat|term`; an address without it shows what that agent's page showed last (kept per browser), else the
 // conversation. Pure helpers here, so they are tested without a DOM; the hook is the page's side of it.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isStoppedAgent, sessionCan, stateOf } from "./format";
+import { browserStorage } from "./compatibility";
+import { isStoppedAgent, sessionCan, activityOf } from "./format";
 import { paneRoute } from "./herdr-tree";
 import { navigate, useRoute, type Route, type SessionView } from "./router";
 import { isPaneAddress } from "./terminals";
-import type { Session } from "./types";
+import type { OutboxEntry } from "./outbox";
+import type { Interaction, Session } from "./types";
 
 const KEY = "persona.sessionView";
 /** How many agents' last view are kept; the oldest go first. */
@@ -20,7 +22,26 @@ export const otherView = (v: SessionView): SessionView => (v === "term" ? "chat"
 /** The agent has a terminal to show in place: its source lets a terminal open, and its pane is live or it is a stopped
  *  Agent (#4754), whose terminal is the shell it left, or Resume when that is gone. */
 export function canShowTerminal(s: Session | undefined): boolean {
-  return Boolean(s && sessionCan(s, "terminal") && (stateOf(s) !== "offline" || isStoppedAgent(s)));
+  return Boolean(s && sessionCan(s, "terminal") && (activityOf(s) !== "offline" || isStoppedAgent(s)));
+}
+
+/** The agent's terminal waits on a dialog (#7343): herdr calls the agent blocked, a screen card stands for what its
+ *  terminal shows, or the newest message sent here was refused because a dialog had the terminal (dialog_open). What
+ *  lights the terminal button while the conversation is shown. */
+export function terminalWaits(
+  s: Session | undefined,
+  interactions: readonly Pick<Interaction, "kind">[],
+  outbox: readonly Pick<OutboxEntry, "state" | "code" | "at">[] = [],
+): boolean {
+  if (!s || !canShowTerminal(s)) return false;
+  const newest = outbox.reduce<Pick<OutboxEntry, "state" | "code" | "at"> | undefined>((a, e) => (!a || e.at >= a.at ? e : a), undefined);
+  return s.status === "blocked" || interactions.some((ix) => ix.kind === "screen") || (newest?.state === "failed" && newest.code === "dialog_open");
+}
+
+/** A chat that cannot show its terminal in place but has one (the side panel, #7343): its terminal button opens the
+ *  agent's page in the terminal view. Not the assistant's chats, not an embedded one, not a page (it switches in place). */
+export function terminalJump(s: Session | undefined, o: { inPanel?: boolean; assistant?: boolean }): boolean {
+  return Boolean(o.inPanel && !o.assistant && canShowTerminal(s));
 }
 
 /** What sits where an agent chat's composer goes: the composer, or a stopped Agent's read-only line (#4754) with
@@ -36,16 +57,18 @@ export function viewOnlyRow(s: Session | undefined): boolean {
   return Boolean(s && !sessionCan(s, "send") && (s.source_kind || s.capabilities));
 }
 
-/** The view to draw: the address's, else the one remembered, else the conversation; always the conversation when there is no terminal. */
+/** The view to draw: the address's, else the one remembered, else the conversation; an explicit terminal address stays on its unavailable surface when there is no terminal. */
 export function resolveView(url: SessionView | undefined, remembered: SessionView | undefined, canTerminal: boolean): SessionView {
-  return canTerminal ? (url ?? remembered ?? "chat") : "chat";
+  return url === "term" ? "term" : canTerminal ? (url ?? remembered ?? "chat") : "chat";
 }
 
 const keyOf = (mid: string, sid: string) => `${mid}/${sid}`;
 
-function readAll(store: Store): Record<string, SessionView> {
+function readAll(store?: Store): Record<string, SessionView> {
+  const s = store ?? browserStorage();
+  if (!s) return {};
   try {
-    const v: unknown = JSON.parse(store.getItem(KEY) ?? "null");
+    const v: unknown = JSON.parse(s.getItem(KEY) ?? "null");
     if (!v || typeof v !== "object" || Array.isArray(v)) return {};
     return Object.fromEntries(Object.entries(v).filter(([, x]) => x === "chat" || x === "term")) as Record<string, SessionView>;
   } catch {
@@ -54,19 +77,21 @@ function readAll(store: Store): Record<string, SessionView> {
 }
 
 /** What an agent's page showed last in this browser. */
-export function readView(mid: string, sid: string, store: Store = localStorage): SessionView | undefined {
+export function readView(mid: string, sid: string, store?: Store): SessionView | undefined {
   return readAll(store)[keyOf(mid, sid)];
 }
 
-export function rememberView(mid: string, sid: string, view: SessionView, store: Store = localStorage) {
-  const all = readAll(store);
+export function rememberView(mid: string, sid: string, view: SessionView, store?: Store) {
+  const s = store ?? browserStorage();
+  if (!s) return;
+  const all = readAll(s);
   if (all[keyOf(mid, sid)] === view) return;
   delete all[keyOf(mid, sid)]; // set again below, so the newest sits last
   all[keyOf(mid, sid)] = view;
   const keys = Object.keys(all);
   for (const k of keys.slice(0, Math.max(0, keys.length - KEEP))) delete all[k];
   try {
-    store.setItem(KEY, JSON.stringify(all));
+    s.setItem(KEY, JSON.stringify(all));
   } catch {
     // a full or blocked store: the view is just not remembered
   }

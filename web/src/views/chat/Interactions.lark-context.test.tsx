@@ -12,6 +12,9 @@ import { InteractionCard } from "./Interactions";
 import { reset, upsertSession } from "../../lib/store";
 import { t } from "../../i18n";
 import type { Interaction, Session } from "../../lib/types";
+import { loadPages } from "../../lib/lazy-page";
+
+await loadPages();
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -48,10 +51,14 @@ describe("a Lark reply approval card", () => {
     expect(text).not.toContain("internal-client");
     expect(text).not.toContain("expectedSenderId");
     expect(text).not.toContain("clientId");
-    const show = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === t("chat-interactions.show_input"));
+    const show = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === t("ui-disclosure.details"));
     expect(show).toBeDefined();
     act(() => show!.click());
-    expect(host.textContent).toContain("internal-client");
-    expect(host.textContent).toContain("expectedSenderId");
+    // Details opens beside the chat (a sheet here, #24195); the raw fields are its Original, opened on request
+    const details = document.querySelector<HTMLElement>("[data-card-details]")!;
+    expect(details.textContent).not.toContain("internal-client");
+    act(() => details.querySelector<HTMLButtonElement>("[data-testid=approval-parameters-original] button")!.click());
+    expect(details.textContent).toContain("internal-client");
+    expect(details.textContent).toContain("expectedSenderId");
   });
 });

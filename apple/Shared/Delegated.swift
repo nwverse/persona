@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 // The assistant answering agents' questions first (#544; docs/assistant/assistant.md "Assistant answers questions first";
 // docs/protocol/protocol.md `interaction`, `interaction_resolved`, `interaction_reanswered`, POST …/reanswer): a question
@@ -31,17 +32,22 @@ nonisolated struct InteractionRecord: Decodable, Sendable {
     var status: String
     var resolution: Resolution?
     var resolvedAt: Date?
+    /// Where it was answered, as the manager recorded it when it took the answer (#22663); nil for older cards.
+    var answeredVia: InteractionAnsweredVia?
 
     enum CodingKeys: String, CodingKey {
         case interaction, status, resolution
         case resolvedAt = "resolved_at"
+        case answeredVia = "answered_via"
     }
 
-    init(interaction: Interaction, status: String, resolution: Resolution? = nil, resolvedAt: Date? = nil) {
+    init(interaction: Interaction, status: String, resolution: Resolution? = nil, resolvedAt: Date? = nil,
+         answeredVia: InteractionAnsweredVia? = nil) {
         self.interaction = interaction
         self.status = status
         self.resolution = resolution
         self.resolvedAt = resolvedAt
+        self.answeredVia = answeredVia
     }
 
     init(from decoder: Decoder) throws {
@@ -50,6 +56,36 @@ nonisolated struct InteractionRecord: Decodable, Sendable {
         status = (try? c.decodeIfPresent(String.self, forKey: .status)).flatMap { $0 } ?? ""
         resolution = (try? c.decodeIfPresent(Resolution.self, forKey: .resolution)).flatMap { $0 }
         resolvedAt = (try? c.decodeIfPresent(Date.self, forKey: .resolvedAt)).flatMap { $0 }
+        answeredVia = (try? c.decodeIfPresent(InteractionAnsweredVia.self, forKey: .answeredVia)).flatMap { $0 }
+    }
+}
+
+/// Who answered a card (`answered_via`, #22663): a device (`device`, its name then), an extension, a chat channel's
+/// button (`channel`), or the hub token or a pairing code (`token`, no device). A kind this build does not know stays.
+nonisolated struct InteractionAnsweredVia: Decodable, Equatable, Sendable {
+    var kind: String
+    var device: String?
+    var extensionName: String?
+    var channel: String?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, device, channel
+        case extensionName = "extension"
+    }
+
+    init(kind: String, device: String? = nil, extensionName: String? = nil, channel: String? = nil) {
+        self.kind = kind
+        self.device = device
+        self.extensionName = extensionName
+        self.channel = channel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = (try? c.decodeIfPresent(String.self, forKey: .kind)).flatMap { $0 } ?? ""
+        device = (try? c.decodeIfPresent(String.self, forKey: .device)).flatMap { $0 }
+        extensionName = (try? c.decodeIfPresent(String.self, forKey: .extensionName)).flatMap { $0 }
+        channel = (try? c.decodeIfPresent(String.self, forKey: .channel)).flatMap { $0 }
     }
 }
 
@@ -79,9 +115,15 @@ nonisolated enum Delegated {
     static let kept = 50
 
     /// Whether a card arriving buzzes: not while the assistant is still looking at it; the same card handed to the user
-    /// does, once.
+    /// and a genuinely newer same-ID occurrence each do, once.
     static func announces(_ ix: Interaction, replacing old: Interaction?) -> Bool {
-        !ix.isDelegating && (old == nil || old?.isDelegating == true)
+        guard !ix.isDelegating else { return false }
+        if let old {
+            if let a = ix.createdAtWire, let b = old.createdAtWire,
+               JSON.compareOccurrenceTimes(a, b) == .orderedDescending { return true }
+            if let a = ix.createdAt, let b = old.createdAt, a > b { return true }
+        }
+        return old == nil || old?.isDelegating == true
     }
 
     /// The context the assistant filled in, one line per field it gave, always in the same order; the deadline as a date.
@@ -214,7 +256,7 @@ nonisolated enum Delegated {
             case 403: return String(localized: "This device can only answer with a card's own choices, so it can't change answers")
             case 409: return String(localized: "The assistant didn't answer this question, so its answer can't be changed here")
             case 400: return String(localized: "Choose an answer first")
-            case 502: return String(localized: "Couldn't send the new answer to the agent: \(e.message)")
+            case 502: return e.userMessage != nil ? e.localizedDescription : String(localized: "Couldn't send the new answer to the agent: \(e.message)")
             case 503 where e.code == "assistant_offline": return String(localized: "The assistant is offline. Try again shortly")
             case 404 where e.code == nil: return String(localized: "This hub can't change answers yet. Update the hub first")
             default: break

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -6,43 +8,10 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A handover carries on in the to-do it hands on (#6427): a new agent after the first one stopped works on the same
 // to-do, not a new one; a to-do another open to-do already carries on is not continued a second time.
-
-// continuesArgs is a read-only plan (it starts at once) of one task that continues todo from.
-func continuesArgs(from string) json.RawMessage {
-	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{"title": "接着发版", "prompt": "上一个 Agent 停了，接着把 1.3 版发出去",
-		"machine": "box", "cwd": "/code/app", "readonly": true, "permission": "bypassPermissions", "why": "这个仓库在 box 上",
-		"continues": from, "continues_why": "原 Agent 停了"}}})
-	return raw
-}
-
-// stoppedAgent01 lists box's agent01 as stopped: its agent quit and its terminal stayed (tasks_close.go).
-func (e *threadEnv) stoppedAgent01() {
-	e.sessions("box", proto.Session{SessionID: "agent01", Title: "修发版", Status: proto.StatusOffline})
-}
-
-// newAgentOn waits for an agent other than agent01 to be linked to todo id and answers agent01's link.
-func newAgentOn(t *testing.T, e *threadEnv, id string) TodoAgent {
-	t.Helper()
-	var old TodoAgent
-	waitFor(t, "a new agent on "+id, func() bool {
-		fresh := false
-		for _, a := range todoNow(e.s, id).Agents {
-			if a.SessionID == "agent01" {
-				old = a
-			} else if a.ReleasedAt == nil && a.DismissedAt == nil {
-				fresh = true
-			}
-		}
-		return fresh
-	})
-	return old
-}
 
 // The conversation supervising a to-do another conversation opened may run a new agent on it once its agent stopped:
 // the stopped agent is let go (kept in the to-do's history, not dismissed) and no to-do is made.
@@ -63,8 +32,7 @@ func TestTaskPlanTodoIDSupervisorTakesOverAStoppedAgent(t *testing.T) {
 	}
 }
 
-// An agent that still runs keeps its to-do: the supervisor's todo_id is refused, and a continues gets a to-do of its
-// own as before (a retry elsewhere while the first computer is out of reach).
+// Plain todo_id still refuses a live Agent; continues explicitly hands it over on the same to-do.
 func TestTakeOverOfAWorkingAgent(t *testing.T) {
 	e := newThreadEnv(t, nil) // agent01 is listed as running
 	putTodo(e.s, Todo{ID: "todo_x", Title: "发版", Origin: "m1", Supervision: &Supervision{Supervisor: "m1"},
@@ -75,9 +43,11 @@ func TestTakeOverOfAWorkingAgent(t *testing.T) {
 	if _, err := e.s.toolTaskPlan(context.Background(), "m1", continuesArgs("todo_x")); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the continuation's own to-do", func() bool { return todoCount(e.s) == 2 })
-	if got := todoNow(e.s, "todo_x"); len(got.Agents) != 1 || got.Agents[0].ReleasedAt != nil {
-		t.Fatalf("the working agent was touched: %+v", got.Agents)
+	if old := newAgentOn(t, e, "todo_x"); old.ReleasedAt == nil {
+		t.Fatalf("the previous Agent was not released: %+v", old)
+	}
+	if todoCount(e.s) != 1 || len(e.f.stopped) != 1 || e.f.stopped[0] != "agent01" {
+		t.Fatalf("continuation split the task or did not stop the previous Agent: todos=%d, stopped=%v", todoCount(e.s), e.f.stopped)
 	}
 }
 
@@ -141,7 +111,7 @@ func TestPlanDuplicatesLooksAtContinuations(t *testing.T) {
 	putTodo(e.s, Todo{ID: "todo_a", Title: "合并发布 #7240 并补历史", Origin: "m1"})
 	putTodo(e.s, Todo{ID: "todo_c", Title: "合并发布 #7240 补历史数据", Origin: "c1x1x1"})
 	task := PlanTask{Title: "合并发布 #7240 并补历史", Prompt: "接着做", Machine: "box", Cwd: "/code/app", Continues: "todo_a"}
-	got := e.s.planDuplicates(context.Background(), []PlanTask{task})
+	got := e.s.planDuplicates(context.Background(), []PlanTask{task}, nil)
 	if !strings.Contains(got, "todo_c") || strings.Contains(got, "todo_a") {
 		t.Fatalf("hint %q: want todo_c, not the continued todo_a", got)
 	}

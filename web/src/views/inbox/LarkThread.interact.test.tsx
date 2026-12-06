@@ -125,7 +125,7 @@ describe("飞书会话页的交互", () => {
     expect(host.querySelector('button[aria-label="点赞"]')).not.toBeNull();
     await act(async () => byText("批准")!.click());
     await flush();
-    expect(vi.mocked(toast).mock.calls.some(([text, tone]) => tone === "error" && String(text).includes("没能提交") && String(text).includes("回调超时"))).toBe(true);
+    expect(vi.mocked(toast).mock.calls.some(([text, tone]) => tone === "error" && String(text).includes("提交失败") && String(text).includes("回调超时"))).toBe(true);
 
     fail = false;
     vi.useFakeTimers();
@@ -212,14 +212,17 @@ describe("飞书会话页的交互", () => {
     };
     await render({ feed: "f1", title: "示例" });
     const ask = () => buttons().find((b) => b.title === "让 Persona 总结")!;
+    const starts = () => calls.filter((c) => c.method === "POST" && c.url.includes("/assistant/conversations"));
     await act(async () => ask().click());
     await flush();
     expect(ask().disabled).toBe(true);
     await act(async () => ask().click());
     await flush();
+    // the start's code is its own chunk (assistant-turn, #22192): its request leaves once that chunk has loaded
+    for (let i = 0; i < 500 && !starts().length; i++) await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
     release(ok({ session: { machine_id: "mac", session_id: "s1" } }));
     await flush();
-    expect(calls.filter((c) => c.method === "POST" && c.url.includes("/assistant/conversations"))).toHaveLength(1);
+    expect(starts()).toHaveLength(1);
     expect(ask().disabled).toBe(false);
   });
 });

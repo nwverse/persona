@@ -7,10 +7,18 @@ import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.CompositeASTNode
 import org.intellij.markdown.ast.findChildOfType
-import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
 import org.intellij.markdown.parser.CancellationToken
 import org.intellij.markdown.parser.MarkdownParser
+import persona.core.designsystem.PersonaGfmFlavourDescriptor
 import com.mikepenz.markdown.model.State as MarkdownResult
+
+/** Settled source metadata shared with the renderer, without exposing the stream's mutable tail. */
+internal data class ChatMarkdownStable(val boundary: Int, val count: Int)
+internal data class ChatMarkdownStep(
+    val result: MarkdownResult,
+    val whole: Boolean,
+    val stable: ChatMarkdownStable?,
+)
 
 /**
  * A streaming reply's Markdown, parsed from its last settled block on (docs/android/android.md "Reply Markdown parsing").
@@ -53,14 +61,19 @@ internal class ChatMarkdownStream(private val whole: (String) -> MarkdownResult)
     }
 
     /** [markdown]'s parse for [id]'s stream, going on from its last step, and whether it parsed the whole text. */
-    fun parse(id: String, markdown: String): Pair<MarkdownResult, Boolean> {
+    fun parse(id: String, markdown: String): Pair<MarkdownResult, Boolean> =
+        parseMetadata(id, markdown).let { it.result to it.whole }
+
+    /** The parse plus the source boundary and top-level node count that a renderer can retain. */
+    fun parseMetadata(id: String, markdown: String): ChatMarkdownStep {
         val previous = synchronized(this) { tails[id] }
         // Anything unexpected in a step (a tail that fails to parse among them) parses the whole text instead.
         val stepped = previous?.takeIf { it.boundary <= markdown.length && markdown.regionMatches(0, it.markdown, 0, it.boundary) }
             ?.let { runCatching { step(it, markdown) }.getOrNull() }
         val (result, next) = stepped ?: parseWhole(markdown)
         synchronized(this) { if (id in tails) tails[id] = next }
-        return result to (stepped == null)
+        return ChatMarkdownStep(result, stepped == null,
+            next?.let { ChatMarkdownStable(it.boundary, it.settled.size) })
     }
 
     private fun parseWhole(markdown: String): Pair<MarkdownResult, Tail?> {
@@ -72,7 +85,7 @@ internal class ChatMarkdownStream(private val whole: (String) -> MarkdownResult)
 
     private fun step(from: Tail, markdown: String): Pair<MarkdownResult, Tail?>? {
         // A parser as parseMarkdown makes one: a fresh one each time, since steps for other ids run at once.
-        val tail = MarkdownParser(GFMFlavourDescriptor(), cancellationToken = CancellationToken.NonCancellable)
+        val tail = MarkdownParser(PersonaGfmFlavourDescriptor(), cancellationToken = CancellationToken.NonCancellable)
             .buildMarkdownTreeFromString(markdown.substring(from.boundary), from.boundary).children
         if (tail.any(::definesLinks)) return null
         val next = settle(from, markdown, tail)

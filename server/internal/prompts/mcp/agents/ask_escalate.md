@@ -1,21 +1,54 @@
-Hand the cards a task's agents wait on to the user, when a 督办 message gave them to you first and the user must decide: a tool permission or a plan (no conversation approves those), or a question that is irreversible, seen by other people, changes the goal or goes against a decision already made on the task. Every card of the task the user has not been told of goes to them at once, as one reminder, with your reason and recommendation on it; their answers go straight to the agents and are kept as the task's decisions. Only the task's supervisor and the main conversation can. A leader's escalation is told to the main conversation too, so don't ask the user the same thing again yourself.
+Hand routed cards to the owner only for owner-only decisions (secrets, spending, deletion, outward messages, irreversible or goal changes); otherwise use interaction_answer. Exactly one ID: todo_id (supervisor/main, all waiting cards), or interaction_id (reviewer, taskless card). Give reason/recommend; do not ask twice.{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
-  "required": ["todo_id", "reason"],
+  "required": ["reason"],
   "properties": {
+    "links": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "required": [
+          "label",
+          "url"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "link": {"type": "string", "description": "Legacy URL"},
     "todo_id": {
       "type": "string",
-      "description": "the task's todo id (todo_…), from the 督办 message"
+      "description": "task ID from the supervision message"
+    },
+    "interaction_id": {
+      "type": "string",
+      "description": "routed card ID for a card without a task"
     },
     "reason": {
       "type": "string",
-      "description": "in a sentence, in the user's language: what they are to decide and why it is theirs"
+      "description": "what the user must decide and why, in their language"
     },
     "recommend": {
       "type": "string",
-      "description": "the option you recommend, in a line (an option's label when there is one)"
+      "description": "recommended option label or short advice"
+    },
+    "why_owner": {
+      "type": "string",
+      "enum": ["irreversible", "visible_to_others", "priority", "acceptance", "only_owner_knows"],
+      "description": "with push grading, irreversible, visible_to_others and only_owner_knows push; others wait in Needs you"
+    },
+    "p0": {
+      "type": "boolean",
+      "description": "true if the user must act now; pushes even with push grading"
     }
   }
 }

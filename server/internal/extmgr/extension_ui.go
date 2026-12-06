@@ -1,6 +1,8 @@
 package extmgr
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -14,9 +16,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/quota"
@@ -30,6 +35,15 @@ import (
 // inbox item's page is drawn from that item (context.item), only for the items of the plugin's own connector.
 
 const uiTimeout = 20 * time.Second
+
+// UIConfirmTool is the tool name of an extension page's own confirmation card (`confirm` on an action): a card with no
+// computer or directory, which only the owner answers (assistant/owner_only_cards.go, #19438).
+const UIConfirmTool = "extension.ui"
+
+const (
+	settingsPrefillMost    = 2 << 10
+	settingsPrefillURLMost = 32 << 10
+)
 
 // UIPlace is one thing a plugin draws, as the apps list it.
 type UIPlace struct {
@@ -45,11 +59,35 @@ type UIPlace struct {
 	Opens     string           `json:"opens,omitempty"`
 	Badge     *extension.Badge `json:"badge,omitempty"`
 	Connector string           `json:"connector,omitempty"`
+	// Group: the sidebar group a nav_page names (#9071), its title in the request's language.
+	Group *extension.UIGroup `json:"group,omitempty"`
+	// IconColor: a nav_page's icon color (#10822), drawn only with Colored sidebar icons.
+	IconColor string `json:"icon_color,omitempty"`
+	// NavIconURL is a nav_page's versioned URL for the installed extension's alpha-mask PNG.
+	NavIconURL string                  `json:"nav_icon_url,omitempty"`
+	WebBundle  *extwire.WebBundlePlace `json:"web_bundle,omitempty"`
+	FallbackUI string                  `json:"fallback_ui,omitempty"`
 }
 
 // uiPlaces are the plugins' UI of placement (every slot's but launcher sections' when it is empty); for launcher
 // sections, those whose hosts have the gateway at base.
-func (ps *extensions) uiPlaces(placement, base string) []UIPlace {
+// localizeUI puts each place's title and extension name in l, as its extension's translations have them.
+func (ps *extensions) localizeUI(l i18n.Lang, places []UIPlace) []UIPlace {
+	for i, u := range places {
+		p := ps.reg.Snapshot(u.Extension)
+		if p == nil || len(p.L10n) == 0 {
+			continue
+		}
+		places[i].Title = p.L10n.UITitle(l, u.ID, u.Title)
+		places[i].ExtensionName = p.L10n.Name(l, u.ExtensionName)
+		if g := u.Group; g != nil {
+			places[i].Group = &extension.UIGroup{ID: g.ID, Title: p.L10n.GroupTitle(l, g.ID, g.Title)}
+		}
+	}
+	return places
+}
+
+func (ps *extensions) uiPlaces(placement, base, platform string) []UIPlace {
 	out := []UIPlace{}
 	if ps == nil {
 		return out
@@ -60,15 +98,23 @@ func (ps *extensions) uiPlaces(placement, base string) []UIPlace {
 			host = u.Hostname()
 		}
 	}
-	for _, p := range ps.reg.List() {
+	for _, p := range ps.reg.Snapshots() {
 		if !p.Record.Enabled || p.Problem != "" {
 			continue
 		}
 		hp := ps.get(p.Record.ID)
-		if hp == nil || hp.proc == nil {
-			continue
+		hasProcess := hp != nil && hp.proc != nil
+		items := p.Manifest.UIs()
+		var navIconURL string
+		if (placement == "" || placement == "nav_page") &&
+			slices.ContainsFunc(items, func(u extension.UIItem) bool { return u.Placement == "nav_page" }) &&
+			extension.HasNavIcon(p.Dir) {
+			navIconURL = installedNavIconURL(p.Record.ID, p.Record.Version)
 		}
-		for _, u := range p.Manifest.UIs() {
+		for _, u := range items {
+			if !hasProcess && u.WebBundle.Tier == "" {
+				continue
+			}
 			slot, known := extension.Slot(u.Placement)
 			switch {
 			case !known:
@@ -82,8 +128,30 @@ func (ps *extensions) uiPlaces(placement, base string) []UIPlace {
 			case u.Placement == "inbox_item" && !ps.servesConnector(hp, u.Connector):
 				continue
 			}
+			selected, available := p.Manifest.UIFor(items, u, platform)
+			if !available {
+				continue
+			}
+			custom := selected.WebBundle.Tier != ""
+			if custom && p.ReviewableWebBundle(selected.ID) == nil {
+				selected, available = p.Manifest.DeclarativeUIFor(items, u, platform)
+				custom = false
+			}
+			if !available || (!hasProcess && !custom) {
+				continue
+			}
+			// The saved navigation entry and route keep the primary page's ID.
 			place := UIPlace{Extension: p.Record.ID, ExtensionName: p.Manifest.Name, ID: u.ID, Title: u.Title, Placement: u.Placement,
-				Size: slot.Size, Icon: u.Icon, Opens: u.Opens, Connector: u.Connector}
+				Size: slot.Size, Icon: u.Icon, Opens: u.Opens, Connector: u.Connector, Group: u.Group, IconColor: u.IconColor}
+			if custom {
+				place.WebBundle = &extwire.WebBundlePlace{Tier: extwire.WebBundleTier(selected.WebBundle.Tier), Entry: selected.WebBundle.Entry}
+				if fallback, ok := p.Manifest.DeclarativeUIFor(items, u, platform); ok && hasProcess {
+					place.FallbackUI = fallback.ID
+				}
+			}
+			if u.Placement == "nav_page" {
+				place.NavIconURL = navIconURL
+			}
 			if extension.PageSlot(u.Placement) {
 				place.Placement = "extension_page" // the old paths answer plugin_page (legacyUIPlaces)
 			}
@@ -161,6 +229,7 @@ var uiItemBlocks = []string{"lark", "doc", "moment", "mail", "connector"}
 type uiRequest struct {
 	// lang is set only by an explicit HTTP preference; older clients retain their body locale.
 	lang         i18n.Lang
+	platform     string           // negotiated HTTP platform, independent of the legacy RPC context
 	nativeResult *json.RawMessage // HTTP-only fitted source-presence result, not guest input
 	Context      struct {
 		Launcher string `json:"launcher,omitempty"`
@@ -173,6 +242,8 @@ type uiRequest struct {
 		Size     string `json:"size,omitempty"`
 		// UIVersion is the UI version the app draws: 1 (the first eight items) when it says nothing.
 		UIVersion int `json:"ui_version,omitempty"`
+		// Unsupported lists component types this client cannot render even within UIVersion (e.g. ["scene"]).
+		Unsupported []string `json:"unsupported,omitempty"`
 		// Assistant is the name the app shows for the assistant (its "Ask {name}…"), sent only to the manager's own
 		// pages (subscriptions_ui.go), which name it; never handed to an extension (uiParams). Sent at all (even ""),
 		// it says the app opens their Set Up with … (#5661).
@@ -184,6 +255,21 @@ type uiRequest struct {
 	State  string            `json:"state,omitempty"`
 	Action string            `json:"action,omitempty"`
 	Values map[string]string `json:"values,omitempty"`
+}
+
+func requestUIPlatform(r *http.Request, uiContext string) string {
+	return cmp.Or(extwire.UIPlatform(r.URL.Query().Get("platform")), extwire.UIPlatform(uiContext),
+		extwire.UIPlatform(r.Header.Get(extwire.HeaderClient)))
+}
+
+func discoveryUIPlatform(r *http.Request) string {
+	// A query is part of every hub's cache key. Otherwise the hub must say
+	// that it can keep platform-specific answers before we send one.
+	return cmp.Or(extwire.UIPlatform(r.URL.Query().Get("platform")), r.Header.Get(extwire.HeaderUIPlatform))
+}
+
+func (in uiRequest) uiPlatform() string {
+	return cmp.Or(in.platform, extwire.UIPlatform(in.Context.Platform))
 }
 
 // uiFallbackLang keeps legacy requests on the user's language while matching explicit UI locales.
@@ -219,7 +305,7 @@ func (h *Manager) uiParams(item extension.UIItem, slot extension.UISlot, in uiRe
 	if len(c.Locale) <= 35 && localePattern.MatchString(c.Locale) {
 		out.Locale = c.Locale
 	}
-	if slices.Contains(extension.UIPlatforms, c.Platform) {
+	if slices.Contains(wire.Platforms, c.Platform) {
 		out.Platform = c.Platform
 	}
 	if in.Action != "" {
@@ -238,15 +324,15 @@ func (h *Manager) withUI(ctx context.Context, id, uiID string, in uiRequest, cal
 	if p == nil || !p.Record.Enabled || hp == nil || hp.proc == nil {
 		return res, errNoExtension
 	}
-	var item *extension.UIItem
-	for _, u := range p.Manifest.UIs() {
-		if u.ID == uiID {
-			u := u
-			item = &u
-		}
-	}
-	if item == nil {
+	items := p.Manifest.UIs()
+	i := slices.IndexFunc(items, func(u extension.UIItem) bool { return u.ID == uiID })
+	if i < 0 {
 		return res, i18n.Err("hub-extension_ui.no_ui", i18n.Args{"id": id, "ui": uiID})
+	}
+	platform := in.uiPlatform()
+	item, available := p.Manifest.DeclarativeUIFor(items, items[i], platform)
+	if !available {
+		return res, errUnsupportedClient
 	}
 	slot, known := extension.Slot(item.Placement)
 	if !known {
@@ -255,7 +341,10 @@ func (h *Manager) withUI(ctx context.Context, id, uiID string, in uiRequest, cal
 	if item.Placement == "widget" {
 		return res, errUseWidget
 	}
-	params := h.uiParams(*item, slot, in)
+	params := h.uiParams(item, slot, in)
+	if platform != "" && (p.Manifest.Clients != nil || item.Clients != nil || item.ID != uiID) {
+		params.Platform = platform
+	}
 	// Older clients may send their system locale in the body. The request's UI language wins when supplied.
 	if l := in.lang; i18n.Valid(l) && !uiLocaleMatches(l, params.Locale) {
 		params.Locale = string(l)
@@ -311,10 +400,27 @@ func (h *Manager) withUI(ctx context.Context, id, uiID string, in uiRequest, cal
 		}
 		params.Item = it
 	}
-	return call(p, hp, *item, slot, params)
+	return call(p, hp, item, slot, params)
+}
+
+func sanitizeUnsupported(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out []string
+	for _, c := range raw {
+		if _, ok := wire.ComponentSince[c]; ok && !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (h *Manager) uiCall(ctx context.Context, id, uiID string, in uiRequest) (extension.ActionResult, error) {
+	unsupported := sanitizeUnsupported(in.Context.Unsupported)
 	return h.withUI(ctx, id, uiID, in, func(p *extension.Extension, hp *hubExtension, item extension.UIItem, slot extension.UISlot, params extension.UIParams) (extension.ActionResult, error) {
 		var res extension.ActionResult
 		if result, handled, err := h.pageLegacy(ctx, p, hp, item, slot, params, in); handled {
@@ -323,6 +429,8 @@ func (h *Manager) uiCall(ctx context.Context, id, uiID string, in uiRequest) (ex
 		method := "ui.render"
 		if in.Action != "" {
 			method = "ui.action"
+			// The owner acts on a full-access device: a write this action makes may be stored as theirs.
+			params.OwnerUIToken = h.ownerUITokenFor(id)
 		}
 		cctx, cancel := context.WithTimeout(ctx, uiTimeout)
 		defer cancel()
@@ -338,7 +446,7 @@ func (h *Manager) uiCall(ctx context.Context, id, uiID string, in uiRequest) (ex
 			return res, err
 		}
 		fit := func(v *extension.View) error {
-			dropped, err := extension.Fit(v, slot, params.UIVersion, h.uiFallbackLang(ctx, params.Locale))
+			dropped, err := extension.FitFor(v, slot, params.UIVersion, unsupported, h.uiFallbackLang(ctx, params.Locale))
 			if len(dropped) > 0 && params.UIVersion == extension.UIVersion {
 				h.extensions.logf("plugin %s: ui %s drew items this hub does not know (%s): left out", id, uiID, strings.Join(dropped, ", "))
 			}
@@ -372,7 +480,7 @@ func (h *Manager) uiCall(ctx context.Context, id, uiID string, in uiRequest) (ex
 				return extension.ActionResult{}, err
 			}
 		}
-		if err := extension.FitResult(&res, slot, params.UIVersion, h.uiFallbackLang(ctx, params.Locale)); err != nil {
+		if err := extension.FitResultFor(&res, slot, params.UIVersion, unsupported, h.uiFallbackLang(ctx, params.Locale)); err != nil {
 			return extension.ActionResult{}, i18n.Err("hub-extension_ui.view_unsupported", i18n.Args{"err": err.Error()})
 		}
 		if err := checkPushes(p.Manifest, item, &extension.View{Sections: []extension.Section{{Items: res.Items}}}, nil); err != nil {
@@ -387,7 +495,7 @@ func (h *Manager) uiCall(ctx context.Context, id, uiID string, in uiRequest) (ex
 		if params.UIVersion < 3 {
 			res.Push, res.Pop = nil, false // an older app knows neither: it draws the view it got, or draws again
 		}
-		if err := checkOpenURL(id, item, in.Context.Item, res.OpenURL); err != nil {
+		if err := checkOpenURL(id, p.Manifest, item, in.Context.Item, res.OpenURL); err != nil {
 			return extension.ActionResult{}, err
 		}
 		return res, nil
@@ -426,22 +534,102 @@ func checkPushes(m *extension.Manifest, from extension.UIItem, v *extension.View
 }
 
 // checkOpenURL holds what extension id's action opens to https; an inbox_item may also open its item's own source page
-// (extension.InboxSourceURL), that item's only, and any of its pages its own settings (extension.SettingsURL), its own
-// only.
-func checkOpenURL(id string, ui extension.UIItem, itemID, raw string) error {
+// (extension.InboxSourceURL), that item's only, any of its pages its own settings (extension.SettingsURL), its own
+// only, and any page one of its own declared quick prompts in the assistant's composer
+// (persona://compose?prompt=<id>&text=<text>).
+// space-conversations may also open one assistant conversation (spaceConversationLink).
+func checkOpenURL(id string, m *extension.Manifest, ui extension.UIItem, itemID, raw string) error {
 	if raw == "" || raw == extension.SettingsURL(id) {
 		return nil
+	}
+	if strings.HasPrefix(raw, extension.SettingsURL(id)+"?") {
+		if ownSettingsPrefill(id, m, raw) {
+			return nil
+		}
+		return i18n.Err("hub-extension_ui.open_not_settings")
 	}
 	if ui.Placement == "inbox_item" && itemID != "" && raw == extension.InboxSourceURL(itemID) {
 		return nil
 	}
+	if id == spacesMigrationID && spaceConversationLink(raw) {
+		return nil
+	}
+	if promptID, promptText, ok := composePrompt(raw); ok {
+		if m != nil {
+			for _, p := range m.Prompts() {
+				if p.ID == promptID && p.Kind == extension.PromptQuick && p.Text == promptText {
+					return nil
+				}
+			}
+		}
+		return i18n.Err("hub-extension_ui.open_not_prompt")
+	}
 	if u, err := url.Parse(raw); err != nil || u.Scheme != "https" || u.Host == "" {
+		if u, err := url.Parse(raw); err == nil && u != nil && compat.IsAppScheme(strings.ToLower(u.Scheme)) && strings.EqualFold(u.Host, "compose") {
+			return i18n.Err("hub-extension_ui.open_not_prompt")
+		}
 		if strings.HasPrefix(raw, "persona:") {
 			return i18n.Err("hub-extension_ui.open_not_source")
 		}
 		return i18n.Err("hub-extension_ui.open_not_https")
 	}
 	return nil
+}
+
+// ownSettingsPrefill accepts exactly persona://settings/extensions/<id>?set=<url-encoded JSON object>: proposed values
+// for this extension's ordinary configuration fields, never its secrets, entry lists or another extension's settings.
+func ownSettingsPrefill(id string, m *extension.Manifest, raw string) bool {
+	prefix := extension.SettingsURL(id) + "?set="
+	if m == nil || len(raw) > settingsPrefillURLMost || !strings.HasPrefix(raw, prefix) {
+		return false
+	}
+	encoded := raw[len(prefix):]
+	if encoded == "" || strings.ContainsAny(encoded, "&#;") {
+		return false
+	}
+	decoded, err := url.QueryUnescape(encoded)
+	if err != nil || len(decoded) > settingsPrefillMost {
+		return false
+	}
+	var patch map[string]json.RawMessage
+	if json.Unmarshal([]byte(decoded), &patch) != nil || patch == nil {
+		return false
+	}
+	schema, err := extension.ParseSchema(m.Configuration)
+	if err != nil || schema == nil {
+		return false
+	}
+	secrets := make(map[string]struct{}, len(m.Secrets))
+	for _, secret := range m.Secrets {
+		secrets[secret.Name] = struct{}{}
+	}
+	if !ordinarySettingsFields(schema.Fields, patch, secrets) {
+		return false
+	}
+	return schema.CheckPartial([]byte(decoded)) == nil
+}
+
+func ordinarySettingsFields(fields []extension.Field, patch map[string]json.RawMessage, secrets map[string]struct{}) bool {
+	for name, raw := range patch {
+		if _, secret := secrets[name]; secret || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return false
+		}
+		i := slices.IndexFunc(fields, func(f extension.Field) bool { return f.Name == name })
+		if i < 0 {
+			return false
+		}
+		f := fields[i]
+		if f.EntryList() || f.Secret != nil {
+			return false
+		}
+		if f.Type == "object" {
+			var group map[string]json.RawMessage
+			if json.Unmarshal(raw, &group) != nil || group == nil || !ordinarySettingsFields(f.Fields, group, nil) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 var (
@@ -457,7 +645,8 @@ var (
 	errNotItsItem = i18n.Err("hub-extension_ui.not_its_item")
 	// errNotServed: an inbox item's page whose connector is not the plugin's now (not registered, or another's); the
 	// apps draw the item's own detail.
-	errNotServed = i18n.Err("hub-extension_ui.not_served")
+	errNotServed         = i18n.Err("hub-extension_ui.not_served")
+	errUnsupportedClient = i18n.Err("hub-extension_ui.unsupported_client")
 )
 
 func (h *Manager) extensionUIRoutes(api *http.ServeMux) {
@@ -472,11 +661,18 @@ func (h *Manager) extensionUIRoutes(api *http.ServeMux) {
 				base = gw.base
 			}
 		}
-		writeJSON(w, map[string]any{"ui": uiPlacesOut(r, h.extensions.uiPlaces(placement, base))})
+		places := h.extensions.localizeUI(h.requestLang(r), h.extensions.uiPlaces(placement, base, discoveryUIPlatform(r)))
+		pagesOverview := r.URL.Query().Get("pages_overview") == "1"
+		places = append(places, h.pagesPlaces(r, placement, pagesOverview)...) // the assistant's pages, after the extensions' own (pages_hook.go)
+		writeJSON(w, map[string]any{"ui": uiPlacesOut(r, places)})
 	})
 	api.HandleFunc("POST /api/v1/extensions/{id}/-/ui/{ui}", func(w http.ResponseWriter, r *http.Request) {
 		if principalOf(r.Context()).Role != roleFull {
 			writeExtensionResponseErr(w, r, http.StatusForbidden, i18n.ErrEnglish("extension-status.read_only_device"))
+			return
+		}
+		if r.PathValue("id") == PagesExtension {
+			h.pagesUI(w, r) // the assistant's pages, never an extension's process
 			return
 		}
 		var in uiRequest
@@ -484,12 +680,15 @@ func (h *Manager) extensionUIRoutes(api *http.ServeMux) {
 			return
 		}
 		in.lang = i18n.FromRequest(r)
+		in.platform = requestUIPlatform(r, in.Context.Platform)
 		var nativeResult json.RawMessage
 		in.nativeResult = &nativeResult
 		res, err := h.uiCall(r.Context(), r.PathValue("id"), r.PathValue("ui"), in)
 		switch {
 		case errors.Is(err, errNoExtension), errors.Is(err, errNoMachine), errors.Is(err, errNoItem):
 			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", err)
+		case errors.Is(err, errUnsupportedClient):
+			writeExtensionResponseError(w, r, http.StatusNotFound, "unsupported_client", err)
 		case errors.Is(err, errUnsupportedGateway), errors.Is(err, errNotServed):
 			writeExtensionResponseError(w, r, http.StatusNotFound, "unsupported", err)
 		case errors.Is(err, errNotItsItem):
@@ -538,8 +737,11 @@ func (ps *extensions) setBadge(id string, params json.RawMessage) {
 		}
 	} else {
 		b := extension.Badge{Text: ev.Text, Tone: ev.Tone}
-		if old, had := ps.badges.Swap(key, b); had && old.(extension.Badge) == b {
-			return
+		if old, had := ps.badges.Swap(key, b); had {
+			ob := old.(extension.Badge)
+			if ob.Text == b.Text && ob.Tone == b.Tone && ob.Color == b.Color {
+				return
+			}
 		}
 		badge = &b
 	}
@@ -548,57 +750,93 @@ func (ps *extensions) setBadge(id string, params json.RawMessage) {
 	}
 }
 
-// invalidations are ui.invalidate events waiting for their second: what each extension said changed, told to the
-// apps together (extension_ui {invalidate}) a second after the first, so an extension changing a lot at once is one
-// redraw. Only the new event: the apps that know plugin_ui take it for a badge.
+// invalidations belong to one runtime, from startup to retirement.
 type invalidations struct {
 	mu      sync.Mutex
-	pending map[string]map[string]bool // extension → its ui ids ("" all of them)
+	pending map[string]bool // UI ids ("" means all)
+	timer   *time.Timer
+	retired bool
+	warned  bool
 }
 
 // invalidateWait is how long ui.invalidate events are gathered before the apps are told.
-var invalidateWait = time.Second
+const invalidateWait = time.Second
 
-// invalidate takes an extension's ui.invalidate: what it draws changed, so the apps showing it draw it again.
-func (ps *extensions) invalidate(id string, params json.RawMessage) {
-	p := ps.reg.Get(id)
-	var ev extension.InvalidateEvent
-	if p == nil || (len(params) > 0 && string(params) != "null" && json.Unmarshal(params, &ev) != nil) {
-		return
-	}
-	if ev.Contribution != "" && !slices.ContainsFunc(p.Manifest.UIs(), func(u extension.UIItem) bool { return u.ID == ev.Contribution }) {
-		ps.logf("extension %s: ui.invalidate for %q, which it does not have: dropped", id, ev.Contribution)
-		return
-	}
-	in := &ps.invalid
+func (in *invalidations) retire() {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	if in.pending == nil {
-		in.pending = map[string]map[string]bool{}
+	in.retired = true
+	if in.timer != nil {
+		in.timer.Stop()
+		in.timer = nil
 	}
-	ids, waiting := in.pending[id]
-	if !waiting {
-		ids = map[string]bool{}
-		in.pending[id] = ids
-		time.AfterFunc(invalidateWait, func() { ps.tellInvalid(id) })
-	}
-	ids[ev.Contribution] = true
+	in.pending = nil
 }
 
-// tellInvalid tells the apps what extension id said changed in the last second.
-func (ps *extensions) tellInvalid(id string) {
-	in := &ps.invalid
-	in.mu.Lock()
-	ids := in.pending[id]
-	delete(in.pending, id)
-	in.mu.Unlock()
-	if ps.h == nil || len(ids) == 0 {
+// invalidate takes an extension's ui.invalidate: what it draws changed, so the apps showing it draw it again.
+func (ps *extensions) invalidate(hp *hubExtension, p *extension.Extension, params json.RawMessage) {
+	var ev extension.InvalidateEvent
+	if len(params) > 0 && json.Unmarshal(params, &ev) != nil {
 		return
 	}
-	ps.h.widgetsChanged(id, ids)
+	in := &hp.invalid
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.retired {
+		return
+	}
+	if ev.Contribution != "" {
+		matches := func(u extension.UIItem) bool { return u.ID == ev.Contribution }
+		if !slices.ContainsFunc(p.Manifest.UIs(), matches) {
+			// Disabled contributions are still in the installed manifest. An undeclared ID is a diagnostic once per runtime.
+			if !in.warned && !slices.ContainsFunc(p.Full.UIs(), matches) {
+				in.warned = true
+				ps.logf("extension %s: ui.invalidate for %q, which it does not have: dropped", p.Record.ID, ev.Contribution)
+			}
+			return
+		}
+	}
+	if in.pending == nil {
+		in.pending = map[string]bool{}
+		in.timer = time.AfterFunc(invalidateWait, func() { ps.tellInvalid(hp, p) })
+	}
+	in.pending[ev.Contribution] = true
+}
+
+// tellInvalid tells the apps what the current runtime said changed in the last second.
+func (ps *extensions) tellInvalid(hp *hubExtension, p *extension.Extension) {
+	id := p.Record.ID
+	unlock := ps.lockRuntime(id)
+	defer unlock()
+	in := &hp.invalid
+	in.mu.Lock()
+	ids := in.pending
+	in.pending, in.timer = nil, nil
+	in.mu.Unlock()
+	if ps.h == nil || len(ids) == 0 || ps.runtimeAt(id) != hp || !sameExtensionRevision(ps.reg.SnapshotExact(id), p) {
+		return
+	}
+	ps.h.widgetsChanged(id, p.Manifest, ids)
 	if ids[""] {
 		ps.h.broadcast(map[string]any{"type": "extension_ui", "extension": id, "invalidate": true})
 		return
+	}
+	// HTTP clients watch the entry they opened, which can be backed by a fallback.
+	items := p.Manifest.UIs()
+	var aliases []string
+	for _, item := range items {
+		if item.FallbackUI.IsZero() || ids[item.ID] {
+			continue
+		}
+		for _, platform := range wire.Platforms {
+			if page, ok := p.Manifest.UIFor(items, item, platform); ok && ids[page.ID] {
+				aliases = append(aliases, item.ID)
+				break
+			}
+		}
+	}
+	for _, alias := range aliases {
+		ids[alias] = true
 	}
 	for _, ui := range slices.Sorted(maps.Keys(ids)) {
 		ps.h.broadcast(map[string]any{"type": "extension_ui", "extension": id, "id": ui, "invalidate": true})
@@ -620,7 +858,7 @@ func (ps *extensions) emit(topic string, payload map[string]any) {
 	if ps == nil {
 		return
 	}
-	for _, id := range ps.reg.EventSubscribers(topic, extension.EventScopes[topic]) {
+	for _, id := range ps.eventSubscribers(topic) {
 		if hp := ps.get(id); hp != nil && hp.proc != nil {
 			_ = hp.proc.Notify("event."+topic, payload)
 		}

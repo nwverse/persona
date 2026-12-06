@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -59,6 +61,12 @@ var readinessScenarios = []readinessScenario{
 	{name: "not_logged_in_switch", setup: func(f *fakeHub) {
 		scenarioMain(f, "Not logged in · Please run /login")
 		f.zshrc = map[string][]proto.Launcher{scenarioMachine: {{Name: "cx", Agent: "codex"}, {Name: "cc_max"}}}
+	}},
+	// The same signed-out CLI on a Mac whose Claude desktop app keeps sessions: its launcher runs no main chat, but an
+	// Agent started with it runs in the app on the app's own sign-in (#9366).
+	{name: "not_logged_in_desktop", setup: func(f *fakeHub) {
+		scenarioMain(f, "Not logged in · Please run /login")
+		f.zshrc = map[string][]proto.Launcher{scenarioMachine: {{Name: "claude-desktop", Source: proto.SourceClaudeDesktop, Agent: "claude"}}}
 	}},
 	{name: "bad_key", setup: func(f *fakeHub) { scenarioMain(f, "Invalid API key · Please run /login") }},
 	{name: "full", setup: func(f *fakeHub) { scenarioMain(f, "你好，我是 Persona。") }},

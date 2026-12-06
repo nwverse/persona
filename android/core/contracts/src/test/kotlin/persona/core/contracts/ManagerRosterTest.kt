@@ -149,9 +149,56 @@ class ManagerRosterTest {
             sessions.filter { it.sessionId in setOf("quiet", "muted") }, sessionCounts = { !it.quiet && it.key !in muted }))
     }
 
+    /**
+     * The hub's own assistant kept out of the switcher while it is not used (#9055): its rows leave it out, while it is
+     * still installed (and counts towards isMulti, the badges and the Default tag) and still what its things are under.
+     */
+    @Test fun aHiddenBuiltInIsLeftOutOfTheSwitcherOnly() {
+        assertEquals(listOf("m-2", "assistant", "m-3", "m-4"), roster.switcherRows.map { it.id })
+        val hidden = roster.copy(managers = roster.managers.map { if (it.builtin) it.copy(hide = true, hidden = true) else it })
+        assertEquals(listOf("m-2", "m-3", "m-4"), hidden.switcherRows.map { it.id })
+        assertEquals(listOf("m-2", "assistant", "m-3"), hidden.installed.map { it.id })
+        assertTrue(hidden.isMulti)
+        assertEquals("assistant", hidden.shownUnder("assistant"))
+        // Only the choice in effect counts: the choice alone (it is in use again) keeps it in.
+        val chosenOnly = roster.copy(managers = roster.managers.map { if (it.builtin) it.copy(hide = true) else it })
+        assertEquals(roster.switcherRows.map { it.id }, chosenOnly.switcherRows.map { it.id })
+        // Left with the default alone in the switcher, there are still two installed.
+        val two = ManagerRoster(listOf(HubManager("assistant", builtin = true, hide = true, hidden = true), HubManager("m-2", isDefault = true)), "m-2")
+        assertEquals(listOf("m-2"), two.switcherRows.map { it.id })
+        assertTrue(two.isMulti)
+    }
+
+    @Test fun theRosterReadsHideAndHiddenAndAnOlderHubsAbsence() {
+        val read = JsonCodec.decodeFromString(ManagerRoster.serializer(),
+            """{"default":"m-2","managers":[{"id":"m-2","default":true},{"id":"assistant","builtin":true,"hide":true,"hidden":true},
+               {"id":"m-3","hide":true}]}""")
+        assertEquals(listOf(false, true, true), read.managers.map { it.hide })
+        assertEquals(listOf(false, true, false), read.managers.map { it.hidden })
+        // An older hub (or the choice off) says neither.
+        val old = JsonCodec.decodeFromString(HubManager.serializer(), """{"id":"assistant","builtin":true,"default":true}""")
+        assertFalse(old.hide || old.hidden)
+    }
+
     @Test fun theRosterReadsTheInboxCount() {
         val read = JsonCodec.decodeFromString(ManagerRoster.serializer(),
             """{"default":"assistant","managers":[{"id":"assistant","online":true,"inbox_needs_you":3},{"id":"m-2","online":false}]}""")
         assertEquals(listOf(3, null), read.managers.map { it.inboxNeedsYou })
+    }
+
+    /** With the manager's view (#15397) a session counts once when `view.counted` says so; its cards add nothing. */
+    @Test fun waitingCountsTheRowsTheManagersViewCounts() {
+        fun view(json: String) = JsonCodec.decodeFromString(persona.core.contracts.generated.AgentView.serializer(), json)
+        val sessions = listOf(
+            Session(machineId = "mac", sessionId = "asks", manager = "m-3", state = "needs_you",
+                view = view("""{"phase":"needs_you","reason":{"kind":"cards","n":2},"counted":true,"rank":0}""")),
+            Session(machineId = "mac", sessionId = "held", manager = "m-3", state = "needs_you",
+                view = view("""{"phase":"needs_you","reason":{"kind":"cards","n":1,"held":true},"rank":1}""")),
+            Session(machineId = "mac", sessionId = "question", manager = "m-3", state = "needs_you",
+                view = view("""{"phase":"done","reason":{"kind":"asks","question":"Tuesday?"},"rank":31}""")),
+        )
+        val cards = listOf(Interaction("c1", "mac", "asks", manager = "m-3"), Interaction("c2", "mac", "asks", manager = "m-3"),
+            Interaction("c3", "mac", "held", manager = "m-3"))
+        assertEquals(mapOf("m-3" to 1), roster.waiting(cards, sessions))
     }
 }

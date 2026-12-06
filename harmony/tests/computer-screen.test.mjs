@@ -27,7 +27,7 @@ registerHooks({
 });
 
 const { RFBClient } = await import('../entry/src/main/ets/core/RFBClient.ts');
-const { RFBFramebuffer } = await import('../entry/src/main/ets/core/RFBFramebuffer.ts');
+const { RFBFramebuffer, RFBRegion } = await import('../entry/src/main/ets/core/RFBFramebuffer.ts');
 const { RFBOwnerLease } = await import('../entry/src/main/ets/core/RFBOwnerLease.ts');
 
 class ScriptedTransport {
@@ -123,7 +123,7 @@ test('RFB 3.8 handshake, raw BGRA frame, refresh request, and gated native input
 
 test('invalid RFB dimensions and rectangles end in a bounded unsupported state', async () => {
   const dimensions = clientHarness();
-  dimensions.client.receive(serverHandshake(16385, 1));
+  dimensions.client.receive(serverHandshake(0, 1));
   await waitFor(() => dimensions.state.some(([phase, code]) => phase === 'failed' && code === 'unsupported'));
   await dimensions.work;
 
@@ -135,8 +135,8 @@ test('invalid RFB dimensions and rectangles end in a bounded unsupported state',
   await rectangle.work;
 
   assert.equal(RFBFramebuffer.validSize(0, 1), false);
-  assert.equal(RFBFramebuffer.validSize(16385, 1), false);
-  assert.throws(() => new RFBFramebuffer(16385, 1), /rfb_size_limit/);
+  assert.equal(RFBFramebuffer.validSize(65536, 1), false);
+  assert.throws(() => new RFBFramebuffer(65536, 1), /rfb_size_limit/);
 });
 
 test('control lease is off by default and permanently revoked when its owner generation changes', () => {
@@ -152,6 +152,23 @@ test('control lease is off by default and permanently revoked when its owner gen
   lease.revoke();
   ownerGeneration = capturedGeneration;
   assert.equal(lease.allowsInput(), false);
+});
+
+test('packed palettes and RLE paint identical pixels across scan lines and cropped monitor edges', () => {
+  const a = [12, 34, 56], b = [70, 80, 90], cols = 5, rows = 3;
+  const expected = Array.from({ length: 15 }, (_, i) => [...(i < 8 ? a : b), 255]);
+  const encoded = [
+    [128, ...a, 7, ...b, 6],
+    [130, ...a, ...b, 128, 7, 129, 6],
+    [2, ...a, ...b, 0, 0b00011000, 0b11111000]
+  ];
+  for (const cropped of [false, true]) for (const bytes of encoded) {
+    const fb = new RFBFramebuffer(cols, rows);
+    if (cropped) fb.resize(cols, rows, new RFBRegion(1, 0, 3, rows));
+    fb.drawZRLE(Uint8Array.from(bytes), 0, 0, cols, rows);
+    for (let y = 0; y < rows; y++) for (let x = fb.view.x; x < fb.view.x + fb.view.width; x++)
+      assert.deepEqual(fb.pixel(x, y), expected[y * cols + x]);
+  }
 });
 
 test('LastRect terminates an unknown-count framebuffer update within the rectangle budget', async () => {
@@ -170,4 +187,31 @@ test('unknown-count framebuffer updates cannot exceed the actual rectangle budge
   for(let index=0;index<4097;index++) bytes.push(...size);
   h.client.receive(new Uint8Array(bytes));
   await waitFor(()=>h.state.some(([phase,code])=>phase==='failed'&&code==='unsupported')); await h.work;
+});
+
+test('two-finger wheel events use the existing owner lease and always release each notch',async()=>{
+  const h=clientHarness(false);h.client.receive(serverHandshake(640,480));
+  await waitFor(()=>h.state.some(([phase])=>phase==='live'));
+  const before=h.transport.sent.length;
+  assert.equal(h.client.wheel(28,30,2),false);assert.equal(h.transport.sent.length,before);
+  h.setControl(true);assert.equal(h.client.wheel(28,30,2),true);
+  assert.deepEqual(h.transport.sent.at(-1),[5,8,0,28,0,30,5,0,0,28,0,30,5,8,0,28,0,30,5,0,0,28,0,30]);
+  assert.equal(h.client.wheel(640,480,-1),true);
+  assert.deepEqual(h.transport.sent.at(-1),[5,16,2,127,1,223,5,0,2,127,1,223]);
+  assert.equal(h.client.wheel(0,0,201),false);h.setControl(false);assert.equal(h.client.wheel(0,0,1),false);
+  h.client.close();await h.work;
+});
+
+test('scroll speed scales an unaccelerated two-finger drag, a pinch is ignored, a new touch ends coasting',async()=>{
+ const {ScreenWheel,ScreenTwoFingers,screenScrollFactor}=await import('../entry/src/main/ets/core/ScreenWheel.ts');
+ const gesture=new ScreenTwoFingers();gesture.begin(100,100,40);assert.equal(gesture.moved(100,102,56),'pinch');
+ gesture.begin(100,100,40);assert.equal(gesture.moved(100,106,42),'scroll');
+ const wheel=new ScreenWheel();
+ function count(choice){
+   wheel.begin();wheel.move(20,100,screenScrollFactor(choice));
+   let total=0;for(let i=0;i<60 && wheel.busy;i++)total+=wheel.frame(1/60);return total;
+ }
+ assert.deepEqual(['slower','default','faster'].map(count),[12,20,32]);
+ wheel.begin();wheel.move(-20,-1800,1.6);wheel.release(-1800,1.6);
+ assert.ok(wheel.frame(1/60)<0);assert.ok(wheel.busy);wheel.stop();assert.equal(wheel.busy,false);
 });

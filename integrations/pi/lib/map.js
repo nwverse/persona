@@ -6,6 +6,7 @@
 // the branch, so moving to another one makes the app reload the page instead of splicing two branches together.
 
 import { customTypeMatches } from './compat.js'
+import { assistantPreview } from '../../runtime-sdk/lib/assistant-preview.js'
 import { appToolName, clipInput, snippet } from '../../runtime-sdk/index.js'
 
 // pi's tools under the names the apps draw: the SDK's common ones, plus pi's own (toolInput renames the arguments).
@@ -46,9 +47,13 @@ export function toolInput(name, args) {
     case 'write':
       return clipInput(dropUndefined({ file_path: a.path, content: a.content }))
     case 'edit': {
-      const edits = Array.isArray(a.edits) ? a.edits : []
-      if (edits.length === 1) return clipInput(dropUndefined({ file_path: a.path, old_string: edits[0].oldText, new_string: edits[0].newText }))
-      return clipInput(dropUndefined({ file_path: a.path, edits: edits.map((e) => ({ old_string: e.oldText, new_string: e.newText })) }))
+      if (!Array.isArray(a.edits)) {
+        return clipInput(dropUndefined({ file_path: a.path, old_string: a.oldText, new_string: a.newText }))
+      }
+      if (a.edits.length === 1) {
+        return clipInput(dropUndefined({ file_path: a.path, old_string: a.edits[0]?.oldText, new_string: a.edits[0]?.newText }))
+      }
+      return clipInput(dropUndefined({ file_path: a.path, edits: a.edits.map((e) => dropUndefined({ old_string: e?.oldText, new_string: e?.newText })) }))
     }
     default:
       return clipInput(a)
@@ -56,8 +61,8 @@ export function toolInput(name, args) {
 }
 
 /** The apps' tool name for a call, telling a multi-edit (Claude's MultiEdit) from a single one. */
-function callName(name, args) {
-  if (name === 'edit' && Array.isArray(args?.edits) && args.edits.length !== 1) return 'MultiEdit'
+export function callName(name, args) {
+  if (name === 'edit' && Array.isArray(args?.edits) && args.edits.length > 1) return 'MultiEdit'
   return toolName(name)
 }
 
@@ -65,11 +70,17 @@ function dropUndefined(o) {
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined))
 }
 
-const ts = (ms) => new Date(typeof ms === 'number' ? ms : Date.parse(ms) || Date.now()).toISOString()
+const ts = (ms) => {
+  const n = typeof ms === 'number' ? ms : Date.parse(ms)
+  return new Date(Number.isFinite(n) && Math.abs(n) <= 8.64e15 ? n : Date.now()).toISOString()
+}
+
+const blocks = (c) => (typeof c === 'string' ? [{ type: 'text', text: c }] : Array.isArray(c) ? c : [])
 
 function textOf(content) {
   if (typeof content === 'string') return content
-  return (content ?? []).filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
+  if (!Array.isArray(content)) return ''
+  return content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n')
 }
 
 /**
@@ -97,17 +108,16 @@ export function entryItems(entry, seq) {
   const m = entry.message ?? {}
   switch (m.role) {
     case 'user': {
-      const content = typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content ?? []
-      for (const b of content) {
-        if (b?.type === 'text' && b.text) add({ role: 'user', kind: 'text', text: b.text })
+      for (const b of blocks(m.content)) {
+        if (b?.type === 'text' && typeof b.text === 'string' && b.text) add({ role: 'user', kind: 'text', text: b.text })
         else if (b?.type === 'image') add({ role: 'user', kind: 'image', image: placeholder(b.mimeType) })
       }
       break
     }
     case 'assistant': {
-      for (const b of m.content ?? []) {
-        if (b?.type === 'thinking' && b.thinking && !b.redacted) add({ role: 'assistant', kind: 'thinking', text: b.thinking })
-        else if (b?.type === 'text' && b.text) add({ role: 'assistant', kind: 'text', text: b.text })
+      for (const b of blocks(m.content)) {
+        if (b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking && !b.redacted) add({ role: 'assistant', kind: 'thinking', text: b.thinking })
+        else if (b?.type === 'text' && typeof b.text === 'string' && b.text) add({ role: 'assistant', kind: 'text', text: b.text })
         else if (b?.type === 'toolCall') {
           add({ role: 'assistant', kind: 'tool_use', tool_name: callName(b.name, b.arguments), tool_use_id: b.id, tool_input: toolInput(b.name, b.arguments) })
         }
@@ -150,8 +160,8 @@ export function imageOf(entry, index) {
   const m = entry?.message
   if (m?.role === 'user') {
     let i = 0
-    for (const b of typeof m.content === 'string' ? [] : m.content ?? []) {
-      if (!((b?.type === 'text' && b.text) || b?.type === 'image')) continue // no item for it
+    for (const b of Array.isArray(m.content) ? m.content : []) {
+      if (!((b?.type === 'text' && typeof b.text === 'string' && b.text) || b?.type === 'image')) continue // no item for it
       if (i++ === index) return b.type === 'image' ? b : undefined
     }
   }
@@ -195,7 +205,10 @@ export function lastText(branch) {
     const m = branch[i]?.message
     if (m?.role === 'assistant') {
       const t = textOf(m.content)
-      if (t) return snippet(t)
+      if (t) {
+        const preview = assistantPreview(t)
+        if (preview !== undefined) return preview
+      }
     }
   }
   return ''

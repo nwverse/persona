@@ -1,0 +1,6 @@
+{
+  "quota_left": "{percent}% left",
+  "quota_exhausted": "Used up",
+  "quota_stale": "not current",
+  "quota_resets": "resets {time}"
+}

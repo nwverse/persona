@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -5,61 +7,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// bigSnapshot fills every section the snapshot can carry, in Chinese as the real one is (a character is three bytes,
-// the budget counts characters), with lines as long as the sources let them be (#3203).
-func bigSnapshot(now time.Time) prompts.Snapshot {
-	line := strings.Repeat("构建在等评审结论", 20) // 160 characters, the agents' line limit
-	agents := func(n int, machine string) []prompts.SnapshotAgent {
-		out := make([]prompts.SnapshotAgent, n)
-		for i := range out {
-			out[i] = prompts.SnapshotAgent{Label: "assistant › 整理发布说明", Machine: machine, Session: "01a1c3f3", Line: line,
-				Link: "http://hub.example:18660/s/hub-1/01a1c3f3", Plan: &prompts.SnapshotAgentPlan{Done: 2, Total: 5, Current: "跑全量测试"}}
-		}
-		return out
-	}
-	tasks := make([]prompts.SnapshotTask, 12)
-	for i := range tasks {
-		tasks[i] = prompts.SnapshotTask{ID: "todo_1", Title: "落一份很长的报告", State: "在做", Last: line[:80*3], Doing: line[:80*3]}
-	}
-	unaccepted := make([]prompts.SnapshotAccept, 8)
-	for i := range unaccepted {
-		unaccepted[i] = prompts.SnapshotAccept{Title: "上线了", Verdict: line[:120*3], Changed: line[:60*3], Since: now}
-	}
-	followups := make([]prompts.SnapshotFollowup, 8)
-	for i := range followups {
-		followups[i] = prompts.SnapshotFollowup{At: now.Add(time.Hour), Label: "看一眼构建结果"}
-	}
-	return prompts.Snapshot{
-		Now: now, Zone: "Asia/Shanghai",
-		Machines: []prompts.SnapshotMachine{{Name: "the hub machine", ID: "hub-1", Online: true}},
-		Needs:    agents(6, "hub-1"), Unread: agents(6, "build-1"), Awaiting: agents(4, "build-1"),
-		Waiting: agents(6, "build-2"), Done: agents(20, "build-3"), Muted: agents(4, "build-4"),
-		Working: agents(12, "hub-1"), Workflows: []prompts.SnapshotWorkflow{{Agent: "assistant › a", Machine: "build-1", Session: "s1", Name: "audit", Phase: "Verify", PhaseIndex: 2, Phases: 2, Done: 1, Started: 2, For: "3 minutes"}},
-		Chats:    &prompts.SnapshotChats{AtMe: []prompts.SnapshotChat{{Name: "发布群", Unread: 3, Preview: line[:40*3]}}, Other: []prompts.SnapshotChat{{Name: "运维群", Unread: 9}}},
-		Calendar: &prompts.SnapshotCalendar{Events: []prompts.SnapshotEvent{{Start: now, End: now.Add(time.Hour), Title: "周会"}}},
-		KB:       strings.Repeat("知识库条目很长很长。\n", 30),
-		Tasks:    tasks, Unaccepted: unaccepted, UnacceptedTotal: 12,
-		Approvals: []prompts.SnapshotApproval{{ID: "todo_2", Title: "合并", Stage: "CI 绿", Gate: "等你点头"}},
-		Plans:     []prompts.SnapshotPlan{{At: now, Titles: []string{"a", "b"}, Tasks: 2}},
-		Asked:     []prompts.SnapshotAsked{{TodoID: "todo_3", Question: "先发哪个？", At: now}},
-		Followups: followups, FollowupsTotal: 11,
-		FollowingEnabled: true,
-		Following:        []prompts.SnapshotFollowing{{Title: "跟进的报价", Where: "项目群", Who: "评审", Next: "再问一次", CheckAt: now}}, FollowingTotal: 1,
-		Routines: []prompts.SnapshotRoutine{{Label: "早报", Rule: "每天 09:00"}}, RoutinesTotal: 1,
-		Missed: []prompts.SnapshotMiss{{At: now, Label: "清单", Why: line[:60*3]}}, MissedTotal: 1,
-	}
-}
-
-var fitNow = time.Date(2026, 11, 10, 9, 30, 0, 0, time.UTC)
-
-func runes(s string) int { return utf8.RuneCountInString(s) }
 
 func TestFitSnapshotLeavesASmallSnapshotAlone(t *testing.T) {
 	s := prompts.Snapshot{Now: fitNow, Zone: "Asia/Shanghai",
@@ -75,9 +27,11 @@ func TestSnapshotDoneAndMutedStayCounts(t *testing.T) {
 		Needs:    []prompts.SnapshotAgent{{Label: "等你批准发布", Machine: "build-1", Session: "need-1", Line: "可以合并吗"}},
 		Awaiting: []prompts.SnapshotAgent{{Label: "看过还没回复", Machine: "build-1", Session: "wait-1", Line: "选哪个方案"}},
 		Done:     []prompts.SnapshotAgent{{Label: "已经修完的登录问题", Machine: "build-2", Session: "done-1", Line: "测试通过"}},
-		Muted:    []prompts.SnapshotAgent{{Label: "已经屏蔽的巡检", Machine: "build-3", Session: "mute-1", Line: "没有新事"}}}
+		Muted:    []prompts.SnapshotAgent{{Label: "已经屏蔽的巡检", Machine: "build-3", Session: "mute-1", Line: "没有新事"}},
+		Working:  []prompts.SnapshotAgent{{Label: "后台在跑的编译", Machine: "build-4", Session: "work-1", Ultracode: "on"}}}
 	got := fitSnapshot(s)
 	for _, want := range []string{
+		"- Agents：需要你 1 个，完成未看 0 个，工作中 1 个（详情用 agents_list）",
 		"  - 做完的（24 小时内）：1 个，agents_list state=done 查",
 		"  - 已屏蔽（用户关了它们的通知，上面的数不算它们；别主动提，问到再说）：1 个，agents_list state=muted 查",
 		"等你批准发布", "看过还没回复", "可以合并吗", "选哪个方案",
@@ -86,9 +40,9 @@ func TestSnapshotDoneAndMutedStayCounts(t *testing.T) {
 			t.Errorf("missing %q:\n%s", want, got)
 		}
 	}
-	for _, unwanted := range []string{"已经修完的登录问题", "已经屏蔽的巡检", "done-1", "mute-1", "测试通过", "没有新事"} {
+	for _, unwanted := range []string{"已经修完的登录问题", "已经屏蔽的巡检", "后台在跑的编译", "  - 工作中：", "done-1", "mute-1", "work-1", "测试通过", "没有新事"} {
 		if strings.Contains(got, unwanted) {
-			t.Errorf("done or muted details stayed in an under-budget snapshot (%q):\n%s", unwanted, got)
+			t.Errorf("done, muted or working details stayed in an under-budget snapshot (%q):\n%s", unwanted, got)
 		}
 	}
 }
@@ -106,7 +60,7 @@ func TestFitSnapshotStaysInBudget(t *testing.T) {
 	if strings.Contains(got, strings.TrimSpace(prompts.SnapshotCut())) {
 		t.Fatalf("leaving sections out should have been enough, it was cut:\n%s", got)
 	}
-	for _, want := range []string{"  - 需要你：", "  - 在问用户、用户看过还没回的", "后台 workflow 在跑", "等用户点「开始」的计划", "没成功的定时任务",
+	for _, want := range []string{"  - 需要你：", "  - 在问用户、用户看过还没回的", "等用户点「开始」的计划", "没成功的定时任务",
 		"@我：", "周会"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("%q, which is never left out, is missing:\n%s", want, got)
@@ -155,6 +109,10 @@ func TestFitSnapshotCoversEverySection(t *testing.T) {
 		omit(&one)
 		s := full
 		s.Omit = one
+		if one.OpenTodos {
+			s.OpenTodos = []prompts.SnapshotOpenTodo{{ID: "todo_fixture", Title: "fixture"}}
+			s.OpenTodosTotal = 1
+		}
 		if prompts.RenderSnapshot(s) == prompts.RenderSnapshot(full) {
 			t.Errorf("the template ignores %+v (or the fixture does not reach its section)", one)
 		}
@@ -213,6 +171,23 @@ func TestFitSnapshotCutsWhatCannotBeLeftOut(t *testing.T) {
 	}
 }
 
+func TestFitSnapshotHardCutKeepsOpenTodoCountAndEntrance(t *testing.T) {
+	s := prompts.Snapshot{
+		Now: fitNow, Zone: "UTC", OpenTodosLoaded: true, OpenTodosTotal: 26,
+		Needs: []prompts.SnapshotAgent{{Label: "waiting agent", Machine: "m", Session: "s1", Line: strings.Repeat("urgent detail ", 1000)}},
+	}
+	got := fitSnapshot(s)
+	if n := runes(got); n > snapshotBudget {
+		t.Fatalf("snapshot has %d characters, budget is %d", n, snapshotBudget)
+	}
+	if !strings.HasSuffix(got, "\n"+prompts.SnapshotCut()) {
+		t.Fatalf("fixture did not exercise the hard cut:\n%s", got)
+	}
+	if !strings.Contains(got, "开放待办：共 26 件（完整列表用 todo_list）") {
+		t.Fatalf("the hard cut lost the protected open-todo summary:\n%s", got)
+	}
+}
+
 // fitSnapshot gets the cached snapshot's lists, which every message renders at the same time: it changes none of
 // them (run with -race).
 func TestFitSnapshotLeavesTheCachedSnapshotAlone(t *testing.T) {
@@ -235,7 +210,7 @@ func TestSnapshotSourcesClipFreeText(t *testing.T) {
 		t.Errorf("plan step kept %d characters: %q", runes(p.Current), p.Current)
 	}
 	var task prompts.SnapshotTask
-	reported(&task, &TaskProgress{Kind: "progress", Text: long, At: fitNow}, proto.Session{}, fitNow)
+	reported(&task, &TaskProgress{Kind: "progress", Text: long, At: fitNow}, proto.Session{}, fitNow.Location())
 	if runes(task.Reported.Text) > 161 || strings.Contains(task.Reported.Text, "\n") {
 		t.Errorf("report kept %d characters: %q", runes(task.Reported.Text), task.Reported.Text)
 	}

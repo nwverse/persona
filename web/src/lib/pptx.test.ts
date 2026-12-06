@@ -45,6 +45,17 @@ async function deck() {
 }
 
 describe("readPptx", () => {
+  it("opens the slides of a presentation containing a 9 MiB embedded video", async () => {
+    const { readDocumentZip } = await import("./document-archive");
+    const zip = await deck();
+    zip.file("ppt/media/video1.mp4", new Uint8Array(9 << 20));
+    const bytes = await zip.generateAsync({ type: "arraybuffer" });
+    const source = await readDocumentZip(bytes, new AbortController().signal);
+    const parsed = await readPptx(source, parse);
+    expect(parsed.slides).toHaveLength(2);
+    expect(parsed.slides[0].shapes.some(shape => shape.image?.startsWith("data:image/png"))).toBe(true);
+    expect(deckHTML(parsed)).toContain("32%");
+  });
   it("reads slides with placeholders, theme colors, groups, pictures, tables and notes", async () => {
     const d = await readPptx(await deck(), parse);
     expect([d.width, d.height]).toEqual([1280, 720]);
@@ -89,6 +100,23 @@ describe("readPptx", () => {
     z.file("word/document.xml", "<w/>");
     await expect(readPptx(z, parse)).rejects.toThrow("PowerPoint");
   });
+
+  it("loads slides, notes, and pictures from percent-encoded and root-level relationship targets", async () => {
+    const z = new JSZip();
+    z.file("ppt/presentation.xml", `<p:presentation ${NS}><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>`);
+    z.file("ppt/_rels/presentation.xml.rels", rels([["rId2", "slide", "../slide%201.xml"]]));
+    z.file(
+      "slide 1.xml",
+      `<p:sld ${NS}><p:cSld><p:spTree><p:pic><p:nvPicPr><p:cNvPr id="2" name="img"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId5"/></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="952500"/></a:xfrm></p:spPr></p:pic></p:spTree></p:cSld></p:sld>`,
+    );
+    z.file("_rels/slide 1.xml.rels", rels([["rId5", "image", "ppt/media/%E5%9B%BE%201.png"], ["rId6", "notesSlide", "/ppt/notesSlides/../notesSlides/notes%201.xml#s1"]]));
+    z.file("ppt/media/图 1.png", PNG, { base64: true });
+    z.file("ppt/notesSlides/notes 1.xml", `<p:notes ${NS}><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="n"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Speaker note</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>`);
+    const d = await readPptx(await new JSZip().loadAsync(await z.generateAsync({ type: "uint8array" })), parse);
+    expect(d.slides).toHaveLength(1);
+    expect(d.slides[0].shapes[0].image).toMatch(/^data:image\/png;base64,/);
+    expect(d.slides[0].notes).toBe("Speaker note");
+  });
 });
 
 describe("helpers", () => {
@@ -96,6 +124,8 @@ describe("helpers", () => {
     expect(resolvePart("ppt/slides/slide1.xml", "../media/a.png")).toBe("ppt/media/a.png");
     expect(resolvePart("ppt/presentation.xml", "slides/slide1.xml")).toBe("ppt/slides/slide1.xml");
     expect(resolvePart("ppt/slides/slide1.xml", "/ppt/x.xml")).toBe("ppt/x.xml");
+    expect(resolvePart("ppt/slides/slide1.xml", "../media/Slide%201.png")).toBe("ppt/media/Slide 1.png");
+    expect(resolvePart("ppt/slides/slide1.xml", "/ppt/slides/../media/%E5%9B%BE.png#frag")).toBe("ppt/media/图.png");
   });
 
   it("applies tints and shades", () => {
@@ -150,5 +180,16 @@ describe("charts", () => {
     expect(readChart(chartDoc(`<c:scatterChart>${ser("x", ["a"], [1])}</c:scatterChart>`), scheme)).toBeNull();
     expect(readChart(chartDoc(`<c:barChart>${ser("x", ["a"], [1])}</c:barChart><c:lineChart>${ser("y", ["a"], [2])}</c:lineChart>`), scheme)).toBeNull();
     expect(chartSVG({ kind: "col", cats: ["<b>"], series: [{ name: "<i>", values: [1], color: "#000000" }] }, 200, 100)).not.toContain("<b>");
+  });
+
+  it("fills omitted OOXML cache indices with null and renders horizontal bars with empty categories", () => {
+    const sparse = `<c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:tx>${strs(["S1"])}</c:tx><c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="2"><c:v>Q3</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="-1"><c:v>99</c:v></c:pt><c:pt idx="2"><c:v>244</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart>`;
+    const c = readChart(chartDoc(sparse), scheme)!;
+    expect(c.cats).toEqual(["Q1", "", "Q3"]);
+    expect(c.series[0].values).toEqual([null, null, 244]);
+    expect(1 in c.series[0].values).toBe(true);
+    const emptyBar = chartSVG({ kind: "bar", cats: [], series: [{ name: "S1", values: [], color: "#1f6feb" }] }, 300, 200);
+    expect(emptyBar).not.toContain("NaN");
+    expect(emptyBar).not.toContain("Infinity");
   });
 });

@@ -1,55 +1,135 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, sessionPath } from "../../lib/api";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { api, sessionHistoryNotFound, sessionPath } from "../../lib/api";
 import { validUserInputIndex, type UserInputIndex } from "../../lib/user-input-index";
+import { endPull, pullKey, startPull } from "../../lib/pull-gate";
+import { onHubEvent } from "../../lib/store";
 
-export function useRevealedInputSeq(scope: string, oldestSeq: number | undefined): { seq: number | undefined; reveal: () => void } {
-  const [range, setRange] = useState<{ scope: string; oldest: number; revealed?: number } | null>(null);
-  useEffect(() => {
-    if (oldestSeq === undefined) return;
-    setRange((previous) => {
-      if (previous?.scope !== scope) return { scope, oldest: oldestSeq };
-      if (oldestSeq >= previous.oldest) return previous;
-      return { scope, oldest: oldestSeq, revealed: oldestSeq };
-    });
-  }, [scope, oldestSeq]);
-  const reveal = useCallback(() => {
-    if (oldestSeq === undefined) return;
-    setRange((previous) => previous?.scope === scope && previous.revealed === oldestSeq ? previous : { scope, oldest: oldestSeq, revealed: oldestSeq });
-  }, [scope, oldestSeq]);
-  return { seq: range?.scope === scope ? range.revealed : undefined, reveal };
+function sameStringList(a?: string[], b?: string[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function sameUserInputIndex(a: UserInputIndex, b: UserInputIndex): boolean {
+  if (a === b) return true;
+  if (a.total !== b.total || a.history !== b.history || Boolean(a.highlights_pending) !== Boolean(b.highlights_pending) || a.inputs.length !== b.inputs.length) {
+    return false;
+  }
+  for (let i = 0; i < a.inputs.length; i++) {
+    const x = a.inputs[i];
+    const y = b.inputs[i];
+    if (
+      x.id !== y.id || x.seq !== y.seq || x.preview !== y.preview || x.answer !== y.answer ||
+      x.attachments !== y.attachments || x.origin !== y.origin || x.changed_files !== y.changed_files ||
+      !sameStringList(x.marks, y.marks)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Separate lightweight metadata from transcript loading; never fetch older bodies for a hover or a scroll frame. */
-export function useUserInputs(mid: string, sid: string, history: string | undefined, newestInput: string | undefined, enabled: boolean, reload?: () => void): UserInputIndex | null {
-  const scope = `${mid}/${sid}/${history ?? ""}`;
-  const scopeNow = useRef(scope);
-  scopeNow.current = scope;
+export function useUserInputs(mid: string, sid: string, history: string | undefined, newestInput: string | undefined, enabled: boolean, reload?: () => void, replaceEpoch?: number, highlights = false, includeBeforeClear = false) {
+  // Hard scope resets clear stale indexes/previews on conversation or history rewrites.
+  // Soft refreshes (timeline_highlights, assistant_starred, pending-card resolution) keep scope and
+  // current index intact while revalidating so NavRail never unmounts or flashes.
+  const [resetEpoch, resetScope] = useReducer((n: number) => n + 1, 0);
+  const [refreshSeq, refresh] = useReducer((n: number) => n + 1, 0);
+  const scope = JSON.stringify([mid, sid, history, replaceEpoch, resetEpoch, highlights, includeBeforeClear]);
+  const scopeNow = useRef<string | null>(null);
+  scopeNow.current = enabled ? scope : null;
   const reloadNow = useRef(reload);
   reloadNow.current = reload;
-  const [state, setState] = useState<{ scope: string; index: UserInputIndex } | null>(null);
+  const requestRefresh = useRef<(() => void) | undefined>(undefined);
+  const historyChanged = useCallback(() => {
+    resetScope();
+    reloadNow.current?.();
+  }, []);
+  const [state, setState] = useState<{ scope: string; index: UserInputIndex | null } | null>(null);
+  useEffect(() => {
+    if (!enabled || !highlights) return;
+    const offStarred = onHubEvent("assistant_starred", () => refresh());
+    const offJudged = onHubEvent("timeline_highlights", (msg) => {
+      if (typeof msg.conversation === "string" && msg.conversation === sid) refresh();
+    });
+    return () => { offStarred(); offJudged(); };
+  }, [enabled, highlights, sid]);
+  // Observe freshness before setting up a new scope. Its initial read already covers that render's changes.
+  useEffect(() => {
+    requestRefresh.current?.();
+  }, [newestInput, refreshSeq]);
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
     const ctl = new AbortController();
     let timer: number | undefined;
-    let delay = 3000;
-    const load = () => void api<unknown>(`${sessionPath(mid, sid)}/items?user_inputs=1&lazy_images=1`, { signal: ctl.signal }).then((index) => {
+    let trailing = false;
+    // One read of the index at a time across this tab's views of the session, and after a failure the next waits
+    // longer, up to five minutes (lib/pull-gate.ts, #13677): it reads the whole transcript on the computer.
+    const key = pullKey("inputs", mid, sid);
+    let holding = false; // this view's read is out: it ends the gate's turn, at the latest when the view goes away
+    const finish = (outcome: "ok" | "failed" | "aborted") => {
+      if (!holding) return;
+      holding = false;
+      endPull(key, outcome, Date.now());
+    };
+    const load = async () => {
       if (!alive || scopeNow.current !== scope) return;
-      if (!validUserInputIndex(index)) throw new Error("incomplete user input index");
-      if (history && index.history && index.history !== history) {
-        // A complete scan can discover a historical rewrite outside the tail. Refresh bodies before accepting it.
-        reloadNow.current?.();
+      window.clearTimeout(timer);
+      const wait = startPull(key, Date.now());
+      if (wait > 0) {
+        timer = window.setTimeout(load, wait);
         return;
       }
-      setState({ scope, index });
-    }).catch(() => {
-      if (!alive) return;
-      // Keep the loaded-only compatibility rail while an older/offline node catches up; failures remain retryable.
-      timer = window.setTimeout(load, delay);
-      delay = Math.min(delay * 2, 30_000);
-    });
-    load();
-    return () => { alive = false; ctl.abort(); window.clearTimeout(timer); };
-  }, [mid, sid, history, newestInput, enabled, scope]);
-  return enabled && state?.scope === scope ? state.index : null;
+      holding = true;
+      trailing = false;
+      const url = highlights
+        ? `${sessionPath(mid, sid)}/items?user_inputs=1&meta_only=1&highlights=1`
+        : `${sessionPath(mid, sid)}/items?user_inputs=1&meta_only=1`;
+      let retry = false;
+      try {
+        const index = await api<unknown>(url + (includeBeforeClear ? "&include_before_clear=1" : ""), { signal: ctl.signal });
+        if (!alive) return;
+        if (!validUserInputIndex(index)) throw new Error("incomplete user input index");
+        if (scopeNow.current === scope) {
+          if (history && index.history && index.history !== history) {
+            // A complete scan can discover a historical rewrite outside the tail. Refresh bodies before accepting it.
+            setState({ scope, index: null });
+            reloadNow.current?.();
+          } else {
+            setState((prev) => (prev && prev.scope === scope && prev.index && sameUserInputIndex(prev.index, index) ? prev : { scope, index }));
+          }
+        }
+      } catch (e: unknown) {
+        if (!alive) return;
+        // A history 404 with a reason stops automatic retries. A detail-only answer may recover (#11470).
+        retry = !sessionHistoryNotFound(e) || typeof e.body.reason !== "string";
+      }
+      finish(retry ? "failed" : "ok");
+      // On failure the gate delays this read. The retry also covers any queued refresh.
+      if (retry || trailing) void load();
+    };
+    requestRefresh.current = () => {
+      if (holding) trailing = true;
+      else void load();
+    };
+    void load();
+    return () => {
+      alive = false;
+      requestRefresh.current = undefined;
+      trailing = false;
+      finish("aborted");
+      ctl.abort();
+      window.clearTimeout(timer);
+    };
+  }, [mid, sid, history, enabled, scope, highlights, includeBeforeClear]);
+  return {
+    scope,
+    index: enabled && state?.scope === scope ? state.index : null,
+    invalidated: enabled && state?.scope === scope && state.index === null,
+    historyChanged,
+    refresh,
+  };
 }

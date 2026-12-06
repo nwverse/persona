@@ -52,6 +52,7 @@ type herdrSessions struct {
 	at       time.Time     // the last time herdr answered or failed to (zero: never)
 	listing  chan struct{} // closed when the ask now out ends; nil: none out
 	sessions map[string]*herdrSession
+	blocked  map[string]bool // named sessions kept out of Persona (#14898)
 	skipped  map[string]bool // names logged once as left alone
 	fails    herdr.LogBackoff
 }
@@ -62,9 +63,10 @@ type herdrSession struct {
 	c    *herdr.Client
 	busy atomic.Bool // a call to it is out
 
-	mu     sync.Mutex
-	layout *host.Layout // its last snapshot, ids qualified; nil: none yet
-	spaces []host.Space // its last workspace list
+	mu        sync.Mutex
+	layout    *host.Layout // its last snapshot, ids qualified; nil: none yet
+	layoutRev uint64       // increments when a pane is evicted during a snapshot read
+	spaces    []host.Space // its last workspace list
 }
 
 // newHerdrSessions are the named sessions next to own: nil when own is not the default server at its usual socket (a
@@ -81,6 +83,29 @@ func (s *herdrSessions) log(format string, args ...any) {
 	if s.logf != nil {
 		s.logf(format, args...)
 	}
+}
+
+// setBlocked replaces the named sessions kept out of Persona (#14898), dropping newly blocked ones immediately and
+// clearing the list's freshness timestamp so unblocked sessions are picked up on the next listing.
+func (s *herdrSessions) setBlocked(names []string) {
+	if s == nil {
+		return
+	}
+	next := make(map[string]bool, len(names))
+	for _, name := range names {
+		if name != "" {
+			next[name] = true
+		}
+	}
+	s.mu.Lock()
+	s.blocked = next
+	for name := range s.sessions {
+		if next[name] {
+			delete(s.sessions, name)
+		}
+	}
+	s.at = time.Time{}
+	s.mu.Unlock()
 }
 
 // running are the running named sessions, by name. A list sessionsEvery old is asked for again in the background
@@ -111,6 +136,10 @@ func (s *herdrSessions) lookup(ctx context.Context, name string) *herdrSession {
 		return nil
 	}
 	s.mu.Lock()
+	if s.blocked[name] {
+		s.mu.Unlock()
+		return nil
+	}
 	ns := s.sessions[name]
 	var done chan struct{}
 	if ns == nil && (s.listing != nil || time.Since(s.at) >= time.Second) {
@@ -178,6 +207,8 @@ func (s *herdrSessions) refresh(ctx context.Context) {
 		}
 		why := ""
 		switch {
+		case s.blocked[info.Name]:
+			continue // explicitly blocked by user setting (#14898)
 		case herdr.IsOwnSession(info.Name):
 			continue // another node's data directory: that node drives it
 		case !herdr.ValidSessionName(info.Name):
@@ -235,6 +266,30 @@ func (ns *herdrSession) lastLayout() (*host.Layout, bool) {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	return ns.layout, ns.layout != nil
+}
+
+func (s *herdrSessions) evictPane(pane string) {
+	session, _ := herdr.SplitID(pane)
+	if s == nil || session == "" {
+		return
+	}
+	s.mu.Lock()
+	ns := s.sessions[session]
+	s.mu.Unlock()
+	if ns == nil {
+		return
+	}
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	ns.layoutRev++
+	if ns.layout != nil {
+		l := *ns.layout
+		l.Agents = withoutPane(l.Agents, pane)
+		l.Panes = withoutPane(l.Panes, pane)
+		l.PaneIndex = maps.Clone(l.PaneIndex)
+		delete(l.PaneIndex, pane)
+		ns.layout = &l
+	}
 }
 
 func (ns *herdrSession) lastSpaces() ([]host.Space, bool) {

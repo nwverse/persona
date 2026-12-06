@@ -7,13 +7,19 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -59,19 +65,19 @@ func TestPutSettings(t *testing.T) {
 	s := newTestService(t, f)
 	put := func(body string) (int, map[string]any) {
 		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(body)))
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant?manager=assistant", strings.NewReader(body)))
 		out := map[string]any{}
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return rec.Code, out
 	}
-	for _, bad := range []string{`{"machine_id":"nowhere"}`, `{"timezone":"Mars/Base"}`, `{"launcher":"gemini-l"}`} {
+	for _, bad := range []string{`{"machine_id":"nowhere"}`, `{"timezone":"Mars/Base"}`, `{"launcher":"gemini-l"}`, `{"approval_plain_explain":"true"}`} {
 		if code, out := put(bad); code != http.StatusBadRequest {
 			t.Fatalf("%s: %d %v", bad, code, out)
 		}
 	}
-	code, out := put(`{"launcher":"codex-l","timezone":"Asia/Shanghai","main":"m1","main_tasks_quiet":false,"notes":"关于我"}`)
+	code, out := put(`{"launcher":"codex-l","timezone":"Asia/Shanghai","main":"m1","main_tasks_quiet":false,"approval_mirror_main":false,"notes":"关于我"}`)
 	if code != http.StatusOK || out["launcher"] != "codex-l" || out["timezone"] != "Asia/Shanghai" || out["main"] != "m1" ||
-		out["main_tasks_quiet"] != false || out["notes_effective"] != "关于我" || out["cwd"] != "/home/me/.persona/assistant" {
+		out["main_tasks_quiet"] != false || out["approval_mirror_main"] != false || out["notes_effective"] != "关于我" || out["cwd"] != "/home/me/.persona/assistant" {
 		t.Fatalf("PUT: %d %v", code, out)
 	}
 	if r := modelRecordOf(t, s, "assistant"); r.Binding.Provider != "launcher.codex-l" {
@@ -86,8 +92,47 @@ func TestPutSettings(t *testing.T) {
 	if code, out := put(`{"main_background_folded":false}`); code != http.StatusOK || out["main_background_folded"] != false {
 		t.Fatalf("main_background_folded off: %d %v", code, out["main_background_folded"])
 	}
+	// Unset opt-ins default off. Patching another setting keeps both opted-in values.
+	const explainKey = "approval_plain_explain"
+	if code, out := put(`{}`); code != http.StatusOK || out["recent_task_chats"] != false || out[explainKey] != false {
+		t.Fatalf("assistant opt-ins default: %d %v", code, out)
+	}
+	if code, out := put(`{"recent_task_chats":true,"approval_plain_explain":true}`); code != http.StatusOK || out["recent_task_chats"] != true || out[explainKey] != true {
+		t.Fatalf("assistant opt-ins on: %d %v", code, out)
+	}
+	if code, out := put(`{"main_background_folded":true}`); code != http.StatusOK || out["recent_task_chats"] != true || out[explainKey] != true {
+		t.Fatalf("assistant opt-ins kept by another write: %d %v", code, out)
+	}
+	if code, out := put(`{"recent_task_chats":false,"approval_plain_explain":false}`); code != http.StatusOK || out["recent_task_chats"] != false || out[explainKey] != false {
+		t.Fatalf("assistant opt-ins off: %d %v", code, out)
+	}
 	if code, out := put(`{"main":"-"}`); code != http.StatusOK || out["main"] != nil {
 		t.Fatalf("clear main: %d %v", code, out)
+	}
+}
+
+func TestPutApprovalMirrorTools(t *testing.T) {
+	f := newFakeHub().withMachine()
+	s := newTestService(t, f)
+	put := func(body string) map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(body)))
+		out := map[string]any{}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body.String())
+		}
+		return out
+	}
+	out := put(`{"approval_mirror_tools":[" Read ","mcp__persona__Read","Read",""]}`)
+	if got := out["approval_mirror_tools"]; !reflect.DeepEqual(got, []any{"Read"}) {
+		t.Fatalf("normalized allowlist = %#v", got)
+	}
+	if got := put(`{}`)["approval_mirror_tools"]; !reflect.DeepEqual(got, []any{"Read"}) {
+		t.Fatalf("an unrelated write replaced the allowlist: %#v", got)
+	}
+	if got := put(`{"approval_mirror_tools":[]}`)["approval_mirror_tools"]; !reflect.DeepEqual(got, []any{}) {
+		t.Fatalf("empty allowlist = %#v, want []", got)
 	}
 }
 
@@ -155,10 +200,11 @@ func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 	}{
 		{http.MethodPut, "/api/v1/assistant", `{}`},
 		{http.MethodPut, "/api/v1/assistant/memory/note-1", `{"content":"x"}`},
+		{http.MethodPatch, "/api/v1/assistant/memory/note-1", `{"revision":"rev","title":"Travel"}`},
 		{http.MethodDelete, "/api/v1/assistant/memory/note-1", ``},
 	} {
 		// Read-only devices and extensions are stopped by the role; full devices go through (the fake services all
-		// three, so they answer 200 rather than failing somewhere past the gate).
+		// requests, so they answer 200 rather than failing somewhere past the gate).
 		for _, role := range []string{"answer", roleExtension} {
 			if code := do(tc.method, tc.path, role, tc.body); code != http.StatusForbidden {
 				t.Fatalf("%s %s as %s: %d, want 403", tc.method, tc.path, role, code)
@@ -197,23 +243,26 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 
 	// Never successfully read, and the read fails: there is no good value to keep.
 	expire()
-	st.failSetting = errors.New("database locked")
+	st.FailSettings(errors.New("database locked"))
 	if _, ok := s.settingsLastGood(ctx); ok {
 		t.Fatal("never read + failure: want !ok")
 	}
-	if d := s.recordingDaysNow(); d != kb.DefaultRecordingDays {
+	if d := s.recordingAudioDaysNow(); d != kb.DefaultRecordingDays {
 		t.Fatalf("never read + failure: days=%d, want %d", d, kb.DefaultRecordingDays)
+	}
+	if d := s.recordingTextDaysNow(); d != 0 { // the text is never pruned on a value that could not be read
+		t.Fatalf("never read + failure: text days=%d, want forever", d)
 	}
 
 	// The user picked 365; a failure past the 5s freshness keeps serving 365 instead of falling back to 14.
-	st.failSetting = nil
+	st.FailSettings(nil)
 	setSettings(t, s, func(v *Settings) { v.RecordingDays = days(365) })
 	expire()
-	st.failSetting = errors.New("database locked")
+	st.FailSettings(errors.New("database locked"))
 	if v, ok := s.settingsLastGood(ctx); !ok || v.RecordingDays == nil || *v.RecordingDays != 365 {
 		t.Fatalf("failure with last-good: ok=%v days=%v", ok, v.RecordingDays)
 	}
-	if d := s.recordingDaysNow(); d != 365 {
+	if d := s.recordingAudioDaysNow(); d != 365 {
 		t.Fatalf("failure with last-good: days=%d, want 365", d)
 	}
 
@@ -223,32 +272,34 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 	}
 
 	// A successful refresh still picks up a value another hub wrote (the 5s freshness behaviour is unchanged).
-	st.failSetting = nil
+	st.FailSettings(nil)
 	if err := st.PutSetting(ctx, settingsKey, Settings{RecordingDays: days(30)}); err != nil {
 		t.Fatal(err)
 	}
 	expire()
-	if d := s.recordingDaysNow(); d != 30 {
+	if d := s.recordingAudioDaysNow(); d != 30 {
 		t.Fatalf("successful refresh: days=%d, want 30", d)
 	}
 
 	// Failing again serves the new last-good value (30); once the database recovers the read works again.
 	expire()
-	st.failSetting = errors.New("database busy")
-	if d := s.recordingDaysNow(); d != 30 {
+	st.FailSettings(errors.New("database busy"))
+	if d := s.recordingAudioDaysNow(); d != 30 {
 		t.Fatalf("failure after refresh: days=%d, want 30", d)
 	}
-	st.failSetting = nil
+	st.FailSettings(nil)
 	expire()
-	if d := s.recordingDaysNow(); d != 30 {
+	if d := s.recordingAudioDaysNow(); d != 30 {
 		t.Fatalf("recovered: days=%d, want 30", d)
 	}
 }
 
 // A message for one of its conversations: one the machine does not list (and not the main one) keeps what it runs
-// on; the main one runs on the main chat's, a gone launcher falls back to the assistant's, a dropped model to the launcher's
-// default; the first message to a new main conversation started empty carries what the old one left, once.
+// on; the main one runs on the main chat's, a gone launcher is refused without an implicit substitute, a dropped model
+// falls back to the launcher's default; the first message to a new main conversation started empty carries what the
+// old one left, once.
 func TestSendParams(t *testing.T) {
+	fastLauncherRecovery(t)
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
 	f.setSessions("server", proto.Session{SessionID: "side", Launcher: "gone-l", Model: "m", Assistant: true},
@@ -257,14 +308,17 @@ func TestSendParams(t *testing.T) {
 	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "conv"}, {Name: "side-l"}}
 	f.agentModels = map[string][]proto.AgentModel{"side-l": {{ID: "m"}}}
 	s := newTestService(t, f)
+	setLauncherRecovery(f, 1, nil)
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.conv"})
-	if p, err := s.SendParams(ctx, SendParams{MachineID: "server", SessionID: "unlisted", Params: map[string]any{"text": "hi"}}); err != nil ||
-		len(p) != 2 || p["is_main"] != false {
-		t.Fatalf("unlisted: %v %v", p, err)
+	p, err := s.SendParams(ctx, SendParams{MachineID: "server", SessionID: "unlisted", Params: map[string]any{"text": "hi"}})
+	_, attested := p["origin_known"]
+	if err != nil || len(p) != 4 || p["is_main"] != false || p["supervision_instructions"] != "" || attested ||
+		p["model_source"] != (modelhttp.Source{Role: "main", Session: "unlisted"}) {
+		t.Fatalf("unlisted and not yet backfilled must stay unknown: %v %v", p, err)
 	}
-	p, err := s.SendParams(ctx, SendParams{MachineID: "server", SessionID: "side", Params: map[string]any{"text": "hi"}})
-	if err != nil || p["launcher"] != "conv" || p["model"] != nil || p["model_fingerprint"] == nil { // the main chat's
-		t.Fatalf("a gone launcher: %v %v", p, err)
+	p, err = s.SendParams(ctx, SendParams{MachineID: "server", SessionID: "side", Params: map[string]any{"text": "hi"}})
+	if err == nil || p["launcher"] != nil {
+		t.Fatalf("a gone launcher used an implicit substitute: %v %v", p, err)
 	}
 	p, err = s.SendParams(ctx, SendParams{MachineID: "server", SessionID: "side2", Params: map[string]any{"text": "hi"}})
 	if err != nil || p["launcher"] != "side-l" || p["model"] != nil {
@@ -373,9 +427,21 @@ func TestSettingsTool(t *testing.T) {
 	if out := tool(`{"action":"get","key":"assistant.main_tasks_quiet"}`); out != "true" {
 		t.Fatalf("quiet: %s", out)
 	}
+	if key := modapi.OwnerWordsTriageEnabledKey; slices.Contains(ownSettingKeys(s), key) {
+		get := `{"action":"get","key":"` + key + `"}`
+		if out := tool(get); out != "false" {
+			t.Fatalf("triage default: %s", out)
+		}
+		for _, step := range []struct{ proposed, want string }{{"true", "true"}, {"null", "false"}} {
+			go answer(true)
+			if out := tool(`{"action":"set","key":"` + key + `","value":` + step.proposed + `}`); !strings.Contains(out, "updated") || tool(get) != step.want {
+				t.Fatalf("triage setting %s: %s", step.proposed, out)
+			}
+		}
+	}
 }
 
-// persona_settings' three on/off settings (setBoolSetting): the same value changes nothing and asks nothing; another
+// persona_settings' on/off settings (setBoolSetting): the same value changes nothing and asks nothing; another
 // asks on the phone with the setting's own card, and only an approval saves it; a value that is not a bool is refused.
 func TestBoolSettingsSet(t *testing.T) {
 	ctx := context.Background()
@@ -393,7 +459,7 @@ func TestBoolSettingsSet(t *testing.T) {
 			t.Error("no card on the phone")
 			return
 		}
-		if q.Summary != card {
+		if cardChange(q.Summary) != card {
 			t.Errorf("card %q, want %q", q.Summary, card)
 		}
 		raw, _ := json.Marshal(proto.Resolution{Allow: &allow})
@@ -404,7 +470,7 @@ func TestBoolSettingsSet(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		def  bool
-	}{{"main_tasks_quiet", true}, {"start_requested_tasks", true}, {"done_needs_delivery", false}, {"interject_background", false}, {"agent_tasks", false}, {"main_background_folded", true}, {"inbox_signals", false}, {"main_supervises_own_tasks", false}} {
+	}{{"main_tasks_quiet", true}, {"approval_mirror_main", true}, {"approval_plain_explain", false}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", false}, {"memory_dreaming", false}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", false}} {
 		key := "assistant." + c.name
 		get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
 		set := func(value string) (string, bool) {
@@ -428,6 +494,100 @@ func TestBoolSettingsSet(t *testing.T) {
 		if out, _ := set(fmt.Sprint(!c.def)); !strings.HasPrefix(out, key+" is "+fmt.Sprint(!c.def)) || get() != fmt.Sprint(!c.def) {
 			t.Fatalf("%s approved: %s", key, out)
 		}
+	}
+	// Legacy assistant.done_needs_delivery aliases the 3-tier delivery_gate (true->live, false->off); from the default
+	// merged tier, setting false disables the gate to off instead of reporting unchanged.
+	{
+		const key = "assistant.done_needs_delivery"
+		get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
+		set := func(value string) (string, bool) {
+			return tool(`{"action":"set","key":"` + key + `","value":` + value + `}`)
+		}
+		if out := get(); out != "false" {
+			t.Fatalf("%s default: %s", key, out)
+		}
+		if out, isErr := set(`"yes"`); !isErr || !strings.Contains(out, "true or false") {
+			t.Fatalf("%s set to a string: %s", key, out)
+		}
+		if out, isErr := set(`null`); !isErr || !strings.Contains(out, "true or false") || len(s.pendingQuestions()) != 0 || s.deliveryGate(ctx) != deliveryGateMerged {
+			t.Fatalf("%s set to null: err=%v out=%q pending=%d gate=%s", key, isErr, out, len(s.pendingQuestions()), s.deliveryGate(ctx))
+		}
+		mergedToOff := i18n.T(i18n.Default, "assistant-settings_tool.change_delivery_gate", i18n.Args{
+			"before": i18n.T(i18n.Default, "assistant-settings_tool.delivery_gate_merged"),
+			"after":  i18n.T(i18n.Default, "assistant-settings_tool.delivery_gate_off"),
+		})
+		go answer(true, mergedToOff)
+		if out, _ := set("false"); !strings.HasPrefix(out, key+" is false") || s.deliveryGate(ctx) != deliveryGateOff {
+			t.Fatalf("%s disable from merged: %s (gate=%s)", key, out, s.deliveryGate(ctx))
+		}
+		if out, isErr := set("false"); isErr || !strings.Contains(out, "没有变化") || len(s.pendingQuestions()) != 0 {
+			t.Fatalf("%s set to false while already off: %s", key, out)
+		}
+		card := i18n.T(i18n.Default, "assistant-settings_tool.change_done_needs_delivery", i18n.Args{"before": word[false], "after": word[true]})
+		go answer(false, card)
+		if out, _ := set("true"); !strings.Contains(out, "declined") || get() != "false" {
+			t.Fatalf("%s declined: %s", key, out)
+		}
+		go answer(true, card)
+		if out, _ := set("true"); !strings.HasPrefix(out, key+" is true") || get() != "true" || s.deliveryGate(ctx) != deliveryGateLive {
+			t.Fatalf("%s approved: %s (gate=%s)", key, out, s.deliveryGate(ctx))
+		}
+	}
+}
+
+// The approval card names the new relay preference in the owner's language, rather than falling back to the English
+// description shown to the assistant. Declining each card leaves the setting ready for the next language case.
+func TestFoldRoutineRelayRepliesApprovalTitleLocalized(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeHub().withMachine()
+	s := newTestService(t, f)
+	const key = "assistant.fold_routine_relay_replies"
+	var setting ownSetting
+	for _, candidate := range s.ownSettings() {
+		if candidate.Key == key {
+			setting = candidate
+			break
+		}
+	}
+	if setting.Key != key {
+		t.Fatalf("%s is not an own setting", key)
+	}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		t.Run(string(lang), func(t *testing.T) {
+			f.mu.Lock()
+			f.hello.Locale = string(lang)
+			f.mu.Unlock()
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.ownSettingAction(ctx, ToolCall{MachineID: "server", SessionID: "c1"}, setting, "set", json.RawMessage(`true`))
+				done <- err
+			}()
+			card, ok := awaitCard(s)
+			if !ok {
+				t.Fatal("the setting change did not wait for approval")
+			}
+			var shown struct{ Setting string }
+			if err := json.Unmarshal(card.ToolInput, &shown); err != nil {
+				t.Fatal(err)
+			}
+			allow := false
+			raw, _ := json.Marshal(proto.Resolution{Allow: &allow})
+			if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the declined setting change did not finish")
+			}
+			want := i18n.T(lang, "assistant-settings_tool.title_fold_routine_relay_replies")
+			if shown.Setting != want {
+				t.Errorf("approval setting title = %q, want %q", shown.Setting, want)
+			}
+		})
 	}
 }
 
@@ -454,4 +614,107 @@ func TestProfileKeepsOpenTodoAgents(t *testing.T) {
 	if p == nil || !slices.Equal(p.Keep, want) {
 		t.Fatalf("keep: %+v", p)
 	}
+}
+
+type labsSeenHub struct {
+	*fakeHub
+	events chan json.RawMessage
+}
+
+func (h labsSeenHub) Broadcast(ctx context.Context, b Broadcast) {
+	h.fakeHub.Broadcast(ctx, b)
+	h.events <- b.Message
+}
+
+func readLabsSeen(t *testing.T, w *httptest.ResponseRecorder) []string {
+	t.Helper()
+	var view struct {
+		Seen []string `json:"labs_seen"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &view); w.Code != http.StatusOK || err != nil || view.Seen == nil {
+		t.Fatalf("want a successful view with a labs_seen array, got %d %s", w.Code, w.Body)
+	}
+	return view.Seen
+}
+
+func TestLabsSeenSettingsRouteAndBroadcast(t *testing.T) {
+	f := newFakeHub().withMachine()
+	h := labsSeenHub{f, make(chan json.RawMessage, 8)}
+	s := withSettings(t, f, New(Options{Hub: h, Logf: testLogf(t)}))
+	e := &todoEnv{t: t, s: s, f: f}
+	const path = "/api/v1/assistant"
+	w, view := permissionSettingsRequest(t, s, "GET", path, s.managerIdentity(), "full", "")
+	if seen := readLabsSeen(t, w); len(seen) != 0 {
+		t.Fatalf("initial seen IDs = %v", seen)
+	}
+	if !view.WorkGuide || !view.TodosV2 {
+		t.Fatalf("expected both graduated Labs on before any receipts: work guide=%t, to-dos=%t", view.WorkGuide, view.TodosV2)
+	}
+	if w := e.doAs(roleAnswer, "PUT", path, `{"labs_seen":["terminal"]}`); w.Code != http.StatusForbidden {
+		t.Fatalf("answer role: %d %s", w.Code, w.Body)
+	}
+	for _, body := range []string{`{"labs_seen":"terminal"}`, `{"labs_seen":[42]}`, `{"labs_seen":[null]}`} {
+		if w := e.do("PUT", path, body); w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid receipt %s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	want := []string{"terminal", "work_guide"}
+	for _, body := range []string{`{"labs_seen":[" work_guide ","terminal","work_guide"]}`, `{"labs_seen":["terminal"]}`, `{"labs_seen":[]}`} {
+		if got := readLabsSeen(t, e.doAs(roleFull, "PUT", path, body)); !slices.Equal(got, want) {
+			t.Fatalf("PUT %s: %v, want %v", body, got, want)
+		}
+	}
+	select {
+	case raw := <-h.events:
+		var event assistantwire.LabsSeenEvent
+		if err := json.Unmarshal(raw, &event); err != nil || event.Type != assistantwire.LabsSeenEventType || !slices.Equal(event.LabsSeen, want) {
+			t.Fatalf("broadcast = %s", raw)
+		}
+	default:
+		t.Fatal("receipt was not broadcast")
+	}
+	if len(h.events) != 0 || len(f.pushed()) != 0 || len(f.lastSnapshot().Interactions) != 0 {
+		t.Fatal("duplicate receipts broadcast or marking seen asked for approval")
+	}
+	want = []string{"terminal", "todos_v2", "work_guide"}
+	if got := readLabsSeen(t, e.do("PUT", path, `{"labs_seen":["todos_v2"],"recent_task_chats":true}`)); !slices.Equal(got, want) {
+		t.Fatalf("mixed settings update: %v, want %v", got, want)
+	}
+	if got := readLabsSeen(t, e.do("PUT", path, `{"main_tasks_quiet":false}`)); !slices.Equal(got, want) {
+		t.Fatalf("unrelated settings update lost receipts: %v, want %v", got, want)
+	}
+	if v := s.settings(context.Background()); v.RecentTaskChats == nil || !*v.RecentTaskChats {
+		t.Fatal("mixed update did not apply the other setting")
+	}
+}
+
+func TestLabsSeenConcurrentUnionAndPersistence(t *testing.T) {
+	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
+		const path = "/api/v1/assistant"
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		var want []string
+		for i := range 12 {
+			id := fmt.Sprintf("trial-%02d", i)
+			want = append(want, id)
+			wg.Go(func() {
+				<-start
+				body := fmt.Sprintf(`{"labs_seen":[%q]}`, id)
+				if w := e.do("PUT", path, body); w.Code != http.StatusOK {
+					t.Errorf("PUT %s: %d %s", body, w.Code, w.Body)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		if got := readLabsSeen(t, e.do("GET", path, "")); !slices.Equal(got, want) {
+			t.Fatalf("concurrent writes: %v, want %v", got, want)
+		}
+		if database != nil {
+			reloaded := newTodoEnv(t, database)
+			if got := readLabsSeen(t, reloaded.do("GET", path, "")); !slices.Equal(got, want) {
+				t.Fatalf("on a restarted manager: %v, want %v", got, want)
+			}
+		}
+	})
 }

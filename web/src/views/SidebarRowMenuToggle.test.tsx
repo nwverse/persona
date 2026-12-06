@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
 // A sidebar row's ⋯ toggles the row's menu: a second press closes it. A browser sends a pointerdown before the click,
 // and the menu closes on a pointerdown outside its panel and its anchor, so the ⋯ has to lie inside the anchor.
-// jsdom's click() sends no pointerdown: `press` sends both, in order.
-import { act } from "react";
+// jsdom's click() sends no pointerdown: `press` sends both, in order. The main chat is an icon at the sidebar's head with
+// no ⋯ of its own: its menu opens on a right click or the menu key.
+// an Agent's menu opens once its layout is in: load it before the first test, so a busy run does not time out on it
+import "../test/agent-menu";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
@@ -14,10 +17,13 @@ vi.hoisted(() => {
 });
 import { t } from "../i18n";
 import { loadPages } from "../lib/lazy-page";
-import { connect, refresh, reset } from "../lib/store";
+import { canInterruptAgentRow, connect, refresh, reset } from "../lib/store";
 import type { PanesResponse } from "../lib/terminals";
 import type { Session } from "../lib/types";
-import { Sidebar } from "./Sidebar";
+import { Sidebar, SessionRow } from "./Sidebar";
+import { checkedGrouping } from "./sidebar-grouping.testkit";
+import { AgentRowMenu } from "./AgentMenus";
+import type { RowMenuFn } from "./SidebarParts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -67,6 +73,15 @@ const press = async (el: Element) => {
   act(() => (el as HTMLElement).click());
   await flush();
 };
+// By machine lists a workspace where nothing goes on under Idle spaces, folded for each visit: open it (once) to reach its
+// rows. The fold is kept in memory for the visit, so a test after the first finds it open already.
+const openIdleSpaces = async () => {
+  const fold = [...host.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")]
+    .find((b) => b.textContent?.includes(t("sidebar.idle_spaces", { count: 1 })));
+  expect(fold).toBeDefined();
+  if (fold!.getAttribute("aria-expanded") === "false") await press(fold!);
+  expect(fold!.getAttribute("aria-expanded")).toBe("true");
+};
 
 beforeEach(() => {
   localStorage.clear();
@@ -94,9 +109,30 @@ async function renderSidebar() {
   await flush();
 }
 
-const personaRow = () => host.querySelector(`a[title="${t("sidebar.persona_main")}"]`) ?? undefined;
+it("lists just the counted Agents when In a tab is selected and shells are enabled", async () => {
+  await renderSidebar();
+  expect(link("Shell pane")).toBeDefined();
+  expect(link("Build docs")).toBeDefined();
+  // In a tab is no longer offered (2026-12-02); a browser that chose it before still has it
+  expect(host.querySelector(`[role="radio"][aria-label="${t("lib-agent-filter.terminal")} 2"]`)).toBeNull();
+  act(() => root.unmount());
+  root = createRoot(host);
+  localStorage.setItem("persona.agentFilter", "terminal");
+  await renderSidebar();
+
+  const chip = host.querySelector<HTMLButtonElement>(`[role="radio"][aria-label="${t("lib-agent-filter.terminal")} 2"]`);
+  expect(chip).not.toBeNull();
+  expect(chip!.getAttribute("aria-checked")).toBe("true");
+  // the herdr tab's workspace has nothing going on: its two panes are counted under Idle spaces, a press away
+  await openIdleSpaces();
+  expect(link("Lead pane")).toBeDefined();
+  expect(link("Split pane")).toBeDefined();
+  expect(link("Build docs")).toBeUndefined();
+  expect(link("Shell pane")).toBeUndefined();
+});
+
+const personaRow = () => host.querySelector<HTMLElement>(`a[aria-description="${t("sidebar.persona_main")}"]`) ?? undefined;
 const rows: [string, () => Element | undefined][] = [
-  ["the Persona main row", personaRow],
   ["a pinned conversation", () => link("Release notes")],
   ["an agent", () => link("Build docs")],
   ["a herdr tab with several panes", () => link("Lead pane")],
@@ -106,33 +142,54 @@ const rows: [string, () => Element | undefined][] = [
 describe("a sidebar row's ⋯", () => {
   it.each(rows)("on %s opens the row's menu and closes it on a second press", async (_name, row) => {
     await renderSidebar();
+    if (!row()) await openIdleSpaces();
     const button = more(row());
     expect(button).not.toBeNull();
 
     await press(button!);
-    expect(menus()).toHaveLength(1);
+    await vi.waitFor(() => expect(menus()).toHaveLength(1));
 
     await press(more(row())!);
-    expect(menus()).toHaveLength(0);
+    await vi.waitFor(() => expect(menus()).toHaveLength(0));
 
     // and opens it again on a third
     await press(more(row())!);
-    expect(menus()).toHaveLength(1);
+    await vi.waitFor(() => expect(menus()).toHaveLength(1));
   });
 
-  it("moves the menu to another row's ⋯, and a press elsewhere still closes it", async () => {
+  it("opens the main chat's menu on a right click and the menu key, with no ⋯ of its own", async () => {
     await renderSidebar();
-    await press(more(personaRow())!);
-    expect(menus()).toHaveLength(1);
+    const main = personaRow()!;
+    expect(main.getAttribute("aria-label")).toBe(t("sidebar.main_chat"));
+    expect(more(main)).toBeNull();
+    act(() => void main.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })));
+    await flush();
+    await vi.waitFor(() => expect(menus()).toHaveLength(1));
+    expect(menus()[0].textContent).toContain(t("conversation-menu.end"));
+    act(() => void document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })));
+    await flush();
+    await vi.waitFor(() => expect(menus()).toHaveLength(0));
+
+    act(() => void main.dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true })));
+    await flush();
+    await vi.waitFor(() => expect(menus()).toHaveLength(1));
+    expect(menus()[0].textContent).toContain(t("conversation-menu.end"));
+  });
+
+  it("moves the main chat's menu to another row's ⋯, and a press elsewhere still closes it", async () => {
+    await renderSidebar();
+    act(() => void personaRow()!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })));
+    await flush();
+    await vi.waitFor(() => expect(menus()).toHaveLength(1));
     expect(menus()[0].textContent).toContain(t("conversation-menu.end"));
 
     await press(more(link("Release notes"))!);
-    expect(menus()).toHaveLength(1);
+    await vi.waitFor(() => expect(menus()).toHaveLength(1));
     expect(menus()[0].textContent).toContain(t("conversation-menu.end_leader"));
 
     act(() => void document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })));
     await flush();
-    expect(menus()).toHaveLength(0);
+    await vi.waitFor(() => expect(menus()).toHaveLength(0));
   });
 
   it("on a right-clicked row's ⋯ moves the menu there instead of closing it", async () => {
@@ -140,13 +197,52 @@ describe("a sidebar row's ⋯", () => {
     const row = link("Release notes")!;
     act(() => void row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })));
     await flush();
-    expect(menus()).toHaveLength(1);
+    await vi.waitFor(() => expect(menus()).toHaveLength(1));
 
     await press(more(row)!);
-    expect(menus()).toHaveLength(1);
+    await vi.waitFor(() => expect(menus()).toHaveLength(1));
     await press(more(row)!);
-    expect(menus()).toHaveLength(0);
+    await vi.waitFor(() => expect(menus()).toHaveLength(0));
   });
+});
+
+// A filtered list owns its rows independently of the root Agent list and the chat detail cache.
+function IndependentRow({ row }: { row?: Session }) {
+  const [menu, setMenu] = useState<Parameters<RowMenuFn> | null>(null);
+  return <>
+    {row && <SessionRow s={row} k={row.session_id} active={false} to={{ name: "session", mid: row.machine_id, sid: row.session_id }}
+      reg={() => () => {}} hover={() => {}} go={() => () => {}} onMenu={(...args) => setMenu(args)} />}
+    {menu && <AgentRowMenu s={menu[0]} anchor={menu[1]} at={menu[2]} readSource={menu[3]} onClose={() => setMenu(null)} onRename={() => {}} onDelete={() => {}} />}
+  </>;
+}
+
+it("checks a retained chat against the live filtered row on a hub without exact lookup", () => {
+  const cached: Session = { ...agent, capabilities: { interrupt: true } };
+  act(() => root.render(<IndependentRow row={cached} />));
+  expect(canInterruptAgentRow(cached, true)).toBe(true);
+  act(() => root.render(<IndependentRow row={{ ...cached, capabilities: { interrupt: false } }} />));
+  expect(canInterruptAgentRow(cached, true)).toBe(false);
+});
+
+it.each(["revoke", "remove", "seen"])("rechecks the independently refreshed row after opening its menu (%s)", async (change) => {
+  const reading = change === "seen";
+  const shown: Session = { ...agent, status: reading ? "idle" : "working", state: reading ? "unread" : "working", capabilities: { interrupt: true } };
+  await act(async () => root.render(<IndependentRow row={shown} />));
+  if (change === "remove") {
+    act(() => void link(agent.title!)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+  } else {
+    await press(more(link(agent.title!))!);
+  }
+  await vi.waitFor(() => expect(menus()).toHaveLength(1));
+  const item = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) =>
+    button.textContent?.includes(t(reading ? "agentmenus.mark_seen" : "chat-chatview.interrupt")))!;
+  expect(item).toBeDefined();
+  const next = change === "remove" ? undefined : { ...shown, state: reading ? "idle" as const : "working" as const, capabilities: { interrupt: false } };
+  await act(async () => root.render(<IndependentRow row={next} />));
+  await act(async () => item.click());
+  await flush();
+  const writes = vi.mocked(fetch).mock.calls.filter(([url]) => /\/(seen|interrupt)$/.test(String(url)));
+  expect(writes).toHaveLength(0);
 });
 
 // The paged Agents list (a hub with sessions_list and nothing pinned or grouped): its rows' ⋯ toggles the same way.
@@ -164,8 +260,8 @@ describe("a paged Agents row's ⋯", () => {
   }
 
   it("opens the row's menu and closes it on a second press", async () => {
-    // by state: a grouping the paged list draws (#6662), its Working section open on the row
-    localStorage.setItem("persona.agentGrouping", "state");
+    // By machine reads the section from the paging endpoint.
+    localStorage.setItem("persona.agentGrouping", "machine");
     localStorage.removeItem("sidebar.terminals");
     vi.stubGlobal("WebSocket", FakeSocket);
     // the list draws only the rows in view of its scroller: give it one with a size (jsdom has no layout)
@@ -183,20 +279,20 @@ describe("a paged Agents row's ⋯", () => {
       const socket = FakeSocket.last!;
       socket.readyState = 1;
       socket.onopen?.();
-      socket.onmessage?.({ data: JSON.stringify({ type: "hello", features: ["sessions_list", "sessions_lookup"] }) });
+      socket.onmessage?.({ data: JSON.stringify({ type: "hello", features: ["sessions_list", "sessions_lookup", "sessions_agents_only"] }) });
     });
     await flush();
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
-    // the paged list, under the complete list's grouping bar
+    // the paged list, under the complete list's grouping (in the title row's ⋯ since #22669)
     expect(host.querySelector("[data-paged-sessions]")).not.toBeNull();
-    expect(host.querySelector(`[role="radiogroup"][aria-label="${t("sidebar.grouping_header")}"]`)).not.toBeNull();
+    expect(await checkedGrouping(host)).toBe("按机器");
     const button = more(link("Build docs"));
     expect(button).not.toBeNull();
 
     await press(button!);
-    expect(menus()).toHaveLength(1);
+    await vi.waitFor(() => expect(menus()).toHaveLength(1));
     await press(more(link("Build docs"))!);
-    expect(menus()).toHaveLength(0);
+    await vi.waitFor(() => expect(menus()).toHaveLength(0));
   });
 });

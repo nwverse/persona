@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"os"
@@ -77,6 +78,7 @@ func startPane(t *testing.T, f *fakeHerdr, plain, ansi string) {
 // The first message typed while Claude finishes drawing its update notice is dropped (the transcript never gets it,
 // the box stays empty): once the box is ready again it is typed a second time, and that one goes in.
 func TestStartTypesADroppedFirstMessageAgain(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	plain, ansi := updatedScreen(t)
@@ -98,13 +100,15 @@ func TestStartTypesADroppedFirstMessageAgain(t *testing.T) {
 	trace := squeeze(f.trace())
 	i := strings.Index(strings.Join(trace, "\n"), prompt)
 	rest := strings.Join(trace, "\n")[i+len(prompt):]
-	if !strings.Contains(rest, agentGet("w1:p2")+"\n"+readVisible("w1:p2")) || !strings.Contains(rest, readANSI("w1:p2")+"\n"+prompt) {
+	if !strings.Contains(rest, strings.Join([]string{agentGet("w1:p2"), paneGet("w1:p2"), readVisible("w1:p2")}, "\n")) ||
+		!strings.Contains(rest, readANSI("w1:p2")+"\n"+prompt) {
 		t.Errorf("not checked before typing again:\n%s", rest)
 	}
 }
 
 // A first message that stays in the box (typed, not submitted) gets one Enter, and is not typed a second time.
 func TestStartEntersAFirstMessageLeftInTheBox(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	withSubmitGrace(t, 100*time.Millisecond)
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
@@ -153,6 +157,7 @@ func TestStartSubmitsImageAndLongPaste(t *testing.T) {
 		{name: "Enter clears box but receipt is late", prompt: long, draft: "[Image #1][Pasted text #2 +26 lines]", clearOnEnter: true, why: lostTimeout},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			useSignedInClaudeProbe(t)
 			n, f, home := herdrNode(t)
 			withSubmitGrace(t, 60*time.Millisecond)
 			withFirstPromptWaits(t, 500*time.Millisecond, 3*time.Second)
@@ -300,6 +305,7 @@ func TestStartLeavesOtherPasteAndDialogAlone(t *testing.T) {
 		"fix the flaky test\n\n  1. Yes\n❯ 2. No\n\n Enter to confirm · Esc to cancel",
 	} {
 		t.Run(draft, func(t *testing.T) {
+			useSignedInClaudeProbe(t)
 			n, f, home := herdrNode(t)
 			withSubmitGrace(t, 60*time.Millisecond)
 			cwd := mkdir(t, filepath.Join(home, "proj"))
@@ -327,6 +333,7 @@ func TestStartLeavesOtherPasteAndDialogAlone(t *testing.T) {
 // A first message with a control character goes in inert, and the box showing it so is that message left there: it gets
 // its Enter.
 func TestStartEntersAnInertFirstMessageLeftInTheBox(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	withSubmitGrace(t, 100*time.Millisecond)
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
@@ -353,9 +360,65 @@ func TestStartEntersAnInertFirstMessageLeftInTheBox(t *testing.T) {
 	})
 }
 
+// A start carries image bytes to the target machine, not a path on the sender's. The node saves those exact bytes and
+// gives Claude the same attachment and path lines as an ordinary image message (#11084).
+func TestStartDecodesImageAttachments(t *testing.T) {
+	useSignedInClaudeProbe(t)
+	n, f, home := herdrNode(t)
+	withSubmitGrace(t, 60*time.Millisecond)
+	withFirstPromptWaits(t, 500*time.Millisecond, 3*time.Second)
+	cwd := mkdir(t, filepath.Join(home, "proj"))
+	empty, emptyANSI := screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi")
+	startPane(t, f, empty, emptyANSI)
+	raw := []byte("synthetic image bytes")
+	encoded := base64.StdEncoding.EncodeToString(raw)
+	var sent string
+	f.after(func(c herdrCall) {
+		if c.Method != "agent.prompt" {
+			return
+		}
+		sent = str(c.Params["text"])
+		line, err := json.Marshal(map[string]any{
+			"type": "user", "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "cwd": cwd,
+			"message": map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": encoded}},
+				map[string]any{"type": "text", "text": sent},
+			}},
+		})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		appendTranscript(t, home, cwd, startedID(f), string(line))
+	})
+	if _, err := request(t, n, "session.start", map[string]any{
+		"cwd": cwd, "workspace_id": "w1", "prompt": "Inspect this screenshot",
+		"images": []map[string]any{{"mime": "image/png", "data": encoded}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n.firstWait.Wait()
+	if !strings.Contains(sent, "Inspect this screenshot\n\n<attached_images>\n") {
+		t.Fatalf("start prompt has no attachment block: %q", sent)
+	}
+	rest := strings.SplitN(sent, "<attached_images>\n", 2)[1]
+	path := strings.SplitN(rest, "\n", 2)[0]
+	if !filepath.IsAbs(path) {
+		t.Fatalf("attachment is not a target-side absolute path: %q", path)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("saved image = %q, %v; want the transmitted bytes", got, err)
+	}
+	if !strings.Contains(sent, "path:"+path) {
+		t.Fatalf("Claude's prompt lacks the image's path line: %q", sent)
+	}
+}
+
 // A first message that never reaches the transcript is typed firstPromptTries times; then the session is listed as
 // needing the user, saying why, until a message from the phone goes in.
 func TestStartMarksANeverDeliveredFirstMessage(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	withSubmitGrace(t, 50*time.Millisecond)
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
@@ -406,6 +469,7 @@ func TestALostFirstMessageClearsOnceTheTranscriptHasOne(t *testing.T) {
 
 // A claude that turns to working without the transcript showing the message yet took it: not typed twice.
 func TestStartDoesNotRetypeForAWorkingClaude(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	startPane(t, f, screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))

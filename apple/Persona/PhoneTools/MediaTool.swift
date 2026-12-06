@@ -2,6 +2,7 @@ import Foundation
 #if os(iOS)
 import MusicKit
 #endif
+import PersonaWire
 
 /// Music on the iPhone (#2284): Apple Music plays through the system player (MusicKit), which really plays; Spotify and
 /// YouTube are only opened at a search, and the result says opened, not playing.
@@ -411,6 +412,7 @@ enum MediaAccess {
         case .granted, .limited, .notNeeded: return
         case .denied: throw ToolFailure(.denied, "Apple Music")
         case .notDetermined: throw ToolFailure(.denied, "Apple Music access has not been requested yet")
+        case .unavailable: throw ToolFailure(.unavailable, "Apple Music is not available on this device")
         }
     }
 }

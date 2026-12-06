@@ -1,11 +1,103 @@
 import BeautifulUI
 import SwiftUI
 
+/// Value route pushing `AssistantProfileView` in `AssistantView`'s classic (non-shell) navigation stack.
+struct AssistantProfileRootRoute: Hashable, Sendable {}
+
+/// Value routes pushed from `AssistantProfileView` (Settings › Assistant and Persona › Profile), avoiding
+/// closure-based `NavigationLink` / `.navigationDestination(item:)` state loops in iOS 27.2 `List` coordinators.
+enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
+    case routines
+    case runs
+    case taskTrust
+    case standing
+    case watches
+    case agentFollowUp
+    case notes
+    case memory
+    case places
+    case prompts
+    case replySpeech
+    case ownerApproval
+    case skills
+
+    /// Maps a `-openAssistantPage <name>` DEBUG launch argument to its subpage route, or `nil` for top-level
+    /// destinations handled outside `AssistantProfileView`.
+    init?(debugPage: String) {
+        if ["profile", "assistant", "avatars", "promptsEntry", "knowledge", "todos", "health", "space-new"].contains(debugPage)
+            || debugPage.hasPrefix("space:") {
+            return nil
+        }
+        switch debugPage {
+        case "routines", "routine", "newRoutine", "followups", "followup", "intervalTask", "cronTask", "bypassTask":
+            self = .routines
+        case "runs":
+            self = .runs
+        case "taskTrust":
+            self = .taskTrust
+        case "standing":
+            self = .standing
+        case "watches", "watchDelete":
+            self = .watches
+        case "agentFollowUp":
+            self = .agentFollowUp
+        case "memory", "memoryFile", "memoryEdit":
+            self = .memory
+        case "places", "place", "newPlace":
+            self = .places
+        case "prompts", "prompt", "newPrompt":
+            self = .prompts
+        case "replySpeech":
+            self = .replySpeech
+        case "ownerApproval":
+            self = .ownerApproval
+        case "skills":
+            self = .skills
+        default:
+            self = .notes
+        }
+    }
+
+    /// Type-erased destination keeps `NavigationStack` / `MainPagesStackTests` frame sizes flat across all 13 subpages.
+    @MainActor var destination: AnyView {
+        #if os(iOS)
+        AnyView(page.dismissedWhenHidden(navigationPage))
+        #else
+        page
+        #endif
+    }
+
+    @MainActor private var page: AnyView {
+        switch self {
+        case .routines: AnyView(AssistantRoutinesView())
+        case .runs: AnyView(AssistantRunsView())
+        case .taskTrust: AnyView(TaskTrustView())
+        case .standing: AnyView(StandingAuthorizationsView())
+        case .watches: AnyView(AssistantWatchesView())
+        case .agentFollowUp: AnyView(AgentFollowUpView())
+        case .notes: AnyView(AssistantNotesView())
+        case .memory: AnyView(AssistantMemoryView())
+        case .places: AnyView(SavedPlacesView())
+        case .prompts: AnyView(SavedPromptsView())
+        case .replySpeech:
+            #if os(iOS)
+            AnyView(ReplySpeechSettings())
+            #else
+            AnyView(EmptyView())
+            #endif
+        case .ownerApproval: AnyView(OwnerApprovalSettingsView())
+        case .skills: AnyView(SkillsPage())
+        }
+    }
+}
+
 /// Persona's profile, opened from its avatar on the Persona tab (and from Settings › Assistant): who it is and where it runs, what
 /// it will do on its own next, and everything that shapes it — its scheduled tasks, the history of runs, what it
 /// remembers, what it is told about the user, and its launcher.
 struct AssistantProfileView: View {
     @Environment(AppModel.self) private var model
+    @State private var savingRelayReplies = false
+    @State private var savingFollowUpBehavior = false
     @State private var tasks: [APIClient.ScheduledTask]?
     @State private var runs: [APIClient.ScheduleRun]?
     @State private var memoryCount: Int?
@@ -17,9 +109,6 @@ struct AssistantProfileView: View {
     @State private var renaming = false
     @State private var newName = ""
     @State private var renameError: String?
-    #if DEBUG
-    @State private var debugPage: String?
-    #endif
 
     /// The assistant's name shown across the app: the current manager's when the hub has a roster, else the look's own.
     private var displayName: String { model.assistantShownName }
@@ -42,6 +131,8 @@ struct AssistantProfileView: View {
 
     var body: some View {
         Group { if AppStyle.current.usesBeautifulUI { cards } else { list } }
+        // Keep both style trees out of every page modifier's opaque type (`MainPagesStackTests`, #10288).
+        .stackSegment()
         .pageTitle("Persona")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
@@ -64,26 +155,36 @@ struct AssistantProfileView: View {
         } message: {
             if let renameError { Text(renameError) }
         }
+    }
+
+    @ViewBuilder private var list: some View {
         #if DEBUG
-        .onAppear {
-            if debugPage == nil, let p = UserDefaults.standard.string(forKey: "openAssistantPage"),
-               !["profile", "assistant", "avatars"].contains(p) { debugPage = p }
-        }
-        .navigationDestination(item: $debugPage) { p in
-            switch p {
-            case "routines", "routine", "newRoutine", "followups", "followup", "intervalTask", "cronTask", "bypassTask": AssistantRoutinesView()
-            case "runs": AssistantRunsView()
-            case "memory", "memoryFile", "memoryEdit": AssistantMemoryView()
-            case "places", "place", "newPlace": SavedPlacesView()
-            case "standing": StandingAuthorizationsView()
-            case "agentFollowUp": AgentFollowUpView()
-            default: AssistantNotesView()
+        if UserDefaults.standard.string(forKey: "openAssistantPage") == "promptsEntry" {
+            ScrollViewReader { proxy in
+                listContent
+                    .task { // `-openAssistantPage promptsEntry`: scrolled to In Chats, for screenshots of the Saved Prompts row
+                        try? await Task.sleep(for: .seconds(2))
+                        proxy.scrollTo("assistant-in-chats", anchor: .center)
+                    }
             }
+        } else {
+            listContent
         }
+        #else
+        listContent
         #endif
     }
 
-    private var list: some View {
+    /// The hub hides Scheduled Tasks from its navigation (Settings › Sidebar): no row to it here either.
+    private var showsRoutines: Bool {
+        #if os(iOS)
+        !model.hiddenNavigationPages.contains(.routines)
+        #else
+        true
+        #endif
+    }
+
+    private var listContent: some View {
         List {
             Section { header }
                 .listRowBackground(Color.clear)
@@ -96,22 +197,26 @@ struct AssistantProfileView: View {
                 }
             }
             Section {
-                NavigationLink { AssistantRoutinesView() } label: {
-                    row("Scheduled Tasks", "alarm", detail: tasks.map { t in
-                        let on = t.filter(\.enabled).count
-                        return on == 0 ? String(localized: "Off [Assistant Profile View 3cffa9]") : String(localized: "\(on) on [Assistant Profile View cfee38]")
-                    })
+                if showsRoutines {
+                    NavigationLink(value: AssistantProfileRoute.routines) {
+                        row("Scheduled Tasks", "alarm", detail: tasks.map { t in
+                            let on = t.filter(\.enabled).count
+                            return on == 0 ? String(localized: "Off [Assistant Profile View 3cffa9]") : String(localized: "\(on) on [Assistant Profile View cfee38]")
+                        })
+                    }
                 }
-                NavigationLink { AssistantRunsView() } label: {
+                NavigationLink(value: AssistantProfileRoute.runs) {
                     row("Run History", Theme.Icon.recent, detail: runs.flatMap(\.first).map { AssistantRunText.statusWord($0) + " · " + Fmt.relative($0.at) })
                 }
-                NavigationLink { TaskTrustView() } label: { row("Auto-Start Tasks", Theme.Icon.taskTrust, detail: nil) }
-                NavigationLink { StandingAuthorizationsView() } label: {
+                NavigationLink(value: AssistantProfileRoute.taskTrust) { row("Auto-Start Tasks", Theme.Icon.taskTrust, detail: nil) }
+                NavigationLink(value: AssistantProfileRoute.standing) {
                     row("Standing Authorizations", Theme.Icon.standingAuthorization, detail: standingDetail)
                 }
                 .accessibilityIdentifier("assistant-standing-authorizations")
+                NavigationLink(value: AssistantProfileRoute.watches) { row("Watching for You", Theme.Icon.watching, detail: nil) }
+                    .accessibilityIdentifier("assistant-watches")
                 if AgentFollowUpModel.offered(model.assistantConfig) {
-                    NavigationLink { AgentFollowUpView() } label: { row("Agent Follow-Up", Theme.Icon.supervised, detail: nil) }
+                    NavigationLink(value: AssistantProfileRoute.agentFollowUp) { row("Agent Follow-Up", Theme.Icon.supervised, detail: nil) }
                         .accessibilityIdentifier("assistant-agent-follow-up")
                 }
             } header: {
@@ -120,13 +225,13 @@ struct AssistantProfileView: View {
                 Text("Starts work on schedule, follows up on what it promised you, and notifies your phone when it's done. Say “Give me a morning briefing every day at 9” or “Remind me in an hour” in a chat to add one here.")
             }
             Section {
-                NavigationLink { AssistantNotesView() } label: {
+                NavigationLink(value: AssistantProfileRoute.notes) {
                     row("About Me", "person.text.rectangle", detail: nil)
                 }
-                NavigationLink { AssistantMemoryView() } label: {
+                NavigationLink(value: AssistantProfileRoute.memory) {
                     row("Memory [Assistant Profile View 7a6335]", "brain", detail: memoryCount.flatMap { $0 > 0 ? String(localized: "\($0) items [Assistant Profile View 29b8db]", comment: "Memory count") : nil })
                 }
-                NavigationLink { SavedPlacesView() } label: {
+                NavigationLink(value: AssistantProfileRoute.places) {
                     row("Saved Places", Theme.Icon.place, detail: placesDetail)
                 }
             } header: {
@@ -134,6 +239,25 @@ struct AssistantProfileView: View {
             } footer: {
                 Text("“About Me” is what you tell Persona; “Memory” is what it notes down on its own in chats. You can edit both.")
             }
+            Section {
+                NavigationLink(value: AssistantProfileRoute.prompts) {
+                    row("Saved Prompts", Theme.Icon.quickCommands, detail: savedPromptsDetail)
+                }
+                .accessibilityIdentifier("assistant-saved-prompts")
+                #if os(iOS)
+                if UIDevice.current.userInterfaceIdiom == .phone {
+                    NavigationLink(value: AssistantProfileRoute.replySpeech) {
+                        row("Read Replies Aloud", Theme.Icon.answersAloud, detail: nil)
+                    }
+                    .accessibilityIdentifier("reply-speech-settings")
+                }
+                #endif
+            } header: {
+                Text("In Chats")
+            } footer: {
+                Text(Self.savedPromptsFooter)
+            }
+            .id("assistant-in-chats")
             if let quiet = quietTasks {
                 Section {
                     Toggle(isOn: quiet) {
@@ -156,6 +280,50 @@ struct AssistantProfileView: View {
                     Text(Self.foldFooter)
                 }
             }
+            if let followUp = followUpBehavior {
+                Section {
+                    Picker(selection: followUp) {
+                        Text(Self.followUpQueueLabel).lineLimit(1).tag(false)
+                        Text(Self.followUpImmediateLabel).lineLimit(1).tag(true)
+                    } label: {
+                        Label(Self.followUpTitle, systemImage: Theme.Icon.reported).lineLimit(1)
+                    }
+                    .pickerStyle(.menu)
+                    .disabled(savingFollowUpBehavior)
+                    .accessibilityIdentifier("assistant-follow-up-behavior")
+                } footer: {
+                    Text(Self.followUpFooter)
+                }
+            }
+            if let relay = routineRelayReplies {
+                Section {
+                    Toggle(isOn: relay) { Label(Self.relayTitle, systemImage: Theme.Icon.collapseAll) }
+                        .disabled(savingRelayReplies)
+                        .accessibilityIdentifier("assistant-fold-routine-relays")
+                } footer: { Text(Self.relayFooter) }
+            }
+            if let recent = recentTaskChats {
+                Section {
+                    Toggle(isOn: recent) {
+                        Label(Self.recentTitle, systemImage: Theme.Icon.schedule).lineLimit(1)
+                    }
+                    .accessibilityIdentifier("assistant-recent-task-chats")
+                } header: {
+                    Text(Self.recentHeading)
+                } footer: {
+                    Text(Self.recentFooter)
+                }
+            }
+            if ownerApprovalOffered {
+                Section {
+                    NavigationLink(value: AssistantProfileRoute.ownerApproval) {
+                        row("Exact Approval Replies", Theme.Icon.standingAuthorization, detail: nil)
+                    }
+                    .accessibilityIdentifier("assistant-owner-approval-settings")
+                } footer: {
+                    Text("Approve one displayed batch with an exact reply. No standing permission.")
+                }
+            }
             #if os(iOS)
             if let suggestions = nextSuggestions {
                 Section {
@@ -169,8 +337,19 @@ struct AssistantProfileView: View {
                 }
             }
             #endif
+            if let dashboards {
+                Section {
+                    // Wraps rather than truncates: the Japanese and English names are long, and this is a label, not a button.
+                    Toggle(isOn: dashboards) {
+                        Label(DashboardsUI.switchTitle, systemImage: Theme.Icon.pluginChart)
+                    }
+                    .accessibilityIdentifier("assistant-dashboards")
+                } footer: {
+                    Text(DashboardsUI.switchFooter)
+                }
+            }
             Section {
-                NavigationLink { SkillsPage() } label: { row("Skills", Theme.Icon.skills, detail: nil) }
+                NavigationLink(value: AssistantProfileRoute.skills) { row("Skills", Theme.Icon.skills, detail: nil) }
                 LabeledContent("Runs On", value: machineName)
                 LabeledContent("Working Directory", value: assistantCwd)
             } header: {
@@ -205,35 +384,53 @@ struct AssistantProfileView: View {
                     }
                 }
                 BUIListSection(String(localized: "On Its Own"), footer: String(localized: "Starts work on schedule, follows up on what it promised you, and notifies your phone when it's done. Say “Give me a morning briefing every day at 9” or “Remind me in an hour” in a chat to add one here.")) {
-                    NavigationLink { AssistantRoutinesView() } label: {
-                        buiRow("Scheduled Tasks", Theme.Icon.schedule, detail: tasks.map { t in
-                            let on = t.filter(\.enabled).count
-                            return on == 0 ? String(localized: "Off [Assistant Profile View 3cffa9]") : String(localized: "\(on) on [Assistant Profile View cfee38]")
-                        })
+                    if showsRoutines {
+                        NavigationLink(value: AssistantProfileRoute.routines) {
+                            buiRow("Scheduled Tasks", Theme.Icon.schedule, detail: tasks.map { t in
+                                let on = t.filter(\.enabled).count
+                                return on == 0 ? String(localized: "Off [Assistant Profile View 3cffa9]") : String(localized: "\(on) on [Assistant Profile View cfee38]")
+                            })
+                        }
                     }
-                    NavigationLink { AssistantRunsView() } label: {
+                    NavigationLink(value: AssistantProfileRoute.runs) {
                         buiRow("Run History", Theme.Icon.recent, detail: runs.flatMap(\.first).map { AssistantRunText.statusWord($0) + " · " + Fmt.relative($0.at) })
                     }
-                    NavigationLink { TaskTrustView() } label: { buiRow("Auto-Start Tasks", Theme.Icon.taskTrust, detail: nil) }
-                    NavigationLink { StandingAuthorizationsView() } label: {
+                    NavigationLink(value: AssistantProfileRoute.taskTrust) { buiRow("Auto-Start Tasks", Theme.Icon.taskTrust, detail: nil) }
+                    NavigationLink(value: AssistantProfileRoute.standing) {
                         buiRow("Standing Authorizations", Theme.Icon.standingAuthorization, detail: standingDetail)
                     }
                     .accessibilityIdentifier("assistant-standing-authorizations")
+                    NavigationLink(value: AssistantProfileRoute.watches) { buiRow("Watching for You", Theme.Icon.watching, detail: nil) }
+                        .accessibilityIdentifier("assistant-watches")
                     if AgentFollowUpModel.offered(model.assistantConfig) {
-                        NavigationLink { AgentFollowUpView() } label: { buiRow("Agent Follow-Up", Theme.Icon.supervised, detail: nil) }
+                        NavigationLink(value: AssistantProfileRoute.agentFollowUp) { buiRow("Agent Follow-Up", Theme.Icon.supervised, detail: nil) }
                             .accessibilityIdentifier("assistant-agent-follow-up")
                     }
                 }
                 BUIListSection(String(localized: "Knowing You"), footer: String(localized: "“About Me” is what you tell Persona; “Memory” is what it notes down on its own in chats. You can edit both.")) {
-                    NavigationLink { AssistantNotesView() } label: {
+                    NavigationLink(value: AssistantProfileRoute.notes) {
                         buiRow("About Me", "person.text.rectangle", detail: nil)
                     }
-                    NavigationLink { AssistantMemoryView() } label: {
+                    NavigationLink(value: AssistantProfileRoute.memory) {
                         buiRow("Memory [Assistant Profile View 7a6335]", "brain", detail: memoryCount.flatMap { $0 > 0 ? String(localized: "\($0) items [Assistant Profile View 29b8db]", comment: "Memory count") : nil })
                     }
-                    NavigationLink { SavedPlacesView() } label: {
+                    NavigationLink(value: AssistantProfileRoute.places) {
                         buiRow("Saved Places", Theme.Icon.place, detail: placesDetail)
                     }
+                }
+                BUIListSection(String(localized: "In Chats"), footer: Self.savedPromptsFooter) {
+                    NavigationLink(value: AssistantProfileRoute.prompts) {
+                        buiRow("Saved Prompts", Theme.Icon.quickCommands, detail: savedPromptsDetail)
+                    }
+                    .accessibilityIdentifier("assistant-saved-prompts")
+                    #if os(iOS)
+                    if UIDevice.current.userInterfaceIdiom == .phone {
+                        NavigationLink(value: AssistantProfileRoute.replySpeech) {
+                            buiRow("Read Replies Aloud", Theme.Icon.answersAloud, detail: nil)
+                        }
+                        .accessibilityIdentifier("reply-speech-settings")
+                    }
+                    #endif
                 }
                 if let quiet = quietTasks {
                     BUIListSection(String(localized: "Task Notifications"), footer: Self.quietFooter) {
@@ -251,6 +448,44 @@ struct AssistantProfileView: View {
                         }
                     }
                 }
+                if let followUp = followUpBehavior {
+                    BUIListSection(footer: Self.followUpFooter) {
+                        BUIListRow(Self.followUpTitle) { IconTile(Theme.Icon.reported, tint: Theme.accent) } trailing: {
+                            Picker(Self.followUpTitle, selection: followUp) {
+                                Text(Self.followUpQueueLabel).lineLimit(1).tag(false)
+                                Text(Self.followUpImmediateLabel).lineLimit(1).tag(true)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .disabled(savingFollowUpBehavior)
+                            .accessibilityIdentifier("assistant-follow-up-behavior")
+                        }
+                    }
+                }
+                if let relay = routineRelayReplies {
+                    BUIListSection(footer: Self.relayFooter) {
+                        BUIListRow(Self.relayTitle) { IconTile(Theme.Icon.collapseAll, tint: Theme.accent) } trailing: {
+                            Toggle(Self.relayTitle, isOn: relay).labelsHidden().disabled(savingRelayReplies)
+                                .accessibilityIdentifier("assistant-fold-routine-relays")
+                        }
+                    }
+                }
+                if let recent = recentTaskChats {
+                    BUIListSection(Self.recentHeading, footer: Self.recentFooter) {
+                        BUIListRow(Self.recentTitle) { IconTile(Theme.Icon.schedule, tint: Theme.accent) } trailing: {
+                            Toggle(Self.recentTitle, isOn: recent).labelsHidden()
+                                .accessibilityIdentifier("assistant-recent-task-chats")
+                        }
+                    }
+                }
+                if ownerApprovalOffered {
+                    BUIListSection(String(localized: "Exact Approval Replies")) {
+                        NavigationLink(value: AssistantProfileRoute.ownerApproval) {
+                            buiRow("Exact Approval Replies", Theme.Icon.standingAuthorization, detail: nil)
+                        }
+                        .accessibilityIdentifier("assistant-owner-approval-settings")
+                    }
+                }
                 #if os(iOS)
                 if let suggestions = nextSuggestions {
                     BUIListSection(footer: Self.nextSuggestionsFooter) {
@@ -262,8 +497,16 @@ struct AssistantProfileView: View {
                     }
                 }
                 #endif
+                if let dashboards {
+                    BUIListSection(footer: DashboardsUI.switchFooter) {
+                        BUIListRow(DashboardsUI.switchTitle) { IconTile(Theme.Icon.pluginChart, tint: Theme.accent) } trailing: {
+                            Toggle(DashboardsUI.switchTitle, isOn: dashboards).labelsHidden()
+                                .accessibilityIdentifier("assistant-dashboards")
+                        }
+                    }
+                }
                 BUIListSection(String(localized: "Settings"), footer: String(localized: "Each chat runs Claude in the background in this directory on \(machineName), outside herdr. Choose the model in Settings › Models › Main Chat; change it for a single chat from that chat's menu.")) {
-                    NavigationLink { SkillsPage() } label: { buiRow("Skills", Theme.Icon.skills, detail: nil) }
+                    NavigationLink(value: AssistantProfileRoute.skills) { buiRow("Skills", Theme.Icon.skills, detail: nil) }
                     BUIListRow(String(localized: "Runs On"), value: machineName)
                     BUIListRow(String(localized: "Working Directory"), value: assistantCwd)
                 }
@@ -353,8 +596,50 @@ struct AssistantProfileView: View {
         guard let on = model.assistantConfig?.mainBackgroundFolded else { return nil }
         return Binding(get: { on }, set: { v in Task { await model.setMainBackgroundFolded(v) } })
     }
+    /// How follow-up messages sent while Persona is still replying behave (#3278, #23266); nil (hidden) on older hubs.
+    private var followUpBehavior: Binding<Bool>? {
+        guard let on = model.assistantConfig?.interjectBackground else { return nil }
+        return Binding(get: { model.assistantConfig?.interjectBackground ?? on }, set: { value in
+            guard !savingFollowUpBehavior, value != (model.assistantConfig?.interjectBackground ?? on) else { return }
+            savingFollowUpBehavior = true
+            Task {
+                await model.setInterjectBackground(value)
+                savingFollowUpBehavior = false
+            }
+        })
+    }
+    private static let followUpTitle = String(localized: "Follow-up Messages")
+    private static let followUpQueueLabel = String(localized: "Queue (Default)")
+    private static let followUpImmediateLabel = String(localized: "Send Immediately")
+    private static let followUpFooter = String(localized: "Choose what happens when you send another message while Persona is still replying. Queue waits until the current reply finishes; Send immediately delivers it right away.")
+    private var routineRelayReplies: Binding<Bool>? {
+        guard let current = model.assistantConfig?.foldRoutineRelayReplies else { return nil }
+        return Binding(get: { current }, set: { value in
+            guard !savingRelayReplies else { return }
+            savingRelayReplies = true
+            Task { await model.setRoutineRelayReplies(value); savingRelayReplies = false }
+        })
+    }
+    private static let relayTitle = String(localized: "Fold routine replies from other chats")
+    private static let relayFooter = String(localized: "When background rounds are folded, routine replies from other chats stay in an expandable row in the main chat and skip the finished notification. Questions and replies marked for you still appear.")
     private static let foldTitle = String(localized: "Fold background rounds")
     private static let foldFooter = String(localized: "Rounds that another conversation, a scheduled task or a follow-up started in the main chat or a leader conversation show as one line you can open. Rounds that ask or tell you something stay shown.")
+
+    /// The sidebar's Recent lists the scheduled tasks' chats too (#8324), one value for all of the user's devices; nil
+    /// (no switch) from a hub without the setting. All Chats' menu has the same switch (`AutoConversationsView`).
+    private var recentTaskChats: Binding<Bool>? {
+        guard let on = model.assistantConfig?.recentTaskChats else { return nil }
+        return Binding(get: { on }, set: { v in Task { await model.setRecentTaskChats(v) } })
+    }
+    static let recentHeading = String(localized: "Sidebar's Recent")
+    static let recentTitle = String(localized: "Show Scheduled Task Chats")
+    private static let recentFooter = String(localized: "Chats your scheduled tasks and the background supervisor start also appear in the sidebar's Recent, by time. All your devices follow.")
+
+    /// An older hub omits all three fields, so it gets no new settings entry or local-only switch.
+    private var ownerApprovalOffered: Bool {
+        model.assistantConfig?.ownerReplyApproval != nil && model.assistantConfig?.persistentOwnerActionCards != nil &&
+            model.assistantConfig?.ownerReplyApprovalPhrases != nil
+    }
 
     /// JSON-object probe payload; the UI-test reader cannot encode a top-level Bool back to JSON.
     private struct NextSuggestionsProbe: Equatable, Encodable {
@@ -372,22 +657,32 @@ struct AssistantProfileView: View {
         guard let on = nextSuggestionsModel.value else { return nil }
         return Binding(get: { nextSuggestionsModel.value ?? on }, set: { v in Task { await nextSuggestionsModel.set(v) } })
     }
+    /// Let Persona make dashboards (#15017); nil (no switch) without the hub's `assistant_pages`, with another assistant
+    /// shown (only the default one has Dashboards), or before the settings are read. An absent value is off.
+    private var dashboards: Binding<Bool>? {
+        guard model.dashboardsOffered, let config = model.assistantConfig else { return nil }
+        let on = config.dashboards ?? false
+        return Binding(get: { on }, set: { v in Task { await model.setDashboards(v) } })
+    }
     private static let nextSuggestionsTitle = String(localized: "Suggest the Next Message")
     private static let nextSuggestionsFooter = String(localized: "After a reply in a chat you have open, a small model suggests what you might send next, above the empty message box. Claude Code in a terminal keeps its own suggestions. Uses one extra model call per reply; the model is set under Model configuration › Next-message suggestions.")
 
-    // Where Persona asks before acting on your behalf: the Mac app asks in the app, iOS asks on the phone (#4068).
-    // The push itself still goes to the iPhone, so "notify you" stays in both.
-    #if os(macOS)
-    private static let reachApprovalLine = String(localized: "Ask you and notify you in the app")
-    private static let reachApprovalFooter = String(localized: "Anything that acts on your behalf, like sending Lark messages, sending email, or creating events, asks you in the app first.")
-    #else
+    // Where Persona asks before acting on your behalf: on the phone, where its push goes too (#4068).
     private static let reachApprovalLine = String(localized: "Ask you and notify you on your phone")
     private static let reachApprovalFooter = String(localized: "Anything that acts on your behalf, like sending Lark messages, sending email, or creating events, asks you on your phone first.")
-    #endif
 
     private var upcoming: [AssistantUpcoming] {
         AssistantUpcoming.merge(tasks ?? []).prefix(3).map { $0 }
     }
+
+    /// Saved prompts (#9436): how many, once the list is read; nothing on an assistant without them.
+    private var savedPromptsDetail: String? {
+        let store = SavedPromptStore.shared
+        guard store.loaded, store.supported, !store.prompts.isEmpty else { return nil }
+        return String(localized: "\(store.prompts.count) saved", comment: "Saved prompts count on Assistant Profile")
+    }
+
+    static let savedPromptsFooter = String(localized: "Your own / prompts: the instructions you send again and again. Type / in any chat to use one.")
 
     private func row(_ title: LocalizedStringResource, _ symbol: String, detail: String?) -> some View {
         LabeledContent {
@@ -420,7 +715,11 @@ struct AssistantProfileView: View {
         async let s = try? api.standingAuthorizations()
         // The switch shows once the hub says it has the setting (#1731): a hub updated since the app read it, too.
         let held = model.assistantConfig
-        if held?.mainTasksQuiet == nil || held?.mainBackgroundFolded == nil || held?.mainSupervisesOwnTasks == nil { await model.refreshAssistant() }
+        if held?.mainTasksQuiet == nil || held?.mainBackgroundFolded == nil || held?.foldRoutineRelayReplies == nil || held?.mainSupervisesOwnTasks == nil || held?.recentTaskChats == nil ||
+            held?.ownerReplyApproval == nil || held?.persistentOwnerActionCards == nil || held?.ownerReplyApprovalPhrases == nil ||
+            held?.orchestrationPolicy == nil || held?.interjectBackground == nil {
+            await model.refreshAssistant()
+        }
         tasks = await r
         runs = await h
         if let files = await m { memoryCount = files.filter { $0.name != AssistantMemoryEntry.index }.count }

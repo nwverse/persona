@@ -13,6 +13,16 @@ import { resetReadiness } from "../../lib/readiness";
 import { getState } from "../../lib/store";
 import { ProviderWizard } from "./ProviderWizard";
 
+// #20877 gated the Connect step's automatic check on the Claude API risk
+// preview's readiness (a /launchers/api-risk round trip). These timing tests
+// exercise the URL/key typing state machine, not the risk warning, so give the
+// hook its ready/no-warning state synchronously (the component still renders
+// the real ProviderWizard and its real auto-check timers).
+vi.mock("./ClaudeAPIWarning", () => ({
+  useClaudeAPIWarning: () => ({ warning: "", ready: true, loaded: true }),
+  ClaudeAPIWarning: () => null,
+}));
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 type Editor = ProviderView | "new" | null;
@@ -145,7 +155,7 @@ describe("provider discovery ownership", () => {
   it("does not save A's deferred models into B after closing and reopening (#1314)", async () => {
     await draw(a);
     click("settings-providerwizard.discover");
-    expect(pending[0]!.body).toEqual({ name: "provider-a", base_url: "https://a.example.com", auth: "bearer", api: "messages" });
+    expect(pending[0]!.body).toEqual({ name: "provider-a", base_url: "https://a.example.com", auth: "bearer", api: "messages", agent: "claude" });
     click("common.cancel");
     await draw(b);
     await settle(pending[0]!, "success");
@@ -247,9 +257,7 @@ describe("provider discovery ownership", () => {
       click("settings-providerwizard.direct_api");
       if (field === "protocol") act(() => [...document.querySelectorAll("button")].find((el) => el.textContent === "OpenAI Responses")!.click());
     } else {
-      click("settings-providerwizard.next");
-      click("settings-providerwizard.advanced");
-      const headers = document.querySelector<HTMLTextAreaElement>("textarea")!;
+      const headers = document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="X-Name"]')!;
       type(headers, "X-Example: changed");
     }
     const expectedURL = field === "endpoint" ? "https://b.example.com" : "https://a.example.com";
@@ -257,8 +265,8 @@ describe("provider discovery ownership", () => {
     if (field !== "headers") {
       expect(input('input[inputmode="url"]').value).toBe(expectedURL);
       expect(input('input[type="password"]').value).toBe(field === "key" ? "example-key-b" : "example-key-a");
-      click("settings-providerwizard.next");
     }
+    click("settings-providerwizard.next");
     expect(document.querySelector('[data-model="a-only-model"]')).toBeNull();
     await addModel("manual-model");
     click("common.save");
@@ -661,4 +669,3 @@ describe("the Connect step's own check (#4881)", () => {
     expect(pending.map((r) => r.path)).toEqual(["/api/v1/launchers/discover"]);
   });
 });
-

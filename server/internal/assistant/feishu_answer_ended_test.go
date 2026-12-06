@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -11,7 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/feishubot"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -39,8 +41,8 @@ func heldAnswer(t *testing.T) (hold, let func()) {
 }
 
 // ixPress is a press of option v on the first question of card id.
-func ixPress(id, v string) *feishubot.CardAction {
-	var a feishubot.CardAction
+func ixPress(id, v string) *botcard.CardAction {
+	var a botcard.CardAction
 	a.Action.Value = map[string]any{"a": "ix", "id": id, "q": "0", "v": v}
 	a.Context.MessageID = "om_" + id
 	return &a
@@ -49,7 +51,7 @@ func ixPress(id, v string) *feishubot.CardAction {
 // A typed answer or a press whose resolve fails on the way puts the card back only while it still waits: one that
 // ended while the answer was out (its interaction.ended found no card) stays closed, not a ghost card (#5012).
 func TestFailedAnswerRestoresOnlyAPendingCard(t *testing.T) {
-	defer func(w time.Duration) { cardAnswerWait = w }(cardAnswerWait)
+	needsLarkLayer(t) // the chat is the lark module's
 	for _, c := range []struct {
 		name     string
 		press    bool // the button path; else a typed answer
@@ -65,9 +67,9 @@ func TestFailedAnswerRestoresOnlyAPendingCard(t *testing.T) {
 		{"late press, ended meanwhile", true, true, true, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			cardAnswerWait = time.Second
+			wait := time.Second // how long a press waits for its answer (the module's card_answer_wait)
 			if c.late {
-				cardAnswerWait = 10 * time.Millisecond
+				wait = 10 * time.Millisecond
 			}
 			hold, let := heldAnswer(t)
 			ix := qCard("ix_q", false, "北京", "上海")
@@ -81,21 +83,20 @@ func TestFailedAnswerRestoresOnlyAPendingCard(t *testing.T) {
 				}
 				return nil, errors.New("hub restarted")
 			}, ix)
+			s.setLarkTiming("card_answer_wait", wait)
 			endingQueue(f, ix, &ended, "resolved")
 			seedCard(s, ix)
 			ctx := context.Background()
 			if c.press {
-				r := s.botCardAction(ctx, ixPress(ix.ID, "上海"), "oa_1")
+				r := s.larkModule().Action(ctx, ixPress(ix.ID, "上海"), "oa_1")
 				if r == nil || r.Toast == nil {
 					t.Fatalf("no toast: %+v", r)
 				}
-			} else if !s.botAnswerQuestion(ctx, "om_r", "2", "oa_1", "", "") || !strings.Contains(noteText(notes), "没交上去") {
+			} else if !botAnswer(t, s, f, "om_r", "2", "oa_1", "", "") || !strings.Contains(noteText(notes), "没交上去") {
 				t.Fatalf("typed answer not taken, notes %q", noteText(notes))
 			}
 			waits := func() bool {
-				s.fbot.mu.Lock()
-				defer s.fbot.mu.Unlock()
-				_, ok := s.fbot.cards[ix.ID]
+				_, ok := chatCard(s, ix.ID)
 				return ok
 			}
 			if c.late {
@@ -119,12 +120,9 @@ func TestFailedAnswerRestoresOnlyAPendingCard(t *testing.T) {
 // of it: one that failed posts a note under the card, which waits again for another press; one that lost to another
 // surface closes the card as handled instead of leaving its buttons live (#4123).
 func TestLatePressOutcomeIsSaidInTheChat(t *testing.T) {
-	defer func(w time.Duration) { cardAnswerWait = w }(cardAnswerWait)
-	cardAnswerWait = 10 * time.Millisecond
+	needsLarkLayer(t) // the chat is the lark module's
 	waits := func(s *Service, id string) bool {
-		s.fbot.mu.Lock()
-		defer s.fbot.mu.Unlock()
-		_, ok := s.fbot.cards[id]
+		_, ok := chatCard(s, id)
 		return ok
 	}
 	// record replaces the fake hub's handler of app/method with one that keeps what it was called with: the answer is
@@ -162,10 +160,11 @@ func TestLatePressOutcomeIsSaidInTheChat(t *testing.T) {
 			hold() // out until the press has said "Working on it…"
 			return nil, errors.New("hub restarted")
 		}, ix)
+		s.setLarkTiming("card_answer_wait", 10*time.Millisecond)
 		endingQueue(f, ix, new(atomic.Bool), "resolved")
 		notes := record(f, AppFeishu, FeishuText)
 		seedCard(s, ix)
-		r := s.botCardAction(context.Background(), ixPress(ix.ID, "上海"), "oa_1")
+		r := s.larkModule().Action(context.Background(), ixPress(ix.ID, "上海"), "oa_1")
 		if r == nil || r.Toast == nil || r.Toast.Content != "正在处理…" {
 			t.Fatalf("toast %+v", r)
 		}
@@ -192,10 +191,11 @@ func TestLatePressOutcomeIsSaidInTheChat(t *testing.T) {
 			ended.Store(true)
 			return map[string]any{"ok": false}, nil
 		}, ix)
+		s.setLarkTiming("card_answer_wait", 10*time.Millisecond)
 		endingQueue(f, ix, &ended, "resolved")
 		closed := record(f, AppFeishu, FeishuUpdateCard)
 		seedCard(s, ix)
-		r := s.botCardAction(context.Background(), ixPress(ix.ID, "上海"), "oa_1")
+		r := s.larkModule().Action(context.Background(), ixPress(ix.ID, "上海"), "oa_1")
 		if r == nil || r.Toast == nil || r.Toast.Content != "正在处理…" {
 			t.Fatalf("toast %+v", r)
 		}
@@ -213,9 +213,65 @@ func TestLatePressOutcomeIsSaidInTheChat(t *testing.T) {
 	})
 }
 
+// A press whose answer comes back within cardAnswerWait as not taken, because another surface answered first, closes
+// its card as handled in the callback's own answer, as a late press does (#4123). The press took the card off the
+// chat's records before resolving, so the interaction's ended update finds no card to close and the old buttons would
+// stay live (#12499). A card whose interaction still waits is put back for its own ended update instead.
+func TestFastLostPressClosesTheCard(t *testing.T) {
+	needsLarkLayer(t) // the chat is the lark module's
+	for _, c := range []struct {
+		name  string
+		ended bool // another surface answered the interaction while this press was out
+	}{
+		{"answered elsewhere", true},
+		{"still waiting", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ix := qCard("ix_q", false, "北京", "上海")
+			var ended atomic.Bool
+			s, f, posts, _, rs := textAnswerBot(t, func(json.RawMessage) (any, error) {
+				ended.Store(c.ended)
+				return map[string]any{"ok": false}, nil
+			}, ix)
+			s.setLarkTiming("card_answer_wait", time.Minute) // the answer always comes back within the callback
+			endingQueue(f, ix, &ended, "resolved")
+			seedCard(s, ix)
+			r := s.larkModule().Action(context.Background(), ixPress(ix.ID, "上海"), "oa_1")
+			if r == nil || r.Toast == nil || r.Toast.Content != "已经处理过了" || len(*rs) != 1 {
+				t.Fatalf("toast %+v, resolves %v", r, *rs)
+			}
+			_, waits := chatCard(s, ix.ID)
+			if !c.ended {
+				if r.Card != nil || !waits {
+					t.Fatalf("a card that still waits was not put back: card %+v, waits %v", r.Card, waits)
+				}
+				return
+			}
+			if r.Card == nil {
+				t.Fatal("the pressed card keeps its buttons: the callback answered with a toast only")
+			}
+			closed, _ := json.Marshal(r.Card)
+			if !strings.Contains(string(closed), "已处理") || strings.Contains(string(closed), `"a":"ix"`) {
+				t.Fatalf("the card was not closed as handled: %s", closed)
+			}
+			if waits {
+				t.Fatal("a card answered elsewhere must not wait again")
+			}
+			// The ended update that follows finds nothing left to close: the card is not updated a second time.
+			s.InteractionEnded(context.Background(), InteractionEnded{Interaction: ix, Resolution: &proto.Resolution{Answers: map[string]string{"选哪个？": "北京"}}})
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(*posts) != 0 {
+				t.Fatalf("the closed card was posted or updated again: %v", *posts)
+			}
+		})
+	}
+}
+
 // A press or typed answer on a card the hub no longer has pending says why: it expired, it was withdrawn, or (answered,
 // dismissed, unknown) it was handled elsewhere (#5012).
 func TestEndedCardSaysWhy(t *testing.T) {
+	needsLarkLayer(t) // the chat is the lark module's
 	for _, c := range []struct {
 		status, toast, note, closed string
 	}{
@@ -232,7 +288,7 @@ func TestEndedCardSaysWhy(t *testing.T) {
 			s, f, _, _, rs := textAnswerBot(t, nil, ix)
 			endingQueue(f, ix, ended, c.status)
 			seedCard(s, ix)
-			r := s.botCardAction(context.Background(), ixPress(ix.ID, "上海"), "oa_1")
+			r := s.larkModule().Action(context.Background(), ixPress(ix.ID, "上海"), "oa_1")
 			if r == nil || r.Toast == nil || r.Toast.Content != c.toast || len(*rs) != 0 {
 				t.Fatalf("press toast %+v resolves %v, want %q", r, *rs, c.toast)
 			}
@@ -240,7 +296,7 @@ func TestEndedCardSaysWhy(t *testing.T) {
 			s, f, posts, notes, rs := textAnswerBot(t, nil, ix)
 			endingQueue(f, ix, ended, c.status)
 			seedCard(s, ix)
-			if !s.botAnswerQuestion(context.Background(), "om_r", "2", "oa_1", "", "") || len(*rs) != 0 {
+			if !botAnswer(t, s, f, "om_r", "2", "oa_1", "", "") || len(*rs) != 0 {
 				t.Fatalf("typed answer not swallowed: resolves %v", *rs)
 			}
 			if got := noteText(notes); !strings.Contains(got, c.note) {

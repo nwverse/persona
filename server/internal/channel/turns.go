@@ -14,7 +14,7 @@ import (
 // answer (the assistant's last words, after its last tool call) back. The rules (docs/extensions/channels.md "Message flow"):
 // the message is found by its client_msg_id (or a piece of its text, from older nodes); a message queued behind a
 // running turn waits for its own turn; a turn that leaves background work answers now and again when that work
-// reports back; a message sent while one waits on the same conversation is answered with it.
+// reports back. Messages with a shared reply destination can be answered together.
 
 // Run is one turn a channel waits on, kept by the hub so a restart still answers it.
 type Run struct {
@@ -29,18 +29,26 @@ type Run struct {
 	Label      string `json:"label,omitempty"`
 	// Base is the conversation's last line before the message went in: the answer comes after it.
 	Base int `json:"base"`
+	// BaseHistory is the transcript history generation Base came from ("" from older persisted runs or nodes
+	// without span metadata). When the transcript renumbers or rewrites under a new history, Base may sit past
+	// the run's real seq even if the transcript later grows past Base again.
+	BaseHistory string `json:"base_history,omitempty"`
 	// MsgIDs are the client_msg_ids of the messages it answers; Probe a piece of the first one's text, to find it
 	// when the node does not tie items to their send.
 	MsgIDs []string `json:"msg_ids,omitempty"`
 	Probe  string   `json:"probe,omitempty"`
-	// Head: before its MsgIDs it answers a message the conversation has no id for, the first thing after Base (the
-	// message that started the conversation, folded in: node assistant.send ties no client_msg_id to it).
+	// Head: it answers the first message after Base, before any MsgIDs. The message that started the conversation has
+	// no client_msg_id because it was sent through assistant.send.
 	Head    bool      `json:"head,omitempty"`
 	Started time.Time `json:"started"`
 	// Seen: the conversation was seen working since (until then a quiet one may just not have started).
 	Seen bool `json:"seen,omitempty"`
 	// Held: answered once; its background work goes on, and the turn that work starts is answered too.
 	Held bool `json:"held,omitempty"`
+	// HeldAt is when the current background wait began. Started stays at the original message for HeldMost; HeldAt
+	// gives each continuation its own read, idle and progress grace. Old persisted runs have only Started, which was
+	// also their last hold time, and remain compatible.
+	HeldAt time.Time `json:"held_at,omitempty"`
 	// Folded are earlier messages to the same conversation this answer covers too (sent while it worked).
 	Folded []Folded `json:"folded,omitempty"`
 	// Ext is the channel's own: the progress card, the reaction on the message.
@@ -50,12 +58,19 @@ type Run struct {
 	Again time.Time `json:"again,omitempty"`
 	// Recalled: the owner recalled the one message it answers (#5248); it ends as EndRecalled, with no answer.
 	Recalled bool `json:"recalled,omitempty"`
+	// FollowContinuations: the caller knows this run's turn stopped (for example on a transient model error or an
+	// external wait) and later untagged continuation or wake inputs in the conversation belong to it rather than
+	// starting a separate request.
+	FollowContinuations bool `json:"follow_continuations,omitempty"`
 }
 
-// waitFrom is when the turn being waited on was asked for: the message, or the ask for an answer.
-func (r *Run) waitFrom() time.Time {
+// WaitFrom is when the turn being waited on was asked for: the message, the latest hold, or the ask for an answer.
+func (r *Run) WaitFrom() time.Time {
 	if r.Again.After(r.Started) {
 		return r.Again
+	}
+	if r.Held && !r.HeldAt.IsZero() {
+		return r.HeldAt
 	}
 	return r.Started
 }
@@ -63,32 +78,88 @@ func (r *Run) waitFrom() time.Time {
 // AskAgain makes r wait for the answer to msgID (probe: a piece of its text), a message asking the conversation for
 // the answer its turn did not give, after line last.
 func (r *Run) AskAgain(last int, msgID, probe string, now time.Time) {
+	r.AskAgainIn(last, "", false, msgID, probe, now)
+}
+
+// AskAgainIn is AskAgain with the history generation and rescan status from the turn that just ended, so Base can
+// move down when a renumbered transcript ended before the previous Base.
+func (r *Run) AskAgainIn(last int, history string, renumbered bool, msgID, probe string, now time.Time) {
+	r.advanceBase(last, history, renumbered)
+	r.MsgIDs, r.Probe, r.Head, r.Seen, r.Again, r.FollowContinuations = []string{msgID}, probe, false, false, now, false
+}
+
+func (r *Run) advanceBase(last int, history string, renumbered bool) {
+	changed := renumbered || (history != "" && r.BaseHistory != "" && history != r.BaseHistory)
+	if changed {
+		if last > 0 {
+			r.Base = last
+		}
+		if history != "" {
+			r.BaseHistory = history
+		}
+		return
+	}
 	if last > r.Base {
 		r.Base = last
 	}
-	r.MsgIDs, r.Probe, r.Head, r.Seen, r.Again = []string{msgID}, probe, false, false, now
+	if history != "" && r.BaseHistory == "" {
+		r.BaseHistory = history
+	}
 }
 
 // Queued: the run's message is not in the conversation yet, but may still come (it waits behind another turn).
-func (r *Run) Queued(now time.Time) bool { return now.Sub(r.waitFrom()) < QueuedMost }
+func (r *Run) Queued(now time.Time) bool { return now.Sub(r.WaitFrom()) < QueuedMost }
 
 // Asked: the conversation was asked again for this turn's answer (once is all).
 func (r *Run) Asked() bool { return !r.Again.IsZero() }
 
-// placeholders are what a turn may end with instead of an answer (Claude Code writes the first when a turn ends with
-// nothing to say).
-var placeholders = []string{"no response requested", "(no content)", "no content", "[no content]"}
-
 // Placeholder: text stands in for an answer the turn did not give.
 func Placeholder(text string) bool {
-	t := strings.TrimRight(strings.ToLower(strings.TrimSpace(text)), ".。!！ ")
-	return slices.Contains(placeholders, t)
+	return transcript.ReplyPlaceholder(text)
 }
 
 // Folded is an earlier message a run answers too.
 type Folded struct {
 	ReplyTo string            `json:"reply_to,omitempty"`
 	Ext     map[string]string `json:"ext,omitempty"`
+}
+
+// PluginRunExt keeps the message's reply routing with the run, including across admission retries and restarts.
+func (m Message) PluginRunExt(v View) map[string]string {
+	ext := map[string]string{
+		"chat": m.Chat, "thread": m.Topic,
+		"chat_id": strings.TrimSpace(m.ChatID), "topic_id": strings.TrimSpace(m.TopicID),
+	}
+	for key, value := range ext {
+		if value == "" {
+			delete(ext, key)
+		}
+	}
+	if v.Kind == KindMention {
+		ext["public"] = "1"
+	}
+	if v.Capabilities.Threads {
+		thread := strings.TrimSpace(m.Thread)
+		switch {
+		case thread != "":
+			ext["reply_scope"] = "thread:" + thread
+		case ext["chat_id"] != "" && ext["topic_id"] != "" && m.ChatKind.Known() != ChatKindDirect:
+			ext["reply_scope"] = "topic"
+		default:
+			ext["reply_scope"] = "message:" + m.ID
+		}
+	}
+	return ext
+}
+
+// SharesReplyDestination reports whether the channel routing metadata allows one reply to cover both runs.
+func (r *Run) SharesReplyDestination(o *Run) bool {
+	for _, key := range [...]string{"chat", "thread", "chat_id", "topic_id", "reply_scope"} {
+		if r.Ext[key] != o.Ext[key] {
+			return false
+		}
+	}
+	return true
 }
 
 // How long a run waits, and on what.
@@ -113,8 +184,13 @@ const (
 
 // Fold adds an earlier run on the same conversation to r: one answer covers both messages.
 func (r *Run) Fold(o *Run) {
-	if o.Base < r.Base || r.Base == 0 {
-		r.Base = o.Base
+	switch {
+	case o.Base < r.Base || r.Base == 0:
+		r.Base, r.BaseHistory = o.Base, o.BaseHistory
+	case !o.Held && o.BaseHistory != "" && o.BaseHistory != r.BaseHistory:
+		// A history rewrite happened between the earlier run and this one: retain the earlier generation so
+		// ReadTurn knows to rescan if the earlier message landed at or before Base.
+		r.BaseHistory = o.BaseHistory
 	}
 	if o.Started.Before(r.Started) {
 		r.Started = o.Started
@@ -195,13 +271,14 @@ const (
 type End string
 
 const (
-	EndDone     End = ""
-	EndStopped  End = "stopped"  // interrupted (/stop, the app, the terminal)
-	EndError    End = "error"    // the turn ended in a model API error
-	EndGaveUp   End = "gave_up"  // not done in RunMost (HeldMost for a held run)
-	EndGone     End = "gone"     // the conversation was closed or deleted
-	EndOffline  End = "offline"  // its machine is offline
-	EndRecalled End = "recalled" // the owner recalled the message it answers
+	EndDone      End = ""
+	EndStopped   End = "stopped"   // interrupted (/stop, the app, the terminal)
+	EndError     End = "error"     // the turn ended in a model API error
+	EndGaveUp    End = "gave_up"   // not done in RunMost (HeldMost for a held run)
+	EndGone      End = "gone"      // the conversation was closed or deleted
+	EndOffline   End = "offline"   // its machine is offline
+	EndRecalled  End = "recalled"  // the owner recalled the message it answers
+	EndUnrelated End = "unrelated" // an ordinary user turn superseded a held wait; send nothing
 )
 
 // Step is Check's verdict.
@@ -226,7 +303,7 @@ func (r *Run) Check(l Look) Step {
 		return Step{Do: Finish, End: gaveUp, Note: i18n.T(l.Lang, "channel-turns.gave_up", i18n.Args{"took": Duration(l.Lang, age)})}
 	}
 	if !l.Exists {
-		if age > MissingAfter && l.Online {
+		if l.Now.Sub(r.WaitFrom()) > MissingAfter && l.Online {
 			return Step{Do: Finish, End: EndGone, Note: i18n.T(l.Lang, "channel-turns.gone")}
 		}
 		return Step{Do: Wait}
@@ -238,10 +315,10 @@ func (r *Run) Check(l Look) Step {
 	if l.Waiting {
 		return Step{Do: Wait} // waiting on the owner: what it asks goes out as an ask
 	}
-	if !r.Seen && l.Now.Sub(r.waitFrom()) < QuietGrace {
+	if !r.Seen && l.Now.Sub(r.WaitFrom()) < QuietGrace {
 		return Step{Do: Wait}
 	}
-	if l.Offline && age < OfflineGrace {
+	if l.Offline && l.Now.Sub(r.WaitFrom()) < OfflineGrace {
 		return Step{Do: Wait}
 	}
 	return Step{Do: Read}
@@ -252,10 +329,19 @@ type Reading struct {
 	Answer string // the turn's answer ("" when it has no words)
 	Found  bool   // the run's message is in the conversation
 	Last   int    // the last line read
+	// History is the transcript history generation observed while reading ("" when the source reports none).
+	History string
+	// Rescanned reports that ReadTurn recovered the turn by scanning from the start after a history change or seq shrink.
+	Rescanned bool
 	// Stopped is why a turn without words ended, when the conversation says (Stopped): an API error, an interruption.
 	Stopped string
 	// Words: the turn's items end in the assistant's words (else its last words may not be written yet).
 	Words bool
+	// Completed: the last answered turn's items end in the assistant's words and carry a closing turn_duration
+	// marker belonging to that turn, proving it finished cleanly before a subsequent restart or offline blip.
+	Completed bool
+	// Unrelated: an ordinary user turn followed a held run, rather than the background wake it was waiting for.
+	Unrelated bool
 }
 
 // Result is what to send when a run is over (or held: answered once, waiting on its background work).
@@ -265,7 +351,12 @@ type Result struct {
 	Held   bool
 	End    End // how a final one ended
 	Last   int
-	// Quiet: nothing to send (a held run whose background work ended without a word).
+	// History is the transcript history generation the read ended in ("" when unknown).
+	History string
+	// Rescanned reports that the read recovered from a renumbered or shrunk transcript.
+	Rescanned bool
+	// Quiet: no answer to send (a held run whose background work ended without a word, or one superseded by an
+	// unrelated user turn). End tells those cases apart; EndUnrelated suppresses the quiet ending card too.
 	Quiet bool
 	// Stopped is why the turn ended without words, when known (Reading.Stopped).
 	Stopped string
@@ -275,24 +366,26 @@ type Result struct {
 // never gets here: the caller gives up and asks for it again (reading the whole tail would answer with the previous
 // turn's words).
 func (r *Run) Decide(rd Reading, l Look) *Result {
-	age := l.Now.Sub(r.Started)
 	held := l.Background > 0
+	if r.Held && rd.Unrelated {
+		return &Result{Quiet: true, End: EndUnrelated, Last: rd.Last, History: rd.History, Rescanned: rd.Rescanned}
+	}
 	if strings.TrimSpace(rd.Answer) == "" {
 		switch {
 		case held:
 			return nil
-		case r.Held && age < HeldIdleMost:
+		case r.Held && l.Now.Sub(r.WaitFrom()) < HeldIdleMost:
 			return nil
 		case r.Held:
 			// Its background work ended without more to say: a quiet end, which still says how that turn ended (it may
 			// have been interrupted or failed, or its computer gone offline), so a bad ending is not reported as done
 			// (#4228).
-			return &Result{Quiet: true, Last: rd.Last, Stopped: rd.Stopped, End: endOf(rd, l)}
-		case !r.Seen && l.Now.Sub(r.waitFrom()) < EmptyGrace:
+			return &Result{Quiet: true, Last: rd.Last, History: rd.History, Rescanned: rd.Rescanned, Stopped: rd.Stopped, End: endOf(rd, l)}
+		case !r.Seen && l.Now.Sub(r.WaitFrom()) < EmptyGrace:
 			return nil // not started yet (queued behind another message, a slow start)
 		}
 	}
-	res := &Result{Answer: rd.Answer, Held: held, Last: rd.Last}
+	res := &Result{Answer: rd.Answer, Held: held, Last: rd.Last, History: rd.History, Rescanned: rd.Rescanned}
 	if strings.TrimSpace(rd.Answer) == "" {
 		res.Stopped = rd.Stopped
 	}
@@ -313,17 +406,29 @@ func endOf(rd Reading, l Look) End {
 	case strings.HasPrefix(rd.Stopped, transcript.APIErrorPrefix) || l.Failed:
 		return EndError
 	case l.Offline:
+		if rd.Completed && strings.TrimSpace(rd.Answer) != "" {
+			return EndDone // the turn already completed and wrote its answer before the machine went offline/restarted
+		}
 		return EndOffline // cut off by its machine going offline, words or not
 	}
 	return EndDone
 }
 
-// Hold makes r wait for the turn its background work starts, from last on: answered once already.
+// Hold makes r wait for the turn its background work starts, from last on: answered once already. Started stays at
+// the original message, so later holds cannot renew HeldMost; HeldAt restarts only the per-continuation grace periods.
 func (r *Run) Hold(last int, now time.Time) {
-	if last > r.Base {
-		r.Base = last
+	r.HoldIn(last, "", false, now)
+}
+
+// HoldIn is Hold with the history generation and rescan status from the turn that just ended, so Base moves to the
+// real end seq in the new history instead of staying stuck on an inflated pre-export seq.
+func (r *Run) HoldIn(last int, history string, renumbered bool, now time.Time) {
+	r.advanceBase(last, history, renumbered)
+	if r.Started.IsZero() {
+		r.Started = now
 	}
-	r.MsgIDs, r.Probe, r.Head, r.Seen, r.Held, r.Started, r.Folded, r.Again = nil, "", false, false, true, now, nil, time.Time{}
+	r.HeldAt = now
+	r.MsgIDs, r.Probe, r.Head, r.Seen, r.Held, r.Folded, r.Again, r.FollowContinuations = nil, "", false, false, true, nil, time.Time{}, false
 }
 
 // Find is where the run's message is in items: by its client_msg_id, else by its probe (holds says whether a user
@@ -343,8 +448,10 @@ func (r *Run) Find(items []proto.Item, holds func(proto.Item) bool) (int, bool) 
 	if holds == nil {
 		holds = func(it proto.Item) bool { return strings.Contains(it.Text, r.Probe) }
 	}
+	waitFrom := r.WaitFrom()
 	for i, it := range items {
-		if it.Role == "user" && it.Kind == proto.KindText && holds(it) {
+		if it.Role == "user" && it.Kind == proto.KindText && (len(r.MsgIDs) == 0 || it.ClientMsgID == "") &&
+			(it.TS.IsZero() || !it.TS.Before(waitFrom)) && holds(it) {
 			return i, true
 		}
 	}

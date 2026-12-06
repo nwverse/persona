@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -22,17 +24,17 @@ func TestSessionBusyWhileItWaitsForTheUser(t *testing.T) {
 	defer cancel()
 	go func() {
 		_, _ = s.waitInteraction(wctx, proto.Interaction{ID: "ix_card", MachineID: "mac", SessionID: "card",
-			Kind: proto.IxPermission, Summary: "Bash: rm -rf build", ExpiresAt: now.Add(time.Minute)})
+			Kind: proto.IxPermission, OutwardWrite: true, Summary: "Bash: rm -rf build", ExpiresAt: now.Add(time.Minute)})
 	}()
 	waitFor(t, "the approval card", func() bool { _, ok := s.pendingIx("ix_card"); return ok })
 	ctx := context.Background()
-	if !s.sessionBusy(ctx, "mac", "dialog") {
+	if !s.schedule().SessionBusy(ctx, "mac", "dialog") {
 		t.Error("held by a terminal dialog: busy")
 	}
-	if !s.sessionBusy(ctx, "mac", "card") {
+	if !s.schedule().SessionBusy(ctx, "mac", "card") {
 		t.Error("waiting on an approval card: busy")
 	}
-	if s.sessionBusy(ctx, "mac", "done") {
+	if s.schedule().SessionBusy(ctx, "mac", "done") {
 		t.Error("a finished turn is not busy")
 	}
 }

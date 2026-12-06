@@ -15,7 +15,9 @@ import (
 // included, read everything as before.
 func TestOutwardConversationsReadNoPrivateProfile(t *testing.T) {
 	st := &memStore{}
-	s := newKBServiceOn(t, newFakeHub(), st)
+	f := newFakeHub()
+	f.inbox = newFakeInbox()
+	s := newKBServiceOn(t, f, st)
 	e := kbEng(t, s)
 	if err := e.Store.PutPerson(&kb.Person{ID: "p1", Name: "Example Person"}); err != nil {
 		t.Fatal(err)
@@ -90,9 +92,7 @@ func TestOutwardConversationsReadNoPrivateProfile(t *testing.T) {
 	s.origins.mu.Lock()
 	s.origins.loaded = false
 	s.origins.mu.Unlock()
-	st.mu.Lock()
-	st.failSetting = errors.New("down")
-	st.mu.Unlock()
+	st.FailSettings(errors.New("down"))
 	if get, _ := read("mine"); strings.Contains(get, "too slow to answer") || !strings.Contains(get, "leads the sample project") {
 		t.Errorf("origins unreadable:\n%s", get)
 	}

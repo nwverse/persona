@@ -1,4 +1,6 @@
+import PersonaKit
 import SwiftUI
+import PersonaWire
 
 // What Persona and a task's agent say to each other in the new conversation layout (#1666, `ChatLayout`): Persona's
 // message to the task (feed `routed` with `from` "assistant", #1542) reads "Persona → @task", the agent's report (feed
@@ -60,80 +62,42 @@ struct UserRoutedExchange: View {
     }
 }
 
-/// A task's agent to Persona (`report`): a question, a block, done, or how far it got.
-struct ReportExchange: View {
-    var item: FeedItem
-    var taskTitle: String
-    var layout: ChatLayout
-    private var store: TasksStore { .shared }
-
-    var body: some View {
-        let kind = item.reportKind ?? ""
-        let attention = ReviewText.reportWantsAttention(kind)
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            Button {
-                if let id = item.ref, store.todos[id] != nil { store.detailTask = id }
-            } label: {
-                ExchangeHeader(from: taskTitle, to: ChatNames.persona, icon: Theme.Icon.reported,
-                               tint: attention ? Theme.cautionText : .secondary)
-            }
-            .buttonStyle(.plain)
-            .disabled(item.ref.flatMap { store.todos[$0] } == nil)
-            ExchangeText(text: ReviewText.reportLine(kind: kind, text: ExchangeText.withoutHeadingMarks(item.text ?? ""), step: item.step, steps: item.steps),
-                         shown: layout.shownLines, pinKey: "report-" + item.id)
-                .chatBoxed(Theme.ChatBox.persona)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.trailing, Theme.Space.xxl)
-        .chatPinned("report-" + item.id)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("exchange.report")
-    }
-}
-
 /// The names in the headers. Persona is the assistant's role here, whatever its avatar is called (as the web's
 /// "task reported to Persona" line).
 enum ChatNames {
     static let persona = "Persona"
 }
 
-/// Expand / Collapse under words that are folded: an exchange's (`ExchangeText`) and a long message's (`LineFold`).
+/// The shared fold (`DisclosureLabel`, 3.10.1) as the row under words that are folded: an exchange's (`ExchangeText`), a
+/// long message's (`LineFold`), your own long message's (`BubbleFold`), a pending card's (`CardFold`), a file list's.
 /// prefix: the accessibility identifiers, "<prefix>.expand" and "<prefix>.collapse".
+/// kind: its words, Show Full Text / Show Less unless the place folds a list (Show All N …).
 /// tint: the words' color (nil: the accent); a user bubble's link color in your own long message (`BubbleFold`).
-/// showMore: Show More / Show Less, the web's words for your own long message (#5676), whose row is the bubble's width
-/// and takes taps a space around it (the bubble's bottom padding), as a 44 pt target would.
-/// title: other words for it; a pending card's long command says Show All N Lines, as the chat's tool output does (`CardFold`).
+/// wide: the row is the width of what it folds (your own long message's bubble, #5676) and takes taps a space around it
+/// (the bubble's bottom padding), as a 44 pt target would.
+/// fullRow: the row itself is full width and 44 pt tall (inside card footers).
 struct FoldToggle: View {
     var open: Bool
     var prefix: String
+    var kind: DisclosureKind = .full
     var tint: Color? = nil
-    var showMore = false
-    var title: String? = nil
+    var wide = false
+    var fullRow = false
     var action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: Theme.Space.xs) {
-                Text(words).lineLimit(1)
-                ThemedIcon(Theme.Icon.disclosure)
-                    .rotationEffect(.degrees(open ? -90 : 90))
-                    .accessibilityHidden(true)
-            }
-            .font(Theme.Font.captionStrong)
-            .foregroundStyle(tint ?? Theme.accent)
-            .frame(maxWidth: showMore ? .infinity : nil, alignment: .leading)
-            // A bubble's Show More: the caption line and 16 pt around it, at least `Theme.Size.tapTarget` tall, with
-            // nothing laid out around it (what the bubble looks like stays as it is).
-            .contentShape(Rectangle().inset(by: showMore ? -Theme.Space.l : 0))
+            DisclosureLabel(kind: kind, open: open, tint: tint)
+                .padding(.horizontal, fullRow ? Theme.Space.s : Theme.Space.flush)
+                .frame(maxWidth: wide || fullRow ? .infinity : nil, alignment: .leading)
+                .scaledFrame(minHeight: fullRow ? Theme.Size.tapTarget : nil)
+                // A bubble's fold: the caption line and 16 pt around it, at least `Theme.Size.tapTarget` tall, with
+                // nothing laid out around it (what the bubble looks like stays as it is).
+                .contentShape(Rectangle().inset(by: wide ? -Theme.Space.l : 0))
         }
         .buttonStyle(.plain)
+        .accessibilityValue(open ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"))
         .accessibilityIdentifier(prefix + (open ? ".collapse" : ".expand"))
-    }
-
-    private var words: String {
-        if let title { return title }
-        if showMore { return open ? String(localized: "Show Less [Bubble Fold]") : String(localized: "Show More [Bubble Fold]") }
-        return open ? String(localized: "Collapse") : String(localized: "Expand")
     }
 }
 
@@ -199,7 +163,7 @@ struct ExchangeText: View {
         memo(text) { raw in
             let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace,
                                                                   failurePolicy: .returnPartiallyParsedIfPossible)
-            var out = (try? AttributedString(markdown: withoutHeadingMarks(raw), options: options)) ?? AttributedString(raw)
+            var out = (try? AttributedString(markdown: SingleTildeEscape.apply(withoutHeadingMarks(raw)), options: options)) ?? AttributedString(raw)
             let plain = String(out.characters)
             guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return out }
             let ns = plain as NSString

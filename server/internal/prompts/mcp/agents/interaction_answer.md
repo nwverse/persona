@@ -1,35 +1,49 @@
-Answer another agent's question for the user, in their place, when they said what to answer or told you to decide. Only a question can be answered this way: a tool permission, a plan and a terminal dialog are theirs to decide in the app, and the assistant's own question is never answered by itself. Every question must be answered by its own wording, with the option labels it offers; free text is not accepted (the user answers that in the app, or you use agent_send). A multi-select takes an array of labels. A card a 督办 message handed you before the user (a task you supervise) is yours to answer when it is the agent's own call: give reason, and the answer is kept as the task's decision; what the user must decide goes to them with ask_escalate.
+Answer a routed card as supervisor/internal reviewer (including routed internal assistant cards; never your own or a non-routed assistant card). Use wake-up IDs; maintenance session_id may be empty. Prefer answer_items (not with legacy answers). Each exact question takes options: one offered label (single-choice), several (multi-select), one terminal label/number, or one free-text answer if optionless. Permissions/plans use allow and reason. Answers become task decisions. Secrets/forms, outward messages, spending, irreversible and trust/Bypass approvals need the owner (ask_escalate for tasks).{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
-  "required": ["machine", "session_id", "interaction_id", "answers"],
+  "required": ["machine", "session_id", "interaction_id"],
   "properties": {
     "machine": {
       "type": "string",
-      "description": "the machine's id or name, as agents_list shows it"
+      "description": "id/name from agents_list"
     },
     "session_id": {
       "type": "string",
-      "description": "the agent's session id, or its first 8 characters"
+      "description": "session id or 8-char prefix"
     },
     "interaction_id": {
       "type": "string",
-      "description": "the waiting interaction's id, from agents_list"
+      "description": "waiting id from agents_list"
+    },
+    "answer_items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["question", "options"],
+        "additionalProperties": false,
+        "properties": {
+          "question": { "type": "string" },
+          "options": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          }
+        }
+      }
     },
     "answers": {
       "type": "object",
-      "description": "each question's own wording → the option label to pick; a multi-select gives an array of labels",
-      "additionalProperties": {
-        "oneOf": [
-          { "type": "string" },
-          { "type": "array", "items": { "type": "string" } }
-        ]
-      }
+      "description": "legacy question→label(s) or free text; never with answer_items"
+    },
+    "allow": {
+      "type": "boolean",
+      "description": "permission/plan: true allows, false denies"
     },
     "reason": {
       "type": "string",
-      "description": "optional: in a sentence, why this answer (kept with the task's decision when a 督办 message handed you the card)"
+      "description": "why; saved as task decision"
     }
   }
 }

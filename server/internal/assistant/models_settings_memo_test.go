@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -13,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -54,23 +57,23 @@ func memoFixture(t *testing.T) (*Service, *downStore, *settingReadCounter) {
 	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "work", BaseURL: "https://gw.example.com"}}}
 	f.modelExts = []assistantwire.ModelExtension{{ID: "curator", Name: "Curator"}}
 	f.mu.Unlock()
-	key, err := s.sealKey("private-test-key")
+	key, err := s.models().SealKey("private-test-key")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var list []storedLauncher
+	var list []models.StoredLauncher
 	for i := range 3 {
-		list = append(list, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Kind: "api", Name: fmt.Sprintf("api%d", i),
+		list = append(list, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Kind: "api", Name: fmt.Sprintf("api%d", i),
 			BaseURL: fmt.Sprintf("https://api%d.example.com", i), Model: "m"}, KeySealed: key})
 	}
 	putLaunchers(t, s, list...)
-	if err := s.putSetting(context.Background(), launchersHiddenKey, []string{"api0", "work"}); err != nil {
+	if err := s.models().PutSetting(context.Background(), models.LaunchersHiddenKey, []string{"api0", "work"}); err != nil {
 		t.Fatal(err)
 	}
 	setModel(t, s, "kb", ModelBinding{Provider: "launcher.api2", Model: "large"})
 	setModel(t, s, assistantwire.ExtensionPurposePrefix+"curator", ModelBinding{Provider: "launcher.api1"})
 	counter := &settingReadCounter{downStore: st, reads: map[string]int{}}
-	s.store = func() Store { return counter }
+	s.setStore(func() Store { return counter })
 	return s, st, counter
 }
 
@@ -97,16 +100,17 @@ func TestModelConfigReadsEachSettingOnce(t *testing.T) {
 			t.Errorf("GET model-config read %s %d times", key, n)
 		}
 	}
-	for _, key := range []string{launchersManagedKey, launchersHiddenKey, modelRecordKey("kb"), modelRecordKey("extension.curator")} {
+	for _, key := range []string{models.LaunchersManagedKey, models.LaunchersHiddenKey, models.ModelRecordKey("kb"), models.ModelRecordKey("extension.curator")} {
 		if reads[key] != 1 {
 			t.Errorf("GET model-config read %s %d times, want once: %v", key, reads[key], reads)
 		}
 	}
-	// One purpose's page: the providers, the hidden ones and the category's record; an extension's own record besides.
+	// One purpose's page: the providers, the hidden ones and the category's record; an extension's own record besides,
+	// and the candidate lists it sent (model_candidates.requested.<id>, kept apart from the record and its revision).
 	for _, c := range []struct {
 		id   string
 		most int
-	}{{"kb", 3}, {"inbox.draft", 3}, {"extension.curator", 4}} {
+	}{{"kb", 3}, {"inbox.draft", 3}, {"extension.curator", 5}} {
 		if r := modelRequest(s, "GET", c.id, ""); r.Code != 200 {
 			t.Fatalf("%s: %d %s", c.id, r.Code, r.Body.String())
 		}
@@ -129,40 +133,40 @@ func TestModelConfigReadsEachSettingOnce(t *testing.T) {
 func TestModelConfigMemoChangesNoAnswer(t *testing.T) {
 	s, _, _ := memoFixture(t)
 	ctx := context.Background() // no memo: every read reaches the store
-	providers := s.modelProviders(ctx)
-	ids := slices.Clone(modelConfigIDs)
-	for _, x := range s.modelExtensions(ctx) {
+	providers := s.models().ModelProviders(ctx)
+	ids := slices.Clone(models.ModelConfigIDs)
+	for _, x := range s.models().ModelExtensions(ctx) {
 		ids = append(ids, assistantwire.ExtensionPurposePrefix+x.StorageKey())
 	}
-	purposes := []ModelPurpose{}
+	purposes := []models.ModelPurpose{}
 	for _, id := range ids {
-		p, err := s.modelPurpose(ctx, id, providers)
+		p, err := s.models().ModelPurpose(ctx, id, providers)
 		if err != nil {
 			t.Fatal(err)
 		}
 		purposes = append(purposes, p)
 	}
-	if got, want := modelRequest(s, "GET", "", "").Body.String(), jsonBody(t, map[string]any{"purposes": purposes, "providers": providers}); got != want {
+	if got, want := modelRequest(s, "GET", "", "").Body.String(), jsonBody(t, map[string]any{"purposes": purposes, "providers": providers, "default_permission_mode": s.settings(ctx).DefaultPermissionMode}); got != want {
 		t.Fatalf("GET model-config changed with the memo:\n got %s\nwant %s", got, want)
 	}
 	for _, id := range append(ids, "inbox.draft", "translate") {
-		p, err := s.modelPurpose(ctx, id, providers)
+		p, err := s.models().ModelPurpose(ctx, id, providers)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := modelRequest(s, "GET", id, "").Body.String(), jsonBody(t, map[string]any{"purpose": p, "providers": providers}); got != want {
+		if got, want := modelRequest(s, "GET", id, "").Body.String(), jsonBody(t, map[string]any{"purpose": p, "providers": providers, "default_permission_mode": s.settings(ctx).DefaultPermissionMode}); got != want {
 			t.Fatalf("GET purposes/%s changed with the memo:\n got %s\nwant %s", id, got, want)
 		}
 	}
 	// What the fixture set shows: kb's own binding, the fallback past the hidden api0, the rc-file launcher hidden.
 	var page struct {
-		Purposes  []ModelPurpose  `json:"purposes"`
-		Providers []ModelProvider `json:"providers"`
+		Purposes  []models.ModelPurpose  `json:"purposes"`
+		Providers []models.ModelProvider `json:"providers"`
 	}
 	if err := json.Unmarshal([]byte(modelRequest(s, "GET", "", "").Body.String()), &page); err != nil {
 		t.Fatal(err)
 	}
-	if i := slices.IndexFunc(page.Providers, func(p ModelProvider) bool { return p.ID == "launcher.work" }); i < 0 || !page.Providers[i].Hidden {
+	if i := slices.IndexFunc(page.Providers, func(p models.ModelProvider) bool { return p.ID == "launcher.work" }); i < 0 || !page.Providers[i].Hidden {
 		t.Fatalf("the hidden rc-file launcher: %+v", page.Providers)
 	}
 	for _, p := range page.Purposes {
@@ -185,7 +189,7 @@ func TestModelConfigMemoEndsWithItsRequest(t *testing.T) {
 		t.Fatalf("%d %s", r.Code, r.Body.String())
 	}
 	var put struct {
-		Purpose ModelPurpose `json:"purpose"`
+		Purpose models.ModelPurpose `json:"purpose"`
 	}
 	if err := json.Unmarshal(r.Body.Bytes(), &put); err != nil {
 		t.Fatal(err)
@@ -197,11 +201,11 @@ func TestModelConfigMemoEndsWithItsRequest(t *testing.T) {
 		t.Fatalf("the next page kept the old binding: %+v", b)
 	}
 
-	page := func() (providers []ModelProvider, triage ModelBinding) {
+	page := func() (providers []models.ModelProvider, triage ModelBinding) {
 		t.Helper()
 		var out struct {
-			Purposes  []ModelPurpose  `json:"purposes"`
-			Providers []ModelProvider `json:"providers"`
+			Purposes  []models.ModelPurpose  `json:"purposes"`
+			Providers []models.ModelProvider `json:"providers"`
 		}
 		if err := json.Unmarshal(modelRequest(s, "GET", "", "").Body.Bytes(), &out); err != nil {
 			t.Fatal(err)
@@ -220,7 +224,7 @@ func TestModelConfigMemoEndsWithItsRequest(t *testing.T) {
 		t.Fatalf("%d %s", r.Code, r.Body.String())
 	}
 	providers, _ := page()
-	if i := slices.IndexFunc(providers, func(p ModelProvider) bool { return p.ID == "launcher.api1" }); i < 0 || providers[i].Model != "newer" {
+	if i := slices.IndexFunc(providers, func(p models.ModelProvider) bool { return p.ID == "launcher.api1" }); i < 0 || providers[i].Model != "newer" {
 		t.Fatalf("the next page kept the old provider: %+v", providers)
 	}
 	if r := request(s, "POST", "/api/v1/launchers/api0/restore", ""); r.Code != 200 {
@@ -235,61 +239,61 @@ func TestModelConfigMemoEndsWithItsRequest(t *testing.T) {
 // included, and every caller gets its own copy to change.
 func TestSettingsMemoKeepsNoFailure(t *testing.T) {
 	s, st, counter := memoFixture(t)
-	ctx := withSettingsMemo(context.Background())
-	if withSettingsMemo(ctx) != ctx {
+	ctx := models.WithSettingsMemo(context.Background())
+	if models.WithSettingsMemo(ctx) != ctx {
 		t.Fatal("a second withSettingsMemo started another memo")
 	}
-	st.failKey(launchersManagedKey, errors.New("database unavailable"))
-	st.failKey(modelRecordKey("kb"), errors.New("database unavailable"))
-	var list []storedLauncher
-	if _, err := memoSetting(ctx, counter, launchersManagedKey, &list); err == nil {
+	st.FailKey(models.LaunchersManagedKey, errors.New("database unavailable"))
+	st.FailKey(models.ModelRecordKey("kb"), errors.New("database unavailable"))
+	var list []models.StoredLauncher
+	if _, err := models.MemoSetting(ctx, counter, models.LaunchersManagedKey, &list); err == nil {
 		t.Fatal("the failure was not returned")
 	}
-	if got := s.storedLaunchers(ctx); got != nil {
+	if got := s.models().StoredLaunchers(ctx); got != nil {
 		t.Fatalf("read through a failing store: %+v", got)
 	}
-	if _, err := s.modelRecord(ctx, "kb"); err == nil {
+	if _, err := s.models().ModelRecord(ctx, "kb"); err == nil {
 		t.Fatal("the record's failure was not returned")
 	}
-	st.failKey(launchersManagedKey, nil)
-	st.failKey(modelRecordKey("kb"), nil)
-	if r, err := s.modelRecord(ctx, "kb"); err != nil || r.Binding.Provider != "launcher.api2" {
+	st.FailKey(models.LaunchersManagedKey, nil)
+	st.FailKey(models.ModelRecordKey("kb"), nil)
+	if r, err := s.models().ModelRecord(ctx, "kb"); err != nil || r.Binding.Provider != "launcher.api2" {
 		t.Fatalf("the failure was kept: %+v %v", r, err)
 	}
-	got := s.storedLaunchers(ctx)
+	got := s.models().StoredLaunchers(ctx)
 	if len(got) != 3 {
 		t.Fatalf("the failure was kept: %+v", got)
 	}
 	got[0].Name = "changed"
-	hidden := slices.DeleteFunc(s.hiddenLaunchers(ctx), func(n string) bool { return n == "api0" })
-	if again := s.storedLaunchers(ctx); again[0].Name != "api0" {
+	hidden := slices.DeleteFunc(s.models().HiddenLaunchers(ctx), func(n string) bool { return n == "api0" })
+	if again := s.models().StoredLaunchers(ctx); again[0].Name != "api0" {
 		t.Fatalf("a caller's change reached the next caller: %+v", again[0])
 	}
-	if again := s.hiddenLaunchers(ctx); !slices.Equal(again, []string{"api0", "work"}) || !slices.Equal(hidden, []string{"work"}) {
+	if again := s.models().HiddenLaunchers(ctx); !slices.Equal(again, []string{"api0", "work"}) || !slices.Equal(hidden, []string{"work"}) {
 		t.Fatalf("a caller's change reached the next caller: %v (changed %v)", again, hidden)
 	}
 	var missing []string
 	for range 2 {
-		if found, err := memoSetting(ctx, counter, "launchers.never", &missing); found || err != nil {
+		if found, err := models.MemoSetting(ctx, counter, "launchers.never", &missing); found || err != nil {
 			t.Fatalf("%v %v", found, err)
 		}
 	}
 	reads := counter.take()
 	// Two failed reads of the providers and one of the record, then one good read each, the missing key's included.
-	if reads[launchersManagedKey] != 3 || reads[modelRecordKey("kb")] != 2 || reads[launchersHiddenKey] != 1 || reads["launchers.never"] != 1 {
+	if reads[models.LaunchersManagedKey] != 3 || reads[models.ModelRecordKey("kb")] != 2 || reads[models.LaunchersHiddenKey] != 1 || reads["launchers.never"] != 1 {
 		t.Fatalf("reads: %v", reads)
 	}
 	// No memo: every call reads.
-	s.storedLaunchers(context.Background())
-	s.storedLaunchers(context.Background())
-	if n := counter.take()[launchersManagedKey]; n != 2 {
+	s.models().StoredLaunchers(context.Background())
+	s.models().StoredLaunchers(context.Background())
+	if n := counter.take()[models.LaunchersManagedKey]; n != 2 {
 		t.Fatalf("%d reads without a memo", n)
 	}
 }
 
 // dbSettingReads counts the settings rows read from Postgres (one SELECT each).
 type dbSettingReads struct {
-	*db.DB
+	DB    *db.DB
 	reads atomic.Int64
 }
 
@@ -317,17 +321,17 @@ func BenchmarkModelConfigRoute(b *testing.B) {
 	st := &dbSettingReads{DB: database}
 	f := newFakeHub().withMachine()
 	f.ownModels = true
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: func(string, ...any) {}})
-	sealed, err := s.sealKey("sk-bench")
+	s := New(Options{Hub: f, Store: func() Store { return overrideDB(st.DB, st) }, Logf: func(string, ...any) {}})
+	sealed, err := s.models().SealKey("sk-bench")
 	if err != nil {
 		b.Fatal(err)
 	}
-	var list []storedLauncher
+	var list []models.StoredLauncher
 	for i := range 6 {
-		list = append(list, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Kind: "api", Name: fmt.Sprintf("api%d", i),
+		list = append(list, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Kind: "api", Name: fmt.Sprintf("api%d", i),
 			BaseURL: fmt.Sprintf("https://api%d.example.com", i), Model: "m"}, KeySealed: sealed})
 	}
-	if err := s.putSetting(ctx, launchersManagedKey, list); err != nil {
+	if err := s.models().PutSetting(ctx, models.LaunchersManagedKey, list); err != nil {
 		b.Fatal(err)
 	}
 	for _, c := range []struct{ name, path string }{

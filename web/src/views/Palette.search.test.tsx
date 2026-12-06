@@ -5,6 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { isFirstScreenGateOpen, openFirstScreenGate, openFirstScreenGateForRoute } from "../lib/first-screen-gate";
 import type { Session } from "../lib/types";
 
 vi.hoisted(() => {
@@ -33,10 +34,15 @@ vi.mock("../lib/assistant-search", async (importOriginal) => ({
 }));
 const { closePalette, openPalette, setPaletteQuery } = await import("../lib/palette");
 const { Palette } = await import("./Palette");
+const { resetInboxForTests } = await import("../lib/inbox");
+await import("../lib/assistant-search");
+await import("../lib/agent-search");
 
 let host: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  resetInboxForTests();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   fake.asked = [];
   fake.features = ["assistant_search"];
   host = document.createElement("div");
@@ -47,17 +53,54 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   closePalette();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 async function search(query: string) {
   openPalette("jump");
   setPaletteQuery(query);
   act(() => root.render(<Palette open onClose={() => {}} onNewAgent={() => {}} />));
-  await act(async () => { await new Promise((ok) => setTimeout(ok, 300)); });
+  await act(async () => { await vi.dynamicImportSettled(); });
+  await act(async () => { vi.advanceTimersByTime(210); });
+  await act(async () => { await vi.dynamicImportSettled(); });
   for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
+  if (fake.features.includes("assistant_search")) expect(fake.asked).toContain(query);
   return document.body;
 }
 
 describe("⌘K with the manager's chat search", () => {
+  it("asks for the full Inbox on search, keeping the command palette on attention", async () => {
+    fake.features = [];
+    const folded = { id: "example:folded", title: "Folded release", preview: "", status: "noise", now: "folded" };
+    const fetcher = vi.fn(async (path: string) => Response.json(path.startsWith("/api/v1/inbox?")
+      ? path.includes("folded=omit") ? { items: [], cursor: "attention" } : { items: [folded], cursor: "full" }
+      : {}));
+    vi.stubGlobal("fetch", fetcher);
+    const lists = () => fetcher.mock.calls.map(([path]) => path).filter((path) => path.startsWith("/api/v1/inbox?"));
+    await search(">Folded release");
+    expect(lists()).toEqual(["/api/v1/inbox?sources=all&folded=omit&since=0"]);
+    const body = await search("Folded release");
+    expect(lists().slice(1)).toEqual(["/api/v1/inbox?sources=all&since=0"]);
+    expect(body.textContent).toContain(folded.title);
+  });
+
+  it("searches the full Inbox before the first messages without a second read at the gate", async () => {
+    fake.features = [];
+    openFirstScreenGateForRoute({ name: "persona" });
+    const folded = { id: "example:folded", title: "Folded release", preview: "", status: "noise", now: "folded" };
+    const fetcher = vi.fn(async (path: string) => Response.json(path.startsWith("/api/v1/inbox?") ? { items: [folded], cursor: "full" } : {}));
+    vi.stubGlobal("fetch", fetcher);
+    const lists = () => fetcher.mock.calls.map(([path]) => path).filter((path) => path.startsWith("/api/v1/inbox?"));
+    await search(">Folded release");
+    expect(lists()).toEqual([]);
+    const body = await search("Folded release");
+    expect(isFirstScreenGateOpen()).toBe(false);
+    expect(lists()).toEqual(["/api/v1/inbox?sources=all&since=0"]);
+    expect(body.textContent).toContain(folded.title);
+    await act(async () => openFirstScreenGate());
+    expect(lists()).toEqual(["/api/v1/inbox?sources=all&since=0"]);
+  });
+
   it("lists a chat found by a message with that sentence, the match marked", async () => {
     fake.answer = {
       results: [{ session_id: "trip", machine_id: "server", title: "对话 trip", hits: [{ item_id: "i1#0", seq: 1, role: "user", snippet: "我想去青石巷 BlueLane 看看", ranges: [[7, 15]] }] }],

@@ -44,10 +44,54 @@ internal object SurfaceLinks {
     fun row(context: Context, item: FleetItem, assistant: (SessionKey) -> Boolean?): Intent? =
         FleetSummary.key(item)?.let { conversation(context, it, assistant(it), item.interaction.takeIf { FleetSummary.needsYou(item) }) }
 
+    /**
+     * The main chat widget's banner (#23995): a card at its request, a task at its to-do page, an Inbox draft at its item,
+     * and a plan or a feed draft in the main conversation, whose Needs you lists them.
+     */
+    fun pending(context: Context, pending: MainChatPendingItem): Intent {
+        val main = SessionKey(pending.machineId, pending.sessionId)
+        val id = pending.targetId?.takeIf(String::isNotBlank)
+        return when (pending.target) {
+            MainChatPendingTarget.Request -> request(context, pending.toInteraction()) { pending.assistant }
+            MainChatPendingTarget.Todo -> id?.let { view(context, page("todos", it)) } ?: mainChat(context, main)
+            MainChatPendingTarget.Inbox -> id?.let { view(context, page("inbox", it)) } ?: mainChat(context, main)
+            MainChatPendingTarget.Chat -> mainChat(context, main.takeIf { it.sessionId.isNotBlank() })
+        }
+    }
+
+    /** `persona://open/<section>/<id>`: a page of the app, as a hub's web link names it (HubLinks). */
+    private fun page(section: String, id: String): Uri =
+        Uri.Builder().scheme("persona").authority("open").appendPath(section).appendPath(id).build()
+
     fun agents(context: Context): Intent = view(context, NotificationRoute(AppTab.Agents).uri())
+
+    /** The Persona tab (main conversation root). */
+    fun persona(context: Context): Intent = view(context, NotificationRoute(AppTab.Persona).uri())
+
+    /** Opens the main conversation directly when its key is known, otherwise the Persona tab. */
+    fun mainChat(context: Context, mainSession: SessionKey?): Intent =
+        mainSession?.let { conversation(context, it, assistant = true) } ?: persona(context)
 
     /** The Persona tab with the cursor in its composer ("Ask Persona"). */
     fun ask(context: Context): Intent = view(context, Uri.parse(AskPersonaLink))
+
+    /** Opens a specific conversation with its composer focused and keyboard up. */
+    fun askConversation(context: Context, key: SessionKey, assistant: Boolean?): Intent {
+        val builder = Uri.Builder().scheme("persona").authority("open")
+            .appendQueryParameter("target", "chat")
+            .appendQueryParameter("machine", key.machineId)
+            .appendQueryParameter("session", key.sessionId)
+            .appendQueryParameter("focus", "composer")
+        when (assistant) {
+            true -> builder.appendQueryParameter("kind", "assistant")
+            false -> builder.appendQueryParameter("kind", "agent")
+            null -> Unit
+        }
+        return view(context, builder.build())
+    }
+
+    /** A tap on the Ask Persona widget: the main chat composer when paired, otherwise the pairing page. */
+    fun askWidget(context: Context, paired: Boolean): Intent = if (paired) ask(context) else app(context)
 
     /** Agents › To-dos with "New to-do" open ("New to-do"). */
     fun newTodo(context: Context): Intent = view(context, Uri.parse(NewTodoLink))

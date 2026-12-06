@@ -1,9 +1,10 @@
 import BeautifulUI
+import CryptoKit
+import Security
 import SwiftUI
-#if canImport(UIKit)
 import UIKit
-#endif
 import WebKit
+import PersonaWire
 
 // Links open inside the app, Telegram-style (CLAUDE.md): a sheet that rises to 60%, drags up to full screen and down
 // to close, with the chat behind it still usable. Feishu docs open in the native reader and company-feed links as the
@@ -50,8 +51,6 @@ nonisolated struct ContextRef: Identifiable, Hashable, Sendable, Codable {
         return "<persona-context kind=\"\(kind)\" title=\"\(esc(title))\" url=\"\(esc(url))\"\(msgAttr)\(partAttr)\(extraAttrs)>\n\(ContextText.inBlock(text))\n</persona-context>"
     }
 
-    /// One `<persona-context>` block, its attributes in any order and any of them missing (a Lark /agent request's context has no url).
-    private static let tagRe = try! NSRegularExpression(pattern: "<" + HubNaming.contextPattern + #"\b([^>]*)>\s*([\s\S]*?)\s*</"# + HubNaming.contextPattern + #">\s*"#)
     private static let attrRe = try! NSRegularExpression(pattern: #"(\w+)="([^"]*)""#)
 
     /// The attributes that have fields of their own; the rest go to `extra`.
@@ -60,6 +59,12 @@ nonisolated struct ContextRef: Identifiable, Hashable, Sendable, Codable {
     /// The hub's mid-turn interject note title (server/internal/prompts/assistant/interject.md, pinned by
     /// assistant_interject_test.go): model instructions in a context block, never a quote the owner picked (#6595).
     static let interjectTitle = "插话" // i18n-ignore: canonical hub prompt title
+
+    /// The hub's side-conversation wrapping (server/internal/prompts/assistant/side_conversation.md, #24294): a separate
+    /// request to an Agent that holds another conversation's task. Its note for the Agent is no ref, and its standalone
+    /// marker is never drawn, wherever it is in the text; `sideRequest` reads them for the bubble's line.
+    static let sideRequestKind = "side-conversation"
+    private static let sideMarker = try! NSRegularExpression(pattern: #"<persona-side-conversation\s*/>[^\S\n]*\n?"#)
 
     /// The contexts in a message and the message without them.
     private static let memo = TextMemo<(refs: [ContextRef], rest: String)>()
@@ -72,25 +77,56 @@ nonisolated struct ContextRef: Identifiable, Hashable, Sendable, Codable {
     }
 
     private static func scan(_ text: String) -> (refs: [ContextRef], rest: String) {
-        let ns = text as NSString
+        let blocks = HubNaming.findContextBlocks(text)
+        guard !blocks.isEmpty else { return ([], withoutSideMarker(text).trimmingCharacters(in: .whitespacesAndNewlines)) }
         var refs: [ContextRef] = []
-        for m in tagRe.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-            let attrs = ns.substring(with: m.range(at: 1)) as NSString
+        for block in blocks {
+            let attrs = block.attributes as NSString
             var a: [String: String] = [:]
-            for am in attrRe.matches(in: attrs as String, range: NSRange(location: 0, length: attrs.length)) {
+            for am in attrRe.matches(in: block.attributes, range: NSRange(location: 0, length: attrs.length)) {
                 a[attrs.substring(with: am.range(at: 1))] = unescape(attrs.substring(with: am.range(at: 2)))
             }
             // Provenance and protected-user sentinels are transport metadata, never selectable context cards.
             guard a["kind"] != "message-source" else { continue }
             // The hub's interject note is instructions for the model, not an owner-bubble quote (#6595).
             guard (a["kind"] ?? "context") != "context" || a["title"] != interjectTitle else { continue }
+            // The hub's side-conversation note is for the Agent: the bubble's line says what it means (#24294).
+            guard a["kind"] != sideRequestKind else { continue }
             let extra = a.filter { !Self.ownAttributes.contains($0.key) }
+            let decodedBody = ContextText.fromBlock(block.body).trimmingCharacters(in: .whitespacesAndNewlines)
             refs.append(ContextRef(kind: a["kind"] ?? "context", title: a["title"] ?? "", url: a["url"] ?? "",
-                                   text: ns.substring(with: m.range(at: 2)), msg: a["msg"] ?? "", part: a["part"],
+                                   text: decodedBody, msg: a["msg"] ?? "", part: a["part"],
                                    extra: extra.isEmpty ? nil : extra))
         }
-        let rest = tagRe.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+        let rest = withoutSideMarker(HubNaming.stripContextBlocks(text, replacement: "", trimTrailingWhitespace: true))
         return (refs, rest.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static func withoutSideMarker(_ text: String) -> String {
+        guard text.contains("<persona-side-conversation") else { return text }
+        return sideMarker.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
+    }
+
+    private static let sideMemo = TextMemo<String?>()
+
+    /// A side conversation's note for the Agent ("" when the text carries only the marker, which the hub reads as one
+    /// too: `IsSideConversation`), or nil for any other message (#24294).
+    static func sideRequest(_ text: String) -> String? { sideMemo(text, scanSide) }
+
+    private static func scanSide(_ text: String) -> String? {
+        var note: String?
+        for block in HubNaming.findContextBlocks(text) {
+            let attrs = block.attributes as NSString
+            for am in attrRe.matches(in: block.attributes, range: NSRange(location: 0, length: attrs.length))
+            where attrs.substring(with: am.range(at: 1)) == "kind" && unescape(attrs.substring(with: am.range(at: 2))) == sideRequestKind {
+                note = note ?? ContextText.fromBlock(block.body).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if note == nil, text.contains("<persona-side-conversation"),
+           sideMarker.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil {
+            note = ""
+        }
+        return note
     }
 
     /// What the row of a message's contexts says, folded: the one context's title, or how many.
@@ -136,17 +172,32 @@ extension EnvironmentValues {
 struct LinkSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     let target: LinkTarget
     var key: SessionKey? = nil
     /// Opens another of the session's dev servers in the card (ChatView): a forwarded page's subtitle lists them (#150).
     var choosePreview: ((PreviewOption) -> Void)? = nil
+    @State private var activeURL: URL
     @State private var title = ""
     @State private var choosing = false
     @State private var chosen: PreviewOption?
+    @State private var childLink: LinkTarget?
     @State private var editing: ContextRef?
     @State private var instruction = ""
     /// Opens full screen (2026-10-28: half a screen was too little to read); pull down to 0.6 to see the chat again.
     @State private var detent: PresentationDetent = .large
+    #if os(iOS)
+    @State private var previewMode = PreviewCardModeState()
+    @State private var streamReloadToken = 0
+    @State private var streamCopyURL: String? = nil
+    #endif
+
+    init(target: LinkTarget, key: SessionKey? = nil, choosePreview: ((PreviewOption) -> Void)? = nil) {
+        self.target = target
+        self.key = key
+        self.choosePreview = choosePreview
+        _activeURL = State(initialValue: target.url)
+    }
 
     /// Feishu links with a native view (documents, company-feed posts), while the hub has them.
     private var feishuRoute: FeishuRoute? { FeishuLinks.route(target.url, lark: model.larkFeatures, manager: target.manager) }
@@ -166,8 +217,24 @@ struct LinkSheet: View {
             } else {
                 #if os(iOS)
                 if let key, target.forwarded != nil {
-                    // A machine's dev server from a chat: the preview's bar under it (#150).
-                    PreviewPage(url: target.url, key: key, title: $title) { selected, kind in pick(selected, kind: kind) }
+                    // A machine's dev server from a chat: the preview's bar under it (#150), with optional computer stream mode.
+                    PreviewPage(
+                        url: activeURL,
+                        key: key,
+                        title: $title,
+                        forwardedLabel: target.forwarded,
+                        modeState: previewMode,
+                        hubHasPreview: hubHasPreview,
+                        streamReloadToken: streamReloadToken,
+                        streamCopyURL: $streamCopyURL,
+                        onSyncDirectURL: { updated in
+                            if updated != activeURL { activeURL = updated }
+                        },
+                        onRetry: { reloadPage() },
+                        onRetryAfterReprobe: { reloadPage(clearReprobe: false) },
+                        onOpenExternal: { openExternalLink($0) },
+                        onReprobePort: { await model.reprobeForwardedPort($0) }
+                    ) { selected, kind in pick(selected, kind: kind) }
                 } else {
                     page
                 }
@@ -181,6 +248,23 @@ struct LinkSheet: View {
         .presentationBackground(Theme.pageBackground) // pages with a clear background let the chat show through
         .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.6))) // the chat stays usable behind
         .presentationContentInteraction(.resizes) // a swipe up grows the sheet before it scrolls the page
+        .onChange(of: target.url) { _, next in
+            activeURL = next
+            #if os(iOS)
+            previewMode = PreviewCardModeState()
+            streamCopyURL = nil
+            #endif
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            #if os(iOS)
+            let isDirect = previewMode.mode == .direct
+            #else
+            let isDirect = true
+            #endif
+            if newPhase == .active, target.forwarded != nil, isDirect {
+                Task { await ensureForwardedReady(reloadIfMoved: true) }
+            }
+        }
         #if os(iOS)
         .sheet(isPresented: $choosing, onDismiss: {
             if let o = chosen { chosen = nil; choosePreview?(o) }
@@ -190,6 +274,9 @@ struct LinkSheet: View {
             }
         }
         #endif
+        .sheet(item: $childLink) { child in
+            LinkSheet(target: child, key: key)
+        }
         .alert("Have an Agent Edit This", isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
             TextField(String(localized: "How should it change?"), text: $instruction)
             Button("Cancel", role: .cancel) { instruction = "" }
@@ -200,22 +287,57 @@ struct LinkSheet: View {
     }
 
     private var page: some View {
-        PooledWebView(url: target.url, title: $title) { selected, kind in pick(selected, kind: kind) }
+        WebPageView(
+            url: activeURL,
+            forwardedLabel: target.forwarded,
+            title: $title,
+            onRetry: { reloadPage() },
+            onRetryAfterReprobe: { reloadPage(clearReprobe: false) },
+            onOpenExternal: { openExternalLink($0) },
+            onReprobePort: reprobePort
+        ) { selected, kind in pick(selected, kind: kind) }
             .ignoresSafeArea(.container, edges: .bottom) // full screen: the page runs under the home indicator
     }
 
-    /// A forwarded page whose chat's hub has previews: its subtitle lists the session's other servers.
-    private var canChoose: Bool {
+    /// A forwarded page's port check, typed apart: Xcode 26.0 cannot infer the async closure inside the ternary.
+    private var reprobePort: ((PortForwarder.Key) async -> PortPresence.ReprobeOutcome)? {
+        guard target.forwarded != nil else { return nil }
+        let model = model
+        return { await model.reprobeForwardedPort($0) }
+    }
+
+    private var hubHasPreview: Bool {
         #if os(iOS)
-        guard let key, target.forwarded != nil, choosePreview != nil else { return false }
+        guard let key else { return false }
         return model.features(key.group).contains(PreviewLogic.feature)
         #else
         false
         #endif
     }
 
+    /// A forwarded page whose chat's hub has previews: its subtitle lists the session's other servers.
+    private var canChoose: Bool {
+        #if os(iOS)
+        guard key != nil, target.forwarded != nil, choosePreview != nil else { return false }
+        return hubHasPreview
+        #else
+        false
+        #endif
+    }
+
+    #if os(iOS)
+    private var previewMachineName: String {
+        guard let key else { return "" }
+        return model.machine(key.machineRef)?.title ?? key.machineID
+    }
+    #endif
+
     private var header: some View {
         HStack(spacing: Theme.Space.m) {
+            // The way out first, as on every presented page (#9653); the page's own actions after the title.
+            Button { dismiss() } label: { ThemedIcon(Theme.Icon.close).sheetBarLabel() }
+                .accessibilityLabel("Close")
+                .accessibilityIdentifier("link-close")
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 Text(title.isEmpty ? (isFeishuDoc ? String(localized: "Lark Doc") : feishuRoute != nil ? String(localized: "Moments") : (target.forwarded != nil ? nil : target.url.host) ?? String(localized: "Web Pages")) : title)
                     .font(Theme.Font.secondaryStrong).lineLimit(1)
@@ -247,17 +369,43 @@ struct LinkSheet: View {
                     .accessibilityLabel("Add this document as context")
             }
             if feishuRoute == nil {
-                Button { Haptics.tap(); WebViewPool.shared.reload(target.url) } label: { ThemedIcon(Theme.Icon.reload) }
+                Button {
+                    Haptics.tap()
+                    #if os(iOS)
+                    if previewMode.mode == .stream {
+                        streamReloadToken += 1
+                    } else {
+                        reloadPage()
+                    }
+                    #else
+                    reloadPage()
+                    #endif
+                } label: { ThemedIcon(Theme.Icon.reload) }
                     .accessibilityLabel("Refresh")
                     .accessibilityIdentifier("link-reload")
             }
             Menu {
-                Button { UIPasteboard.general.url = target.url; Haptics.success() } label: { Label("Copy Link", systemImage: Theme.Icon.link) }
+                Button {
+                    #if os(iOS)
+                    if previewMode.mode == .stream, let copy = streamCopyURL {
+                        UIPasteboard.general.string = copy
+                    } else {
+                        UIPasteboard.general.url = activeURL
+                    }
+                    #else
+                    UIPasteboard.general.url = activeURL
+                    #endif
+                    Haptics.success()
+                } label: { Label("Copy Link", systemImage: Theme.Icon.link) }
+                #if os(iOS)
+                if key != nil, target.forwarded != nil, hubHasPreview {
+                    previewModeMenuItems
+                }
+                #endif
                 if target.forwarded == nil { browserItems } // the phone's loopback means nothing to another app
             } label: { ThemedIcon(Theme.Icon.moreMenu) }
-            Button { dismiss() } label: { ThemedIcon(Theme.Icon.clear).symbolRenderingMode(.hierarchical) }
-                .accessibilityLabel("Close")
-                .accessibilityIdentifier("link-close")
+                .accessibilityLabel("More")
+                .accessibilityIdentifier("link-more")
         }
         .font(Theme.Font.title)
         .padding(.horizontal, Theme.Space.l)
@@ -270,13 +418,47 @@ struct LinkSheet: View {
     }
 
     @ViewBuilder private var browserItems: some View {
-        #if os(iOS) || os(visionOS)
         Button { UIApplication.shared.open(target.url) } label: { Label("Open in Safari", systemImage: Theme.Icon.safari) }
-        #else
-        Button { UIApplication.shared.open(target.url) } label: { Label("Open in Browser", systemImage: Theme.Icon.safari) }
-        #endif
         ShareLink(item: target.url) { Label("Share", systemImage: Theme.Icon.share) }
     }
+
+    #if os(iOS)
+    @ViewBuilder private var previewModeMenuItems: some View {
+        if previewMode.mode == .stream {
+            Button {
+                Haptics.tap()
+                previewMode.switchToDirectManually()
+            } label: {
+                Label(String(localized: "View directly"), systemImage: Theme.Icon.phone)
+            }
+            .accessibilityIdentifier("preview-switch-direct")
+        } else if previewMode.canOfferStream(hubHasPreview: hubHasPreview) {
+            Button {
+                Haptics.tap()
+                previewMode.switchToStreamManually(hubHasPreview: hubHasPreview)
+            } label: {
+                Label(String(localized: "View through the computer"), systemImage: Theme.Icon.screen)
+            }
+            .accessibilityIdentifier("preview-switch-stream")
+        } else if let unavailable = previewMode.streamUnavailable {
+            Section {
+                Button {} label: {
+                    Label(unavailableStreamMenuNote(unavailable), systemImage: Theme.Icon.info)
+                }
+                .disabled(true)
+            }
+        }
+    }
+
+    private func unavailableStreamMenuNote(_ reason: PreviewStreamUnavailableReason) -> String {
+        switch reason {
+        case .noBrowser:
+            String(localized: "View through the computer unavailable: no browser on \(previewMachineName)")
+        case .nodeOutdated:
+            String(localized: "View through the computer unavailable: update Persona on \(previewMachineName)")
+        }
+    }
+    #endif
 
     private func pick(_ text: String, kind: String) {
         guard let key else {
@@ -303,12 +485,527 @@ struct LinkSheet: View {
         instruction = ""
         editing = nil
     }
+
+    /// Rebuilds an invalidated loopback forward listener if needed before reloading the page.
+    private func reloadPage(clearReprobe: Bool = true) {
+        guard target.forwarded != nil || PortForwarder.shared.key(for: activeURL) != nil else {
+            WebViewPool.shared.reload(activeURL, clearReprobe: clearReprobe)
+            return
+        }
+        let currentURL = activeURL
+        Task {
+            PortForwarder.shared.clearError(for: currentURL)
+            do {
+                let readyURL = try await PortForwarder.shared.ensureReady(for: currentURL)
+                if readyURL != currentURL { activeURL = readyURL }
+                WebViewPool.shared.reload(currentURL, at: readyURL, clearReprobe: clearReprobe)
+            } catch {
+                WebViewPool.shared.existing(for: currentURL)?.pageState.recordFailure(.from(portError: .listenerFailed))
+            }
+        }
+    }
+
+    private func ensureForwardedReady(reloadIfMoved: Bool) async {
+        let currentURL = activeURL
+        guard let readyURL = try? await PortForwarder.shared.ensureReady(for: currentURL) else { return }
+        if readyURL != currentURL {
+            activeURL = readyURL
+            if reloadIfMoved { WebViewPool.shared.reload(currentURL, at: readyURL) }
+        }
+    }
+
+    /// Handles external links opened via `target="_blank"` or `window.open` using the existing in-app link rules.
+    private func openExternalLink(_ url: URL) {
+        if let opened = model.openOwnLink(url) {
+            if case .sheet(let page) = opened { model.linkSheet = page }
+            return
+        }
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
+        childLink = LinkTarget(url: url, manager: target.manager)
+    }
 }
 
 // MARK: - Web views
 
+/// Session-scoped in-memory trust for self-signed certificates on loopback ports forwarded by `PortForwarder`.
+/// Never persisted to disk; only matches the exact `(host, port)` and leaf certificate fingerprint the user confirmed.
+@MainActor
+final class LoopbackCertificateTrustStore {
+    static let shared = LoopbackCertificateTrustStore()
+    private var trusted: [String: Set<Data>] = [:]
+
+    func isTrusted(host: String, port: Int, trust: SecTrust) -> Bool {
+        guard let digest = Self.leafDigest(of: trust) else { return false }
+        return trusted[Self.key(host: host, port: port)]?.contains(digest) == true
+    }
+
+    func trust(host: String, port: Int, trust: SecTrust) {
+        guard let digest = Self.leafDigest(of: trust) else { return }
+        trusted[Self.key(host: host, port: port), default: []].insert(digest)
+    }
+
+    func reset() { trusted = [:] }
+
+    private static func key(host: String, port: Int) -> String { "\(host.lowercased()):\(port)" }
+
+    private static func leafDigest(of trust: SecTrust) -> Data? {
+        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+              let leaf = chain.first else { return nil }
+        let der = SecCertificateCopyData(leaf) as Data
+        return Data(SHA256.hash(data: der))
+    }
+}
+
+/// Evaluates system TLS trust off the main actor (docs/apple/performance.md P1) with network fetches disabled.
+private nonisolated func evaluateLoopbackTrustOffMain(_ trust: SecTrust) async -> Bool {
+    // Boxed: Xcode 26.0 rejects a `nonisolated(unsafe)` capture in a `sending` closure.
+    let ref = UncheckedTrust(trust)
+    return await Task.detached(priority: .userInitiated) {
+        SecTrustSetNetworkFetchAllowed(ref.trust, false)
+        return SecTrustEvaluateWithError(ref.trust, nil)
+    }.value
+}
+
+/// The trust object handed to the detached evaluation, which alone touches it.
+private nonisolated struct UncheckedTrust: @unchecked Sendable {
+    let trust: SecTrust
+    init(_ trust: SecTrust) { self.trust = trust }
+}
+
+/// User-facing error rendered over a failed or terminated WebView using `EmptyStateView`.
+struct WebPageError: Equatable {
+    var symbol: String
+    var title: String
+    var message: String
+    var kind: PreviewDirectFailureKind = .other
+
+    @MainActor static func from(portError: PortForwardError) -> WebPageError {
+        WebPageError(
+            symbol: portError.symbol,
+            title: portError.title,
+            message: portError.message,
+            kind: .from(portError: portError)
+        )
+    }
+
+    @MainActor static var declinedSelfSigned: WebPageError {
+        WebPageError(
+            symbol: Theme.Icon.error,
+            title: String(localized: "Untrusted Local Certificate"),
+            message: String(localized: "This dev server uses a self-signed certificate that wasn't trusted. Tap Retry if you want to trust it for this session."),
+            kind: .declinedSelfSigned
+        )
+    }
+
+    @MainActor static var timedOut: WebPageError {
+        WebPageError(
+            symbol: Theme.Icon.error,
+            title: String(localized: "Request Timed Out"),
+            message: String(localized: "The page took too long to respond. Try again."),
+            kind: .timedOut
+        )
+    }
+
+    @MainActor static var processTerminated: WebPageError {
+        WebPageError(
+            symbol: Theme.Icon.error,
+            title: String(localized: "Page Reload Needed"),
+            message: String(localized: "The web page stopped unexpectedly. Tap Retry to load it again."),
+            kind: .processTerminated
+        )
+    }
+
+    @MainActor static func from(navigationError error: Error, forwardedKey: PortForwarder.Key?, declinedSelfSigned: Bool) -> WebPageError {
+        if declinedSelfSigned { return .declinedSelfSigned }
+        if let forwardedKey, let recorded = PortForwarder.shared.forward(forwardedKey)?.lastError {
+            return .from(portError: recorded)
+        }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case NSURLErrorNotConnectedToInternet:
+                return WebPageError(
+                    symbol: Theme.Icon.offline,
+                    title: String(localized: "No Internet Connection"),
+                    message: String(localized: "Check your network connection and try again."),
+                    kind: .noInternet
+                )
+            case NSURLErrorTimedOut:
+                return .timedOut
+            case NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasUnknownRoot,
+                 NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateNotYetValid,
+                 NSURLErrorSecureConnectionFailed:
+                return WebPageError(
+                    symbol: Theme.Icon.error,
+                    title: String(localized: "Certificate Not Trusted"),
+                    message: String(localized: "This site's security certificate isn't trusted."),
+                    kind: .tlsUntrusted
+                )
+            case NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost:
+                if forwardedKey != nil {
+                    return WebPageError(
+                        symbol: Theme.Icon.error,
+                        title: String(localized: "Couldn't Open Preview"),
+                        message: String(localized: "Couldn't reach the server on your computer. Make sure it's still running and try again."),
+                        kind: .connectionLost
+                    )
+                }
+                return WebPageError(
+                    symbol: Theme.Icon.error,
+                    title: String(localized: "Couldn't Load Page"),
+                    message: String(localized: "Couldn't connect to this page. Check your connection and try again."),
+                    kind: .connectionLost
+                )
+            default:
+                break
+            }
+        }
+        return WebPageError(
+            symbol: Theme.Icon.error,
+            title: String(localized: "Couldn't Load Page"),
+            message: error.localizedDescription,
+            kind: .other
+        )
+    }
+}
+
+/// Coalesces concurrent TLS challenges for one forwarded `host:port` and guarantees every WebKit completion handler runs
+/// once (defaulting to `.cancelAuthenticationChallenge` if dismissed unanswered).
+@MainActor
+final class LoopbackTrustPrompt: Identifiable {
+    let id = UUID()
+    let host: String
+    let port: Int
+    let displayLabel: String
+    let trust: SecTrust
+    private var completions: [@MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void]
+    private var resolved = false
+
+    init(host: String, port: Int, displayLabel: String, trust: SecTrust,
+         completion: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        self.host = host
+        self.port = port
+        self.displayLabel = displayLabel
+        self.trust = trust
+        self.completions = [completion]
+    }
+
+    func append(_ completion: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if resolved {
+            completion(.cancelAuthenticationChallenge, nil)
+        } else {
+            completions.append(completion)
+        }
+    }
+
+    func resolve(trust allow: Bool) {
+        guard !resolved else { return }
+        resolved = true
+        let pending = completions
+        completions = []
+        if allow {
+            LoopbackCertificateTrustStore.shared.trust(host: host, port: port, trust: trust)
+            let cred = URLCredential(trust: trust)
+            for done in pending { done(.useCredential, cred) }
+        } else {
+            for done in pending { done(.cancelAuthenticationChallenge, nil) }
+        }
+    }
+
+    deinit {
+        if !resolved {
+            let pending = completions
+            Task { @MainActor in
+                for done in pending { done(.cancelAuthenticationChallenge, nil) }
+            }
+        }
+    }
+}
+
+/// Safe single-shot completion wrappers for `WKUIDelegate` JavaScript dialogs so WebKit never crashes on sheet teardown.
+@MainActor
+final class WebDialog: Identifiable {
+    enum Kind {
+        case alert(message: String, done: () -> Void)
+        case confirm(message: String, done: (Bool) -> Void)
+        case prompt(message: String, defaultText: String, done: (String?) -> Void)
+    }
+
+    let id = UUID()
+    let kind: Kind
+    private var resolved = false
+
+    init(_ kind: Kind) { self.kind = kind }
+
+    func finishAlert() {
+        guard !resolved, case .alert(_, let done) = kind else { return }
+        resolved = true
+        done()
+    }
+
+    func finishConfirm(_ accepted: Bool) {
+        guard !resolved, case .confirm(_, let done) = kind else { return }
+        resolved = true
+        done(accepted)
+    }
+
+    func finishPrompt(_ value: String?) {
+        guard !resolved, case .prompt(_, _, let done) = kind else { return }
+        resolved = true
+        done(value)
+    }
+
+    func cancelWithDefault() {
+        guard !resolved else { return }
+        resolved = true
+        switch kind {
+        case .alert(_, let done): done()
+        case .confirm(_, let done): done(false)
+        case .prompt(_, _, let done): done(nil)
+        }
+    }
+
+    deinit {
+        if !resolved {
+            let k = kind
+            Task { @MainActor in
+                switch k {
+                case .alert(_, let done): done()
+                case .confirm(_, let done): done(false)
+                case .prompt(_, _, let done): done(nil)
+                }
+            }
+        }
+    }
+}
+
+/// Observable per-WebView error, TLS prompt, and JS dialog state bridged from `WKNavigationDelegate` and `WKUIDelegate`.
+@MainActor @Observable
+final class WebPageState {
+    var loadError: WebPageError?
+    var pendingTrustPrompt: LoopbackTrustPrompt?
+    var pendingDialog: WebDialog?
+    var awaitingCommit = false
+    @ObservationIgnored var dialogQueue: [WebDialog] = []
+    @ObservationIgnored var initialURL: URL?
+    @ObservationIgnored var forwardedLabel: String?
+    @ObservationIgnored var isPresented = false
+    @ObservationIgnored var declinedSelfSigned = false
+    @ObservationIgnored var didReprobeCachedPort = false
+    @ObservationIgnored var onRetry: (() -> Void)?
+    @ObservationIgnored var onRetryAfterReprobe: (() -> Void)?
+    @ObservationIgnored var onFailure: ((WebPageError) -> Void)?
+    @ObservationIgnored var onCommitted: (() -> Void)?
+    @ObservationIgnored var onOpenExternalURL: ((URL) -> Void)?
+    @ObservationIgnored var onReprobePort: ((PortForwarder.Key) async -> PortPresence.ReprobeOutcome)?
+
+    func resetForReload(clearReprobe: Bool = true) {
+        loadError = nil
+        awaitingCommit = true
+        declinedSelfSigned = false
+        if clearReprobe { didReprobeCachedPort = false }
+    }
+
+    func recordFailure(_ error: WebPageError) {
+        awaitingCommit = false
+        loadError = error
+        onFailure?(error)
+    }
+
+    func enqueueDialog(_ dialog: WebDialog) {
+        if pendingDialog == nil {
+            pendingDialog = dialog
+        } else {
+            dialogQueue.append(dialog)
+        }
+    }
+
+    func advanceDialog() {
+        pendingDialog = dialogQueue.isEmpty ? nil : dialogQueue.removeFirst()
+    }
+
+    func dismissPendingPrompts() {
+        pendingTrustPrompt?.resolve(trust: false)
+        pendingTrustPrompt = nil
+        pendingDialog?.cancelWithDefault()
+        pendingDialog = nil
+        for queued in dialogQueue { queued.cancelWithDefault() }
+        dialogQueue = []
+    }
+}
+
+/// Navigation and UI delegate installed on every `SelectableWebView` to surface errors, confirm loopback self-signed
+/// certificates, route `_blank` links, and present native JS dialogs.
+@MainActor
+final class WebViewBridge: NSObject, WKNavigationDelegate, WKUIDelegate {
+    weak var webView: SelectableWebView?
+    let state: WebPageState
+
+    init(webView: SelectableWebView, state: WebPageState) {
+        self.webView = webView
+        self.state = state
+    }
+
+    // MARK: WKNavigationDelegate
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        state.loadError = nil
+        state.awaitingCommit = true
+        state.declinedSelfSigned = false
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        state.loadError = nil
+        state.awaitingCommit = false
+        state.didReprobeCachedPort = false
+        state.onCommitted?()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        state.loadError = nil
+        state.awaitingCommit = false
+        state.didReprobeCachedPort = false
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleNavigationFailure(webView, error: error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleNavigationFailure(webView, error: error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        state.recordFailure(.processTerminated)
+    }
+
+    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
+                 completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let serverTrust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        let host = challenge.protectionSpace.host
+        let port = challenge.protectionSpace.port
+        // Security boundary: ONLY loopback ports owned by PortForwarder may prompt for self-signed cert trust.
+        // Every other host always follows system default TLS validation.
+        guard PortForwarder.shared.isForwardedLoopback(host: host, port: port) else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        if LoopbackCertificateTrustStore.shared.isTrusted(host: host, port: port, trust: serverTrust) {
+            completionHandler(.useCredential, URLCredential(trust: serverTrust))
+            return
+        }
+        nonisolated(unsafe) let trustRef = serverTrust
+        Task { @MainActor [weak self] in
+            if await evaluateLoopbackTrustOffMain(trustRef) {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            guard let self, self.state.isPresented else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            if LoopbackCertificateTrustStore.shared.isTrusted(host: host, port: port, trust: trustRef) {
+                completionHandler(.useCredential, URLCredential(trust: trustRef))
+                return
+            }
+            if let existing = self.state.pendingTrustPrompt,
+               existing.host.caseInsensitiveCompare(host) == .orderedSame,
+               existing.port == port {
+                existing.append(completionHandler)
+                return
+            }
+            let label = self.state.forwardedLabel ?? "\(host):\(port)"
+            self.state.pendingTrustPrompt = LoopbackTrustPrompt(
+                host: host,
+                port: port,
+                displayLabel: label,
+                trust: trustRef,
+                completion: completionHandler
+            )
+        }
+    }
+
+    private func handleNavigationFailure(_ webView: WKWebView, error: Error) {
+        let ns = error as NSError
+        if ns.domain == "WebKitErrorDomain" && ns.code == 102 { return } // Frame load interrupted by policy/redirect
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled {
+            if state.declinedSelfSigned && state.loadError == nil {
+                state.recordFailure(.declinedSelfSigned)
+            }
+            return
+        }
+        let failingURL = (ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ?? webView.url ?? state.initialURL
+        let forwardedKey = failingURL.flatMap { PortForwarder.shared.key(for: $0) }
+        if let forwardedKey, !state.declinedSelfSigned, !state.didReprobeCachedPort, let reprobe = state.onReprobePort {
+            state.didReprobeCachedPort = true
+            let capturedError = error
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let outcome = await reprobe(forwardedKey)
+                if outcome == .live {
+                    if let retryOnce = self.state.onRetryAfterReprobe {
+                        retryOnce()
+                    } else {
+                        self.state.onRetry?()
+                    }
+                } else {
+                    self.state.recordFailure(WebPageError.from(
+                        navigationError: capturedError,
+                        forwardedKey: forwardedKey,
+                        declinedSelfSigned: self.state.declinedSelfSigned
+                    ))
+                }
+            }
+            return
+        }
+        state.recordFailure(WebPageError.from(
+            navigationError: error,
+            forwardedKey: forwardedKey,
+            declinedSelfSigned: state.declinedSelfSigned
+        ))
+    }
+
+    // MARK: WKUIDelegate
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard let url = navigationAction.request.url else { return nil }
+        if PortForwarder.shared.isLoopbackURL(url) {
+            webView.load(navigationAction.request)
+        } else {
+            state.onOpenExternalURL?(url)
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor () -> Void) {
+        guard state.isPresented else { completionHandler(); return }
+        state.enqueueDialog(WebDialog(.alert(message: message, done: completionHandler)))
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor (Bool) -> Void) {
+        guard state.isPresented else { completionHandler(false); return }
+        state.enqueueDialog(WebDialog(.confirm(message: message, done: completionHandler)))
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping @MainActor (String?) -> Void) {
+        guard state.isPresented else { completionHandler(nil); return }
+        state.enqueueDialog(WebDialog(.prompt(message: prompt, defaultText: defaultText ?? "", done: completionHandler)))
+    }
+}
+
 /// WKWebViews kept warm: the links of the latest answers load in the background, so opening one shows a finished
-/// page. All share the default (on-disk) website data store, so assets and logins carry over.
+/// page. A link the user opens loads in the default (on-disk) website data store, so its assets and logins carry over.
+/// A preloaded one loads in an in-memory store instead, seeded with the default store's cookies so signed-in sites
+/// still preload signed in: preloads of pages nobody opened had filled WebKit's disk cache (760 MB on one phone, #8352).
 /// On iPhone, iPad and Vision Pro a view serves one opening of its link: once a sheet has shown it, the pool lets it go
 /// (`release`, from `PooledWebView`), so a later tap on the link starts on the link's own page with no back/forward
 /// history, not where the last opening was left (#4074).
@@ -321,9 +1018,14 @@ final class WebViewPool {
     private let config: WKWebViewConfiguration = {
         let c = WKWebViewConfiguration()
         c.websiteDataStore = .default()
-        #if os(iOS) || os(visionOS)
         c.allowsInlineMediaPlayback = true
-        #endif
+        return c
+    }()
+    /// Preloads' store: in memory only, gone with the process.
+    private let preloadConfig: WKWebViewConfiguration = {
+        let c = WKWebViewConfiguration()
+        c.websiteDataStore = .nonPersistent()
+        c.allowsInlineMediaPlayback = true
         return c
     }()
 
@@ -334,15 +1036,25 @@ final class WebViewPool {
         let key = url.absoluteString
         if let v = views[key] {
             touch(key)
-            if Self.isLoopback(url), !v.isLoading { v.load(Self.request(url)) }
+            if Self.isLoopback(url), !v.isLoading {
+                v.pageState.resetForReload()
+                v.load(Self.request(url))
+            }
             return v
         }
-        let v = SelectableWebView(frame: .zero, configuration: config)
-        #if os(iOS) || os(visionOS)
+        return make(url, configuration: config)
+    }
+
+    private func make(_ url: URL, configuration: WKWebViewConfiguration) -> SelectableWebView {
+        let key = url.absoluteString
+        let v = SelectableWebView(frame: .zero, configuration: configuration)
+        v.pageState.initialURL = url
         v.scrollView.showsVerticalScrollIndicator = false
         v.scrollView.showsHorizontalScrollIndicator = false
-        #endif
         v.allowsBackForwardNavigationGestures = true
+        #if os(iOS)
+        CallMediaGuard.shared.register(v) // a page's media stays still while a system call is live
+        #endif
         v.load(Self.request(url))
         views[key] = v
         touch(key)
@@ -357,18 +1069,39 @@ final class WebViewPool {
     /// (#4074). A machine's dev server is asked only when its page is opened, as before. A view the pool no longer
     /// holds (pushed out by newer links while it was shown) changes nothing.
     func release(_ v: WKWebView, for url: URL) {
+        if let selectable = v as? SelectableWebView {
+            selectable.pageState.isPresented = false
+            selectable.pageState.dismissPendingPrompts()
+        }
         let key = url.absoluteString
         guard views[key] === v else { return }
+        // A sign-in done on a preloaded page is kept: its cookies go to the default store.
+        let store = v.configuration.websiteDataStore
+        if store === preloadConfig.websiteDataStore { Task { await Self.copyCookies(from: store, to: .default()) } }
         views[key] = nil
         order.removeAll { $0 == key }
         if !Self.isLoopback(url) { _ = view(for: url) }
     }
 
     /// The sheet's Refresh: the page again from the server, not from the cache. A view that never got a page (its first
-    /// load failed: `url` is nil) loads it afresh.
-    func reload(_ url: URL) {
-        guard let v = views[url.absoluteString] else { return }
-        if v.url == nil { v.load(Self.request(url)) } else { v.reloadFromOrigin() }
+    /// load failed: `url` is nil or an error overlay is shown) loads it afresh; if a rebuilt listener moved to a new
+    /// local port (`newURL`), re-keys the pooled view and loads `newURL`.
+    func reload(_ url: URL, at newURL: URL? = nil, clearReprobe: Bool = true) {
+        let oldKey = url.absoluteString
+        guard let v = views[oldKey] else { return }
+        let hadError = v.pageState.loadError != nil
+        v.pageState.resetForReload(clearReprobe: clearReprobe)
+        if let newURL, newURL != url {
+            let newKey = newURL.absoluteString
+            views[oldKey] = nil
+            order.removeAll { $0 == oldKey }
+            views[newKey] = v
+            touch(newKey)
+            v.pageState.initialURL = newURL
+            v.load(Self.request(newURL))
+            return
+        }
+        if v.url == nil || hadError { v.load(Self.request(url)) } else { v.reloadFromOrigin() }
     }
 
     /// A page seen before paints from disk at once; a machine's dev server (the phone's loopback) is always asked.
@@ -378,12 +1111,24 @@ final class WebViewPool {
         return req
     }
 
-    private static func isLoopback(_ url: URL) -> Bool { ["localhost", "127.0.0.1"].contains(url.host() ?? "") }
+    private static func isLoopback(_ url: URL) -> Bool {
+        ["localhost", "127.0.0.1", "::1", "[::1]"].contains((url.host(percentEncoded: false) ?? "").lowercased())
+    }
 
     /// Starts loading links that may be opened soon (not the ones a native Feishu view opens).
     func preload(_ urls: [URL]) {
         let lark = AppModel.shared.larkFeatures
-        for u in urls.prefix(3) where views[u.absoluteString] == nil && FeishuLinks.route(u, lark: lark) == nil { _ = view(for: u) }
+        let wanted = urls.prefix(3).filter { views[$0.absoluteString] == nil && FeishuLinks.route($0, lark: lark) == nil }
+        guard !wanted.isEmpty else { return }
+        Task {
+            await Self.copyCookies(from: .default(), to: preloadConfig.websiteDataStore)
+            for u in wanted where views[u.absoluteString] == nil { _ = make(u, configuration: preloadConfig) }
+        }
+    }
+
+    /// Every cookie of one store set in another (an existing cookie of the same name, domain and path is replaced).
+    private static func copyCookies(from: WKWebsiteDataStore, to: WKWebsiteDataStore) async {
+        for c in await from.httpCookieStore.allCookies() { await to.httpCookieStore.setCookie(c) }
     }
 
     private func touch(_ key: String) {
@@ -391,16 +1136,29 @@ final class WebViewPool {
         order.append(key)
         while order.count > limit {
             let old = order.removeFirst()
+            views[old]?.pageState.dismissPendingPrompts()
             views[old]?.removeFromSuperview()
             views[old] = nil
         }
     }
 }
 
-#if os(iOS) || os(visionOS)
-/// A WKWebView whose selection menu has Edit with AI and Add as Context.
+/// A WKWebView whose selection menu has Edit with AI and Add as Context, with navigation/error/TLS/UI delegates attached.
 final class SelectableWebView: WKWebView {
     var onPick: ((String, String) -> Void)?
+    let pageState = WebPageState()
+    private var bridge: WebViewBridge?
+
+    override init(frame: CGRect, configuration: WKWebViewConfiguration) {
+        super.init(frame: frame, configuration: configuration)
+        let b = WebViewBridge(webView: self, state: pageState)
+        bridge = b
+        navigationDelegate = b
+        uiDelegate = b
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func buildMenu(with builder: any UIMenuBuilder) {
         super.buildMenu(with: builder)
@@ -420,27 +1178,243 @@ final class SelectableWebView: WKWebView {
     }
 }
 
+/// Pooled WebView wrapped with its design-system error overlay, loopback self-signed certificate confirmation, and
+/// native JavaScript alert/confirm/prompt dialogs.
+struct WebPageView: View {
+    var url: URL
+    var forwardedLabel: String? = nil
+    @Binding var title: String
+    var nav: WebNav? = nil
+    var canFallbackToStream: ((WebPageError) -> Bool)? = nil
+    var onSwitchToStream: (() -> Void)? = nil
+    var onDirectFailure: ((WebPageError) -> Void)? = nil
+    var onDirectCommitted: (() -> Void)? = nil
+    var onRetry: () -> Void
+    var onRetryAfterReprobe: (() -> Void)? = nil
+    var onOpenExternal: (URL) -> Void
+    var onReprobePort: ((PortForwarder.Key) async -> PortPresence.ReprobeOutcome)? = nil
+    var onPick: (String, String) -> Void
+    @State private var pageState: WebPageState?
+    @State private var promptInput = ""
+
+    /// Bounded direct-load watchdog: if a forwarded page stalls without committing (and no TLS prompt is up), treat it
+    /// as timed out so computer-stream fallback can take over cleanly.
+    private static let directLoadTimeout: Duration = .seconds(15)
+
+    private var activeAlertMessage: String? {
+        if case .alert(let msg, _) = pageState?.pendingDialog?.kind { return msg }
+        return nil
+    }
+
+    private var activeConfirmMessage: String? {
+        if case .confirm(let msg, _) = pageState?.pendingDialog?.kind { return msg }
+        return nil
+    }
+
+    private var activePromptMessage: String? {
+        if case .prompt(let msg, _, _) = pageState?.pendingDialog?.kind { return msg }
+        return nil
+    }
+
+    private var directWatchdogActive: Bool {
+        onDirectFailure != nil
+            && (pageState?.awaitingCommit == true)
+            && pageState?.loadError == nil
+            && pageState?.pendingTrustPrompt == nil
+    }
+
+    var body: some View {
+        ZStack {
+            PooledWebView(
+                url: url,
+                title: $title,
+                nav: nav,
+                forwardedLabel: forwardedLabel,
+                onRetry: onRetry,
+                onRetryAfterReprobe: onRetryAfterReprobe,
+                onDirectFailure: onDirectFailure,
+                onDirectCommitted: onDirectCommitted,
+                onOpenExternal: onOpenExternal,
+                onReprobePort: onReprobePort,
+                onPick: onPick,
+                onState: { pageState = $0 }
+            )
+            if let error = pageState?.loadError {
+                let secondary: (title: String, run: () -> Void)? = {
+                    guard let onSwitchToStream, canFallbackToStream?(error) == true else { return nil }
+                    return (title: String(localized: "View through the computer"), run: onSwitchToStream)
+                }()
+                ScrollView {
+                    EmptyStateView(
+                        symbol: error.symbol,
+                        title: error.title,
+                        message: error.message,
+                        action: (title: String(localized: "Retry"), run: onRetry),
+                        tint: Theme.caution,
+                        secondaryAction: secondary
+                    )
+                    .containerRelativeFrame(.vertical)
+                }
+                .background(Theme.pageBackground)
+                .accessibilityIdentifier("webview-error-overlay")
+            }
+        }
+        .task(id: directWatchdogActive) {
+            guard directWatchdogActive else { return }
+            do { try await Task.sleep(for: Self.directLoadTimeout) } catch { return }
+            guard directWatchdogActive, let state = pageState else { return }
+            state.recordFailure(.timedOut)
+        }
+        .alert(
+            String(localized: "Untrusted Local Certificate"),
+            isPresented: Binding(
+                get: { pageState?.pendingTrustPrompt != nil },
+                set: { shown in
+                    if !shown, let p = pageState?.pendingTrustPrompt {
+                        pageState?.declinedSelfSigned = true
+                        p.resolve(trust: false)
+                        pageState?.pendingTrustPrompt = nil
+                        pageState?.recordFailure(.declinedSelfSigned)
+                    }
+                }
+            )
+        ) {
+            Button(String(localized: "Don't Trust"), role: .cancel) {
+                if let p = pageState?.pendingTrustPrompt {
+                    pageState?.declinedSelfSigned = true
+                    p.resolve(trust: false)
+                    pageState?.pendingTrustPrompt = nil
+                    pageState?.recordFailure(.declinedSelfSigned)
+                }
+            }
+            Button(String(localized: "Trust for This Session")) {
+                if let p = pageState?.pendingTrustPrompt {
+                    p.resolve(trust: true)
+                    pageState?.pendingTrustPrompt = nil
+                }
+            }
+        } message: {
+            Text("This certificate is self-signed by the development server on your computer (\(pageState?.pendingTrustPrompt?.displayLabel ?? "")). Trust it only if you started this server. Trust applies only to this port during this session.")
+        }
+        .background {
+            Color.clear
+                .alert(
+                    String(localized: "Page Message"),
+                    isPresented: Binding(
+                        get: { activeAlertMessage != nil },
+                        set: { if !$0 { pageState?.pendingDialog?.finishAlert(); pageState?.advanceDialog() } }
+                    )
+                ) {
+                    Button(String(localized: "OK [In App Tunnel View f867f3]"), role: .cancel) {
+                        pageState?.pendingDialog?.finishAlert()
+                        pageState?.advanceDialog()
+                    }
+                } message: {
+                    Text(activeAlertMessage ?? "")
+                }
+                .background {
+                    Color.clear
+                        .alert(
+                            String(localized: "Confirm"),
+                            isPresented: Binding(
+                                get: { activeConfirmMessage != nil },
+                                set: { if !$0 { pageState?.pendingDialog?.finishConfirm(false); pageState?.advanceDialog() } }
+                            )
+                        ) {
+                            Button(String(localized: "Cancel"), role: .cancel) {
+                                pageState?.pendingDialog?.finishConfirm(false)
+                                pageState?.advanceDialog()
+                            }
+                            Button(String(localized: "OK [Interactive Assistant View Card fac2a6]")) {
+                                pageState?.pendingDialog?.finishConfirm(true)
+                                pageState?.advanceDialog()
+                            }
+                        } message: {
+                            Text(activeConfirmMessage ?? "")
+                        }
+                        .background {
+                            Color.clear
+                                .alert(
+                                    String(localized: "Page Prompt"),
+                                    isPresented: Binding(
+                                        get: { activePromptMessage != nil },
+                                        set: { if !$0 { pageState?.pendingDialog?.finishPrompt(nil); pageState?.advanceDialog() } }
+                                    )
+                                ) {
+                                    TextField("", text: $promptInput)
+                                    Button(String(localized: "Cancel"), role: .cancel) {
+                                        pageState?.pendingDialog?.finishPrompt(nil)
+                                        pageState?.advanceDialog()
+                                    }
+                                    Button(String(localized: "OK [Interactive Assistant View Card fac2a6]")) {
+                                        let value = promptInput
+                                        pageState?.pendingDialog?.finishPrompt(value)
+                                        pageState?.advanceDialog()
+                                    }
+                                } message: {
+                                    Text(activePromptMessage ?? "")
+                                }
+                        }
+                }
+        }
+        .onChange(of: pageState?.pendingDialog?.id) { _, _ in
+            if case .prompt(_, let defaultText, _) = pageState?.pendingDialog?.kind {
+                promptInput = defaultText
+            }
+        }
+    }
+}
+
 struct PooledWebView: UIViewRepresentable {
     var url: URL
     @Binding var title: String
     /// Told where the page is (the preview's bar, #150).
     var nav: WebNav? = nil
+    var forwardedLabel: String? = nil
+    var onRetry: (() -> Void)? = nil
+    var onRetryAfterReprobe: (() -> Void)? = nil
+    var onDirectFailure: ((WebPageError) -> Void)? = nil
+    var onDirectCommitted: (() -> Void)? = nil
+    var onOpenExternal: ((URL) -> Void)? = nil
+    var onReprobePort: ((PortForwarder.Key) async -> PortPresence.ReprobeOutcome)? = nil
     var onPick: (String, String) -> Void
+    var onState: ((WebPageState) -> Void)? = nil
 
     func makeUIView(context: Context) -> SelectableWebView {
         let v = WebViewPool.shared.view(for: url)
         v.removeFromSuperview()
         v.onPick = onPick
+        configureState(v)
         context.coordinator.url = url
         context.coordinator.observe(v) { title = $0 }
         nav?.attach(v)
+        let state = v.pageState
+        Task { @MainActor in onState?(state) }
         return v
     }
 
-    func updateUIView(_ v: SelectableWebView, context: Context) { v.onPick = onPick }
+    func updateUIView(_ v: SelectableWebView, context: Context) {
+        v.onPick = onPick
+        context.coordinator.url = url
+        configureState(v)
+    }
+
+    private func configureState(_ v: SelectableWebView) {
+        v.pageState.isPresented = true
+        v.pageState.initialURL = url
+        v.pageState.forwardedLabel = forwardedLabel
+        v.pageState.onRetry = onRetry
+        v.pageState.onRetryAfterReprobe = onRetryAfterReprobe
+        v.pageState.onFailure = onDirectFailure
+        v.pageState.onCommitted = onDirectCommitted
+        v.pageState.onOpenExternalURL = onOpenExternal
+        v.pageState.onReprobePort = onReprobePort
+    }
 
     /// The sheet has closed: this opening's page and history go with it, and the next tap on the link starts fresh (#4074).
     static func dismantleUIView(_ v: SelectableWebView, coordinator: Coordinator) {
+        v.pageState.isPresented = false
+        v.pageState.dismissPendingPrompts()
         if let url = coordinator.url { WebViewPool.shared.release(v, for: url) }
     }
 
@@ -462,7 +1436,6 @@ struct PooledWebView: UIViewRepresentable {
         }
     }
 }
-#endif
 
 // MARK: - In messages
 
@@ -473,6 +1446,9 @@ struct ContextGroup: View {
     var refs: [ContextRef]
     /// The message's id: the row stays put in the chat when it opens or closes (`ChatPin`).
     var key: String
+    /// The side it sits on: under a user's bubble the trailing one; in a left-aligned block (a relayed message) the
+    /// leading one, where the row stays as it opens (#23900).
+    var alignment: HorizontalAlignment = .trailing
     @Environment(\.chatPin) private var pin
     @State private var open = ContextGroup.shownOpen
     @State private var unfold = Unfolding()
@@ -488,7 +1464,7 @@ struct ContextGroup: View {
     }
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: Theme.Space.xs) {
+        VStack(alignment: alignment, spacing: Theme.Space.xs) {
             Button {
                 Haptics.tap()
                 toggleInPlace(pin, pinKey, animation: Theme.Motion.state, unfold: $unfold, closing: open) { open.toggle() }
@@ -496,7 +1472,7 @@ struct ContextGroup: View {
                 HStack(spacing: Theme.Space.sm) {
                     ThemedIcon(refs.count == 1 ? refs[0].icon : Theme.Icon.contexts).font(Theme.Font.label)
                     Text(ContextRef.summary(refs)).font(Theme.Font.labelMedium).lineLimit(1).truncationMode(.middle)
-                    ThemedIcon(open ? Theme.Icon.collapse : Theme.Icon.expand).font(Theme.Font.label)
+                    DisclosureChevron(open: open).font(Theme.Font.label)
                 }
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, Theme.Space.m)
@@ -524,7 +1500,74 @@ struct ContextGroup: View {
                 .unfolding(unfold)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .trailing)
+        .frame(maxWidth: .infinity, alignment: Alignment(horizontal: alignment, vertical: .center))
+        .chatPinned(pinKey)
+    }
+}
+
+/// The line under a side conversation's bubble (#24294): a message Persona passed to an Agent that holds another
+/// conversation's task (`ContextRef.sideRequest`). The bubble holds only the message; the line says it is a separate
+/// request, where "From a card" goes. A tap opens, under it, a sentence in plain words, then the note as the Agent got
+/// it (left out when the message carried only the marker). It opens and closes in place as a context group does.
+struct SideRequestLine: View {
+    var note: String
+    /// The message's row key: the row stays put in the chat when the line opens or closes (`ChatPin`).
+    var key: String
+    @Environment(\.chatPin) private var pin
+    @State private var open = ContextGroup.shownOpen
+    @State private var unfold = Unfolding()
+    private var pinKey: String { "side-request-\(key)" }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: Theme.Space.xs) {
+            Button {
+                Haptics.tap()
+                toggleInPlace(pin, pinKey, animation: Theme.Motion.state, unfold: $unfold, closing: open) { open.toggle() }
+            } label: {
+                HStack(spacing: Theme.Space.xs) {
+                    ThemedIcon(Theme.Icon.messages)
+                    Text("Separate request").lineLimit(1)
+                    DisclosureChevron(open: open)
+                }
+                .font(Theme.Font.caption)
+                .foregroundStyle(.secondary)
+                .frame(minHeight: Theme.Size.tapTarget)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(open ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"))
+            .accessibilityIdentifier("side-request")
+
+            if open {
+                VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                    Text("Persona passed this on separately. It isn't part of the Agent's current task: the Agent answers it first, then goes back to the task.")
+                        .font(Theme.Font.secondary)
+                        .foregroundStyle(.primary)
+                    if !note.isEmpty {
+                        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                            HStack(spacing: Theme.Space.xs) {
+                                ThemedIcon(Theme.Icon.info)
+                                Text("Sent to the Agent")
+                            }
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            Text(note)
+                                .font(Theme.Font.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Theme.Space.l)
+                .padding(.vertical, Theme.Space.m)
+                .scaledFrame(maxWidth: Theme.Size.box380, alignment: .leading)
+                .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+                .unfolding(unfold)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("side-request-detail")
+            }
+        }
         .chatPinned(pinKey)
     }
 }
@@ -549,8 +1592,7 @@ private struct ContextRow: View {
                     Text(ref.label).font(Theme.Font.secondary).foregroundStyle(Color.primary).lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: Theme.Space.s)
                     if ref.text.isEmpty { Text("Empty").font(Theme.Font.label).foregroundStyle(.tertiary).lineLimit(1) }
-                    ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.label).foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(open ? 90 : 0))
+                    DisclosureChevron(open: open).font(Theme.Font.label).foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, Theme.Space.m)
                 .padding(.vertical, Theme.Space.s)
@@ -640,13 +1682,12 @@ struct PickTextSheet: View {
             }
             .navigationTitle("Select Text [Link Sheet 409a5a]")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done [Extension System Presentation c0b3fb]") { dismiss() } } }
+            .toolbar { SheetClose { dismiss() } }
         }
         .presentationDetents([.medium, .large])
     }
 }
 
-#if os(iOS) || os(visionOS)
 struct PickTextView: UIViewRepresentable {
     var text: String
     var actions = PickAction.ai
@@ -690,4 +1731,3 @@ struct PickTextView: UIViewRepresentable {
         }
     }
 }
-#endif

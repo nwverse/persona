@@ -10,7 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 // The hand-off to one Agent run (docs/extensions/secret-providers.md "The hand-off to one Agent run", #3962): after
@@ -49,6 +50,10 @@ type stagedSecrets struct {
 	env      []proto.SecretEnvVar
 	expires  time.Time
 	reserved bool // a start named it: no other start may (secretStage.reserve)
+	// fill: a browser call's values (secret.stage with fill, browser_fill.go), in its items' order: only browser.call
+	// takes them (takeFill), never a start, and they are not hidden in everything the process sends (they may be short).
+	fill   bool
+	values [][]byte
 }
 
 type stageKey struct {
@@ -91,6 +96,13 @@ func randomHex(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// A hand-off's values, kept for its start's ticket; the handler zeroes the params it is handed, as secret.run does.
+func init() {
+	nodeRPC(proto.MethodSecretStage, func(n *Node, _ context.Context, params json.RawMessage) (any, error) {
+		return n.secretStageCall(params)
+	})
+}
+
 // secretStageCall answers secret.stage: to a check, a one-time key; to a hand-off sealed to one, a one-time ticket.
 func (n *Node) secretStageCall(params json.RawMessage) (any, error) {
 	var p proto.SecretStageParams
@@ -108,6 +120,9 @@ func (n *Node) secretStageCall(params json.RawMessage) (any, error) {
 	}
 	s := n.handoffs()
 	now := time.Now()
+	if p.Fill && !p.Check {
+		return s.stageFill(p, now)
+	}
 	if p.Check {
 		s.mu.Lock()
 		s.dropExpired(now)
@@ -199,6 +214,7 @@ func (s *secretStage) dropExpired(now time.Time) {
 	for t, st := range s.staged {
 		if now.After(st.expires) {
 			clearEnv(st.env)
+			clearValues(st.values)
 			delete(s.staged, t)
 		}
 	}
@@ -220,8 +236,9 @@ func (s *secretStage) take(ticket string, use bool) []proto.SecretEnvVar {
 	if !ok {
 		return nil
 	}
-	if !use || !st.reserved || time.Now().After(st.expires) { // only for the start that named it
+	if !use || !st.reserved || st.fill || time.Now().After(st.expires) { // only for the start that named it
 		clearEnv(st.env)
+		clearValues(st.values)
 		return nil
 	}
 	return st.env
@@ -232,7 +249,7 @@ func (s *secretStage) has(ticket string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, ok := s.staged[ticket]
-	return ok && !st.reserved && time.Now().Before(st.expires)
+	return ok && !st.reserved && !st.fill && time.Now().Before(st.expires)
 }
 
 // reserve gives ticket to the start that names it first: false when it is unknown, expired or another start has it.
@@ -240,7 +257,7 @@ func (s *secretStage) reserve(ticket string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, ok := s.staged[ticket]
-	if !ok || st.reserved || time.Now().After(st.expires) {
+	if !ok || st.reserved || st.fill || time.Now().After(st.expires) {
 		return false
 	}
 	st.reserved = true
@@ -581,21 +598,13 @@ func isKey(b []byte, i int) bool {
 	return i < len(b) && b[i] == ':'
 }
 
-// scrubWriter is the node's connection with the values hidden in every line it writes (Serve). rpc.Peer writes
-// one whole line a call.
-type scrubWriter struct {
-	w io.Writer
-	s *secretScrubber
-}
-
-func (w scrubWriter) Write(p []byte) (int, error) {
-	if !w.s.active() {
-		return w.w.Write(p)
+// filter is the node connection's rpc.Peer.LineFilter (Serve): every line it writes with the values hidden, once there
+// are some, just before the line goes out (framed, as its first frame does).
+func (s *secretScrubber) filter(line []byte) []byte {
+	if !s.active() {
+		return line
 	}
-	if _, err := w.w.Write(w.s.line(p)); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return s.line(line)
 }
 
 // scrubBytes is b, raw bytes the node sends as base64 (the full herdr client's), with the handed-over values hidden.
@@ -631,17 +640,56 @@ func (n *Node) scrubB64(data string) string {
 const (
 	secretEnvAgentCode = "secret_env_agent"
 	secretEnvGoneCode  = proto.CodeSecretEnvGone
-	secretEnvAgentText = "secrets can be handed only to a new Claude Code start in a terminal, with a provider added in Persona or plain claude"
+	secretEnvAgentText = "secrets can be handed only to a new Claude Code start in a terminal, with a provider added in Persona, plain claude, " +
+		"a launcher script on PATH or a function or alias of the login shell"
 )
 
-// secretStartProblem is why a start cannot take ticket: only a new Claude Code start whose command personad can exec
-// (a Claude provider added in Persona, or plain claude; not a function from the shell's rc file), with the ticket
-// staged; the start that passes takes the ticket, so no other start may name it.
+// secretLaunch is how a start with a hand-off's values runs its launcher (withSecretTicket): through the managed
+// provider, plain claude, the wrapper script at script (exec'd by personad, no shell between), or, shell, a function
+// or alias of the login shell (personad execs that shell to run it, #20563).
+type secretLaunch struct {
+	managed, plain, shell bool
+	script                string
+}
+
+// secretLaunchOf is how launcher takes a hand-off, false when it cannot: a Claude Code launcher this computer lists
+// (owner decision 2026-12-02: any launcher script, and shell functions and aliases), never another agent or a runtime.
+func (n *Node) secretLaunchOf(launcher string) (secretLaunch, bool) {
+	if l, managed := n.managedLauncher(launcher); managed {
+		return secretLaunch{managed: true}, l.AgentType() == "claude"
+	}
+	if launcher == "claude" {
+		return secretLaunch{plain: true}, true
+	}
+	if !shellcmd.NameRe.MatchString(launcher) {
+		return secretLaunch{}, false
+	}
+	launcherCache.Lock()
+	defer launcherCache.Unlock()
+	for _, l := range launcherCache.list {
+		if l.Name != launcher || l.Agent != "" || l.External != nil {
+			continue
+		}
+		switch l.Source {
+		case "path":
+			if p := launcherCache.scripts[launcher]; filepath.IsAbs(p) {
+				return secretLaunch{script: p}, true
+			}
+		case "", "zshrc":
+			return secretLaunch{shell: true}, true
+		}
+	}
+	return secretLaunch{}, false
+}
+
+// secretStartProblem is why a start cannot take ticket: only a new Claude Code start in a terminal through a launcher
+// that takes one (secretLaunchOf), with the ticket staged; the start that passes takes the ticket, so no other start
+// may name it.
 func (n *Node) secretStartProblem(kind, launcher, resume, ticket string) error {
 	if kind != "claude" || resume != "" {
 		return refusal(secretEnvAgentCode, secretEnvAgentText, nil)
 	}
-	if l, managed := n.managedLauncher(launcher); managed && l.AgentType() != "claude" || !managed && launcher != "claude" {
+	if _, ok := n.secretLaunchOf(launcher); !ok {
 		return refusal(secretEnvAgentCode, secretEnvAgentText, nil)
 	}
 	if !n.handoffs().reserve(ticket) {
@@ -655,8 +703,14 @@ func (n *Node) secretStartProblem(kind, launcher, resume, ticket string) error {
 func (n *Node) withSecretTicket(line, launcher, ticket string, q func(string) string) string {
 	rest := strings.TrimPrefix(line, n.launcherCommandQ(launcher, q))
 	wrap := q(n.bin) + " launch --ticket " + q(ticket) + " "
-	if _, managed := n.managedLauncher(launcher); managed {
+	sl, _ := n.secretLaunchOf(launcher)
+	switch {
+	case sl.managed:
 		return wrap + launcher + rest
+	case sl.script != "":
+		return wrap + "-- " + q(sl.script) + rest
+	case sl.shell:
+		return wrap + "--shell -- " + launcher + rest
 	}
 	word := "claude" // plain claude, with the start directory it may carry in front (launcherCommandQ)
 	if d := n.claudeStartDir.Load(); d != nil && *d != "" {
@@ -669,8 +723,36 @@ func (n *Node) withSecretTicket(line, launcher, ticket string, q func(string) st
 // process outlives a connection, so the values it hides stay hidden when its manager reconnects. A node that serves
 // one connection (--stdio) would forget them while its Agents still run.
 func (n *Node) capabilities() []string {
-	if n.keeper != nil {
-		return nodeproto.Announced
+	capabilities := slices.Clone(nodeproto.Announced)
+	if n.keeper == nil {
+		capabilities = slices.DeleteFunc(capabilities, func(c string) bool {
+			return c == nodeproto.SecretEnv || c == nodeproto.BrowserSecretFill || c == nodeproto.SecretEnvLaunchers ||
+				c == nodeproto.ComputerSecretFill
+		})
 	}
-	return slices.DeleteFunc(slices.Clone(nodeproto.Announced), func(c string) bool { return c == nodeproto.SecretEnv })
+	if n.external != nil {
+		capabilities = append(capabilities, nodeproto.ExternalLauncherInventory)
+	}
+	if n.repoAdapters.Available() {
+		capabilities = append(capabilities, nodeproto.RepoAdapters)
+	}
+	if n.resumeWindow > 0 { // a resident node's only (attach_resume.go)
+		capabilities = append(capabilities, nodeproto.NodeResume)
+	}
+	if n.residentPending() { // serving itself where a resident node is installed: it moves there (attach_watch.go)
+		capabilities = append(capabilities, nodeproto.ResidentPending)
+	}
+	if n.updateManagedBy() == proto.UpdateManagedByPersonaLinkApp {
+		capabilities = append(capabilities, nodeproto.MacBundleUpdate)
+	}
+	// Only with PERSONA_NODE_RUNNER_HOST=1 on a resident node (runner_handover.go): off, nothing changes.
+	if n.announcesRunners() {
+		capabilities = append(capabilities, nodeproto.NodeRunner)
+	}
+	// A node that hands its sessions over at an update's exit says so twice: node_hot_update_v1 for managers that
+	// count runners, session_host_v1 for those that verify node.info.handover (devices/deploy_rpc.go).
+	if n.announcesHotUpdate() {
+		capabilities = append(capabilities, nodeproto.NodeHotUpdate, nodeproto.SessionHost)
+	}
+	return capabilities
 }

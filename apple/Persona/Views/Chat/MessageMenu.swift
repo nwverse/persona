@@ -1,8 +1,6 @@
 import SwiftUI
-#if canImport(UIKit)
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
-#endif
 
 /// Message actions: long-press a message and it is lifted over the dimmed chat with the bar of Copy / Select Text / Quote /
 /// Forward (and Edit for your own messages) next to it, as Telegram does (#603, `MessageLift`). Tapping outside closes it.
@@ -26,11 +24,15 @@ final class MessageMenu {
     @ObservationIgnored var forward: ((MessageBarInfo) -> Void)?
     /// The message whose Forward was tapped: the chat shows the picker (`ForwardSheet`).
     var forwarding: ForwardDraft?
+    /// Select Messages (#9468): the chat starts selecting with this message picked. nil: the chat does not select (the
+    /// Mac); `selectable` says whether a message can be picked (an injected line or a `/loop` tick cannot).
+    @ObservationIgnored var select: ((String) -> Void)?
+    @ObservationIgnored var selectable: (String) -> Bool = { _ in false }
     /// Where the chat's messages come from ("app › leader"), printed on share cards (read when sharing: the
     /// session may not be loaded yet when the chat binds the menu).
     @ObservationIgnored var source: () -> String = { "" }
-    /// Who answers in this chat ("Claude" / "Codex" / "TRAEX"), for share cards.
-    @ObservationIgnored var agent: () -> String = { "Claude" }
+    /// The answering session, read when making a share card because it may arrive after the menu is bound.
+    @ObservationIgnored var session: () -> Session? = { nil }
     /// Quote: the text, the message's id, whether it is the user's own, and the part quoted (nil: the whole message;
     /// `ContextRef.selectionPart`: words picked in Select Text).
     @ObservationIgnored var quote: ((String, String, Bool, String?) -> Void)?
@@ -39,14 +41,22 @@ final class MessageMenu {
     /// its first rows may have been drawn without it (they never got the drag, now and then).
     var swipeQuotes = false
     @ObservationIgnored var edit: ((String) -> Void)?
+    /// In-place edit or edit-as-new by message item id (#18238); falls back to `edit` when unset.
+    @ObservationIgnored var editByID: ((String, String) -> Void)?
+    /// Per-message edit & rewind eligibility (#18238); nil uses legacy bar defaults.
+    @ObservationIgnored var editEligibility: (String) -> RewindEditEligibility? = { _ in nil }
+    /// Whether the chat is currently showing a read-only historical branch (hides Edit / Rewind / Fork).
+    @ObservationIgnored var viewingHistory: () -> Bool = { false }
     /// Branch to New Chat (#2137): a new conversation from the reply with this item id. canFork: the chat's session can.
     @ObservationIgnored var fork: ((String) -> Void)?
     @ObservationIgnored var canFork: () -> Bool = { false }
-    /// Rewind to Here (#2915) on your own message: (item id, its text, what to restore). rewindBlock: nil when the chat's
+    /// Rewind to Here (#2915, #18238) on your own message: (item id, its text, what to restore). rewindBlock: nil when the chat's
     /// session never offers it, else why it is off now ("" when on).
     @ObservationIgnored var rewind: ((String, String, Rewind.Restore) -> Void)?
     @ObservationIgnored var rewindBlock: () -> String? = { nil }
-    /// What the chat's session offers once it is tapped (#6294, `Rewind.offer`): its own lines, the files too.
+    /// Optional per-item block reason for `RewindDialogs` (e.g. `before_compact` / `retired_segment` / transient).
+    @ObservationIgnored var rewindItemBlock: ((String) -> String?)?
+    /// What the chat's session offers once it is tapped (#6294, #18238, `Rewind.offer`): its own lines, the files too.
     @ObservationIgnored var rewindOffer: () -> Rewind.Offer = { .init() }
     /// The message of yours whose Rewind was tapped: the chat asks what to restore (a dialog of the page, like `more`).
     var rewinding: RewindAsk?
@@ -67,7 +77,12 @@ final class MessageMenu {
     @ObservationIgnored private var pressing = false
     @ObservationIgnored private var pressEnded = Date.distantPast
 
-    #if os(iOS) || os(visionOS)
+    func shareMessage(text: String, isUser: Bool, date: Date?) -> ShareMessage {
+        let session = session()
+        return ShareMessage(text: text, isUser: isUser, source: source(), date: date,
+                            agent: session?.agentLabel ?? "Claude", showsTerminalMark: session?.isTraex == true,
+                            prefersLetterMark: AgentKind.prefersLetterMark(for: session))    }
+
     func pressChanged(_ state: UIGestureRecognizer.State) {
         switch state {
         case .began: pressing = true
@@ -75,16 +90,6 @@ final class MessageMenu {
         default: break
         }
     }
-    #else
-    /// The watch's secondary click reports the same phases.
-    func pressChanged(_ state: PressPhase) {
-        switch state {
-        case .began: pressing = true
-        case .ended, .cancelled, .failed: pressing = false; pressEnded = .now
-        default: break
-        }
-    }
-    #endif
 
     /// A tap or a scroll on the list: ignored while the press that opened the bar is held or has just lifted.
     func dismiss() {
@@ -228,12 +233,20 @@ struct LeftDrag: UIGestureRecognizerRepresentable {
 /// chat list would take its scrolling).
 struct SwipeTo: UIGestureRecognizerRepresentable {
     var direction: UISwipeGestureRecognizer.Direction
+    /// Off, it takes no touch at all: another recognizer that wants the same swipe (the system's swipe back from anywhere
+    /// on a pushed page, #9971) is not kept waiting on it.
+    var enabled = true
     var action: () -> Void
 
     func makeUIGestureRecognizer(context: Context) -> UISwipeGestureRecognizer {
         let g = UISwipeGestureRecognizer()
         g.direction = direction
+        g.isEnabled = enabled
         return g
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: UISwipeGestureRecognizer, context: Context) {
+        recognizer.isEnabled = enabled
     }
 
     func handleUIGestureRecognizerAction(_ recognizer: UISwipeGestureRecognizer, context: Context) {
@@ -278,24 +291,9 @@ extension View {
     /// session's Claude), for a forward's author.
     /// delete: one only on this phone ends in Delete (#4626), on the bar and in the plain context menu alike.
     func messageActionBar(id: String, text: String, isUser: Bool, date: Date? = nil, pending: Bool = false, from: String? = nil,
-                          delete: MessageBarDelete? = nil) -> some View {
-        modifier(MessageActionBarHost(id: id, text: text, isUser: isUser, date: date, pending: pending, from: from, delete: delete))
-    }
-    /// Messages shown with the bar outside the chat's list (the background tasks' drawer): a tap or a drag there closes
-    /// it, as on the list, and it closes with the sheet (#1388: it stayed until one of its buttons was used).
-    func closesMessageBar() -> some View { modifier(ClosesMessageBar()) }
-}
-
-private struct ClosesMessageBar: ViewModifier {
-    @Environment(MessageMenu.self) private var menu: MessageMenu?
-
-    func body(content: Content) -> some View {
-        content
-            .simultaneousGesture(TapGesture().onEnded { menu?.dismiss() })
-            .onScrollPhaseChange { _, phase in
-                if phase == .tracking || phase == .interacting { menu?.dismiss() }
-            }
-            .onDisappear { menu?.close() }
+                          delete: MessageBarDelete? = nil, starItem: Item? = nil, showsStar: Bool = true) -> some View {
+        modifier(MessageActionBarHost(id: id, text: text, isUser: isUser, date: date, pending: pending, from: from,
+                                      delete: delete, starItem: starItem, showsStar: showsStar))
     }
 }
 
@@ -344,7 +342,11 @@ private struct MessageLongPress<P: View>: ViewModifier {
     }
 
     private func lift(_ menu: MessageMenu) {
-        guard let bar else { return }
+        guard var bar else { return }
+        #if os(iOS)
+        bar.starredAction = place.environment?.starredChat?.action(for: bar)
+        #endif
+        bar.translate = ReplyTranslations.shared.menuAction(for: bar, in: place.environment)
         let f = place.frames
         let press = CGPoint(x: menu.anchor.x - f.row.minX, y: menu.anchor.y - f.row.minY)
         // Drawn over the page, outside the chat, in the environment it had in the chat (`MessageLift.environment`).
@@ -397,6 +399,9 @@ enum MessageSwipe {
 
 private struct MessageActionBarHost: ViewModifier {
     @Environment(MessageMenu.self) private var menu: MessageMenu?
+    #if os(iOS)
+    @Environment(\.layoutDirection) private var direction
+    #endif
     let id: String
     let text: String
     let isUser: Bool
@@ -404,14 +409,22 @@ private struct MessageActionBarHost: ViewModifier {
     let pending: Bool
     let from: String?
     let delete: MessageBarDelete?
+    let starItem: Item?
+    let showsStar: Bool
     @State private var drag: CGFloat = 0
     @State private var armed = false
 
     func body(content: Content) -> some View {
         if let menu {
             swipeable(content, menu)
+                #if os(iOS)
+                .overlay(alignment: .topTrailing) {
+                    // Chat rows leave a gutter on either side. The mark fits there without covering the message.
+                    if showsStar { StarredChatMark(item: starItem).offset(x: direction == .rightToLeft ? -Theme.Space.l : Theme.Space.l) }
+                }
+                #endif
                 .environment(\.messageBar, MessageBarInfo(id: id, text: text, isUser: isUser, date: date, pending: pending, from: from,
-                                                            delete: delete))
+                                                            delete: delete, starItem: starItem))
                 .coordinateSpace(.named(MessageMenu.row))
                 .zIndex(menu.selected == id ? 1 : 0)
         } else {
@@ -471,6 +484,12 @@ private struct MessageActionBarHost: ViewModifier {
     }
 }
 
+struct StarredMenuAction {
+    let title: String
+    let symbol: String
+    let perform: () -> Void
+}
+
 struct MessageActionBar: View {
     var id = ""
     var text: String
@@ -484,6 +503,9 @@ struct MessageActionBar: View {
     /// Only on this phone (`messageActionBar(delete:)`): Delete last, in the danger color.
     var delete: MessageBarDelete?
     var itemWidth: CGFloat = Self.item
+    var starredAction: StarredMenuAction? = nil
+    /// Translate, after Forward / Share: a reply already in the interface language has no button for it under it (#21695).
+    var translate: (() -> Void)? = nil
 
     static let height: CGFloat = 62
     static let item: CGFloat = 58
@@ -495,16 +517,41 @@ struct MessageActionBar: View {
     static func width(count: Int) -> CGFloat { item * CGFloat(count) + 12 }
     /// Each action's width when the bar is `width` wide.
     static func itemWidth(_ width: CGFloat, count: Int) -> CGFloat { min(item, (width - 12) / CGFloat(max(count, 1))) }
+    /// Resolved Edit action label and disabled look for a user message (#18238).
+    /// Nil hides Edit (non-user, pending, read-only history, image-only, archived, or read-only session).
+    static func editAction(id: String, isUser: Bool, menu: MessageMenu, pending: Bool) -> (title: String, dimmed: Bool)? {
+        guard isUser, !pending, !menu.viewingHistory() else { return nil }
+        guard let eligibility = menu.editEligibility(id) else {
+            return (String(localized: "Edit [Message Menu 051836]"), false)
+        }
+        guard eligibility.showEditAction else { return nil }
+        switch eligibility.actionLabel {
+        case .none:
+            return nil
+        case .editAsNew:
+            return (String(localized: "Edit as new [Message Menu]"), false)
+        case .edit:
+            return (String(localized: "Edit [Message Menu 051836]"), !eligibility.canEditInPlace)
+        }
+    }
+
     /// How many actions the bar has for this message.
     static func count(id: String, isUser: Bool, menu: MessageMenu, pending: Bool = false, deletes: Bool = false) -> Int {
         if pending { return 3 + (deletes ? 1 : 0) }
-        return (isUser ? 5 : 4) + (forks(id: id, isUser: isUser, menu: menu) ? 1 : 0) + (rewinds(id: id, isUser: isUser, menu: menu) ? 1 : 0)
+        return 4
+            + (editAction(id: id, isUser: isUser, menu: menu, pending: pending) != nil ? 1 : 0)
+            + (forks(id: id, isUser: isUser, menu: menu) ? 1 : 0)
+            + (rewinds(id: id, isUser: isUser, menu: menu) ? 1 : 0)
     }
-    /// Your own message ends in Rewind when the chat's session is a Claude agent's and the message is a transcript line
-    /// of its own (`<uuid>#<n>`), or the session's node declares rewind and the message is a line of its own (#6294);
-    /// while the session cannot, the dialog says why.
+    /// Your own message offers Rewind when the session supports it (including assistant conversations with
+    /// `capabilities.rewind == true`, #18238) and the message is eligible (or only transiently blocked so the dialog explains why).
     static func rewinds(id: String, isUser: Bool, menu: MessageMenu) -> Bool {
-        isUser && menu.rewind != nil && menu.rewindBlock() != nil && Rewind.entry(of: id, anyLine: menu.rewindOffer().declared) != nil
+        guard isUser, menu.rewind != nil, !menu.viewingHistory() else { return false }
+        if let eligibility = menu.editEligibility(id) {
+            let entryOK = Rewind.entry(of: id, anyLine: menu.rewindOffer().declared) != nil
+            return entryOK && (eligibility.canRewind || eligibility.blockReason?.isTransient == true)
+        }
+        return menu.rewindBlock() != nil && Rewind.entry(of: id, anyLine: menu.rewindOffer().declared) != nil
     }
     /// Forward in Share's place (#3807): on iPhone and iPad, for a message in the transcript of a chat that forwards.
     static func forwards(menu: MessageMenu, pending: Bool) -> Bool {
@@ -515,10 +562,27 @@ struct MessageActionBar: View {
         #endif
     }
 
+    /// Select Messages, a row of its own under the actions (#9468, as Telegram's menu ends in Select): on iPhone and iPad,
+    /// for a message in the transcript of a chat that selects.
+    static func selects(id: String, menu: MessageMenu, pending: Bool) -> Bool {
+        #if os(iOS)
+        return !pending && menu.select != nil && menu.selectable(id)
+        #else
+        return false
+        #endif
+    }
+
+    /// The bar's height, with the Select Messages row when it has one.
+    static func height(selects: Bool, stars: Bool = false) -> CGFloat {
+        height + CGFloat((selects ? 1 : 0) + (stars ? 1 : 0)) * (selectRow + Theme.Size.hairline)
+    }
+    /// The Select Messages row's height: a list row's.
+    static let selectRow: CGFloat = 44
+
     /// A reply ends in ⋯ with Branch to New Chat when the session can fork and the reply is a Claude transcript line of its
-    /// own (`<uuid>#<n>`).
+    /// own (`<uuid>#<n>`). Hidden while viewing a read-only historical branch.
     static func forks(id: String, isUser: Bool, menu: MessageMenu) -> Bool {
-        guard !isUser, menu.fork != nil, menu.canFork(), let line = id.split(separator: "#").first, id.contains("#") else { return false }
+        guard !isUser, !menu.viewingHistory(), menu.fork != nil, menu.canFork(), let line = id.split(separator: "#").first, id.contains("#") else { return false }
         return UUID(uuidString: String(line)) != nil
     }
 
@@ -529,27 +593,23 @@ struct MessageActionBar: View {
         var symbol: String
         var closes = true
         var tint: Color? = nil
+        var dimmed = false
         var perform: () -> Void
         var id: String { title }
     }
 
     private var items: [Item] {
         var all = [Item(title: String(localized: "Copy [Message Menu 63d90d]"), symbol: Theme.Icon.copy) {
-            UIPasteboard.general.string = text
+            // A reply copies what shows: its translation while one does (#20662).
+            UIPasteboard.general.string = isUser ? text : ReplyTranslations.shared.copied(text: text)
             Haptics.success()
         }]
         // "Select Text", not "Select": next to Copy a bare Select reads as picking messages (WeChat's multi-select); the
-        // Japanese name keeps "text" too (#5019). On iOS it selects all of the lifted message's words where they are
-        // (#603); the Mac opens its window.
-        #if os(macOS)
-        all.append(Item(title: String(localized: "Select Text [Message Menu 4d8efc]"), symbol: Theme.Icon.select) {
-            menu.selecting = SelectableText(text: text, plain: isUser, msg: id, quotable: !pending)
-        })
-        #else
+        // Japanese name keeps "text" too (#5019). It selects all of the lifted message's words where they are
+        // (#603).
         all.append(Item(title: String(localized: "Select Text [Message Menu 4d8efc]"), symbol: Theme.Icon.select, closes: false) {
             menu.selectInPlace(at: nil)
         })
-        #endif
         if !pending {
             all.append(Item(title: String(localized: "Quote"), symbol: "quote.opening") { menu.quote?(text, id, isUser, nil) })
         }
@@ -559,11 +619,19 @@ struct MessageActionBar: View {
             })
         } else {
             all.append(Item(title: String(localized: "Share"), symbol: Theme.Icon.share) {
-                menu.sharing = ShareMessage(text: text, isUser: isUser, source: menu.source(), date: date, agent: menu.agent())
+                menu.sharing = menu.shareMessage(text: text, isUser: isUser, date: date)
             })
         }
-        if isUser && !pending {
-            all.append(Item(title: String(localized: "Edit [Message Menu 051836]"), symbol: Theme.Icon.edit) { menu.edit?(text) })
+        if let translate {
+            all.append(Item(title: String(localized: "Translate [Reply]"), symbol: Theme.Icon.translate) {
+                Haptics.tap()
+                translate()
+            })
+        }
+        if let edit = Self.editAction(id: id, isUser: isUser, menu: menu, pending: pending) {
+            all.append(Item(title: edit.title, symbol: Theme.Icon.edit, dimmed: edit.dimmed) {
+                if let editByID = menu.editByID { editByID(id, text) } else { menu.edit?(text) }
+            })
         }
         if Self.rewinds(id: id, isUser: isUser, menu: menu) {
             all.append(Item(title: String(localized: "Rewind"), symbol: Theme.Icon.rewindChat) { menu.rewinding = RewindAsk(id: id, text: text) })
@@ -578,14 +646,65 @@ struct MessageActionBar: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) { ForEach(items) { action($0) } }
-            .padding(.horizontal, Theme.Space.sm)
-            .frame(height: Self.height)
-            .dynamicTypeSize(...Self.barTypeSize)
+        let actions = items
+        // The row and its divider take the actions' width: they would fill all the room the lift layer offers.
+        let width = CGFloat(actions.count) * itemWidth + 2 * Theme.Space.sm
+        VStack(spacing: Theme.Space.flush) {
+            HStack(spacing: 0) { ForEach(actions) { action($0) } }
+                .padding(.horizontal, Theme.Space.sm)
+                .frame(height: Self.height)
+            if let star = starredAction {
+                Divider().frame(width: width)
+                Button {
+                    star.perform()
+                    menu.close()
+                } label: {
+                    HStack(spacing: Theme.Space.s) {
+                        ThemedIcon(star.symbol).font(Theme.Font.heading).scaledFrame(height: Theme.Size.iconS)
+                        Text(star.title).font(Theme.Font.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                        Spacer(minLength: Theme.Space.flush)
+                    }
+                    .padding(.horizontal, Theme.Space.l)
+                    .frame(width: width, height: Self.selectRow)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(star.title)
+                .accessibilityIdentifier("chat.starMessage")
+            }
+            if Self.selects(id: id, menu: menu, pending: pending) {
+                Divider().frame(width: width)
+                selectRow(width: width)
+            }
+        }
+        .dynamicTypeSize(...Self.barTypeSize)
         .background(Theme.Lift.bar, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
         // Its edge over the dimmed chat.
         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).stroke(Theme.cardStroke, lineWidth: 0.5))
         .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
+    }
+
+    /// Select Messages (#9468): the chat starts selecting with this message picked. As wide as the actions above it.
+    private func selectRow(width: CGFloat) -> some View {
+        let title = String(localized: "Select Messages [Message Menu]")
+        return Button {
+            menu.select?(id)
+            menu.close()
+        } label: {
+            HStack(spacing: Theme.Space.s) {
+                ThemedIcon(Theme.Icon.pickMessages).font(Theme.Font.heading).scaledFrame(height: Theme.Size.iconS)
+                Text(title).font(Theme.Font.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength: Theme.Space.flush)
+            }
+            .padding(.horizontal, Theme.Space.l)
+            .frame(width: width, height: Self.selectRow)
+            .foregroundStyle(.primary)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityShowsLargeContentViewer { ThemedIcon(Theme.Icon.pickMessages); Text(title) }
+        .accessibilityIdentifier("chat.selectMessages")
     }
 
     private func action(_ item: Item) -> some View {
@@ -605,40 +724,8 @@ struct MessageActionBar: View {
             Text(item.title).font(Theme.Font.label).lineLimit(1).minimumScaleFactor(0.8) // Select Text on a narrow bar
         }
         .frame(width: itemWidth, height: Self.height)
-        .foregroundStyle(item.tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(HierarchicalShapeStyle.primary))
+        .foregroundStyle(item.tint.map { AnyShapeStyle($0) }
+                         ?? (item.dimmed ? AnyShapeStyle(HierarchicalShapeStyle.tertiary) : AnyShapeStyle(HierarchicalShapeStyle.primary)))
         .contentShape(.rect)
     }
 }
-
-#if os(macOS)
-/// The Mac's Select Text: the message in a text view where any part of it can be selected and copied. Copy All copies
-/// the message as Copy does; Quote, first in the selection's menu, quotes the picked words in the composer (`quote`,
-/// #4549). iOS selects the lifted message's words where they are instead (#603, `LiftSelection.swift`).
-struct SelectableTextSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    var text: String
-    var plain = false
-    var quote: ((String) -> Void)? = nil
-
-    var body: some View {
-        NavigationStack {
-            SelectableTextView(text: text, plain: plain, quote: quote.map { quote in { picked in dismiss(); quote(picked) } })
-                .navigationTitle("Select Text [Message Menu 4d8efc]")
-                .navigationBarTitleDisplayMode(.inline)
-                .pageToolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button { dismiss() } label: { Label("Done [Extension System Presentation c0b3fb]", systemImage: Theme.Icon.done) }
-                    }
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            UIPasteboard.general.string = text
-                            Haptics.success()
-                            dismiss()
-                        } label: { Label("Copy All [Message Menu 911a2b]", systemImage: Theme.Icon.copy).labelStyle(.titleAndIcon).lineLimit(1) }
-                    }
-                }
-        }
-        .presentationDetents([.medium, .large])
-    }
-}
-#endif

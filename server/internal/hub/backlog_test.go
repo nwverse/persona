@@ -11,8 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// fakeNode answers session.items after_seq from n items (seq 1..n, one item per line) the way the node does: at most
-// 500 per call, more_after when items are left.
+// fakeNode models n one-item turns. The initial page takes the latest turns, and a catch-up takes up to 500 items.
 func fakeNode(t *testing.T, n int) *Machine {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -23,13 +22,21 @@ func fakeNode(t *testing.T, n int) *Machine {
 	nodeSide.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
 		var p struct {
 			AfterSeq *int `json:"after_seq"`
+			Turns    int  `json:"turns"`
 		}
 		_ = json.Unmarshal(params, &p)
-		if method != "session.items" || p.AfterSeq == nil {
+		if method != "session.items" || p.AfterSeq == nil && p.Turns <= 0 {
 			return nil, fmt.Errorf("unexpected %s %s", method, params)
 		}
+		initial := p.AfterSeq == nil
+		var after int
+		if initial {
+			after = max(0, n-p.Turns)
+		} else {
+			after = *p.AfterSeq
+		}
 		var items []proto.Item
-		for s := *p.AfterSeq + 1; s <= n && len(items) < 500; s++ {
+		for s := after + 1; s <= n && len(items) < 500; s++ {
 			items = append(items, proto.Item{ID: fmt.Sprintf("i%d", s), Seq: s, Role: "assistant", Kind: proto.KindText})
 		}
 		more := len(items) > 0 && items[len(items)-1].Seq < n
@@ -37,7 +44,7 @@ func fakeNode(t *testing.T, n int) *Machine {
 		if more {
 			to = items[len(items)-1].Seq
 		}
-		return map[string]any{"items": items, "has_more": false, "more_after": more, "history": "h1", "from_seq": *p.AfterSeq, "to_seq": to}, nil
+		return map[string]any{"items": items, "has_more": initial && after > 0, "more_after": more, "history": "h1", "from_seq": after, "to_seq": to}, nil
 	}
 	go func() { _ = hubSide.Serve(ctx, n2hR) }()
 	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
@@ -169,5 +176,50 @@ func TestBacklogFoldsOnlyTheLatestPage(t *testing.T) {
 		if p.FoldWork != tc.want {
 			t.Fatalf("subscribed with fold_work %v, since %d: asked the node with fold_work %v", tc.fold, tc.since, p.FoldWork)
 		}
+	}
+}
+
+func TestBacklogCatchUpOmitsTurnsAndFoldWork(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	h2nR, h2nW := io.Pipe()
+	n2hR, n2hW := io.Pipe()
+	hubSide := rpc.New("h", h2nW)
+	nodeSide := rpc.New("n", n2hW)
+	asked := make(chan map[string]any, 4)
+	nodeSide.OnRequest = func(_ context.Context, _ string, params json.RawMessage) (any, error) {
+		var decoded map[string]any
+		if err := json.Unmarshal(params, &decoded); err != nil {
+			return nil, err
+		}
+		asked <- decoded
+		return map[string]any{"items": []proto.Item{}, "history": "h1", "to_seq": 5}, nil
+	}
+	go func() { _ = hubSide.Serve(ctx, n2hR) }()
+	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
+	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
+	m := newMachine(&Hub{}, MachineConfig{ID: "m1", Name: "m1"})
+	m.peer = hubSide
+
+	cCatchUp := &client{out: make(chan []byte, 8), subs: map[[2]string]bool{}, fold: true, lazy: true}
+	(&Hub{}).sendBacklog(context.Background(), cCatchUp, m, "s1", 5)
+	catchUpParams := <-asked
+	if catchUpParams["after_seq"] != float64(5) {
+		t.Fatalf("catch-up after_seq = %v, want 5", catchUpParams["after_seq"])
+	}
+	if _, hasTurns := catchUpParams["turns"]; hasTurns {
+		t.Fatalf("catch-up must omit turns, got %+v", catchUpParams)
+	}
+	if _, hasFold := catchUpParams["fold_work"]; hasFold {
+		t.Fatalf("catch-up must omit fold_work, got %+v", catchUpParams)
+	}
+
+	cInitial := &client{out: make(chan []byte, 8), subs: map[[2]string]bool{}, fold: true, lazy: true}
+	(&Hub{}).sendBacklog(context.Background(), cInitial, m, "s1", 0)
+	initialParams := <-asked
+	if initialParams["turns"] != float64(2) || initialParams["fold_work"] != true {
+		t.Fatalf("initial backlog params = %+v, want turns=2 and fold_work=true", initialParams)
+	}
+	if _, hasAfter := initialParams["after_seq"]; hasAfter {
+		t.Fatalf("initial backlog must omit after_seq, got %+v", initialParams)
 	}
 }

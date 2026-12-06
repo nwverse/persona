@@ -1,5 +1,5 @@
-List the user's computers and their observed connection state, system information, resource availability, working agents, failing launchers and node version status. Use this before choosing where to start work. Resource samples older than 30 seconds are not current. Null values have an accompanying reason; do not infer missing facts or rank computers from incomplete data.
+List computers' status, resources, agents, launcher failures and builds (over 30s stale; nulls have reasons, do not infer/rank). With detail="launch", returns each online computer's runnable runtimes, channels and models (optional machine_id).{{template "shared/mcp_language" .}}
 
 ```json
-{"type":"object","properties":{}}
+{"type":"object","properties":{"detail":{"type":"string","enum":["launch"]},"machine_id":{"type":"string"}}}
 ```

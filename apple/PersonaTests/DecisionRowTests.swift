@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// A decision answered on its row (#3804, docs/assistant/todos.md "Decisions the owner can answer"): what the hub sends
 /// on a to-do's `ask`, what the row shows of it, and how each answer goes through the accept route (`DecisionAnswers`,
@@ -73,11 +74,11 @@ import Testing
         let rule = #"{"id":"rs_merge","kind":"standing_authorization","text":"t","scope":{"directory":"/code/example","action":"merge"},"creates":"standing_authorization","count":3}"#
         let held = try todo(String(decision().dropLast()) + #","for_briefing":true,"suggestion":\#(rule)}"#)
         let ask = try #require(held.openAsk)
-        #expect(ask.decisionOptions.count == 3 && ask.isForBriefing && ask.suggestion?.id == "rs_merge")
+        #expect(ask.decisionOptions.count == 3 && ask.isForBriefing && ask.suggestion?.id.rawValue == "rs_merge")
         #expect(ask.row(for: held).forBriefing && ask.row(for: held).suggestion == ask.suggestion)
         #expect(try JSON.decoder.decode(TodoAsk.self, from: JSON.encoder.encode(ask)) == ask)
         let odd = try #require(try todo(String(decision().dropLast()) + #","for_briefing":"yes","suggestion":7}"#).openAsk)
-        #expect(odd.decisionOptions.count == 3 && !odd.isForBriefing && (odd.suggestion?.id ?? "").isEmpty)
+        #expect(odd.decisionOptions.count == 3 && !odd.isForBriefing && (odd.suggestion?.id.rawValue ?? "").isEmpty)
     }
 
     /// Options on its row: a decision with at least two that have a label. A conclusion that only tells has none, and
@@ -213,8 +214,9 @@ import Testing
         #expect(try body(hub, at: 2) == ["asked_at": asked, "option": "取消发布"])
     }
 
-    /// Complete Directly in the ⋯ menu (#3038) holds the whole row while its request is out, as `BriefAcceptRow` does:
-    /// no option, Other… or ⋯ can be tapped meanwhile. Done, the row goes.
+    /// A Complete Directly of the round under way (#3038; the row's ⋯ no longer offers it, #24224, but the round's
+    /// request may be out from before) holds the whole row, as `BriefAcceptRow` does: no option, Other… or ⋯ can be
+    /// tapped meanwhile. Done, the row goes.
     @Test func completeDirectlyHoldsTheWholeRow() async throws {
         let hub = FakeHub()
         let item = try todo(decision()), ask = try #require(item.openAsk), model = answers(hub)

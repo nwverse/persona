@@ -1,9 +1,13 @@
-// "Trail" (#2128, docs/assistant/inbox.md "Relationships: parents and children"): under an item's summary, what it grew out of (its parent's chain, up to a todo or
-// an agent session) and what grew out of it (the items right under it). Each row opens where it lives. Nothing is
-// drawn when the item has neither. A pair whose lower end is an Inbox item can be unlinked; another open item can become this item's parent.
+// "Trail" (#2128, docs/assistant/inbox.md "Relationships: parents and children"): under an item's summary, what it grew out of (its parent's chain, up to
+// a todo, an Agent session or a personal Agent session) and what grew out of it (the items right under it). Each row
+// opens where it lives. Nothing is drawn when the item has neither. A pair whose lower end is an Inbox item can be
+// unlinked; another open item can become this item's parent.
 import { useEffect, useState } from "react";
-import { fetchInboxTree, itemRoute, parentRoute, type InboxItem, type InboxParent, type InboxTree } from "../../lib/inbox";
+import { useAgentList } from "../../lib/agents";
+import { itemRoute, type InboxItem, type InboxParent, type InboxTree } from "../../lib/inbox";
+import { fetchInboxTree, parentRoute } from "../../lib/inbox-page";
 import { openFromInbox } from "../../lib/inbox-nav";
+import { inboxWorkReference, useInboxWorkScope, type InboxWorkScope } from "../../lib/inbox-work";
 import type { Route } from "../../lib/router";
 import { sessionTitle } from "../../lib/format";
 import { sameManager } from "../../lib/manager-choice";
@@ -22,10 +26,18 @@ export type LineTarget = InboxItemRef;
 export type LineRow = { key: string; label: string; title: string; route?: Route; up: boolean; detach?: LineTarget };
 export type LineLocal = {
   todos?: readonly Todo[];
+  scope?: InboxWorkScope;
+  item?: InboxItem;
   session?: (mid: string, sid: string) => Session | undefined;
+  agent?: (id: string) => string | undefined;
 };
 
-const kindLabel: Record<InboxParent["kind"], string> = { inbox: t("inbox-inboxline.kind_inbox"), todo: t("inbox-inboxline.kind_todo"), session: t("inbox-inboxline.kind_session") };
+const kindLabel: Record<InboxParent["kind"], string> = {
+  inbox: t("inbox-inboxline.kind_inbox"),
+  todo: t("inbox-inboxline.kind_todo"),
+  session: t("inbox-inboxline.kind_session"),
+  agent: t("inbox-inboxline.kind_agent"),
+};
 
 /** The rows of a line: the ancestors farthest first (the chain reads top down), then the children oldest first.
  *  `manager`: whose line it is (its items are that manager's: docs/assistant/managers.md "Clients").
@@ -34,11 +46,13 @@ export function lineRows(tree: InboxTree, manager?: string, local: LineLocal = {
   // A partial 200 answer is an empty line, as an older hub's refused route is; never throw the item page away.
   const ancestors = tree.ancestors ?? [];
   const children = tree.children ?? [];
+  const todoFor = (id: string) => local.todos?.find((td) => td.id === id && sameManager(td.manager, manager));
   const localTitle = (a: InboxParent): string | undefined => {
     if (a.kind === "todo") {
-      const title = local.todos?.find((td) => td.id === a.id && sameManager(td.manager, manager))?.title.trim();
+      const title = todoFor(a.id)?.title.trim();
       return title || undefined;
     }
+    if (a.kind === "agent") return local.agent?.(a.id)?.trim() || undefined;
     if (a.kind !== "session") return undefined;
     const i = a.id.indexOf("/");
     if (i <= 0 || i === a.id.length - 1) return undefined;
@@ -51,11 +65,14 @@ export function lineRows(tree: InboxTree, manager?: string, local: LineLocal = {
     // ancestors are nearest first: this row's pair ends at the ancestor just below it, or at this item for the nearest one.
     const lower = i === 0 ? tree.node : ancestors[i - 1];
     const lowerItem = i === 0 ? tree.item : ancestors[i - 1].item;
+    const work = a.kind === "todo" && local.scope?.tasksKernel
+      ? inboxWorkReference(a.id, lowerItem ?? (i === 0 ? local.item : undefined), todoFor(a.id))
+      : undefined;
     return {
       key: `up:${a.kind}:${a.id}`,
-      label: kindLabel[a.kind],
-      title: a.item?.title || (a.kind === "inbox" ? t("inbox-inboxline.gone") : localTitle(a) ?? ""),
-      route: a.kind === "inbox" && !a.item ? undefined : parentRoute(a, manager),
+      label: work ? t(work.kind === "personal" ? "inbox-inboxline.kind_personal_todo" : "inbox-inboxline.kind_task") : kindLabel[a.kind],
+      title: a.item?.title || (a.kind === "inbox" ? t("inbox-inboxline.gone") : work?.title ?? localTitle(a) ?? ""),
+      route: a.kind === "inbox" && !a.item ? undefined : parentRoute(a, manager, local.scope, work?.kind),
       up: true,
       detach: target(lower, lowerItem),
     };
@@ -134,7 +151,9 @@ export function InboxLine({ item }: { item: InboxItem }) {
   const [revision, setRevision] = useState(0);
   const [sameOpen, setSameOpen] = useState(false);
   const [pending, setPending] = useState<string>();
+  const scope = useInboxWorkScope()(item.manager);
   const todos = useStore((s) => s.todos);
+  const agents = useAgentList().sessions;
   const sessions = useStore((s) => s.sessions);
   const summaries = useStore((s) => s.sessionSummaries);
   const conversations = useStore((s) => s.assistant?.conversations);
@@ -155,6 +174,9 @@ export function InboxLine({ item }: { item: InboxItem }) {
   }, [item.id, item.manager, parentKey, revision]);
   const rows = tree ? lineRows(tree, item.manager, {
     todos,
+    scope,
+    item,
+    agent: (id) => agents.find((s) => s.id === id)?.title,
     session: (mid, sid) => sessions[mid]?.find((s) => s.session_id === sid)
       ?? summaries.find((s) => s.machine_id === mid && s.session_id === sid)
       ?? conversations?.find((s) => s.machine_id === mid && s.session_id === sid),

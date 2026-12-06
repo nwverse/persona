@@ -1,16 +1,22 @@
 // A ```mermaid block drawn as its diagram (lib/mermaid.ts), with the source a click away. While a reply is still
 // streaming the code changes: it is drawn once it has been still for a moment, keeping the last drawing until then.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { cachedMermaid, mermaidProblem, renderMermaid } from "../lib/mermaid";
-import { useCloseOnBack } from "../lib/back-close";
-import { isNoHover, NARROW, useMedia } from "./media-query";
+import { isNoHover } from "./media-query";
 import { copyText, cx } from "./atoms";
+import { Disclosure } from "./Disclosure";
 import { t } from "../i18n";
 import { Icon } from "./icons";
 import { useDark } from "./use-dark";
-import { useEscapeClose, useModalFocus } from "./overlay";
+import { lazyOverlay } from "../views/LazyOverlay";
 
 const SETTLE_MS = 350;
+
+// The zoomed view only opens on a click: its pan and pinch code loads then, from a chunk of its own, not with every
+// first screen that can draw a reply (LazyOverlay.tsx).
+export const MermaidViewer = lazyOverlay(() => import("./MermaidViewer").then((m) => m.MermaidViewer));
+// Reaching "Enlarge" (the pointer, the focus) starts the chunk, so the click opens it at once.
+const preloadViewer = () => void MermaidViewer.preload().catch(() => {});
 
 export function MermaidBlock({ code }: { code: string }) {
   const dark = useDark();
@@ -26,20 +32,20 @@ export function MermaidBlock({ code }: { code: string }) {
       setError(null);
       return;
     }
-    let live = true;
-    const t = setTimeout(() => {
-      renderMermaid(code, dark).then(
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      renderMermaid(code, dark, controller.signal).then(
         (s) => {
-          if (!live) return;
+          if (controller.signal.aborted) return;
           setSvg(s);
           setError(null);
         },
-        (e) => live && setError(mermaidProblem(e)),
+        (error) => { if (!controller.signal.aborted) setError(mermaidProblem(error)); },
       );
     }, SETTLE_MS);
     return () => {
-      live = false;
-      clearTimeout(t);
+      controller.abort();
+      clearTimeout(timer);
     };
   }, [code, dark]);
 
@@ -61,11 +67,14 @@ export function MermaidBlock({ code }: { code: string }) {
           dangerouslySetInnerHTML={{ __html: svg }}
         />
       )}
+      {/* what went wrong in plain words, the parser's own under Original (3.10.1) */}
       {error && (
-        <details className="mt-1 text-[12px]">
-          <summary className="cursor-pointer text-red select-none">{error.summary}</summary>
-          <pre className="mt-1 overflow-x-auto rounded-[6px] bg-inset px-2 py-1.5 font-mono text-[11.5px] whitespace-pre text-ink-2">{error.detail}</pre>
-        </details>
+        <div className="mt-1 text-label">
+          <p className="text-red">{error.summary}</p>
+          <Disclosure kind="raw">
+            <pre className="overflow-x-auto rounded-[6px] bg-inset px-2 py-1.5 font-mono text-submeta whitespace-pre text-ink-2">{error.detail}</pre>
+          </Disclosure>
+        </div>
       )}
       <div className="absolute top-1.5 right-1.5 flex gap-1 opacity-0 transition-opacity duration-150 group-hover/code:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
         {svg && (
@@ -74,7 +83,7 @@ export function MermaidBlock({ code }: { code: string }) {
           </button>
         )}
         {svg && !showSource && (
-          <button type="button" aria-label={t("ui-mermaid.zoom")} title={t("ui-mermaid.zoom")} onClick={() => setBig(true)} className={tool}>
+          <button type="button" aria-label={t("ui-mermaid.zoom")} title={t("ui-mermaid.zoom")} onClick={() => setBig(true)} onPointerEnter={preloadViewer} onFocus={preloadViewer} className={tool}>
             <Icon name="external" size={13} />
           </button>
         )}
@@ -82,34 +91,7 @@ export function MermaidBlock({ code }: { code: string }) {
           <Icon name="copy" size={13} />
         </button>
       </div>
-      {big && svg && <Zoomed svg={svg} onClose={() => setBig(false)} />}
-    </div>
-  );
-}
-
-/** The diagram over the whole page at its own size (scroll for a big one); click outside it or Esc closes. A modal:
- *  the focus moves in, Tab stays in, and closing gives it back to "Enlarge". */
-function Zoomed({ svg, onClose }: { svg: string; onClose: () => void }) {
-  const dialog = useRef<HTMLDivElement>(null);
-  useModalFocus(dialog);
-  useCloseOnBack(true, onClose, useMedia(NARROW));
-  useEscapeClose(true, onClose);
-  return (
-    <div
-      ref={dialog}
-      role="dialog"
-      aria-modal="true"
-      aria-label={t("ui-mermaid.diagram")}
-      tabIndex={-1}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-8 outline-none"
-      onClick={onClose}
-      style={{ animation: "fade-in 150ms ease-out both" }}
-    >
-      <div
-        className="max-h-full max-w-full overflow-auto rounded-[12px] bg-surface p-6 shadow-lg [&_svg]:h-auto [&_svg]:max-w-none"
-        onClick={(e) => e.stopPropagation()}
-        dangerouslySetInnerHTML={{ __html: svg }}
-      />
+      {big && svg && <MermaidViewer svg={svg} onClose={() => setBig(false)} />}
     </div>
   );
 }

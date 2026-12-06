@@ -9,6 +9,7 @@
     <string name="designsystem_status_unknown">不明</string>
     <string name="designsystem_status_waiting">待機中</string>
     <string name="designsystem_status_muted">ミュート中</string>
+    <string name="designsystem_status_error">エラー</string>
     <string name="designsystem_density_standard">標準</string>
     <string name="designsystem_density_compact">コンパクト</string>
     <string name="designsystem_style_glass">ガラス</string>
@@ -37,6 +38,7 @@
     <string name="designsystem_collapsed">折りたたみ済み</string>
     <string name="designsystem_retry">再試行</string>
     <string name="designsystem_back">戻る</string>
+    <string name="designsystem_sidebar">サイドバー</string>
     <string name="designsystem_cancel">キャンセル</string>
     <string name="designsystem_close">閉じる</string>
     <string name="designsystem_done">完了</string>
@@ -195,6 +197,7 @@
     <string name="designsystem_channel_source">%1$sから</string>
     <string name="designsystem_series_separator">／</string>
     <string name="designsystem_plan_spoken">プラン、%2$dステップ中%1$dステップ目、%3$s</string>
+    <string name="designsystem_count_spoken">%1$s、%2$d</string>
     <string name="designsystem_plan_all_done">すべて完了</string>
     <string name="designsystem_plan_step">ステップ%1$d/%2$d</string>
     <string name="designsystem_plan_item_done">完了</string>
@@ -272,6 +275,8 @@
     <string name="designsystem_model_none_detail">別の名前またはIDで試してください。</string>
     <string name="designsystem_model_use">「%1$s」を使用</string>
     <string name="designsystem_model_use_detail">一覧にないため、このIDで保存します</string>
+    <string name="designsystem_model_invalid_id">モデル ID を入力してください（空白や記号は使えません）。</string>
+    <string name="designsystem_model_suggestion_detail">このモデル ID を使いますか？</string>
     <string name="designsystem_selected">選択済み</string>
     <string name="designsystem_greeting_summary">%1$s。%2$s</string>
     <string name="designsystem_greeting_morning">おはようございます</string>
@@ -381,4 +386,18 @@
     <string name="designsystem_stepper_plus">増やす</string>
     <string name="designsystem_copy_too_large">テキストが大きすぎるためコピーできません。共有を使用してください</string>
     <string name="designsystem_copied">コピーしました</string>
+    <string name="designsystem_shortcuts_title">キーボードショートカット</string>
+    <string name="designsystem_shortcuts_send">メッセージを送信</string>
+    <string name="designsystem_shortcuts_send_keys">Ctrl または ⌘ + Return</string>
+    <string name="designsystem_shortcuts_newline">改行</string>
+    <string name="designsystem_shortcuts_newline_keys">Return または Shift + Return</string>
+    <string name="designsystem_shortcuts_close">最上位レイヤーを閉じる</string>
+    <string name="designsystem_shortcuts_close_keys">Esc</string>
+    <string name="designsystem_shortcuts_help">ショートカットヘルプを表示</string>
+    <string name="designsystem_shortcuts_help_keys">Ctrl + /</string>
+    <string name="designsystem_shortcuts_terminal">ターミナルが優先するキー</string>
+    <string name="designsystem_shortcuts_terminal_keys">Esc、Tab、Shift + Tab、Ctrl + C、矢印キー</string>
+    <string name="designsystem_load_image">画像を読み込む</string>
+    <string name="designsystem_show_full_text">全文を表示</string>
+    <string name="designsystem_show_less">折りたたむ</string>
 </resources>

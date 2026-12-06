@@ -23,13 +23,26 @@ class SessionModesTest {
         assertEquals(listOf("default", "acceptEdits", "plan", "auto"), SessionModes.switchable(claude("default")).map { it.id })
         assertEquals(listOf("default", "acceptEdits", "plan", "auto"), SessionModes.switchable(claude(null)).map { it.id })
         assertEquals("bypassPermissions", SessionModes.switchable(claude("bypassPermissions")).last().id)
-        assertEquals("全部放行", SessionModes.switchable(claude("bypassPermissions")).last().title(res))
+        assertEquals("完全访问", SessionModes.switchable(claude("bypassPermissions")).last().title(res))
         // A newer Claude Code's mode is listed by its raw name, so the current one still shows as picked.
         assertEquals("future", SessionModes.switchable(claude("future")).last().title(res))
-        assertEquals("手动确认", SessionModes.modeLabel("default", res))
+        assertEquals("默认权限", SessionModes.modeLabel("default", res))
         assertEquals("很高", SessionModes.effortLabel("xhigh", res))
         assertEquals("future", SessionModes.modeLabel("future", res))
         assertNull(SessionModes.modeLabel(null, res))
+    }
+
+    // #17054: an Orca chat's modes are what its row reports (#17046's bridge): a Claude chat that takes full access at any
+    // time offers it, another provider's chat offers the modes Orca lists for it, Plan included only where listed.
+    @Test fun anOrcaChatOffersWhatItsRowReports() {
+        fun chat(agent: String, caps: persona.core.contracts.SessionCapabilities, bypass: Boolean = false) = Session(sessionId = "s", agent = agent,
+            permissionMode = "default", sourceKind = "runtime", sourceInstanceId = "orca", spaceKind = "orca", bypassAvailable = bypass, capabilities = caps)
+        val claude = chat("claude", persona.core.contracts.SessionCapabilities(read = true, send = true, modes = true), bypass = true)
+        assertEquals(listOf("default", "acceptEdits", "plan", "auto", "bypassPermissions"), SessionModes.switchable(claude).map { it.id })
+        val codex = chat("codex", persona.core.contracts.SessionCapabilities(read = true, send = true, modes = false,
+            permissionModes = listOf("default", "auto", "bypassPermissions")))
+        assertEquals(listOf("default", "auto", "bypassPermissions"), SessionModes.switchable(codex).map { it.id })
+        assertFalse(SessionModes.switchable(codex).any { it.id == "plan" })
     }
 
     @Test fun aCodexThreadOffersItsOwnLevels() {
@@ -53,20 +66,20 @@ class SessionModesTest {
 
     @Test fun theGptHintKeepsTheModesAndEveryVersionVariant() {
         val session = Session(sessionId = "s", model = "gpt-6.1-sol", permissionMode = "default", effort = "high")
-        assertEquals("6.1 Sol", chatModeHint(session, res))
-        assertEquals("6.1", chatModeHint(session.copy(model = "gpt-6.1"), res))
-        assertEquals("4o Mini", chatModeHint(session.copy(model = "gpt-4o-mini"), res))
-        assertEquals("6.1 Codex Max", chatModeHint(session.copy(model = "gpt-6.1-codex-max"), res))
-        assertEquals("自动改文件，思考很高，6.1 Sol", chatModeHint(session.copy(permissionMode = "acceptEdits", effort = "xhigh"), res))
+        assertEquals("GPT-6.1 Sol", chatModeHint(session, res))
+        assertEquals("GPT-6.1", chatModeHint(session.copy(model = "gpt-6.1"), res))
+        assertEquals("GPT-4o Mini", chatModeHint(session.copy(model = "gpt-4o-mini"), res))
+        assertEquals("GPT-6.1 Codex Max", chatModeHint(session.copy(model = "gpt-6.1-codex-max"), res))
+        assertEquals("允许编辑，思考很高，GPT-6.1 Sol", chatModeHint(session.copy(permissionMode = "acceptEdits", effort = "xhigh"), res))
         // The current model does not grant a session permission or effort controls.
-        assertEquals("6.1 Sol", chatModeHint(session.copy(permissionMode = "acceptEdits", effort = "xhigh"), res, includeModes = false))
+        assertEquals("GPT-6.1 Sol", chatModeHint(session.copy(permissionMode = "acceptEdits", effort = "xhigh"), res, includeModes = false))
         assertEquals("gpt-6.1-sol", session.model)
     }
 
     @Test fun nonGptAndUnknownModelsDoNotChangeTheExistingHint() {
         val session = Session(sessionId = "s", permissionMode = "acceptEdits", effort = "xhigh")
         listOf(null, "", " \t", "unknown", "claude-opus-5-5", "deepseek/v4.1", "gateway/gpt-6.1", "gpt-", "gpt-6.1--sol").forEach { model ->
-            assertEquals(model, "自动改文件，思考很高", chatModeHint(session.copy(model = model), res))
+            assertEquals(model, "允许编辑，思考很高", chatModeHint(session.copy(model = model), res))
             assertNull(chatModeHint(session.copy(model = model), res, includeModes = false))
             assertNull(chatModeHint(session.copy(model = model, permissionMode = "default", effort = "high"), res))
         }
@@ -118,8 +131,8 @@ class SessionModesTest {
     @Test fun theHintNamesWhatIsNotTheDefault() {
         val session = Session(sessionId = "s", permissionMode = "default", effort = "high")
         assertNull(chatModeHint(session, res))
-        assertEquals("自动改文件，思考很高", chatModeHint(session.copy(permissionMode = "acceptEdits", effort = "xhigh"), res))
-        assertEquals("全部放行", chatModeHint(session.copy(permissionMode = "bypassPermissions"), res))
+        assertEquals("允许编辑，思考很高", chatModeHint(session.copy(permissionMode = "acceptEdits", effort = "xhigh"), res))
+        assertEquals("完全访问", chatModeHint(session.copy(permissionMode = "bypassPermissions"), res))
         assertEquals("future", chatModeHint(session.copy(permissionMode = "future"), res))
     }
 
@@ -151,5 +164,70 @@ class SessionModesTest {
         val turningOff = off.copy(ultracode = true, ultracodePending = true)
         assertFalse("turning it off waits", Ultracode.quotaWarnShown(turningOff, Ultracode.Ask(false, sending = false, answered = turningOff), enabled = true))
         assertFalse("under the node's reason", Ultracode.quotaWarnShown(off.copy(ultracodeNote = "模型不支持"), null, enabled = true))
+    }
+
+    @Test fun restrictedAgyOmitsAutoAndSignalsDegradationNotice() {
+        val noAuto = listOf("default", "acceptEdits", "plan", "bypassPermissions")
+        val agyCaps = persona.core.contracts.SessionCapabilities(read = true, send = true, modes = true, permissionModes = noAuto)
+        val degradedAgent = Session(
+            machineId = "box", sessionId = "s-agy", agent = "agy", status = "idle", state = "idle",
+            sourceKind = "runtime", permissionMode = SessionModes.BYPASS, capabilities = agyCaps,
+        )
+        val degradedAssistant = degradedAgent.copy(assistant = true)
+
+        for (s in listOf(degradedAgent, degradedAssistant)) {
+            val options = SessionModes.switchable(s)
+            assertEquals(noAuto, options.map { it.id })
+            assertEquals("默认权限", options.first().title(res))
+            assertTrue(SessionModes.autoModeDegraded(s))
+            assertEquals(R.string.chat_modes_auto_degraded_bypass, SessionModes.autoDegradedNote(s))
+            // Native or explicitly chosen bypassPermissions must not trigger the chat banner on its own.
+            assertFalse(SessionModes.autoDegradedBannerShown(s))
+            assertTrue(SessionModes.autoDegradedBannerShown(s.copy(autoDegraded = true)))
+            assertTrue(SessionModes.autoDegradedBannerShown(s, degradedFromAuto = true))
+        }
+
+        // Switching away from bypass clears the chat banner while keeping the unavailable menu note.
+        val onDefault = degradedAgent.copy(permissionMode = "default")
+        assertTrue(SessionModes.autoModeDegraded(onDefault))
+        assertEquals(R.string.chat_modes_auto_unavailable, SessionModes.autoDegradedNote(onDefault))
+        assertFalse(SessionModes.autoDegradedBannerShown(onDefault))
+        assertFalse(SessionModes.autoDegradedBannerShown(onDefault.copy(autoDegraded = true)))
+        assertFalse(SessionModes.autoDegradedBannerShown(onDefault, degradedFromAuto = true))
+
+        // Older hub (permission_modes absent) or machine supporting auto: no degradation notice, Auto remains listed.
+        val unrestricted = degradedAgent.copy(capabilities = persona.core.contracts.SessionCapabilities(read = true, send = true, modes = true))
+        assertTrue(SessionModes.switchable(unrestricted).any { it.id == "auto" })
+        assertFalse(SessionModes.autoModeDegraded(unrestricted))
+        assertNull(SessionModes.autoDegradedNote(unrestricted))
+        assertFalse(SessionModes.autoDegradedBannerShown(unrestricted))
+        assertFalse(SessionModes.autoDegradedBannerShown(unrestricted, degradedFromAuto = true))
+
+        // Listed-mode providers (Paseo/Codex) do not trigger Auto degradation notices.
+        val paseo = Session(
+            machineId = "box", sessionId = "s-paseo", agent = "paseo", status = "idle", sourceKind = "runtime",
+            permissionMode = SessionModes.BYPASS,
+            capabilities = persona.core.contracts.SessionCapabilities(read = true, send = true, modes = false, permissionModes = listOf("default", "bypassPermissions")),
+        )
+        assertFalse(SessionModes.autoModeDegraded(paseo))
+        assertNull(SessionModes.autoDegradedNote(paseo))
+    }
+
+    @Test fun modeHintAndModeSheetReflectLiveSpeed() {
+        val tiers = listOf(
+            persona.core.contracts.ServiceTier("default", "Standard"),
+            persona.core.contracts.ServiceTier("priority", "Fast"),
+            persona.core.contracts.ServiceTier("ultrafast", "Ultrafast"),
+        )
+        val codex = Session(
+            machineId = "box", sessionId = "s-speed", agent = "codex", status = "idle", state = "idle",
+            capabilities = persona.core.contracts.SessionCapabilities(read = true, send = true, modes = false),
+            serviceTiers = tiers,
+        )
+        assertTrue(SessionModes.hasModeSheet(codex, hasWorktrees = false))
+        assertFalse(SessionModes.hasModeSheet(codex.copy(serviceTiers = emptyList()), hasWorktrees = false))
+        assertNull(chatModeHint(codex.copy(serviceTier = "default"), res))
+        assertEquals("Fast", chatModeHint(codex.copy(serviceTier = "priority"), res))
+        assertEquals("超快", chatModeHint(codex.copy(serviceTier = "ultrafast"), res))
     }
 }

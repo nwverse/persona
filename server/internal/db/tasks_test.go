@@ -3,7 +3,9 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -68,6 +70,32 @@ func TestFeedMarkSent(t *testing.T) {
 	}
 }
 
+func TestTodayFeedSelectsLocalDateAndConversationOrder(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	at := time.Date(2026, 11, 9, 22, 0, 0, 0, time.UTC) // Nov 10 in the original time zone
+	for _, f := range []FeedRow{
+		{ID: "first", Conversation: "old", Kind: "today", Ref: "2026-11-10", At: at},
+		{ID: "second", Conversation: "middle", Kind: "today", Ref: "2026-11-10", At: at.Add(time.Hour)},
+		{ID: "unrelated", Conversation: "side", Kind: "today", Ref: "2026-11-10", At: at},
+		{ID: "deleted", Conversation: "deleted", Kind: "today", Ref: "2026-11-10", At: at},
+		{ID: "different-kind", Conversation: "main", Kind: "notice", Ref: "2026-11-10", At: at},
+	} {
+		if err := d.AppendFeed(ctx, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.PutConversationDeletion(ctx, "demo", "deleted", json.RawMessage(`{"session_id":"deleted"}`)); err != nil {
+		t.Fatal(err)
+	}
+	order := []string{"main", "deleted", "middle", "old"}
+	if row, err := d.TodayFeed(ctx, order, "2026-11-10"); err != nil || row == nil || row.ID != "second" {
+		t.Fatalf("same local date: %+v, %v", row, err)
+	}
+	if row, err := d.TodayFeed(ctx, order, "2026-11-11"); err != nil || row != nil {
+		t.Fatalf("next local date: %+v, %v", row, err)
+	}
+}
+
 // MarkFeedSent finds the unsent cards through assistant_feed_unsent rather than scanning the whole feed (#2617).
 // Which index the planner takes is only worth checking on a feed shaped like a real one: on the few rows other tests
 // leave behind, a full scan of the small assistant_feed_sent costs about as little and wins once their leftovers tip
@@ -114,6 +142,185 @@ func TestMarkFeedSentUsesUnsentIndex(t *testing.T) {
 		}
 		if !strings.Contains(strings.Join(plan, "\n"), "assistant_feed_unsent") {
 			t.Fatalf("%s: MarkFeedSent does not use assistant_feed_unsent:\n%s", mode, strings.Join(plan, "\n"))
+		}
+	}
+}
+
+// FeedByRef (#10465, a to-do's history): the items of the kinds asked about the ref, in any conversation, newest first
+// (equal times by id), at most limit; never message cards, which it refuses.
+func TestFeedByRef(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	if _, err := d.pool.Exec(ctx, `TRUNCATE assistant_feed`); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Hour)
+	add := func(id, conversation, kind, ref string, at time.Time) {
+		t.Helper()
+		if err := d.AppendFeed(ctx, FeedRow{ID: id, Conversation: conversation, At: at, Kind: kind, Ref: ref,
+			Body: json.RawMessage(`{"text":"` + id + `"}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("r1", "c1", "routed", "todo_1", t0)
+	add("p1", "c1", "receipt", "todo_1", t0.Add(time.Minute))
+	add("p2", "c2", "receipt", "todo_1", t0.Add(2*time.Minute)) // another conversation's (a supervisor's)
+	add("p3", "", "receipt", "todo_1", t0.Add(2*time.Minute))   // equal time: by id, newest first
+	add("s1", "c1", "start_remedy", "todo_1", t0.Add(3*time.Minute))
+	add("o1", "c1", "receipt", "todo_2", t0.Add(4*time.Minute))
+	add("m1", "c1", "message", "todo_1", t0.Add(5*time.Minute))
+	ids := func(kinds []string, limit int) string {
+		t.Helper()
+		rows, err := d.FeedByRef(ctx, "todo_1", kinds, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, r := range rows {
+			if r.Ref != "todo_1" || !json.Valid(r.Body) || r.At.IsZero() {
+				t.Fatalf("row %+v", r)
+			}
+			out = append(out, r.ID)
+		}
+		return strings.Join(out, ",")
+	}
+	if got := ids([]string{"routed", "receipt"}, 100); got != "p3,p2,p1,r1" {
+		t.Fatalf("routed and receipts: %s", got)
+	}
+	if got := ids([]string{"routed", "receipt"}, 2); got != "p3,p2" {
+		t.Fatalf("limit 2: %s", got)
+	}
+	if got := ids([]string{"start_remedy"}, 100); got != "s1" {
+		t.Fatalf("start_remedy: %s", got)
+	}
+	if got := ids(nil, 100); got != "" {
+		t.Fatalf("no kinds: %s", got)
+	}
+	if rows, err := d.FeedByRef(ctx, "todo_1", []string{"receipt", "message"}, 100); !errors.Is(err, ErrFeedByRefMessage) || rows != nil {
+		t.Fatalf("message cards: %+v, %v", rows, err)
+	}
+}
+
+// FeedByRef reads a to-do's items through assistant_feed_unsent, as MarkFeedSent does (its predicate is the index's):
+// no migration, and no scan of the whole feed on a to-do's read. Checked as TestMarkFeedSentUsesUnsentIndex checks
+// MarkFeedSent, on a feed shaped like a real one, for the plan a statement starts with and the one it can switch to.
+func TestFeedByRefUsesUnsentIndex(t *testing.T) {
+	ctx := context.Background()
+	d, err := Open(ctx, migratedDatabase(t, AllSets), AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	// 8000 items about 2000 to-dos and inbox items, one of each kind per ref; every other message card is sent.
+	if _, err := d.pool.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body, sent_at)
+		SELECT 'f' || n, 'c' || n % 20, $1::timestamptz + n * interval '1 second',
+			(ARRAY['message', 'task', 'routed', 'receipt'])[1 + n % 4], 'todo_' || n / 4,
+			CASE WHEN n % 8 = 0 THEN jsonb_build_object('sent_at', $1::timestamptz) ELSE '{}' END,
+			CASE WHEN n % 8 = 0 THEN $1::timestamptz END
+		FROM generate_series(0, 7999) n`, time.Now().UTC().Add(-3*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.pool.Exec(ctx, `ANALYZE assistant_feed`); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := d.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `PREPARE feed_by_ref (text[], text, int) AS `+feedByRefSQL); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+		if _, err := conn.Exec(ctx, `SET plan_cache_mode = `+mode); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := conn.Query(ctx, `EXPLAIN EXECUTE feed_by_ref ('{routed,receipt,task}', 'todo_1', 1000)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(plan, "\n"), "assistant_feed_unsent") {
+			t.Fatalf("%s: FeedByRef does not use assistant_feed_unsent:\n%s", mode, strings.Join(plan, "\n"))
+		}
+	}
+}
+
+// FeedConversations (#10941): the conversations each ref's items of the kinds asked are in, each once and in order,
+// however many items; a ref with none left out; never message cards, which it refuses.
+func TestFeedConversations(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	if _, err := d.pool.Exec(ctx, `TRUNCATE assistant_feed`); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Hour)
+	for i, f := range []struct{ conversation, kind, ref string }{
+		{"c2", "routed", "todo_1"}, {"c1", "receipt", "todo_1"}, {"c1", "routed", "todo_1"}, {"", "receipt", "todo_1"},
+		{"c3", "start_remedy", "todo_1"}, {"c4", "message", "todo_1"}, {"c1", "receipt", "todo_2"}, {"c5", "receipt", "todo_3"},
+	} {
+		if err := d.AppendFeed(ctx, FeedRow{ID: fmt.Sprint("f", i), Conversation: f.conversation, At: t0.Add(time.Duration(i) * time.Minute),
+			Kind: f.kind, Ref: f.ref, Body: json.RawMessage(`{}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := d.FeedConversations(ctx, []string{"todo_1", "todo_2", "todo_9"}, []string{"routed", "receipt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string][]string{"todo_1": {"", "c1", "c2"}, "todo_2": {"c1"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("conversations %v, want %v", got, want)
+	}
+	if got, err := d.FeedConversations(ctx, nil, []string{"routed"}); err != nil || len(got) != 0 {
+		t.Fatalf("no refs: %v, %v", got, err)
+	}
+	if got, err := d.FeedConversations(ctx, []string{"todo_1"}, []string{"receipt", "message"}); !errors.Is(err, ErrFeedByRefMessage) || got != nil {
+		t.Fatalf("message cards: %v, %v", got, err)
+	}
+}
+
+// FeedConversations reads through assistant_feed_unsent as FeedByRef does, for the to-dos of a list read.
+func TestFeedConversationsUsesUnsentIndex(t *testing.T) {
+	ctx := context.Background()
+	d, err := Open(ctx, migratedDatabase(t, AllSets), AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	if _, err := d.pool.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body, sent_at)
+		SELECT 'f' || n, 'c' || n % 20, $1::timestamptz + n * interval '1 second',
+			(ARRAY['message', 'task', 'routed', 'receipt'])[1 + n % 4], 'todo_' || n / 4,
+			CASE WHEN n % 8 = 0 THEN jsonb_build_object('sent_at', $1::timestamptz) ELSE '{}' END,
+			CASE WHEN n % 8 = 0 THEN $1::timestamptz END
+		FROM generate_series(0, 7999) n`, time.Now().UTC().Add(-3*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.pool.Exec(ctx, `ANALYZE assistant_feed`); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := d.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `PREPARE feed_conversations (text[], text[]) AS `+feedConversationsSQL); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+		if _, err := conn.Exec(ctx, `SET plan_cache_mode = `+mode); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := conn.Query(ctx, `EXPLAIN EXECUTE feed_conversations ('{routed,receipt,task}', '{todo_1,todo_7,todo_40,todo_300}')`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(plan, "\n"), "assistant_feed_unsent") {
+			t.Fatalf("%s: FeedConversations does not use assistant_feed_unsent:\n%s", mode, strings.Join(plan, "\n"))
 		}
 	}
 }
@@ -259,6 +466,35 @@ func TestTaskPlansByID(t *testing.T) {
 	}
 }
 
+func TestTaskPlanRetryVersionRejectsStaleWriter(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	failed := json.RawMessage(`[{"automatic_start_failed":true,"error":"Couldn't start."}]`)
+	if err := d.CreateTaskPlan(ctx, TaskPlanRow{ID: "plan_retry", Conversation: "c1", State: "started",
+		Tasks: failed, CreatedAt: at, UpdatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	winner := json.RawMessage(`[{"todo_id":"todo_winner"}]`)
+	moved, err := d.UpdateTaskPlanIfUnchanged(ctx, "plan_retry", "started", "started", winner, at.Add(time.Second), at)
+	if err != nil || !moved {
+		t.Fatalf("retry did not replace failed plan: %v, %v", moved, err)
+	}
+	moved, err = d.UpdateTaskPlanIfUnchanged(ctx, "plan_retry", "started", "started", failed, at.Add(2*time.Second), at)
+	if err != nil || moved {
+		t.Fatalf("stale failure replaced admitted retry: %v, %v", moved, err)
+	}
+	current, err := d.TaskPlan(ctx, "plan_retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tasks []struct {
+		TodoID string `json:"todo_id"`
+	}
+	if err := json.Unmarshal(current.Tasks, &tasks); err != nil || len(tasks) != 1 || tasks[0].TodoID != "todo_winner" {
+		t.Fatalf("plan lost the admitted retry: %s, %v", current.Tasks, err)
+	}
+}
+
 // TaskPlansMadeSince is the plans made inside the window that were started or dismissed, oldest first; an open plan
 // is no answer yet.
 func TestTaskPlansMadeSince(t *testing.T) {
@@ -292,5 +528,104 @@ func TestTaskPlansMadeSince(t *testing.T) {
 		if r.ID == prefix+"_1" && (!r.CreatedAt.Equal(base) || !strings.Contains(string(r.Tasks), `"owner_started"`)) {
 			t.Fatalf("row = %+v", r)
 		}
+	}
+
+	// The queue uses the update window plus durable queue records: the first plan was created before base but updated
+	// inside it. A stale serialized queue survives a long outage; a stale plan without one stays excluded. The open plan
+	// is still excluded, and MadeSince above retains its independent creation-window result.
+	for _, suffix := range []string{"stale_queued", "stale_plain"} {
+		tasks := json.RawMessage(`[{"title": "Stale"}]`)
+		if suffix == "stale_queued" {
+			tasks = json.RawMessage(`[{"title": "Stale", "queue": {}}]`)
+		}
+		p := TaskPlanRow{ID: prefix + "_" + suffix, Conversation: prefix, State: "started", CreatedAt: base.Add(-2 * time.Hour),
+			UpdatedAt: base.Add(-2 * time.Hour), Tasks: tasks}
+		if err := d.CreateTaskPlan(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err = d.TaskPlansQueued(ctx, base.Add(30*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	for _, r := range rows {
+		if r.Conversation == prefix {
+			got = append(got, strings.TrimPrefix(r.ID, prefix+"_")+":"+r.State)
+		}
+	}
+	if strings.Join(got, ",") != "stale_queued:started,0:started,1:started,3:dismissed,4:started" {
+		t.Fatalf("queue candidates = %v", got)
+	}
+}
+
+func TestStartedTaskPlansForTodo(t *testing.T) {
+	database, ctx := open(t), t.Context()
+	todoID := fmt.Sprintf("plan_binding_%d", time.Now().UnixNano())
+	for _, fixture := range []struct {
+		name  string
+		state string
+		key   string
+		value string
+	}{
+		{"first", "started", "todo_id", todoID},
+		{"second", "started", "todo_id", todoID},
+		{"other", "started", "todo_id", todoID + "_other"},
+		{"intent", "started", "reuse_todo", todoID},
+		{"dismissed", "dismissed", "todo_id", todoID},
+		{"open", "open", "todo_id", todoID},
+	} {
+		tasks, err := json.Marshal([]map[string]string{{"title": "First task"}, {fixture.key: fixture.value}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now()
+		if err := database.CreateTaskPlan(ctx, TaskPlanRow{ID: todoID + "_" + fixture.name, Conversation: fixture.name,
+			Tasks: tasks, State: fixture.state, CreatedAt: at, UpdatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err := database.StartedTaskPlansForTodo(ctx, todoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		got[row.ID] = true
+	}
+	want := map[string]bool{todoID + "_first": true, todoID + "_second": true}
+	if len(rows) != len(want) || !reflect.DeepEqual(got, want) {
+		t.Fatalf("exact started bindings: got %v, want %v", got, want)
+	}
+}
+
+func TestOpenTaskPlans(t *testing.T) {
+	d := open(t)
+	ctx := context.Background()
+	prefix := fmt.Sprintf("pending_%d", time.Now().UnixNano())
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	for i, state := range []string{"open", "started", "dismissed", "open"} {
+		p := TaskPlanRow{ID: fmt.Sprintf("%s_%d", prefix, i), Conversation: fmt.Sprintf("%s_chat_%d", prefix, i),
+			Tasks: json.RawMessage(`[]`), State: state, CreatedAt: at, UpdatedAt: at}
+		if err := d.CreateTaskPlan(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := d.OpenTaskPlans(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, row := range rows {
+		if strings.HasPrefix(row.ID, prefix) {
+			ids = append(ids, row.ID)
+		}
+		if row.State != "open" {
+			t.Fatalf("closed plan returned: %+v", row)
+		}
+	}
+	if !reflect.DeepEqual(ids, []string{prefix + "_0", prefix + "_3"}) {
+		t.Fatalf("open plans: %v", ids)
 	}
 }

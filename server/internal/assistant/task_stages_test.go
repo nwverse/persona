@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -6,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,37 +38,8 @@ func TestTaskStageMergeRequestLinks(t *testing.T) {
 	}
 }
 
-func TestTaskStageKind(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		readonly bool
-		criteria []string
-		pr       string
-		want     string
-	}{
-		{"unknown is code", false, nil, "", "code"},
-		{"read-only", true, nil, "", "general"},
-		{"research", false, []string{"Publish the research report"}, "", "general"},
-		{"Chinese code", false, []string{"修复登录错误，全部测试通过"}, "", "code"},
-		{"Chinese research", false, []string{"调研并给出方案"}, "", "general"},
-		{"unknown criteria", false, []string{"Everything works"}, "", "code"},
-		{"research with code", false, []string{"Research the bug and implement a fix"}, "", "code"},
-		{"doc review", false, []string{"Doc review complete"}, "", "general"},
-		{"MR delivery", false, []string{"MR merged and deployed"}, "", "code"},
-		{"release", false, []string{"Release shipped"}, "", "code"},
-		{"Chinese delivery", false, []string{"合并、部署、上线"}, "", "code"},
-		{"MR evidence overrides read-only", true, []string{"Research report ready"}, "https://example.com/g/r/-/merge_requests/9", "code"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := taskStageKind(tc.readonly, tc.criteria, tc.pr); got != tc.want {
-				t.Fatalf("kind = %s, want %s", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestTaskStageMidTaskReply(t *testing.T) {
-	s, f := newTaskService(t)
+	s, f := newTaskServiceOn(t, repositorystore.New(todoTestDB(t)))
 	todo := startedTask(t, s, f)
 	ctx := context.Background()
 	if got := todoNow(s, todo.ID); got.StageKind != "general" {
@@ -73,8 +47,9 @@ func TestTaskStageMidTaskReply(t *testing.T) {
 	}
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	url := "https://gitlab.example.com/group/repo/-/merge_requests/42"
+	reply := artifactReportProof(f, todo, "Opened "+url, url)
 	// No TurnEnded: a progress reply from the list must update a running task.
-	s.SessionsChanged(ctx, DeviceSessions{MachineID: "box", Sessions: []proto.Session{{SessionID: "s1", Status: proto.StatusWorking, LastText: "Opened " + url}}})
+	s.SessionsChanged(ctx, DeviceSessions{MachineID: "box", Sessions: []proto.Session{{SessionID: "s1", Status: proto.StatusWorking, LastText: reply.Text, UpdatedAt: reply.TS}}})
 	if got := todoNow(s, todo.ID); got.Stage != "review" || got.PRURL != url || got.StageKind != "code" || got.DoneAt != nil {
 		t.Fatalf("mid-task review = %+v", got)
 	}
@@ -93,7 +68,7 @@ func TestTaskStageMidTaskReply(t *testing.T) {
 }
 
 func TestTaskStageClippedProgressReply(t *testing.T) {
-	s, f := newTaskService(t)
+	s, f := newTaskServiceOn(t, repositorystore.New(todoTestDB(t)))
 	todo := startedTask(t, s, f)
 	ctx := context.Background()
 	url := "https://example.com/group/repo/-/merge_requests/73"
@@ -118,7 +93,8 @@ func TestTaskStageClippedProgressReply(t *testing.T) {
 	if got := todoNow(s, todo.ID); stageIndex(got.Stage) > stageIndex("develop") || got.PRURL != "" {
 		t.Fatalf("clipped item advanced progress: %+v", got)
 	}
-	s.taskStageItems(ctx, SessionItems{MachineID: "box", SessionID: "s1", Items: []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: text}}})
+	reply := artifactReportProof(f, todo, text, url)
+	s.taskStageItems(ctx, SessionItems{MachineID: "box", SessionID: "s1", Items: []proto.Item{reply}})
 	if got := todoNow(s, todo.ID); got.Stage != "merge" || got.PRURL != url {
 		t.Fatalf("complete item missed its MR: %+v", got)
 	}
@@ -126,12 +102,10 @@ func TestTaskStageClippedProgressReply(t *testing.T) {
 
 func TestTaskStageDeliveryPriority(t *testing.T) {
 	url := "https://example.com/g/r/merge_requests/3"
-	for _, tc := range []struct{ mark, stage string }{
-		{"停在 PR", "review"}, {"已合未上线", "merge"}, {"默认关待启用", "deploy"}, {"已上线并实测", "deploy"}, {"不涉及上线", "develop"},
-	} {
-		reply := "Merged " + url + ", deployed and verified\n交付：" + tc.mark
-		if got, pr := stageOf(reply); got != tc.stage || pr != url {
-			t.Errorf("mark %s = %s %s, want %s", tc.mark, got, pr, tc.stage)
+	for _, mark := range []string{"停在 PR", "已合未上线", "默认关待启用", "已上线并实测", "不涉及上线"} { // i18n-ignore: legacy reply markers
+		reply := "Merged " + url + ", deployed and verified\n交付：" + mark // i18n-ignore: legacy reply fixture
+		if stage, pr := stageOf(reply); stage != "verify" || pr != url {
+			t.Errorf("mark %s: got %s %s, want verify %s", mark, stage, pr, url)
 		}
 	}
 	s, f := newTaskService(t)
@@ -269,7 +243,7 @@ func TestTaskStagePendingPlan(t *testing.T) {
 		t.Fatalf("pending plan rolled back the stored stage: %s", stored)
 	}
 	// Starting another turn is not proof that the plan was approved.
-	s.taskWorking(ctx, "box", "s1")
+	s.taskWorking(ctx, "box", "s1", startRow{})
 	if todoNow(s, todo.ID).Stage != "plan" {
 		t.Fatal("working status cleared pending plan")
 	}
@@ -292,8 +266,10 @@ func TestTaskStageReviewVerdict(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := newTaskService(t)
+			setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 			todo := startedTask(t, s, f)
 			ctx := context.Background()
+			s.setTaskStage(ctx, todo.ID, "merge", "")
 			s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryMerged})
 			_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
 				v.Supervisor = "conv1"
@@ -342,8 +318,10 @@ func TestTaskStageMetadataRoundTrip(t *testing.T) {
 	if got := s2.todoStages(ctx)[todo.ID].Kind; got != "general" {
 		t.Fatalf("reloaded kind = %s", got)
 	}
-	b := (&briefFacts{Progress: []briefProgress{{ID: todo.ID, Stage: "develop", StageKind: "general"}}}).body(s, "progress")
-	if b.Progress[0].StageKind != "general" {
-		t.Fatal("briefing omitted kind")
+	if s.briefingOn() {
+		b := s.briefBodyOf(&briefFacts{Progress: []briefProgress{{ID: todo.ID, Stage: "develop", StageKind: "general"}}}, "progress")
+		if b.Progress[0].StageKind != "general" {
+			t.Fatal("briefing omitted kind")
+		}
 	}
 }

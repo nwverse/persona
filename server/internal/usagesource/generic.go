@@ -50,8 +50,8 @@ func fetchGeneric(ctx context.Context, c *client, now time.Time) (Result, error)
 	}
 	res := Result{Seen: Seen{Providers: map[string]int{}, Listed: distinctAccounts(out.Accounts)}}
 	seen := map[string]bool{} // ids already taken: a repeated page or a gateway bug lists an account twice
-	for i, a := range out.Accounts {
-		if i >= AccountsMost {
+	for _, a := range out.Accounts {
+		if len(res.Accounts) >= AccountsMost {
 			break
 		}
 		a.ID = strings.TrimSpace(a.ID)
@@ -63,13 +63,18 @@ func fetchGeneric(ctx context.Context, c *client, now time.Time) (Result, error)
 		}
 		var list []proto.UsageWindow
 		checked := map[int]time.Time{}
-		for j, w := range a.Windows {
-			if j >= WindowsMost || w.UsedPercent == nil {
+		for _, w := range a.Windows {
+			if len(list) >= WindowsMost {
+				break
+			}
+			if w.UsedPercent == nil {
 				continue
 			}
 			minutes := w.WindowMinutes
-			if m, ok := KindMinutes(w.Label); ok {
-				minutes = m
+			if minutes <= 0 {
+				if m, ok := KindMinutes(w.Label); ok {
+					minutes = m
+				}
 			}
 			used, ok := clampPercent(*w.UsedPercent) // already 0-100: kept as sent, only clamped
 			if !ok {

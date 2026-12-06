@@ -48,6 +48,7 @@ import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.sort.AgentListDisplay
 import persona.core.domain.sort.AgentListDisplaySettings
 import persona.core.domain.sort.AgentRowStyle
+import persona.core.domain.sort.AgentSeenRows
 
 /**
  * Settings › Interface style: three styles, applied at once and remembered on this phone, then "Theme color" (iOS `ThemeColor`) and "Appearance"
@@ -75,7 +76,7 @@ fun AppearanceSettings(modifier: Modifier = Modifier, agentsDisplay: AgentListDi
         if (current == AppStyle.Glass) {
             JSectionHeader(stringResource(R.string.settings_style_transparency))
             JSegmented(GlassPreference.entries.map { JSegment(it.label) }, GlassPreference.entries.indexOf(glass), { store.setGlass(GlassPreference.entries[it]) })
-            Spacer(Modifier.height(10.dp.dense))
+            Spacer(Modifier.height(Tokens.Space.s))
             Text(
                 stringResource(when (glass) {
                     GlassPreference.Auto -> R.string.settings_style_glass_auto
@@ -84,8 +85,141 @@ fun AppearanceSettings(modifier: Modifier = Modifier, agentsDisplay: AgentListDi
                 style = PersonaTheme.type.caption, color = palette.ink3,
             )
         }
+        AgentIconOptions(store)
         // Glass draws the Agents list in the chosen row style (#4338 A9); Brief and Board keep Compact and Detailed (decision 8).
         if (current == AppStyle.Glass && agentsDisplay != null) AgentsListLayout(agentsDisplay)
+        SidebarOptions(store)
+        SidebarIconOptions(store)
+        Spacer(Modifier.height(Tokens.Space.m))
+        NeedsYouAutoOpenOption(store)
+        Spacer(Modifier.height(Tokens.Space.m))
+        ReturnKeySendsOption(store)
+        if (agentsDisplay != null) SeenAgentsOptions(agentsDisplay)
+    }
+}
+
+@Composable
+private fun AgentIconOptions(store: AppStyleStore) {
+    val backdrop by store.agentIconBackdrop.collectAsState()
+    val showEngineBadge by store.agentEngineBadge.collectAsState()
+    JSectionHeader(stringResource(R.string.settings_agent_icons))
+    JSegmented(
+        listOf(
+            JSegment(stringResource(R.string.settings_agent_icon_backdrop_bare)),
+            JSegment(stringResource(R.string.settings_agent_icon_backdrop_circle)),
+        ),
+        AgentIconBackdrop.entries.indexOf(backdrop),
+        { store.setAgentIconBackdrop(AgentIconBackdrop.entries[it]) },
+        modifier = Modifier.testTag("settings-agent-icon-backdrop"),
+    )
+    Spacer(Modifier.height(Tokens.Space.s))
+    JGroupItem(GroupPosition.Single) {
+        JSwitchRow(
+            title = stringResource(R.string.settings_agent_engine_badge),
+            checked = showEngineBadge,
+            onCheckedChange = store::setAgentEngineBadge,
+            modifier = Modifier.testTag("settings-agent-engine-badge"),
+            subtitle = stringResource(R.string.settings_agent_engine_badge_hint),
+            subtitleLines = Int.MAX_VALUE,
+            titleLines = 3,
+        )
+    }
+}
+
+@Composable
+private fun SeenAgentsOptions(settings: AgentListDisplaySettings) {
+    val selected by settings.seenRows.collectAsState(AgentSeenRows.Stay)
+    val scope = rememberCoroutineScope()
+    JSectionHeader(stringResource(R.string.settings_seen_agents))
+    AgentSeenRows.entries.forEach { choice ->
+        val title = stringResource(when (choice) {
+            AgentSeenRows.Stay -> R.string.settings_seen_agents_stay
+            AgentSeenRows.Leave -> R.string.settings_seen_agents_leave
+        })
+        val isSelected = choice == selected
+        Row(
+            Modifier.fillMaxWidth().option(isSelected, onClick = {
+                scope.launch { settings.setSeenRows(choice) }
+            }).padding(Tokens.Space.m),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(title, Modifier.weight(1f), style = PersonaTheme.type.body, color = PersonaTheme.palette.ink)
+            JRadio(isSelected, null)
+        }
+    }
+}
+
+@Composable
+private fun SidebarOptions(store: AppStyleStore) {
+    val picked by store.sidebarChoice.collectAsState()
+    val current = SidebarLayout.effective(picked, LocalWindowLayout.current.regular)
+    JSectionHeader(stringResource(R.string.settings_sidebar))
+    JSegmented(
+        listOf(
+            JSegment(stringResource(R.string.settings_sidebar_separate)),
+            JSegment(stringResource(R.string.settings_sidebar_merged)),
+        ),
+        SidebarLayout.entries.indexOf(current),
+        { store.setSidebar(SidebarLayout.entries[it]) },
+        modifier = Modifier.testTag("settings-sidebar-layout"),
+    )
+    if (picked == null) {
+        Spacer(Modifier.height(Tokens.Space.s))
+        Text(
+            stringResource(R.string.settings_sidebar_auto_hint),
+            style = PersonaTheme.type.caption,
+            color = PersonaTheme.palette.ink3,
+            modifier = Modifier.testTag("settings-sidebar-auto-hint"),
+        )
+    }
+}
+
+@Composable
+private fun SidebarIconOptions(store: AppStyleStore) {
+    val mode by store.sidebarIconMode.collectAsState()
+    JSectionHeader(stringResource(R.string.settings_sidebar_icons))
+    JSegmented(
+        listOf(
+            JSegment(stringResource(R.string.settings_sidebar_icons_monochrome)),
+            JSegment(stringResource(R.string.settings_sidebar_icons_colored)),
+        ),
+        SidebarIconMode.entries.indexOf(mode),
+        { store.setSidebarIconMode(SidebarIconMode.entries[it]) },
+        modifier = Modifier.testTag("settings-sidebar-icons"),
+    )
+    Spacer(Modifier.height(Tokens.Space.s))
+    SettingsCaption(stringResource(R.string.settings_sidebar_icons_hint))
+}
+
+@Composable
+private fun NeedsYouAutoOpenOption(store: AppStyleStore) {
+    val autoOpen by store.needsYouAutoOpen.collectAsState()
+    JGroupItem(GroupPosition.Single) {
+        JSwitchRow(
+            title = stringResource(R.string.settings_needs_you_auto_open),
+            checked = autoOpen,
+            onCheckedChange = store::setNeedsYouAutoOpen,
+            modifier = Modifier.testTag("settings-needs-you-auto-open"),
+            subtitle = stringResource(R.string.settings_needs_you_auto_open_hint),
+            subtitleLines = Int.MAX_VALUE,
+            titleLines = 3,
+        )
+    }
+}
+
+@Composable
+private fun ReturnKeySendsOption(store: AppStyleStore) {
+    val returnKeySends by store.returnKeySends.collectAsState()
+    JGroupItem(GroupPosition.Single) {
+        JSwitchRow(
+            title = stringResource(R.string.settings_return_key_sends),
+            checked = returnKeySends,
+            onCheckedChange = store::setReturnKeySends,
+            modifier = Modifier.testTag("settings-return-key-sends"),
+            subtitle = stringResource(R.string.settings_return_key_sends_hint),
+            subtitleLines = Int.MAX_VALUE,
+            titleLines = 3,
+        )
     }
 }
 
@@ -97,6 +231,7 @@ fun AppearanceSettings(modifier: Modifier = Modifier, agentsDisplay: AgentListDi
 private fun AgentsListLayout(settings: AgentListDisplaySettings) {
     val chosen by settings.display.collectAsState(AgentListDisplay.Default)
     val scope = rememberCoroutineScope()
+    androidx.compose.runtime.LaunchedEffect(settings) { settings.refreshHerdrTabName() }
     JSectionHeader(stringResource(R.string.settings_agents_layout))
     AgentListDisplay.entries.forEach { display ->
         LayoutOption(display, selected = display == chosen) {

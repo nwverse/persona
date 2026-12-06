@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -12,69 +14,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// reviewTestTask plans one supervised task from conv1 and waits for either its linked Agent or its failed start.
-func reviewTestTask(t *testing.T, s *Service, f *fakeHub, over map[string]any, startErr error) Todo {
-	t.Helper()
-	known := map[string]bool{}
-	for _, todo := range s.todosOf(context.Background(), "conv1") {
-		known[todo.ID] = true
-	}
-	f.mu.Lock()
-	f.failStart = startErr
-	f.mu.Unlock()
-	raw, err := json.Marshal(briefTask(over))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.toolTaskPlan(context.Background(), "conv1", raw); err != nil {
-		t.Fatal(err)
-	}
-	var found Todo
-	waitFor(t, "the planned task's start result", func() bool {
-		for _, todo := range s.todosOf(context.Background(), "conv1") {
-			if known[todo.ID] {
-				continue
-			}
-			if startErr != nil && todo.StartError != "" && todo.DoneAt != nil || startErr == nil && len(todo.Agents) == 1 {
-				found = todo
-				return true
-			}
-		}
-		return false
-	})
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
-	return found
-}
-
 func reviewTestAsk(s *Service, id string) *todoAsk {
 	ask, ok := s.todoAsks(context.Background())[id]
 	if !ok {
 		return nil
 	}
 	return &ask
-}
-
-func failedStartReviewService(t *testing.T, withStore bool) (*Service, *fakeHub, Store) {
-
-	t.Helper()
-	var st Store
-	if withStore {
-		st = todoTestDB(t)
-	}
-	s, f := newQuietServiceOn(t, st)
-	s.reports.mu.Lock()
-	s.reports.delay = time.Hour
-	s.reports.mu.Unlock()
-	t.Cleanup(func() {
-		s.reports.mu.Lock()
-		defer s.reports.mu.Unlock()
-		if s.reports.timer != nil {
-			s.reports.timer.Stop()
-		}
-	})
-	return s, f, st
 }
 
 // Accepted and cancelled reviews both settle the failed-start fields in memory and in the store, without inventing
@@ -95,6 +40,10 @@ func TestTaskReviewClosesAFailedStart(t *testing.T) {
 				before := todoNow(s, todo.ID)
 				if before.StartError == "" || before.DoneAt == nil || before.DoneBy != "" {
 					t.Fatalf("failed-start fixture = %+v", before)
+				}
+				p, i, err := s.currentPlanAssignment(t.Context(), before)
+				if err != nil || s.planWithSpace(t.Context(), p).Tasks[i].Error == "" {
+					t.Fatalf("open failure projection: plan=%+v error=%v", p, err)
 				}
 				tr := triageTodo(listedTodo{Todo: before}, noSessions, time.Now(), time.Time{}, time.UTC, false)
 				if tr.Section != triageWaiting || tr.Rule != ruleFailedStart {
@@ -118,14 +67,28 @@ func TestTaskReviewClosesAFailedStart(t *testing.T) {
 				postsBefore := len(f.appParams(AppFeishu, FeishuPost))
 				textsBefore := len(f.appParams(AppFeishu, FeishuText))
 				pushesBefore := len(f.pushed())
+				planEvents := strings.Count(f.eventTypes(), "task_plan")
 
-				if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": tc.verdict, "note": "review the failed start"}); err != nil {
+				args := map[string]any{"verdict": tc.verdict, "note": "review the failed start"}
+				if tc.verdict == reviewAccepted {
+					args["checks"] = completeReviewChecks(todoNow(s, todo.ID))
+				}
+				if _, err := reviewErr(s, todo.ID, args); err != nil {
 					t.Fatal(err)
 				}
 				s.tasks.outcomeRuns.Wait()
 				got := todoNow(s, todo.ID)
 				if got.StartError != "" || got.DoneBy != tc.doneBy || got.DoneAt == nil {
 					t.Fatalf("reviewed failed start = %+v, want start_error empty and done_by %q", got, tc.doneBy)
+				}
+				if wire := s.planWithSpace(t.Context(), p).Tasks[i]; wire.Error != "" || wire.ErrorCode != "" || wire.WorkspaceError != nil || wire.RetryWith != nil {
+					t.Fatalf("closed task still advertises the previous failure: %+v", wire)
+				}
+				if strings.Count(f.eventTypes(), "task_plan") <= planEvents {
+					t.Fatal("connected clients were not told to replace the stale plan")
+				}
+				if p.Tasks[i].Error == "" {
+					t.Fatal("client projection erased the historical failed attempt")
 				}
 				if database, ok := st.(*db.DB); ok {
 					stored, err := database.GetTodo(context.Background(), todo.ID)
@@ -175,8 +138,22 @@ func TestCancelledFailedStartWithParkedContinuation(t *testing.T) {
 			s, f, _ := failedStartReviewService(t, withStore)
 			title := "cancelled failed start with a parked continuation"
 			first := reviewTestTask(t, s, f, map[string]any{"title": title}, errors.New("synthetic start failure"))
-			second := reviewTestTask(t, s, f, map[string]any{"title": title, "continues": first.ID,
-				"continues_why": "the first Agent did not start"}, nil)
+			// Reconstruct a historical successor chain. New continues calls now reopen first in place.
+			second, err := s.createTaskTodo(context.Background(), title, "Continue the original fix", "conv1", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			brief, err := s.ensureTaskBrief(context.Background(), first)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.linkTaskBrief(context.Background(), brief.ID, second.ID, first.ID, "the first Agent did not start"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.linkTodoAgent(context.Background(), second.ID, "box", "legacy-agent", title, "/code/app", "claude"); err != nil {
+				t.Fatal(err)
+			}
+			s.superviseTodo(context.Background(), second.ID, "conv1", brief.Criteria, brief.ExpectNow)
 
 			raw, err := s.todoView(context.Background(), second.ID)
 			if err != nil {
@@ -210,22 +187,26 @@ func TestCancelledFailedStartWithParkedContinuation(t *testing.T) {
 			}
 			staleAgent := proto.Session{MachineID: "box", SessionID: secondNow.Agents[0].SessionID, State: proto.StateWorking,
 				Status: proto.StatusWorking, UpdatedAt: time.Now().Add(-6 * time.Hour)}
-			if signals := watchSignals(secondNow, []proto.Session{staleAgent}, time.Now().Add(24*time.Hour)); len(signals) != 0 {
-				t.Fatalf("parked continuation produced needs-user signals: %+v", signals)
+			signals := watchSignals(secondNow, []proto.Session{staleAgent}, time.Now().Add(24*time.Hour))
+			if len(signals) != 1 || signals[0].Kind != sigParkContactDue {
+				t.Fatalf("parked continuation should raise only supervisor contact follow-up: %+v", signals)
 			}
 		})
 	}
 }
 
-// A late receipt is not a new turn. An accepted failed start with a still-linked Agent reopens only when that Agent
-// really starts work; the new completed turn waits for review again. A cancelled failed start never reopens this way.
+// A late receipt is not a new turn, and the late Agent's own turn is no word that the task wants more either: an
+// accepted failed start with a still-linked Agent stays closed until its conversation sends that Agent more (#7539);
+// the turn that starts then reopens it, and its completed end waits for review again. A cancelled failed start never
+// reopens this way.
 func TestReviewedFailedStartAndLateAgentWork(t *testing.T) {
 	t.Run("accepted", func(t *testing.T) {
 		s, f, todo := newSupervisedService(t)
 		if err := s.failTodo(context.Background(), todo.ID, "synthetic start failure"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": reviewAccepted, "note": "accept the recorded outcome"}); err != nil {
+		if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": reviewAccepted, "note": "accept the recorded outcome",
+			"checks": completeReviewChecks(todoNow(s, todo.ID))}); err != nil {
 			t.Fatal(err)
 		}
 		got := todoNow(s, todo.ID)
@@ -238,9 +219,17 @@ func TestReviewedFailedStartAndLateAgentWork(t *testing.T) {
 		}
 
 		agentTurn(s, f, proto.StatusWorking, "", 0)
+		if got = todoNow(s, todo.ID); got.DoneAt == nil || got.ReopenedAt != nil || got.DoneBy != db.DoneByReview {
+			t.Fatalf("the late Agent's own turn reopened the accepted task: %+v", got)
+		}
+		agentTurn(s, f, proto.StatusDone, "the late turn is over", 0)
+		if _, err := s.routeToTask(context.Background(), "conv1", todo.ID, "carry on with the task"); err != nil {
+			t.Fatalf("the owner's message on its card: %v", err)
+		}
+		agentTurn(s, f, proto.StatusWorking, "", 0)
 		got = todoNow(s, todo.ID)
 		if got.DoneAt != nil || got.ReopenedAt == nil || got.StartError != "" || got.DoneBy != "" {
-			t.Fatalf("a real new turn did not reopen the accepted task: %+v", got)
+			t.Fatalf("a turn its conversation sent did not reopen the accepted task: %+v", got)
 		}
 		f.judge = `{"verdict":"done","reason":"the new work is complete"}`
 		agentTurn(s, f, proto.StatusDone, "the new turn is complete", 0)
@@ -249,7 +238,8 @@ func TestReviewedFailedStartAndLateAgentWork(t *testing.T) {
 		if got.DoneAt != nil || got.Supervision.State != reviewPending {
 			t.Fatalf("the new turn did not wait for review: %+v", got)
 		}
-		if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": reviewAccepted, "note": "accept the new turn"}); err != nil {
+		if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": reviewAccepted, "note": "accept the new turn",
+			"checks": completeReviewChecks(todoNow(s, todo.ID))}); err != nil {
 			t.Fatal(err)
 		}
 		if got = todoNow(s, todo.ID); got.DoneAt == nil || got.DoneBy != db.DoneByReview || got.StartError != "" {
@@ -330,4 +320,65 @@ func TestLeaderCancelsAFailedWorkerStart(t *testing.T) {
 	if tr.Section == triageWaiting || tr.Rule == ruleFailedStart {
 		t.Fatalf("leader-cancelled worker still asks for action: %+v", tr)
 	}
+}
+
+func TestFailedStartPlanErrorClearedOnEditCloseAndAgentStart(t *testing.T) {
+	t.Run("editTodo close republishes cleared plan", func(t *testing.T) {
+		s, f, todo := newSupervisedService(t)
+		if err := s.failTodo(context.Background(), todo.ID, "task_workspace_worktree_in_use"); err != nil {
+			t.Fatal(err)
+		}
+		p, i, err := s.currentPlanAssignment(t.Context(), todoNow(s, todo.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.patchPlanTask(t.Context(), p.ID, i, func(pt *PlanTask) {
+			pt.Error = "task_workspace_worktree_in_use"
+			pt.ErrorCode = "worktree_in_use"
+		}); err != nil {
+			t.Fatal(err)
+		}
+		planEvents := strings.Count(f.eventTypes(), "task_plan")
+		done := true
+		if _, err := s.editTodo(t.Context(), todo.ID, db.TodoEdit{Done: &done}); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := s.loadPlan(t.Context(), p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wire := s.planWithSpace(t.Context(), loaded).Tasks[i]; wire.Error != "" || wire.ErrorCode != "" || wire.WorkspaceError != nil {
+			t.Fatalf("closed task still projects stale start error: %+v", wire)
+		}
+		if strings.Count(f.eventTypes(), "task_plan") <= planEvents {
+			t.Fatal("editTodo close did not publish refreshed task_plan to clients")
+		}
+		if loaded.Tasks[i].Error == "" {
+			t.Fatal("plan projection erased stored historical error")
+		}
+	})
+
+	t.Run("open task with started agent projects no stale error", func(t *testing.T) {
+		s, _, todo := newSupervisedService(t)
+		p, i, err := s.currentPlanAssignment(t.Context(), todo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.patchPlanTask(t.Context(), p.ID, i, func(pt *PlanTask) {
+			pt.Error = "task_workspace_operation_unknown"
+			pt.ErrorCode = "operation_unknown"
+		}); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := s.loadPlan(t.Context(), p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wire := s.planWithSpace(t.Context(), loaded).Tasks[i]; wire.Error != "" || wire.ErrorCode != "" || wire.WorkspaceError != nil {
+			t.Fatalf("open task with started agent still projects stale error: %+v", wire)
+		}
+		if loaded.Tasks[i].Error == "" {
+			t.Fatal("plan projection erased stored historical error")
+		}
+	})
 }

@@ -41,6 +41,7 @@ chat can show, including behind a disclosure; nothing that is never shown.
 | `<persona-view-errors>`, attached image paths, `[Image #n]` | never | no | no |
 | A file card (`<persona-file>`) | its name | its name | no |
 | An injected message (`docs/protocol/protocol.md` ("Messages injected by Persona")) | one line (and its detail) | the line and detail, not its words for the model | no |
+| A message Persona delivered for someone else (another conversation's relay, a notice, an A2A delivery, an extension's event, a meeting's batch: its source, #22046) | as the chat shows it | as the chat shows it | no: not the owner's words |
 | The assistant's reply, cards included (their visible text, `AssistantCardText` in `sdk/go/wire`) | the reply | Messages | yes, without Markdown's markup (#7072) |
 | Thoughts | open to read | Thinking | no |
 | Tool names, input and output, folded or not | open to read | their groups | no |
@@ -79,7 +80,7 @@ the logic is in `server/internal/assistant`, so the hub only forwards it).
 
 ## 4. The index
 
-A manager migration (`docs/server/server.md` ("Migrations"); the number is picked after looking at every worktree):
+A manager migration (`docs/server/server.md` ("Migrations"); named by the UTC second it is written):
 
 ```sql
 CREATE TABLE assistant_search_items (
@@ -120,7 +121,9 @@ without injected prompts or tools) is a few tens of MB at most: a scan of 10 to 
 - **How**: one worker reads `session.items` with `after_seq` (about 500 items a page, `more_after` to go on), with lazy
   images and **without** `fold_work`, extracts section 2's text, and writes each page and its cursor in one transaction.
 - **Rewritten transcripts**: a `history` token other than the cursor's (the file was replaced or rewritten and seqs
-  start over) drops the chat's rows and indexes it again from 0.
+  start over) drops the chat's rows and indexes it again from 0. A read that fails because the history moved under
+  it (a switched conversation's read that saw it change on every try) starts again from 0 at the next try, so a
+  cursor from the old numbering is never kept; other failures keep the cursor (#14354).
 - **Pace**: a chat that is working is read at most every 5 s, and at once when its turn ends: a new message can be
   found within seconds.
 - **Backfill**: chats without a cursor, the most recently updated first, one at a time, 200 ms between pages; the cursors

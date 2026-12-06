@@ -12,6 +12,8 @@ class FeedbackAction(val label: String, val run: () -> Unit)
 class FeedbackNotice(
     val message: String, val action: FeedbackAction? = null, val haptic: Haptic? = null,
     val style: FeedbackStyle = FeedbackStyle.Info, val secondary: FeedbackAction? = null,
+    /** A longer stay for a notice whose action must stay reachable (the clear-context archive link). */
+    val durationMillis: Long? = null,
 )
 
 /** Return true when the shell owns presentation, including deliberately silent refresh failures. */
@@ -22,5 +24,7 @@ interface AppFeedback {
     fun notice(message: String, style: FeedbackStyle): Boolean = notice(message)
     /** A notice with a button ("Undo" after a bulk action), shown for a few seconds; false when the shell cannot show one. */
     fun notice(message: String, action: FeedbackAction): Boolean = false
+    /** A styled notice with a button (e.g. Error with Retry); falls back to [notice] with [action]. */
+    fun notice(message: String, action: FeedbackAction, style: FeedbackStyle): Boolean = notice(message, action)
 }
 val LocalAppFeedback = staticCompositionLocalOf<AppFeedback?> { null }

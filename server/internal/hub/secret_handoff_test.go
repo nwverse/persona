@@ -118,22 +118,23 @@ func handoffBusHubWithCapabilities(t *testing.T, capabilities []string) (*Hub, *
 func TestAssistantSendsSayWhetherAPersonSentThem(t *testing.T) {
 	h, m := handoffBusHub(t)
 	for _, c := range []struct {
-		name  string
-		who   *principal
-		human bool
+		name       string
+		who        *principal
+		human      bool
+		replyInput bool
 	}{
-		{"a full device", &principal{ID: "d1", Name: "iPhone", Role: roleFull}, true},
-		{"an extension's token", &principal{ID: "x1", Role: roleExtension, Extension: "helper"}, false},
-		{"an answer-only device", &principal{ID: "w1", Role: roleAnswer}, false},
-		{"a computer's link", &principal{ID: "l1", Role: roleLink, Machine: "box"}, false},
-		{"the hub's own token", &principal{Role: roleFull}, false},
-		{"no credential", nil, false},
+		{"a full device", &principal{ID: "d1", Name: "iPhone", Role: roleFull}, true, false},
+		{"an extension's token", &principal{ID: "x1", Role: roleExtension, Extension: "helper"}, false, false},
+		{"an answer-only device", &principal{ID: "w1", Role: roleAnswer}, false, false},
+		{"a computer's link", &principal{ID: "l1", Role: roleLink, Machine: "box"}, false, false},
+		{"the hub's own token", &principal{Role: roleFull}, false, true},
+		{"no credential", nil, false, false},
 	} {
 		ctx := context.Background()
 		if c.who != nil {
 			ctx = context.WithValue(ctx, principalKey{}, *c.who)
 		}
-		if _, err := h.asstOf("").SendParams(ctx, "box", "s1", map[string]any{"client_msg_id": "c1", "human": true}); err != nil {
+		if _, err := h.asstOf("").SendParams(ctx, "box", "s1", map[string]any{"client_msg_id": "c1", "human": true, "reply_input": true}); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 		m.mu.Lock()
@@ -141,6 +142,9 @@ func TestAssistantSendsSayWhetherAPersonSentThem(t *testing.T) {
 		m.mu.Unlock()
 		if got.Human != c.human {
 			t.Fatalf("%s: human %v, want %v", c.name, got.Human, c.human)
+		}
+		if got.ReplyInput != c.replyInput {
+			t.Fatalf("%s: reply input %v, want %v", c.name, got.ReplyInput, c.replyInput)
 		}
 	}
 }
@@ -152,18 +156,19 @@ func TestAConversationsFirstMessageIsAPersonsOnlyFromAFullDevice(t *testing.T) {
 	h, m := handoffBusHub(t)
 	start := h.startConversationOnce()
 	for _, c := range []struct {
-		name  string
-		who   *principal
-		human bool
+		name       string
+		who        *principal
+		human      bool
+		replyInput bool
 	}{
-		{"a full device", &principal{ID: "d1", Name: "iPhone", Role: roleFull}, true},
-		{"the hub's own token", &principal{Role: roleFull}, false},
-		{"an extension's token", &principal{ID: "x1", Role: roleExtension, Extension: "helper", Manager: assistantwire.AssistantID}, false},
-		{"a computer's link", &principal{ID: "l1", Role: roleLink, Machine: "box"}, false},
-		{"an answer-only device", &principal{ID: "w1", Role: roleAnswer}, false},
-		{"no credential", nil, false},
+		{"a full device", &principal{ID: "d1", Name: "iPhone", Role: roleFull}, true, false},
+		{"the hub's own token", &principal{Role: roleFull}, false, true},
+		{"an extension's token", &principal{ID: "x1", Role: roleExtension, Extension: "helper", Manager: assistantwire.AssistantID}, false, false},
+		{"a computer's link", &principal{ID: "l1", Role: roleLink, Machine: "box"}, false, false},
+		{"an answer-only device", &principal{ID: "w1", Role: roleAnswer}, false, false},
+		{"no credential", nil, false, false},
 	} {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations", strings.NewReader(`{"prompt":"fix CI","human":true}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations", strings.NewReader(`{"prompt":"fix CI","human":true,"reply_input":true}`))
 		req.Header.Set("X-Persona-Human", "1")
 		if c.who != nil {
 			req = req.WithContext(context.WithValue(req.Context(), principalKey{}, *c.who))
@@ -171,12 +176,15 @@ func TestAConversationsFirstMessageIsAPersonsOnlyFromAFullDevice(t *testing.T) {
 		w := httptest.NewRecorder()
 		start(w, req)
 		relayed, _, _ := m.took()
-		if c.human && (w.Code != http.StatusOK || len(relayed) != 1) {
+		if (c.human || c.replyInput) && (w.Code != http.StatusOK || len(relayed) != 1) {
 			t.Fatalf("%s: %d, relayed %d", c.name, w.Code, len(relayed))
 		}
 		for _, r := range relayed {
 			if r.Human != c.human {
 				t.Fatalf("%s: human %v, want %v", c.name, r.Human, c.human)
+			}
+			if r.ReplyInput != c.replyInput {
+				t.Fatalf("%s: reply input %v, want %v", c.name, r.ReplyInput, c.replyInput)
 			}
 		}
 	}
@@ -184,14 +192,13 @@ func TestAConversationsFirstMessageIsAPersonsOnlyFromAFullDevice(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/s1/compact", strings.NewReader(`{}`))
 	req = req.WithContext(context.WithValue(req.Context(), principalKey{}, principal{ID: "d1", Role: roleFull}))
 	h.forwardSend(httptest.NewRecorder(), req, assistantwire.AssistantID)
-	if relayed, _, _ := m.took(); len(relayed) != 1 || relayed[0].Human {
+	if relayed, _, _ := m.took(); len(relayed) != 1 || relayed[0].Human || relayed[0].ReplyInput {
 		t.Fatalf("another request was marked: %+v", relayed)
 	}
 }
 
-// The client_msg_id the manager gives a conversation's first message (assistantwire.FirstMessageIDPrefix) is never an
-// app's: a send that names one is refused before anything is typed, so no later line can carry it.
-func TestAnAppNeverSendsAFirstMessagesID(t *testing.T) {
+// App sends cannot use delivery IDs reserved for the manager.
+func TestAppRejectsReservedDeliveryIDs(t *testing.T) {
 	h := newTestHub(t)
 	var sends atomic.Int32
 	pipeNode(t, h, "box", func(context.Context) error { sends.Add(1); return nil })
@@ -199,9 +206,21 @@ func TestAnAppNeverSendsAFirstMessagesID(t *testing.T) {
 	m.mu.Lock()
 	m.sessions = []proto.Session{{SessionID: "s1", Capabilities: &proto.SessionCapabilities{Send: true}}}
 	m.mu.Unlock()
-	code, out := call(t, h.routes(), "POST", sendPath, h.cfg.Token, `{"text":"fix CI","client_msg_id":"`+assistantwire.FirstMessageIDPrefix+`0123"}`)
-	if code != http.StatusBadRequest || out["code"] != "client_msg_id_reserved" || sends.Load() != 0 {
-		t.Fatalf("a send with a first message's id: %d %v, typed %d", code, out, sends.Load())
+	for _, prefix := range []string{assistantwire.FirstMessageIDPrefix, proto.A2ADeliveryPrefix, proto.SegmentOnceIDPrefix + "relay-"} {
+		code, out := call(t, h.routes(), "POST", sendPath, h.cfg.Token, `{"text":"fix CI","client_msg_id":"`+prefix+`0123"}`)
+		if code != http.StatusBadRequest || out["code"] != "client_msg_id_reserved" || sends.Load() != 0 {
+			t.Errorf("a send with reserved id prefix %q: %d %v, typed %d", prefix, code, out, sends.Load())
+		}
+	}
+	for _, prefix := range []string{proto.A2ADeliveryPrefix, proto.SegmentOnceIDPrefix + "relay-"} {
+		code, out := call(t, h.routes(), "POST", "/api/v1/sessions", h.cfg.Token,
+			`{"machine_id":"box","resume_session_id":"s1","prompt":"fix CI","client_msg_id":"`+prefix+`0123"}`)
+		if code != http.StatusBadRequest || out["code"] != "client_msg_id_reserved" || sends.Load() != 0 {
+			t.Errorf("a resume with reserved id prefix %q: %d %v, typed %d", prefix, code, out, sends.Load())
+		}
+	}
+	if t.Failed() {
+		return
 	}
 	if code, out := call(t, h.routes(), "POST", sendPath, h.cfg.Token, `{"text":"fix CI","client_msg_id":"c-1"}`); code != http.StatusOK || sends.Load() != 1 {
 		t.Fatalf("an app's own id: %d %v, typed %d", code, out, sends.Load())
@@ -339,7 +358,7 @@ func TestOnlyADeviceThatShowsTheHandoffCardApprovesIt(t *testing.T) {
 		}
 		relayedOnce(c.name, nil)
 	}
-	me := &assistantwire.HandoffApprover{DeviceID: phoneID, DeviceName: "iPhone"}
+	me := &assistantwire.HandoffApprover{DeviceID: phoneID, DeviceName: "iPhone", Scoped: true, SecretHandoff: true}
 	if code, out := post(phoneTok, "ix_handoff", `{"allow":true}`, shows...); code != http.StatusOK {
 		t.Fatalf("the app that shows the card: %d %v", code, out)
 	}
@@ -511,5 +530,106 @@ func TestHandoffRefusalsRecordedOnce(t *testing.T) {
 	m.forget("last")
 	if !m.first("last", full.Add(3*handoffRecordEvery)) {
 		t.Fatal("a forgotten key was not recorded again")
+	}
+}
+
+func TestPairingTokenAndCrossFeatureUnknownCardsRefused(t *testing.T) {
+	h, m := handoffBusHub(t)
+	h.store = newPairStore()
+	mux := h.routes()
+	master := h.cfg.Token
+	_, phone := call(t, mux, "POST", "/api/v1/auth/tokens", master, `{"name":"iPhone","kind":"phone"}`)
+	phoneTok := phone["token"].(string)
+	pair := newPairCode(t, h)
+
+	reportInteraction(t, h, handoffCard("ix_handoff_pair", proto.IxPermission))
+	reportInteraction(t, h, secretRunWatchCard("ix_env_pair", "env"))
+
+	post := func(tok, id, body, features string) (int, map[string]any) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/v1/interactions/"+id+"/resolve", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if features != "" {
+			req.Header.Set(featuresHeader, features)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		out := map[string]any{}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out
+	}
+
+	// Unredeemed pairing token must be refused on known hand-off and env cards,
+	// and must never carry HandoffApprover on unknown cards.
+	if code, out := post(pair.Token, "ix_handoff_pair", `{"allow":true}`, featureSecretHandoff); code != http.StatusForbidden || out["code"] != proto.CodeSecretHandoffElsewhere {
+		t.Fatalf("pairing token on secret_handoff = %d %v, want 403 %s", code, out, proto.CodeSecretHandoffElsewhere)
+	}
+	relayedPair, auditsPair, rawsPair := m.took()
+	if len(relayedPair) != 0 {
+		t.Fatalf("pairing token on secret_handoff relayed: %+v", relayedPair)
+	}
+	if len(auditsPair) != 2 {
+		t.Fatalf("pairing token refusal emitted %d audits, want 2: %+v", len(auditsPair), auditsPair)
+	}
+	for i, a := range auditsPair {
+		if a.Actor != "pairing_code" {
+			t.Fatalf("audit %d actor = %q, want pairing_code", i, a.Actor)
+		}
+		if a.Detail["reason"] != handoffRole {
+			t.Fatalf("audit %d reason = %v, want %q", i, a.Detail["reason"], handoffRole)
+		}
+		if _, hasName := a.Detail["device_name"]; hasName {
+			t.Fatalf("audit %d leaked device_name = %v", i, a.Detail["device_name"])
+		}
+		if strings.Contains(rawsPair[i], "pair_") || strings.Contains(rawsPair[i], pair.Token) {
+			t.Fatalf("audit %d leaked pairing identifier/token: %s", i, rawsPair[i])
+		}
+	}
+	if code, out := post(pair.Token, "ix_env_pair", `{"allow":true}`, featureSecretRunEnv); code != http.StatusForbidden || out["code"] != proto.CodeSecretRunEnvElsewhere {
+		t.Fatalf("pairing token on secret_run env = %d %v, want 403 %s", code, out, proto.CodeSecretRunEnvElsewhere)
+	}
+	if relayed, _, _ := m.took(); len(relayed) != 0 {
+		t.Fatalf("pairing token on secret_run env relayed: %+v", relayed)
+	}
+	if code, out := post(pair.Token, "ix_unknown_pair", `{"allow":true}`, featureSecretHandoff+", "+featureSecretRunEnv); code != http.StatusOK {
+		t.Fatalf("pairing token on unknown card = %d %v, want 200 relay without approver", code, out)
+	}
+	if relayed, _, _ := m.took(); len(relayed) != 1 || relayed[0].HandoffApprover != nil {
+		t.Fatalf("pairing token on unknown card relayed approver %+v, want nil", relayed)
+	}
+
+	// Unknown card (!known): requests declaring only secret_handoff vs only secret_run_env
+	// must produce distinct scoped approvers so the manager cannot confuse them.
+	if code, out := post(phoneTok, "ix_unknown_scope", `{"allow":true}`, featureSecretHandoff); code != http.StatusOK {
+		t.Fatalf("phone secret_handoff on unknown card = %d %v", code, out)
+	}
+	relayedHandoff, _, _ := m.took()
+	if len(relayedHandoff) != 1 || relayedHandoff[0].HandoffApprover == nil {
+		t.Fatalf("missing approver for secret_handoff: %+v", relayedHandoff)
+	}
+	if code, out := post(phoneTok, "ix_unknown_scope", `{"allow":true}`, featureSecretRunEnv); code != http.StatusOK {
+		t.Fatalf("phone secret_run_env on unknown card = %d %v", code, out)
+	}
+	relayedEnv, _, _ := m.took()
+	if len(relayedEnv) != 1 || relayedEnv[0].HandoffApprover == nil {
+		t.Fatalf("missing approver for secret_run_env: %+v", relayedEnv)
+	}
+	if *relayedHandoff[0].HandoffApprover == *relayedEnv[0].HandoffApprover {
+		t.Fatalf("unknown card produced identical unscoped approvers for secret_handoff and secret_run_env: %+v", *relayedHandoff[0].HandoffApprover)
+	}
+	if !relayedHandoff[0].HandoffApprover.AllowsHandoff() || relayedHandoff[0].HandoffApprover.AllowsSecretRunEnv() {
+		t.Fatalf("handoff-only approver has wrong scope: %+v", *relayedHandoff[0].HandoffApprover)
+	}
+	if relayedEnv[0].HandoffApprover.AllowsHandoff() || !relayedEnv[0].HandoffApprover.AllowsSecretRunEnv() {
+		t.Fatalf("env-only approver has wrong scope: %+v", *relayedEnv[0].HandoffApprover)
+	}
+	// Unknown card with both features declared allows both.
+	if code, out := post(phoneTok, "ix_unknown_both", `{"allow":true}`, featureSecretHandoff+", "+featureSecretRunEnv); code != http.StatusOK {
+		t.Fatalf("phone both features on unknown card = %d %v", code, out)
+	}
+	relayedBoth, _, _ := m.took()
+	if len(relayedBoth) != 1 || !relayedBoth[0].HandoffApprover.AllowsHandoff() || !relayedBoth[0].HandoffApprover.AllowsSecretRunEnv() {
+		t.Fatalf("both-features approver has wrong scope: %+v", relayedBoth)
 	}
 }

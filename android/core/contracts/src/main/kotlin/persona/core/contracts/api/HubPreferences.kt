@@ -69,6 +69,14 @@ interface HubPreferencesTransport {
     suspend fun seen(session: SessionKey)
     /** The user's own Mark as read (#7356): the only seen the hub records while Manual mark as read is on. */
     suspend fun markRead(session: SessionKey) = seen(session)
+    /**
+     * A seen the user did not ask for; false when the hub answered it did not record it (`recorded: false`: Manual mark
+     * as read is on there). A hub that does not say records it.
+     */
+    suspend fun look(session: SessionKey): Boolean {
+        seen(session)
+        return true
+    }
     /** The switch; null from a hub from before it (404). */
     suspend fun readSettings(): ReadSettings? = null
     suspend fun putReadSettings(manual: Boolean): ReadSettings = throw UnsupportedOperationException("read settings")

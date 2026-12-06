@@ -4,8 +4,13 @@ import persona.core.contracts.JsonCodec
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentSkill
 import persona.core.contracts.api.AlwaysGrant
+import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AssistantRefused
+import persona.core.contracts.api.ConversationSwitchRequest
+import persona.core.contracts.api.ConversationSwitchState
+import persona.core.contracts.api.ConversationTagFilters
 import persona.core.contracts.api.AssistantSkills
+import persona.core.contracts.api.MemoryEdit
 import persona.core.contracts.api.NewMainResult
 import persona.core.contracts.api.ScheduledTask
 import kotlinx.coroutines.CancellationException
@@ -18,6 +23,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AssistantManagementTest {
+    @Test fun mainAssistantCatalogReadsOwnPurposeWithoutReplacingEligibility() = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient())
+            val shared = """{"launchers":[{"name":"claude"}],"default":{"provider":"claude","model":"shared","effort":"low"}}"""
+            for ((own, expected) in listOf(
+                MockResponse().setBody("""{"launchers":[{"name":"not-eligible"}],"default":{"provider":"claude","model":"main","effort":"high"}}""") to "main",
+                MockResponse().setBody("""{"launchers":[]}""") to "shared",
+                MockResponse().setResponseCode(404).setBody("""{"error":"unknown purpose"}""") to "shared",
+            )) {
+                server.enqueue(MockResponse().setBody(shared))
+                server.enqueue(own)
+                val result = api.mainAssistantLauncherList("box", refresh = true)
+                assertEquals(listOf("claude"), result.launchers.map { it.name })
+                assertEquals(expected, result.default?.model)
+                assertEquals("assistant", server.takeRequest().requestUrl?.queryParameter("purpose"))
+                assertEquals("assistant.main", server.takeRequest().requestUrl?.queryParameter("purpose"))
+            }
+            server.enqueue(MockResponse().setBody(shared))
+            server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"temporarily unavailable"}"""))
+            val failure = runCatching { api.mainAssistantLauncherList("box") }.exceptionOrNull() as HubFailure
+            assertEquals(503, failure.status)
+        }
+    }
+
     /** "Push when done" travels both ways; a task without it never sends it, so a hub without `task_push` is not sent it. */
     @Test fun taskPushIsReadAndSentOnlyWhenSet() = runBlocking {
         MockWebServer().use { server ->
@@ -102,6 +131,26 @@ class AssistantManagementTest {
         }
     }
 
+    @Test fun memoryCardsAreReadAndPatchedOnTheSameAssistant() = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()).forManager("personal")
+            server.enqueue(MockResponse().setBody("""{"files":[{"name":"sample.md","card":{"title":"Travel","body":"Window seats.","revision":"before"}}]}"""))
+            val note = api.memoryCards().single()
+            assertEquals("Travel", note.card?.title)
+            val read = server.takeRequest()
+            assertEquals("cards", read.requestUrl?.queryParameter("view"))
+            assertEquals("personal", read.getHeader(ManagerHeader))
+            server.enqueue(MockResponse().setBody("""{"name":"sample.md","card":{"title":"Travel","category":"project","body":"Window seats.","revision":"after"}}"""))
+            val saved = api.editMemory(note.name, MemoryEdit("before", category = "project"))
+            assertEquals("after", saved.card?.revision)
+            val edit = server.takeRequest()
+            assertEquals("PATCH", edit.method)
+            assertEquals("/api/v1/assistant/memory/sample.md", edit.requestUrl?.encodedPath)
+            assertEquals("personal", edit.getHeader(ManagerHeader))
+            assertEquals("""{"revision":"before","category":"project"}""", edit.body.readUtf8())
+        }
+    }
+
     @Test fun archivingPostsToTheConversationsArchiveRoute() = runBlocking {
         MockWebServer().use { server ->
             val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient())
@@ -110,6 +159,46 @@ class AssistantManagementTest {
             val archive = server.takeRequest()
             assertEquals("POST", (archive.method).zhAny())
             assertEquals("/api/v1/assistant/conversations/side-1/archive", (archive.path).zhAny())
+        }
+    }
+
+    @Test fun conversationTagsReplaceTheWholeSetOnTheHub() = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()).forManager("work")
+            server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+            api.setConversationTags(SessionKey("hub", "side-1"), listOf("planning", "trip"))
+            val update = server.takeRequest()
+            assertEquals("PUT", update.method)
+            assertEquals("/api/v1/assistant/conversations/side-1/tags", update.requestUrl?.encodedPath)
+            assertEquals("work", update.requestUrl?.queryParameter(ManagerQuery))
+            assertEquals("work", update.getHeader(ManagerHeader))
+            assertEquals("""{"tags":["planning","trip"]}""", update.body.readUtf8())
+
+            server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+            api.setConversationTags(SessionKey("hub", "side-1"), emptyList())
+            assertEquals("""{"tags":[]}""", server.takeRequest().body.readUtf8())
+        }
+    }
+
+    @Test fun conversationTagFiltersPutExactNullEmptyAndOrderedSets() = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()).forManager("work")
+            val values = listOf(
+                ConversationTagFilters(null) to """{"conversation_tag_filters":null}""",
+                ConversationTagFilters(emptyList()) to """{"conversation_tag_filters":[]}""",
+                ConversationTagFilters(listOf("second", "first")) to """{"conversation_tag_filters":["second","first"]}""",
+            )
+            for ((value, body) in values) {
+                server.enqueue(MockResponse().setBody("""{"conversation_tag_filters":${body.substringAfter(':').substringBeforeLast('}')}}"""))
+                val answer = api.updateConfig(AssistantConfigUpdate(conversationTagFilters = value))
+                assertEquals(value, answer.conversationTagFilters)
+                val request = server.takeRequest()
+                assertEquals("PUT", request.method)
+                assertEquals("/api/v1/assistant", request.requestUrl?.encodedPath)
+                assertEquals("work", request.requestUrl?.queryParameter(ManagerQuery))
+                assertEquals("work", request.getHeader(ManagerHeader))
+                assertEquals(body, request.body.readUtf8())
+            }
         }
     }
 
@@ -149,6 +238,14 @@ class AssistantManagementTest {
             assertEquals("Team API", launchers.launchers.single().title)
             assertEquals("opus", launchers.default?.model)
             assertEquals("api_protocol" to "用的是 Responses 协议", launchers.unavailable.single().let { it.code to it.reason })
+            for (refresh in listOf(false, true)) {
+                server.enqueue(MockResponse().setBody("""{"launchers":[]}"""))
+                api.assistantLauncherList("mac", refresh)
+                val url = requireNotNull(server.takeRequest().requestUrl)
+                assertEquals("/api/v1/machines/mac/launchers", url.encodedPath)
+                assertEquals("assistant", url.queryParameter("purpose"))
+                assertEquals("1".takeIf { refresh }, url.queryParameter("refresh"))
+            }
         }
     }
 
@@ -316,6 +413,194 @@ class AssistantManagementTest {
             server.enqueue(MockResponse().setResponseCode(401).setBody("""{"code":"invalid_token","error":"invalid token"}"""))
             try { api.skills(); fail("A failure must throw") }
             catch (failure: HubFailure) { assertEquals(HubError.PairingExpired, failure.kind) }
+        }
+    }
+
+    /** A missing search route is not an answer; a body that is not one fails so the app keeps its local filter; limit stays in 1..50. */
+    @Test fun searchChatsTreats404AsUnsupportedAndABadBodyAsAFailureAndSendsABoundedLimit() = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient())
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"no such route"}"""))
+            assertNull(api.searchChats("lane"))
+            val missing = server.takeRequest()
+            assertEquals("GET", missing.method)
+            assertTrue(missing.path!!.startsWith("/api/v1/assistant/search?"))
+            assertTrue(missing.path!!.contains("q=lane"))
+
+            server.enqueue(MockResponse().setBody("not json"))
+            try {
+                api.searchChats("lane")
+                fail("a body that is not the search answer must not become one")
+            } catch (failure: HubFailure) {
+                fail("a malformed body is not a missing route")
+            } catch (_: Exception) { }
+            server.takeRequest()
+
+            server.enqueue(MockResponse().setBody("""{"results":[{"session_id":"s","machine_id":"m","title":"Trip"}],"partial":true}"""))
+            val answer = api.searchChats("  lane  ", limit = 0)
+            val low = server.takeRequest()
+            assertTrue(low.path!!.contains("q=lane"))
+            assertTrue(low.path!!.contains("limit=1"))
+            assertEquals("s", answer!!.results.single().sessionId)
+            assertEquals("m", answer.results.single().machineId)
+            assertTrue(answer.partial)
+
+            server.enqueue(MockResponse().setBody("""{"results":[]}"""))
+            assertTrue(api.searchChats("lane", limit = 80)!!.results.isEmpty())
+            assertTrue(server.takeRequest().path!!.contains("limit=50"))
+        }
+    }
+
+    @Test fun modelPickRoutesExtendReadTimeoutBeyondBaseClient() = runBlocking {
+        assertTrue(HttpAssistantManagement.MODEL_PICK_TIMEOUT_SECONDS >= 40L)
+        MockWebServer().use { server ->
+            val shortClient = OkHttpClient.Builder().readTimeout(150, java.util.concurrent.TimeUnit.MILLISECONDS).build()
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", shortClient)
+            server.enqueue(
+                MockResponse()
+                    .setHeadersDelay(350, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .setBody("""{"ok":true,"model_pick":{"launcher":"gemini","model":"gemini-2.5-flash"}}"""),
+            )
+            val kept = api.setModelPick(SessionKey("mac", "main-1"), persona.core.contracts.ModelPick("gemini", "gemini-2.5-flash"))
+            assertEquals("gemini", kept.launcher)
+            assertEquals("gemini-2.5-flash", kept.model)
+            val put = server.takeRequest()
+            assertEquals("PUT", put.method)
+            assertEquals("/api/v1/assistant/conversations/main-1/model", put.path)
+
+            server.enqueue(
+                MockResponse()
+                    .setHeadersDelay(350, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .setBody("""{"ok":true}"""),
+            )
+            api.clearModelPick(SessionKey("mac", "main-1"))
+            val delete = server.takeRequest()
+            assertEquals("DELETE", delete.method)
+            assertEquals("/api/v1/assistant/conversations/main-1/model", delete.path)
+        }
+    }
+
+    @Test fun conversationSwitchReadsSegmentsAndSubmitsSwitchWithExactWireFields() = runBlocking {
+        MockWebServer().use { server ->
+            var current = true
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()) { current }
+                .forManager("work")
+            val session = SessionKey("mac/1", "chat/2")
+            server.enqueue(MockResponse().setBody("""{"enabled":true,"epoch":4,"supervision_required":true}"""))
+            assertEquals(ConversationSwitchState(enabled = true, epoch = 4, supervisionRequired = true), api.conversationSwitchState(session))
+            val get = server.takeRequest()
+            assertEquals("GET", get.method)
+            assertEquals("/api/v1/assistant/conversations/chat%2F2/segments", get.requestUrl?.encodedPath)
+            assertEquals("mac/1", get.requestUrl?.queryParameter("machine_id"))
+            assertEquals("work", get.requestUrl?.queryParameter(ManagerQuery))
+            assertEquals("work", get.getHeader(ManagerHeader))
+
+            val request = ConversationSwitchRequest(
+                operationId = "op-123",
+                expectedEpoch = 4,
+                sourceMachineId = "mac/1",
+                machineId = "mac/1",
+                launcher = "agy",
+                model = "gemini-3",
+                effort = "high",
+                permissionMode = "acceptEdits",
+            )
+            server.enqueue(MockResponse().setBody("""{"operation_id":"op-123","phase":"preparing","epoch":4}"""))
+            api.submitConversationSwitch(session, request)
+            val post = server.takeRequest()
+            assertEquals("POST", post.method)
+            assertEquals("/api/v1/assistant/conversations/chat%2F2/switch", post.requestUrl?.encodedPath)
+            assertEquals("work", post.requestUrl?.queryParameter(ManagerQuery))
+            assertEquals("work", post.getHeader(ManagerHeader))
+            assertEquals(
+                buildJsonObject {
+                    put("operation_id", "op-123")
+                    put("expected_epoch", 4)
+                    put("source_machine_id", "mac/1")
+                    put("machine_id", "mac/1")
+                    put("launcher", "agy")
+                    put("model", "gemini-3")
+                    put("effort", "high")
+                    put("permission_mode", "acceptEdits")
+                },
+                JsonCodec.parseToJsonElement(post.body.readUtf8()),
+            )
+
+            // Blank optional fields are omitted rather than sent empty.
+            server.enqueue(MockResponse().setBody("""{"operation_id":"op-124","phase":"preparing"}"""))
+            api.submitConversationSwitch(
+                session,
+                ConversationSwitchRequest("op-124", 1, "mac/1", "mac/1", "codex", model = "", effort = null, permissionMode = "  "),
+            )
+            assertEquals(
+                buildJsonObject {
+                    put("operation_id", "op-124")
+                    put("expected_epoch", 1)
+                    put("source_machine_id", "mac/1")
+                    put("machine_id", "mac/1")
+                    put("launcher", "codex")
+                },
+                JsonCodec.parseToJsonElement(server.takeRequest().body.readUtf8()),
+            )
+
+            // Definitive refusal preserves delivered = "none" and the hub's message.
+            server.enqueue(MockResponse().setResponseCode(409).setBody("""{"code":"busy","error":"Conversation is busy","delivered":"none"}"""))
+            val refused = runCatching { api.submitConversationSwitch(session, request) }.exceptionOrNull() as HubFailure
+            assertEquals(409, refused.status)
+            assertEquals("busy", refused.code)
+            assertEquals("none", refused.delivered)
+            assertEquals("Conversation is busy", refused.message)
+            server.takeRequest()
+
+            // Uncertain failure preserves delivered = "unknown".
+            server.enqueue(MockResponse().setResponseCode(502).setBody("""{"code":"timeout","error":"response unconfirmed","delivered":"unknown"}"""))
+            val uncertain = runCatching { api.submitConversationSwitch(session, request) }.exceptionOrNull() as HubFailure
+            assertEquals(502, uncertain.status)
+            assertEquals("unknown", uncertain.delivered)
+            server.takeRequest()
+
+            // Stale pairing guard stops requests before sending.
+            current = false
+            assertTrue(runCatching { api.conversationSwitchState(session) }.exceptionOrNull() is CancellationException)
+            assertTrue(runCatching { api.submitConversationSwitch(session, request) }.exceptionOrNull() is CancellationException)
+            assertEquals(5, server.requestCount)
+        }
+    }
+
+    @Test fun cronTaskSavePayloadClearsMutuallyExclusiveFieldsAndSwitchesBack() = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()) { true }
+            server.enqueue(MockResponse().setBody(
+                """{"task":{"id":"cron_1","title":"Monthly close","prompt":"Summarize","repeat":"cron","cron":"0 10 1 * *","cron_text":"At 10:00 AM, on day 1 of the month","enabled":true}}"""
+            ))
+            val created = api.saveTask(ScheduledTask(
+                title = "Monthly close", prompt = "Summarize", repeats = ScheduledTask.CRON, cron = "0 10 1 * *", enabled = true,
+            ))
+            val post = server.takeRequest()
+            assertEquals("POST", post.method)
+            assertEquals("/api/v1/assistant/tasks", post.path)
+            val postBody = JsonCodec.parseToJsonElement(post.body.readUtf8()).jsonObject
+            assertEquals("cron", postBody.getValue("repeat").jsonPrimitive.content)
+            assertEquals("0 10 1 * *", postBody.getValue("cron").jsonPrimitive.content)
+            assertEquals("", postBody.getValue("time").jsonPrimitive.content)
+            assertEquals(JsonArray(emptyList()), postBody["weekdays"])
+            assertEquals(0, postBody.getValue("every_minutes").jsonPrimitive.int)
+            assertFalse(postBody.containsKey("at"))
+            assertFalse(postBody.containsKey("cron_text"))
+            assertEquals("0 10 1 * *", created.cron)
+            assertEquals("At 10:00 AM, on day 1 of the month", created.cronText)
+
+            server.enqueue(MockResponse().setBody(
+                """{"task":{"id":"cron_1","title":"Monthly close","prompt":"Summarize","repeat":"daily","time":"09:00","enabled":true}}"""
+            ))
+            api.saveTask(created.copy(repeats = ScheduledTask.DAILY, time = "09:00", cron = ""))
+            val put = server.takeRequest()
+            assertEquals("PUT", put.method)
+            assertEquals("/api/v1/assistant/tasks/cron_1", put.path)
+            val putBody = JsonCodec.parseToJsonElement(put.body.readUtf8()).jsonObject
+            assertEquals("daily", putBody.getValue("repeat").jsonPrimitive.content)
+            assertEquals("09:00", putBody.getValue("time").jsonPrimitive.content)
+            assertEquals("", putBody.getValue("cron").jsonPrimitive.content)
         }
     }
 }

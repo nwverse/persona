@@ -9,8 +9,8 @@ import { getState } from "../../lib/store";
 import { loadPages } from "../../lib/lazy-page";
 
 const startPlan = vi.fn(async (..._args: unknown[]) => {});
-vi.mock("../../lib/feed", async (orig) => ({
-  ...(await orig<typeof import("../../lib/feed")>()),
+vi.mock("../../lib/feed-actions", async (orig) => ({
+  ...(await orig<typeof import("../../lib/feed-actions")>()),
   startPlan: (...args: unknown[]) => startPlan(...args),
 }));
 const { PlanCard } = await import("./Tasks");
@@ -46,6 +46,7 @@ beforeEach(() => {
     const path = String(input);
     if (path.includes("/workspaces")) return new Response(JSON.stringify({ workspaces: [
       { id: "ws-one", machine_id: "box", title: "Login", cwd: "/code/other", branch: "fix/login", available: true },
+      { id: "ws-deleted", machine_id: "box", title: "Removed project", cwd: "/code/removed", available: false },
       { id: "ws-other-machine", machine_id: "other", title: "Other machine", cwd: "/wrong", available: true },
     ] }));
     const body = JSON.parse(String(init?.body));
@@ -69,6 +70,7 @@ it("shows the engine preview and sends each new/existing/none choice on Start", 
   await choose("existing");
   expect(host.querySelector("[data-workspace-path]")?.textContent).toBe("/code/app");
   expect(host.textContent).not.toContain("Other machine");
+  expect(host.textContent).not.toContain("Removed project");
   await click(t("assistant-tasks.plan_start"));
   expect(sent()?.[0].workspace).toEqual({ existing: "/code/app" });
   await choose("none");

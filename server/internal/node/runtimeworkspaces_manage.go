@@ -25,9 +25,11 @@ import (
 var workspaceRenameTimeout = 15 * time.Second
 
 // runtimeRemoveDeadline bounds a closed Agent's worktree.remove on a runtime engine, the checks and the runtime's
-// archive together, inside the 90 s the hub gives worktree/remove. A confirmed worktree.delete has
-// runtimeWorktreeDeadline, inside its 150 s.
-var runtimeRemoveDeadline = 85 * time.Second
+// archive together: at least as long as the runtime waits for the archive itself (the Paseo bridge gives Paseo 135 s,
+// integrations/paseo/lib/bridge.js ARCHIVE_WAIT, for a worktree removal of up to 2 minutes), inside the 150 s the hub
+// gives worktree/remove, as runtimeWorktreeDeadline is for a confirmed worktree.delete. A node that gave up first said
+// "no answer" while Paseo went on to remove the folder, and the branch stayed (#8135).
+var runtimeRemoveDeadline = 145 * time.Second
 
 // dropWorkspace takes a workspace the runtime archived off its list at once: its next push says the same.
 func (h *runtimeConn) dropWorkspace(id string) {
@@ -70,12 +72,13 @@ func (h *runtimeConn) workspaceSessions(id string) []string {
 }
 
 // workspaceAtWork: one of h's sessions in workspace id may still be writing in it: starting, working, waiting for the
-// user, or in a state the runtime does not say. Idle, done and stopped ones are not (the archive ends them).
+// user, running background tasks, or in a state the runtime does not say. A finished foreground turn alone does
+// not mean that its shell commands or delegated agents have stopped writing.
 func (h *runtimeConn) workspaceAtWork(id string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return slices.ContainsFunc(h.sessions, func(s proto.Session) bool {
-		return s.WorkspaceID == id && (s.Starting || !slices.Contains([]string{proto.StatusIdle, proto.StatusDone, proto.StatusOffline}, s.Status))
+		return s.WorkspaceID == id && (s.Starting || len(s.Background) > 0 || !slices.Contains([]string{proto.StatusIdle, proto.StatusDone, proto.StatusOffline}, s.Status))
 	})
 }
 
@@ -299,12 +302,15 @@ func (n *Node) runtimeWorktreeDelete(ctx context.Context, kind, id string, in wo
 	if err != nil {
 		return nil, err
 	}
+	if err := n.guardBackendDeletion(n.catalogDir(current.runtime.workspace.Cwd)); err != nil {
+		return nil, err
+	}
 	if in.Preview {
 		token, err := rememberWorkspaceDeletion(current)
 		if err != nil {
 			return nil, err
 		}
-		return proto.WorktreeDeletePreview{WorkspaceID: id, Kind: kind, HostID: "local", InstanceID: current.runtime.instance,
+		return proto.WorktreeDeletePreview{WorkspaceID: proto.PaneWorkspaceID(id), Kind: proto.WorktreeDeletePreviewKind(kind), HostID: "local", InstanceID: proto.WorktreeInstanceID(current.runtime.instance),
 			Path: n.catalogDir(current.runtime.workspace.Cwd), Branch: current.runtime.branch, Dirty: dirty, PreviewToken: token}, nil
 	}
 	if time.Since(prior.created) > 10*time.Minute || !sameRuntimeDeletion(prior, current) {
@@ -328,7 +334,7 @@ func (n *Node) runtimeWorktreeDelete(ctx context.Context, kind, id string, in wo
 		}
 		if !isRPCError(err) || ctx.Err() != nil {
 			// No answer: whether the runtime archived anything is not known; reconcile tells.
-			return proto.WorktreeDeleteResult{WorkspaceID: id, State: "unknown"}, nil
+			return proto.WorktreeDeleteResult{WorkspaceID: proto.PaneWorkspaceID(id), State: proto.WorktreeDeleteResultStateUnknown}, nil
 		}
 		return nil, runtimeErr(h, err)
 	}
@@ -386,18 +392,18 @@ func (n *Node) runtimeAgentWorktreeRemove(ctx context.Context, h *runtimeConn, s
 // unknown otherwise (the runtime away, or archived with its folder left on the disk).
 func (n *Node) reconcileRuntimeDeletion(prior *composerDeletion) proto.WorktreeDeleteResult {
 	target := prior.runtime
-	result := proto.WorktreeDeleteResult{WorkspaceID: target.workspace.ID, State: "unknown"}
+	result := proto.WorktreeDeleteResult{WorkspaceID: proto.PaneWorkspaceID(target.workspace.ID), State: proto.WorktreeDeleteResultStateUnknown}
 	h, _, ok := n.runtimeEngine(target.kind)
 	if !ok || h == nil || !h.makesWorkspaces() || !h.listsWorkspaces() {
 		return result
 	}
 	if _, listed := h.workspaceByID(target.workspace.ID); listed {
-		result.State = "present"
+		result.State = proto.WorktreeDeleteResultStatePresent
 		return result
 	}
 	if _, err := os.Lstat(filepath.Clean(target.workspace.Cwd)); !os.IsNotExist(err) {
 		return result
 	}
-	result.Removed, result.State = true, "removed"
+	result.Removed, result.State = true, proto.WorktreeDeleteResultStateRemoved
 	return result
 }

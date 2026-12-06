@@ -1,13 +1,14 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http/httptest"
+	"net/http"
 	"regexp"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -15,113 +16,12 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The Agents business (agents_*.go, docs/assistant/agent-work.md): the triage of a stopped turn, what the manager does about
 // it, its cards and their answers, the switches. The hub's machine "box" is the fake's; what the hub shows of it is
 // the hub's tests' (hub/agents_link_test.go).
-
-// workStarted is workStartedObserved for a turn that just began.
-func (s *Service) workStarted(ctx context.Context, machine, sid string, now time.Time) {
-	s.workStartedObserved(ctx, machine, sid, now, true)
-}
-
-// The unit tests read the snapshot right after a change.
-func init() { workPublishDelay = 0 }
-
-func workService(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub()
-	f.sessions["box"] = nil
-	s := newTestService(t, f)
-	s.work.switches = &TriageSwitches{Enabled: true, AutoContinue: true, Wake: true, Decide: true}
-	return s, f
-}
-
-var turnEnd = time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
-
-// stopped is a session as the hub lists it once its turn ended unseen.
-func stopped(id, last string) proto.Session {
-	return proto.Session{SessionID: id, Title: "修登录", Cwd: "/code/app", Status: proto.StatusDone, State: proto.StateUnread,
-		UpdatedAt: turnEnd, LastText: last}
-}
-
-// apiErrorTurn is stopped with the model API error its turn ended in (the hub's turn_error).
-func apiErrorTurn(id, errText string) proto.Session {
-	c := stopped(id, errText)
-	c.TurnError = errText
-	return c
-}
-
-func entryOf(t *testing.T, s *Service, sid string) db.SessionWork {
-	t.Helper()
-	e, ok := s.workEntry([2]string{"box", sid})
-	if !ok {
-		t.Fatalf("no work entry for %s", sid)
-	}
-	return e
-}
-
-// triage triages sid's turn on box as the hub lists it now.
-func triage(t *testing.T, s *Service, sid string) {
-	t.Helper()
-	ctx := context.Background()
-	v := s.newWorkView(ctx)
-	c, ok := v.session("box", sid)
-	if !ok {
-		t.Fatalf("no session %s", sid)
-	}
-	s.triageTurn(ctx, v, "box", c)
-}
-
-// sentToAgents are the session.send the manager made, as "session: text".
-func (f *fakeHub) sentToAgents() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []string
-	for _, p := range f.agentSent {
-		out = append(out, p["session_id"].(string)+": "+p["text"].(string))
-	}
-	return out
-}
-
-// answerCard is the user's answer to card id (manager.action).
-func answerCard(t *testing.T, s *Service, id string, r proto.Resolution) {
-	t.Helper()
-	raw, _ := json.Marshal(r)
-	if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: id, Answer: raw}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// serveAs is an app's request as the hub relays it, from a device with role ("" a full one).
-func serveAs(s *Service, role, method, path, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
-	if role != "" {
-		r.Header.Set(RoleHeader, role)
-	}
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	return w
-}
-
-func serve(s *Service, method, path, body string) *httptest.ResponseRecorder {
-	return serveAs(s, "", method, path, body)
-}
-
-func reportOf(t *testing.T, s *Service, sid string) (proto.WorkState, bool) {
-	t.Helper()
-	r := s.workReport(context.Background())
-	if r == nil {
-		t.Fatal("no report")
-	}
-	for _, w := range r.Sessions {
-		if w.SessionID == sid {
-			return w.Work, true
-		}
-	}
-	return proto.WorkState{}, false
-}
 
 func TestTransientErrors(t *testing.T) {
 	for text, want := range map[string]bool{
@@ -225,7 +125,7 @@ func TestCodexTurnErrorIsContinued(t *testing.T) {
 		t.Fatalf("entry %+v", e)
 	}
 	s.workTick(context.Background(), time.Now().Add(31*time.Second))
-	if got := f.sentToAgents(); len(got) != 1 || got[0] != "s1: 继续" {
+	if got := f.sentToAgents(); len(got) != 1 || got[0] != "s1: "+autoContinueTextForTest(continueText) {
 		t.Fatalf("sent %v", got)
 	}
 }
@@ -244,17 +144,17 @@ func TestUnreachableAPIIsContinued(t *testing.T) {
 
 func TestTransientErrorIsContinued(t *testing.T) {
 	s, f := workService(t)
-	const errText = "API Error: 503 no eligible upstream account"
+	const errText = "API Error: 503 Service Unavailable"
 	f.setSessions("box", apiErrorTurn("s1", errText))
 	triage(t, s, "s1")
 	e := entryOf(t, s, "s1")
 	if e.WakeAt == nil || e.Work.On != proto.WaitTransient || len(f.sentToAgents()) != 0 {
 		t.Fatalf("entry %+v, sent %v", e, f.sentToAgents())
 	}
-	if d := time.Until(*e.WakeAt); d < 10*time.Second || d > 20*time.Second {
+	if d := time.Until(*e.WakeAt); d < 7*time.Second || d > 16*time.Second {
 		t.Fatalf("first retry in %v", d)
 	}
-	if w, ok := reportOf(t, s, "s1"); !ok || w.WakeAt == nil || !w.TurnAt.Equal(turnEnd) {
+	if w, ok := reportOf(t, s, "s1"); !ok || w.WakeAt.IsZero() || !w.TurnAt.Equal(turnEnd) {
 		t.Fatalf("the hub is told the retry: %+v", w)
 	}
 	ctx := context.Background()
@@ -264,37 +164,30 @@ func TestTransientErrorIsContinued(t *testing.T) {
 	}
 	s.workTick(ctx, time.Now().Add(16*time.Second))
 	s.workTick(ctx, time.Now().Add(17*time.Second))
-	if got := f.sentToAgents(); len(got) != 1 || got[0] != "s1: 继续" {
+	if got := f.sentToAgents(); len(got) != 1 || got[0] != "s1: "+autoContinueTextForTest(continueText) {
 		t.Fatalf("sent %v", got)
 	}
 
-	// It errs again after each "Continue" (a new turn each time): the count carries over, and after the cap it is a card.
-	for i := 1; ; i++ {
+	for i := 1; i <= 4; i++ {
 		s.workStarted(ctx, "box", "s1", time.Now())
 		c := apiErrorTurn("s1", errText)
 		c.UpdatedAt = turnEnd.Add(time.Duration(i) * time.Minute)
 		f.setSessions("box", c)
 		triage(t, s, "s1")
-		if e := entryOf(t, s, "s1"); e.WakeAt == nil {
+		e = entryOf(t, s, "s1")
+		if i == 4 {
+			if e.WakeAt != nil || !e.Work.WakeAt.IsZero() || e.Work.Attempts != e.Work.Max || e.Work.Max != 4 {
+				t.Fatalf("retry limit did not stop the session: %+v", e)
+			}
 			break
 		}
-		s.workTick(ctx, time.Now().Add(time.Hour))
-		if i > 7 {
-			t.Fatal("never stopped retrying")
+		if e.WakeAt == nil || e.Work.On != proto.WaitTransient {
+			t.Fatalf("attempt %d stopped early: %+v", i, e)
 		}
+		s.workTick(ctx, *e.WakeAt)
 	}
-	if got := f.sentToAgents(); len(got) != 5 {
-		t.Fatalf("继续 sent %d times: %v", len(got), got)
-	}
-	e = entryOf(t, s, "s1")
-	if e.Work.On != proto.WaitUser || e.InteractionID == "" {
-		t.Fatalf("after the cap: %+v", e)
-	}
-	if cards := s.workCards(); len(cards) != 1 || cards[0].Questions[0].Options[0].Label != answerRetry || cards[0].ToolName != workCardTool {
-		t.Fatalf("cards %+v", cards)
-	}
-	if snap := s.snapshot(ctx); len(snap.Interactions) != 1 || snap.Interactions[0].ID != e.InteractionID || snap.Work == nil {
-		t.Fatalf("the snapshot carries the card and the work: %+v", snap.Interactions)
+	if len(f.sentToAgents()) != 4 || len(s.workCards()) != 0 {
+		t.Fatalf("sent %v, cards %+v", f.sentToAgents(), s.workCards())
 	}
 }
 
@@ -384,11 +277,9 @@ func TestRiskyNextStepIsNotCarded(t *testing.T) {
 // next turn still waiting on the same step is woken without another card.
 func TestApprovedRiskyWaitIsWokenWithoutCard(t *testing.T) {
 	s, f := workService(t)
-	f.triage = `{"phase":"blocked","on":"user","line":"等 CI","wait":{"what":"CI 通过","then":"push 到 beta","check_minutes":5,"risky":true},
-		"questions":[{"question":"CI 过了要推到 beta 吗？","options":[{"label":"等好了就去做"},{"label":"先别做"}]}]}`
 	f.setSessions("box", stopped("s1", "CI 过了要推到 beta 吗？"))
-	triage(t, s, "s1")
-	card := s.workCards()[0]
+	card := ruleWorkCard(t, s, "s1", proto.WorkState{Line: "等 CI", Wait: "CI 通过", Then: "push 到 beta", Every: 5,
+		Questions: []proto.Question{choice("CI 过了要推到 beta 吗？", "等好了就去做", "先别做")}})
 	answerCard(t, s, card.ID, proto.Resolution{Answers: map[string]string{card.Questions[0].Question: answerGo}})
 	s.work.mu.Lock()
 	_, approved := s.work.approved[[2]string{"box", "s1"}]
@@ -419,17 +310,18 @@ func TestApprovedRiskyWaitIsWokenWithoutCard(t *testing.T) {
 // muted session gets none.
 func TestDecisionCard(t *testing.T) {
 	s, f := workService(t)
-	f.triage = `{"phase":"blocked","on":"user","line":"等你选方案",
-		"questions":[{"question":"用哪个方案？","header":"方案","options":[{"label":"用 D4","description":"推荐"},{"label":"用 D2"}]},
-		             {"question":"要不要推到 beta？","options":[{"label":"推"},{"label":"先不推"}]}]}`
+	decision := []proto.Question{
+		{Question: "用哪个方案？", Header: "方案", Options: []proto.QuestionOption{{Label: "用 D4", Description: "推荐"}, {Label: "用 D2"}}},
+		choice("要不要推到 beta？", "推", "先不推"),
+	}
 	f.setSessions("box", stopped("s1", "用哪个方案？要不要推到 beta？"))
-	triage(t, s, "s1")
+	ruleCard(t, s, "s1", "等你选方案", decision...)
 	cards := s.workCards()
 	if len(cards) != 1 || len(cards[0].Questions) != 2 || cards[0].Questions[0].Options[0].Label != "用 D4" ||
-		cards[0].SessionTitle != "修登录" || cards[0].Summary != "等你选方案" || !cards[0].ExpiresAt.Equal(turnEnd.Add(workCardTTL)) {
+		cards[0].SessionTitle != "修登录" || cards[0].Summary != "等你选方案" || !cards[0].NoHandBack || !cards[0].ExpiresAt.Equal(turnEnd.Add(workCardTTL)) {
 		t.Fatalf("cards %+v", cards)
 	}
-	if w, _ := reportOf(t, s, "s1"); w.InteractionID != cards[0].ID || w.Line != "等你选方案" {
+	if w, _ := reportOf(t, s, "s1"); w.InteractionID != wireids.InteractionID(cards[0].ID) || w.Line != "等你选方案" {
 		t.Fatalf("report %+v", w)
 	}
 	answerCard(t, s, cards[0].ID, proto.Resolution{Answers: map[string]string{"用哪个方案？": "用 D4", "要不要推到 beta？": "先不推"}})
@@ -447,7 +339,7 @@ func TestDecisionCard(t *testing.T) {
 
 	// Another turn asks; the user answers in the terminal instead: the card goes.
 	f.setSessions("box", stopped("s1", "x"), stopped("s2", "用哪个方案？要不要推到 beta？"))
-	triage(t, s, "s2")
+	ruleCard(t, s, "s2", "等你选方案", decision...)
 	if len(s.workCards()) != 1 {
 		t.Fatal("no card for s2")
 	}
@@ -459,7 +351,7 @@ func TestDecisionCard(t *testing.T) {
 	f.muted = map[string][]string{"box": {"s3"}}
 	f.setSessions("box", stopped("s3", "用哪个方案？要不要推到 beta？"))
 	triage(t, s, "s3")
-	if e := entryOf(t, s, "s3"); e.Work.On != proto.WaitUser || e.InteractionID != "" || len(s.workCards()) != 0 {
+	if e, _ := s.workEntry([2]string{"box", "s3"}); e.InteractionID != "" || len(s.workCards()) != 0 {
 		t.Fatalf("muted: %+v", e)
 	}
 }
@@ -489,7 +381,7 @@ func TestAgentWaitWakesWhenTheOtherStops(t *testing.T) {
 	f.setSessions("box", stopped("s1", "等隔壁合完我再 rebase"), other)
 	triage(t, s, "s1")
 	e := entryOf(t, s, "s1")
-	if e.Work.On != proto.WaitAgent || e.Work.Agent == nil || e.Work.Agent.SessionID != other.SessionID {
+	if e.Work.On != proto.WaitAgent || e.Work.Agent == nil || e.Work.Agent.SessionID != wireids.SessionID(other.SessionID) {
 		t.Fatalf("entry %+v", e.Work)
 	}
 	s.workTick(context.Background(), time.Now())
@@ -529,17 +421,13 @@ func TestTriageWorkSanitizes(t *testing.T) {
 	}
 	out = triageOut{}
 	_ = json.Unmarshal([]byte(`{"phase":"blocked","on":"user","line":"点链接","link":{"url":"https://example.com/device","minutes":10}}`), &out)
-	if w := triageWork(out, others, now, ""); w.Link == nil || w.Link.ExpiresAt == nil || w.Link.ExpiresAt.Sub(now) < 9*time.Minute {
+	if w := triageWork(out, others, now, ""); w.Link == nil || w.Link.ExpiresAt.IsZero() || w.Link.ExpiresAt.Sub(now) < 9*time.Minute {
 		t.Fatalf("link: %+v", w.Link)
 	}
-	var qs []proto.Question
-	for i := 0; i < 6; i++ {
-		qs = append(qs, proto.Question{Question: strings.Repeat("问", i+1), Options: []proto.QuestionOption{{Label: "a"}, {Label: "b"}, {Label: "c"}, {Label: "d"}, {Label: "e"}}})
-	}
-	qs[0].Options = qs[0].Options[:1]
-	got := cardQuestions(qs, "")
-	if len(got) != 4 || len(got[1].Options) != 4 || len(got[0].Options) != 2 || got[0].Options[1].Label != answerSkip {
-		t.Fatalf("cardQuestions %+v", got)
+	out = triageOut{}
+	_ = json.Unmarshal([]byte(`{"phase":"blocked","on":"user","line":"选一个","questions":[{"question":"用 A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`), &out)
+	if w := triageWork(out, others, now, ""); len(w.Questions) != 0 {
+		t.Fatalf("the model's questions were kept: %+v", w.Questions) // a reply's prose is never a card (workByModel)
 	}
 }
 
@@ -658,9 +546,8 @@ func TestTriageSwitches(t *testing.T) {
 		t.Fatalf("hub.json's default %+v", sw)
 	}
 	s, f := workService(t)
-	f.triage = `{"phase":"blocked","on":"user","line":"选哪个","questions":[{"question":"A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`
 	f.setSessions("box", stopped("s1", "A 还是 B？"), apiErrorTurn("s2", "API Error: 503 upstream"))
-	triage(t, s, "s1")
+	ruleCard(t, s, "s1", "选哪个", choice("A 还是 B？", "A", "B"))
 	triage(t, s, "s2")
 	if len(s.workCards()) != 1 || entryOf(t, s, "s2").WakeAt == nil {
 		t.Fatal("setup")
@@ -726,56 +613,7 @@ func TestGoldenAgentTriage(t *testing.T) {
 	golden(t, "agent_wake.task_approved", renderWake(agentWake{Attempt: 1, Wait: "发布质检跑完", Then: "推进后续发布", Approved: "推进后续发布", ApprovedByTask: true}))
 	golden(t, "agent_triage_input.task_approved", prompts.RenderAgentTriageInput(prompts.AgentTriageInput{Now: "2026-01-02 09:00 Fri",
 		Agent: "修登录", Machine: "示例电脑", Reply: "质检还在跑", ApprovedWait: "发布质检跑完", ApprovedThen: "推进后续发布", ApprovedByTask: true}))
-	golden(t, "agent_answer", renderAnswer([]agentAnswerItem{{"用哪个方案？", "用 D4"}, {"要不要推到 beta？", "先不推"}}))
-}
-
-// workMemStore is a store with session_work and its events in memory, as Postgres keeps them.
-type workMemStore struct {
-	memStore
-	wmu    sync.Mutex
-	rows   map[[2]string]db.SessionWork
-	events []db.WorkEvent
-	// eventLag makes each event insert take this long, as a database round trip does (the service writes them
-	// in the background, #4179).
-	eventLag time.Duration
-}
-
-func (m *workMemStore) PutSessionWork(_ context.Context, w db.SessionWork) error {
-	m.wmu.Lock()
-	defer m.wmu.Unlock()
-	if m.rows == nil {
-		m.rows = map[[2]string]db.SessionWork{}
-	}
-	m.rows[[2]string{w.MachineID, w.SessionID}] = w
-	return nil
-}
-
-func (m *workMemStore) SessionWorks(_ context.Context, since time.Time) ([]db.SessionWork, error) {
-	m.wmu.Lock()
-	defer m.wmu.Unlock()
-	var out []db.SessionWork
-	for _, w := range m.rows {
-		if w.TurnAt.After(since) || w.WakeAt != nil && w.Work.CI != nil || w.Work.RetiredAt != nil && w.UpdatedAt.After(since) {
-			out = append(out, w)
-		}
-	}
-	return out, nil
-}
-
-func (m *workMemStore) PruneSessionWork(context.Context, time.Time) error { return nil }
-
-func (m *workMemStore) AddWorkEvent(_ context.Context, e db.WorkEvent) error {
-	time.Sleep(m.eventLag)
-	m.wmu.Lock()
-	defer m.wmu.Unlock()
-	m.events = append(m.events, e)
-	return nil
-}
-
-func (m *workMemStore) WorkEvents(context.Context, time.Time) ([]db.WorkEvent, error) {
-	m.wmu.Lock()
-	defer m.wmu.Unlock()
-	return append([]db.WorkEvent(nil), m.events...), nil
+	golden(t, "agent_answer", renderAnswer([]agentAnswerItem{{"用哪个方案？", "用 D4"}, {"要不要推到 beta？", "先不推"}}, ""))
 }
 
 // The manager restarts: what it found and the cards it had out come back from the database (a card whose machine is
@@ -789,13 +627,12 @@ func TestWorkComesBackAfterARestart(t *testing.T) {
 	if err := s.putTriageSwitches(ctx, TriageSwitches{Enabled: true, Decide: true, Wake: true, AutoContinue: true}); err != nil {
 		t.Fatal(err)
 	}
-	f.triage = `{"phase":"blocked","on":"user","line":"选哪个","questions":[{"question":"A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`
 	recent := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 	c1, c2 := stopped("s1", "A 还是 B？"), stopped("s2", "A 还是 B？")
 	c1.UpdatedAt, c2.UpdatedAt = recent, recent
 	f.setSessions("box", c1, c2)
-	triage(t, s, "s1")
-	triage(t, s, "s2")
+	ruleCard(t, s, "s1", "选哪个", choice("A 还是 B？", "A", "B"))
+	ruleCard(t, s, "s2", "选哪个", choice("A 还是 B？", "A", "B"))
 	if len(s.workCards()) != 2 {
 		t.Fatal("setup: two cards")
 	}
@@ -849,12 +686,11 @@ func TestRedLineCardSurvivesAHubRestart(t *testing.T) {
 	if err := s.putTriageSwitches(ctx, TriageSwitches{Enabled: true, Decide: true}); err != nil {
 		t.Fatal(err)
 	}
-	f.triage = `{"phase":"blocked","on":"user","line":"等你定部署顺序","questions":[{"question":"先部署哪边？","options":[{"label":"先部署后端"},{"label":"先别部署"}]}]}`
 	recent := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 	c := stopped("s1", "先部署哪边？")
 	c.UpdatedAt = recent
 	f.setSessions("box", c)
-	triage(t, s, "s1")
+	ruleCard(t, s, "s1", "等你定部署顺序", choice("先部署哪边？", "先部署后端", "先别部署"))
 	id := entryOf(t, s, "s1").InteractionID
 	if id == "" {
 		t.Fatal("setup: no card")
@@ -891,10 +727,9 @@ func TestRedLineCardSurvivesAHubRestart(t *testing.T) {
 	}
 
 	// A later turn ends a card read back after a restart.
-	f.triage = `{"phase":"blocked","on":"user","line":"再问一次","questions":[{"question":"先部署哪边？","options":[{"label":"先部署后端"},{"label":"先别部署"}]}]}`
 	c.UpdatedAt = time.Now().UTC().Truncate(time.Second)
 	f.setSessions("box", c)
-	triage(t, s, "s1")
+	ruleCard(t, s, "s1", "再问一次", choice("先部署哪边？", "先部署后端", "先别部署"))
 	second := entryOf(t, s, "s1").InteractionID
 	if second == "" || second == id {
 		t.Fatalf("setup: second card %q", second)
@@ -939,13 +774,12 @@ func TestAnswerAfterARestart(t *testing.T) {
 	if err := s.putTriageSwitches(ctx, TriageSwitches{Enabled: true, Decide: true}); err != nil {
 		t.Fatal(err)
 	}
-	f.triage = `{"phase":"blocked","on":"user","line":"选哪个","questions":[{"question":"A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`
 	recent := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 	c1, c2 := stopped("s1", "A 还是 B？"), stopped("s2", "A 还是 B？")
 	c1.UpdatedAt, c2.UpdatedAt = recent, recent
 	f.setSessions("box", c1, c2)
-	triage(t, s, "s1")
-	triage(t, s, "s2")
+	ruleCard(t, s, "s1", "选哪个", choice("A 还是 B？", "A", "B"))
+	ruleCard(t, s, "s2", "选哪个", choice("A 还是 B？", "A", "B"))
 	one, two := entryOf(t, s, "s1").InteractionID, entryOf(t, s, "s2").InteractionID
 
 	// The hub still has s2's card up; s2 was looked at in herdr meanwhile (master kept such a card).
@@ -970,30 +804,86 @@ func TestAnswerAfterARestart(t *testing.T) {
 	}
 }
 
-// The agent cannot be sent the answer (its machine just went away): the card goes up again, under a new id.
+// A failed send returns its error and preserves the original card for an explicit retry.
 func TestAnswerThatDidNotGoPutsTheCardBack(t *testing.T) {
 	s, f := workService(t)
-	f.triage = `{"phase":"blocked","on":"user","line":"选哪个","questions":[{"question":"A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`
-	f.setSessions("box", stopped("s1", "A 还是 B？"))
-	triage(t, s, "s1")
-	first := s.workCards()[0].ID
-	f.failSend = errors.New("box: offline")
-	answerCard(t, s, first, proto.Resolution{Answers: map[string]string{"A 还是 B？": "A"}})
-	cards := s.workCards()
-	if len(cards) != 1 || cards[0].ID == first || entryOf(t, s, "s1").InteractionID != cards[0].ID {
-		t.Fatalf("cards %+v entry %+v", cards, entryOf(t, s, "s1"))
+	f.setSessions("box", stopped("s1", "Blue or green?"))
+	first := ruleCard(t, s, "s1", "Choose a color", choice("Blue or green?", "Blue", "Green")).ID
+	failure := errors.New("box: offline")
+	f.failSend = failure
+	resolution := proto.Resolution{Answers: map[string]string{"Blue or green?": "Blue"}}
+	if _, err := s.workAnswer(context.Background(), first, resolution); !errors.Is(err, failure) {
+		t.Fatalf("failure swallowed: %v", err)
 	}
-	// The old card is gone while its replacement is up.
-	raw, _ := json.Marshal(proto.Resolution{Answers: map[string]string{"A 还是 B？": "A"}})
-	if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: first, Answer: raw}); err == nil {
-		t.Fatal("the old card could still be answered")
-	} else if re := (*rpc.Error)(nil); !errors.As(err, &re) || re.Code != CodeGone {
-		t.Fatalf("the old card: %v", err)
+	if cards := s.workCards(); len(cards) != 1 || cards[0].ID != first {
+		t.Fatalf("card identity changed: %+v", cards)
 	}
 	f.failSend = nil
-	answerCard(t, s, cards[0].ID, proto.Resolution{Answers: map[string]string{"A 还是 B？": "A"}})
+	answerCard(t, s, first, resolution)
 	if got := f.sentToAgents(); len(got) != 1 || len(s.workCards()) != 0 {
 		t.Fatalf("sent %v, cards %+v", got, s.workCards())
+	}
+}
+
+type launcherRefreshWorkHub struct {
+	*fakeHub
+	t        *testing.T
+	attempts int
+}
+
+func (h *launcherRefreshWorkHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+	if p.Method != DeviceSessionSend {
+		return h.fakeHub.DeviceCall(ctx, p)
+	}
+	h.attempts++
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) < 3*time.Minute {
+		h.t.Errorf("Continue's send deadline %v does not cover a launcher refresh", deadline)
+	}
+	var params map[string]any
+	if err := json.Unmarshal(p.Params, &params); err != nil {
+		h.t.Fatal(err)
+	}
+	if p.Device != "mac" || params["session_id"] != "s1" || params["text"] != continueText || params["apply_switch"] != nil {
+		h.t.Errorf("Continue did not use an ordinary send to the same session: %+v", params)
+	}
+	if h.attempts == 1 {
+		return nil, &rpc.Error{Code: "not_delivered", Message: "provider update could not be applied", Data: json.RawMessage(`{"delivered":"none"}`)}
+	}
+	return json.RawMessage(`{"ok":true}`), nil
+}
+
+func TestWorkCardContinueWaitsForManagedLauncherRefresh(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	s := ft.s
+	h := &launcherRefreshWorkHub{fakeHub: ft.f, t: t}
+	s.hub = h
+	now := time.Now().UTC()
+	row := proto.Session{SessionID: "s1", Agent: "claude", PaneID: "w1:p1", Launcher: "work", Status: proto.StatusDone, UpdatedAt: now}
+	ft.d.setSessions("mac", []proto.Session{row})
+	question, answer := "The provider refused the request. What next?", answerLabel("en", answerHandled)
+	w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: now, Questions: []proto.Question{{
+		Question: question, Options: []proto.QuestionOption{{Label: answer}},
+	}}}
+	id := s.openCard("mac", row, w)
+	w.InteractionID = wireids.InteractionID(id)
+	s.work.mu.Lock()
+	s.work.loaded = true
+	s.work.entries[[2]string{"mac", row.SessionID}] = &db.SessionWork{MachineID: "mac", SessionID: row.SessionID,
+		TurnAt: now, InteractionID: id, Work: w}
+	s.work.mu.Unlock()
+	defer s.waitWorkEvents()
+	resolution := proto.Resolution{Answers: map[string]string{question: answer}}
+	if _, err := s.workAnswer(context.Background(), id, resolution); err == nil {
+		t.Fatal("failed refresh was acknowledged")
+	}
+	cards := s.workCards()
+	if h.attempts != 1 || len(cards) != 1 || cards[0].ID != id {
+		t.Fatalf("pre-delivery failure did not restore the card, attempts=%d, cards=%+v", h.attempts, cards)
+	}
+	answerCard(t, s, cards[0].ID, resolution)
+	if h.attempts != 2 || len(s.workCards()) != 0 {
+		t.Fatalf("successful Continue did not retire the card, attempts=%d, cards=%+v", h.attempts, s.workCards())
 	}
 }
 
@@ -1002,10 +892,8 @@ func TestAnswerThatDidNotGoPutsTheCardBack(t *testing.T) {
 // is ignored.
 func TestWorkCardAnswerDeliveredOnce(t *testing.T) {
 	s, f := workService(t)
-	f.triage = `{"phase":"blocked","on":"user","line":"选哪个","questions":[{"question":"A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`
 	f.setSessions("box", stopped("s1", "A 还是 B？"))
-	triage(t, s, "s1")
-	card := s.workCards()[0].ID
+	card := ruleCard(t, s, "s1", "选哪个", choice("A 还是 B？", "A", "B")).ID
 
 	inside := make(chan struct{})
 	release := make(chan struct{})
@@ -1075,10 +963,8 @@ func TestWorkCardAnswerDeliveredOnce(t *testing.T) {
 // tap on it finds and sends the same instruction again.
 func TestDeliveredCardResurrectedByTickGoesAfterSend(t *testing.T) {
 	s, f := workService(t)
-	f.triage = `{"phase":"blocked","on":"user","line":"选哪个","questions":[{"question":"A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`
 	f.setSessions("box", stopped("s1", "A 还是 B？"))
-	triage(t, s, "s1")
-	card := s.workCards()[0].ID
+	card := ruleCard(t, s, "s1", "选哪个", choice("A 还是 B？", "A", "B")).ID
 	v := s.newWorkView(context.Background()) // the session view from before the send blocks it
 	v.machines()                             // read the device and session before the fake's lock is held by the send
 	v.sessions("box")
@@ -1147,13 +1033,13 @@ func TestWakeLooksRightBefore(t *testing.T) {
 // turn still waiting on the same step is woken without another card (#3824). A riskier step, another target, "hold
 // off", and the user's own message all end it.
 func TestApprovedWaitIsNotAskedAgain(t *testing.T) {
-	asked := `{"phase":"blocked","on":"user","line":"等 CI","wait":{"what":"CI 通过","then":"push 到 beta","check_minutes":5,"risky":true},
-		"questions":[{"question":"CI 过了要推到 beta 吗？","options":[{"label":"推"},{"label":"先不推"}]}]}`
+	asked := func(s *Service) proto.Interaction {
+		return ruleWorkCard(t, s, "s1", proto.WorkState{Line: "等 CI", Wait: "CI 通过", Then: "push 到 beta", Every: 5,
+			Questions: []proto.Question{choice("CI 过了要推到 beta 吗？", "推", "先不推")}})
+	}
 	s, f := workService(t)
-	f.triage = asked
 	f.setSessions("box", stopped("s1", "CI 过了要推到 beta 吗？"))
-	triage(t, s, "s1")
-	card := s.workCards()[0]
+	card := asked(s)
 	answerCard(t, s, card.ID, proto.Resolution{Answers: map[string]string{card.Questions[0].Question: answerGo}})
 	s.workStarted(context.Background(), "box", "s1", time.Now()) // the answer set it going
 
@@ -1189,10 +1075,8 @@ func TestApprovedWaitIsNotAskedAgain(t *testing.T) {
 
 	// Same words, another target: the model says it is not the approved step, so nothing is woken.
 	s3, f3 := workService(t)
-	f3.triage = asked
 	f3.setSessions("box", stopped("s1", "CI 过了要推到 beta 吗？"))
-	triage(t, s3, "s1")
-	card = s3.workCards()[0]
+	card = asked(s3)
 	answerCard(t, s3, card.ID, proto.Resolution{Answers: map[string]string{card.Questions[0].Question: answerGo}})
 	s3.workStarted(context.Background(), "box", "s1", time.Now())
 	f3.triage = `{"phase":"blocked","on":"external","line":"CI 过了 push 到 master","wait":{"what":"CI 通过","then":"push 到 master","check_minutes":5,"risky":true}}`
@@ -1206,10 +1090,8 @@ func TestApprovedWaitIsNotAskedAgain(t *testing.T) {
 
 	// "Don't do it yet" instead of "do it once it's ready" records no approval.
 	s4, f4 := workService(t)
-	f4.triage = asked
 	f4.setSessions("box", stopped("s1", "CI 过了要推到 beta 吗？"))
-	triage(t, s4, "s1")
-	card = s4.workCards()[0]
+	card = asked(s4)
 	answerCard(t, s4, card.ID, proto.Resolution{Answers: map[string]string{card.Questions[0].Question: answerHold}})
 	s4.work.mu.Lock()
 	_, approved := s4.work.approved[[2]string{"box", "s1"}]
@@ -1220,10 +1102,8 @@ func TestApprovedWaitIsNotAskedAgain(t *testing.T) {
 
 	// The user writes to it themselves: their earlier yes is gone, so the same step is not woken.
 	s2, f2 := workService(t)
-	f2.triage = asked
 	f2.setSessions("box", stopped("s1", "CI 过了要推到 beta 吗？"))
-	triage(t, s2, "s1")
-	card = s2.workCards()[0]
+	card = asked(s2)
 	answerCard(t, s2, card.ID, proto.Resolution{Answers: map[string]string{card.Questions[0].Question: answerGo}})
 	s2.workStarted(context.Background(), "box", "s1", time.Now().Add(3*time.Minute)) // not the manager's send
 	next = stopped("s1", "CI 还在跑，过了我就推到 beta")
@@ -1233,5 +1113,306 @@ func TestApprovedWaitIsNotAskedAgain(t *testing.T) {
 	triage(t, s2, "s1")
 	if e := entryOf(t, s2, "s1"); e.WakeAt != nil || e.InteractionID != "" {
 		t.Fatalf("approval outlived the user's own message: %+v", e)
+	}
+}
+
+const testBrokenModelRouteError = "There's an issue with the selected model (provider/missing-model). It may not exist or you may not have access to it. Run /model to pick a different model."
+
+func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, Todo, proto.Interaction) {
+	t.Helper()
+	ft := newFleetTest(t)
+	s, f := ft.s, ft.f
+	on := true
+	f.setHello(func(h *Hello) { h.Agents.Delegate.Enabled = &on })
+	turn := time.Now().UTC().Truncate(time.Second)
+	row := apiErrorTurn("s1", testBrokenModelRouteError)
+	row.MachineID, row.UpdatedAt = "mac", turn
+	ft.d.setSessions("mac", []proto.Session{row})
+	f.setSessions("mac", row)
+
+	var todo Todo
+	if supervised {
+		f.settings = &Settings{Main: "main-conv"}
+		todo = Todo{
+			ID:          "todo_broken_model",
+			Title:       "Arbitrate report",
+			Origin:      "main-conv",
+			Supervision: &Supervision{Supervisor: "main-conv"},
+			Agents: []TodoAgent{{
+				MachineID: "mac",
+				SessionID: row.SessionID,
+			}},
+		}
+		putTodo(s, todo)
+	}
+
+	question := workT("en", "model_error_ask", map[string]any{"error": testBrokenModelRouteError})
+	w := proto.WorkState{
+		Phase:  proto.WorkBlocked,
+		On:     proto.WaitUser,
+		TurnAt: turn,
+		Questions: []proto.Question{{
+			Question: question,
+			Options:  []proto.QuestionOption{{Label: answerLabel("en", answerHandled)}, {Label: answerLabel("en", answerSkip)}},
+		}},
+	}
+	ix := workCard("mac", row, w, "work_broken_model")
+	w.InteractionID = wireids.InteractionID(ix.ID)
+	entry := db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: turn, InteractionID: ix.ID, Work: w}
+	s.work.mu.Lock()
+	s.work.init()
+	s.work.entries[[2]string{"mac", row.SessionID}] = &entry
+	s.work.cards[ix.ID] = ix
+	s.work.loaded = true
+	s.work.mu.Unlock()
+	putPending(s, &pending{ix: ix, local: func(ctx context.Context, r proto.Resolution) error {
+		_, err := s.workAnswer(ctx, ix.ID, r)
+		return err
+	}})
+	return s, f, todo, ix
+}
+
+func TestModelRouteCustomAnswerHandsOffToSupervisor(t *testing.T) {
+	s, f, todo, ix := brokenModelCardFixture(t, true)
+	question := ix.Questions[0].Question
+	if err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: "Switch to Gemini 4"}}); err != nil {
+		t.Fatalf("resolve custom answer on broken model card: %v", err)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("custom answer was sent to broken-model session: %v", got)
+	}
+	if cards := s.workCards(); len(cards) != 0 {
+		t.Fatalf("broken-model card still pending: %+v", cards)
+	}
+	stored, ok := s.workEntry([2]string{"mac", "s1"})
+	if !ok || !stored.Work.Deferred {
+		t.Fatalf("expected deferred work entry after handoff, got ok=%v work=%+v", ok, stored.Work)
+	}
+	s.supervise.mu.Lock()
+	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
+	s.supervise.mu.Unlock()
+	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
+		t.Fatalf("supervisor signal missing replacement instruction: pending=%v signal=%+v", pending, g)
+	}
+}
+
+func TestModelRouteReanswerHandsOffToSupervisor(t *testing.T) {
+	s, f, todo, ix := brokenModelCardFixture(t, true)
+	question := ix.Questions[0].Question
+	skipLabel := answerLabel("en", answerSkip)
+	res := proto.Resolution{
+		AnsweredBy: proto.AnsweredByAssistant,
+		Reason:     "skip first",
+		Answers:    map[string]string{question: skipLabel},
+	}
+	if err := s.resolve(ix.ID, res); err != nil {
+		t.Fatalf("assistant answer: %v", err)
+	}
+	// Persist the assistant-delegated resolution in the interaction store as resolveAnswer records it.
+	if st, ok := s.store().(*fleetMem); ok {
+		st.fmu.Lock()
+		st.recs = append(st.recs, db.InteractionRecord{Interaction: ix, Status: "resolved", Resolution: &res})
+		st.status[ix.ID] = "resolved"
+		st.res[ix.ID] = &res
+		st.fmu.Unlock()
+	}
+
+	code, err := s.reanswer(context.Background(), ix.ID, map[string]string{question: "Switch to Gemini 4"})
+	if code != 0 || err != nil {
+		t.Fatalf("reanswer returned (%d, %v), want (0, nil)", code, err)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("reanswer sent to broken-model session: %v", got)
+	}
+	if !strings.Contains(f.eventTypes(), "interaction_reanswered") {
+		t.Fatalf("missing interaction_reanswered event: %s", f.eventTypes())
+	}
+	s.supervise.mu.Lock()
+	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
+	s.supervise.mu.Unlock()
+	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
+		t.Fatalf("supervisor signal missing reanswer handoff: pending=%v signal=%+v", pending, g)
+	}
+}
+
+func TestModelRouteStandaloneCustomAnswerRefusedWithoutSend(t *testing.T) {
+	s, f, _, ix := brokenModelCardFixture(t, false)
+	question := ix.Questions[0].Question
+
+	err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: "Switch to Gemini 4"}})
+	var rpcErr *rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != errModelRouteUnavailable.Code {
+		t.Fatalf("expected %s error, got %v", errModelRouteUnavailable.Code, err)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("refused answer still sent to session: %v", got)
+	}
+	if cards := s.workCards(); len(cards) != 1 {
+		t.Fatalf("expected card to remain pending after refusal, got %+v", cards)
+	}
+
+	// Standalone reanswer on an assistant-resolved card returns 409 Conflict without sending.
+	delegatedIx := ix
+	delegatedIx.ID = "work_broken_reanswer"
+	delegatedRes := proto.Resolution{
+		AnsweredBy: proto.AnsweredByAssistant,
+		Reason:     "skip first",
+		Answers:    map[string]string{question: answerLabel("en", answerSkip)},
+	}
+	if st, ok := s.store().(*fleetMem); ok {
+		st.fmu.Lock()
+		st.recs = append(st.recs, db.InteractionRecord{Interaction: delegatedIx, Status: "resolved", Resolution: &delegatedRes})
+		st.status[delegatedIx.ID] = "resolved"
+		st.res[delegatedIx.ID] = &delegatedRes
+		st.fmu.Unlock()
+	}
+	code, reErr := s.reanswer(context.Background(), delegatedIx.ID, map[string]string{question: "Switch to Gemini 4"})
+	if code != http.StatusConflict || !errors.Is(reErr, errModelRouteUnavailable) {
+		t.Fatalf("expected 409 errModelRouteUnavailable from reanswer, got (%d, %v)", code, reErr)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("reanswer refusal still sent to session: %v", got)
+	}
+
+	// Explicit "Continue" option stays allowed when the user fixed the provider externally.
+	if err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: answerLabel("en", answerHandled)}}); err != nil {
+		t.Fatalf("continue option unexpectedly refused: %v", err)
+	}
+	if got := f.sentToAgents(); len(got) != 1 || !strings.Contains(got[0], continueText) {
+		t.Fatalf("expected explicit Continue to send %q, got %v", continueText, got)
+	}
+}
+
+func TestModelRouteCustomAnswerRefusedWhenSupervisionOff(t *testing.T) {
+	s, f, _, ix := brokenModelCardFixture(t, true)
+	f.settings = &Settings{Main: "main-conv", AutoSupervisionMode: supervisionModeOff}
+	s.prefs.mu.Lock()
+	s.prefs.cached = &Settings{Main: "main-conv", AutoSupervisionMode: supervisionModeOff}
+	s.prefs.mu.Unlock()
+	question := ix.Questions[0].Question
+
+	err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: "Switch to Gemini 4"}})
+	var rpcErr *rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != errModelRouteUnavailable.Code {
+		t.Fatalf("expected %s error with supervision off, got %v", errModelRouteUnavailable.Code, err)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("custom answer sent while supervision off: %v", got)
+	}
+	if cards := s.workCards(); len(cards) != 1 {
+		t.Fatalf("card should stay pending when supervision cannot accept handoff, got %+v", cards)
+	}
+}
+
+func TestModelRouteFallbackUnavailableRefusesTypedContinue(t *testing.T) {
+	ft := newFleetTest(t)
+	s, f := ft.s, ft.f
+	turn := time.Now().UTC().Truncate(time.Second)
+	row := apiErrorTurn("s1", fallbackRouteError)
+	row.MachineID, row.UpdatedAt = "mac", turn
+	row.ModelFallback = refusalFallback()
+	ft.d.setSessions("mac", []proto.Session{row})
+	f.setSessions("mac", row)
+
+	question := workT("en", "model_error_ask", map[string]any{"error": fallbackRouteError})
+	w := proto.WorkState{
+		Phase:  proto.WorkBlocked,
+		On:     proto.WaitUser,
+		TurnAt: turn,
+		Questions: []proto.Question{{
+			Question: question,
+			Options:  []proto.QuestionOption{{Label: answerLabel("en", answerSkip)}},
+		}},
+	}
+	ix := workCard("mac", row, w, "work_fallback_unavailable")
+	w.InteractionID = wireids.InteractionID(ix.ID)
+	s.work.mu.Lock()
+	s.work.init()
+	s.work.entries[[2]string{"mac", row.SessionID}] = &db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: turn, InteractionID: ix.ID, Work: w}
+	s.work.cards[ix.ID] = ix
+	s.work.loaded = true
+	s.work.mu.Unlock()
+	putPending(s, &pending{ix: ix, local: func(ctx context.Context, r proto.Resolution) error {
+		_, err := s.workAnswer(ctx, ix.ID, r)
+		return err
+	}})
+
+	err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: answerLabel("en", answerHandled)}})
+	var rpcErr *rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != errModelRouteUnavailable.Code {
+		t.Fatalf("expected %s error on typed continue for fallback-unavailable card, got %v", errModelRouteUnavailable.Code, err)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("typed continue sent on fallback-unavailable card: %v", got)
+	}
+}
+
+// A stopped Agent cannot receive Continue, but the manager can still retire its own card. Resolving that card removes
+// the pending count that made the offline session Needs you and kept archive disabled (#6600).
+func TestStoppedAgentWorkCardDismissClearsNeedsYou(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	s := ft.s
+	turn := time.Now().UTC().Truncate(time.Second)
+	row := stopped("s1", "API Error: model unavailable")
+	row.MachineID, row.Status, row.State = "mac", proto.StatusOffline, proto.StateOffline
+	row.UpdatedAt = turn
+	row.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true}
+	row.ReadOnlyReason = "stopped"
+	ft.d.setSessions("mac", []proto.Session{row})
+
+	question := "The model service failed. What next?"
+	w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: turn, Questions: []proto.Question{{
+		Question: question,
+		Options:  []proto.QuestionOption{{Label: answerLabel("en", answerHandled)}, {Label: answerLabel("en", answerSkip)}},
+	}}}
+	ix := workCard("mac", row, w, "work_stopped")
+	if ix.Questions[0].Options[0].Action != "" || ix.Questions[0].Options[1].Action != proto.QuestionOptionDefer {
+		t.Fatalf("work-card actions were not explicit: %+v", ix.Questions[0].Options)
+	}
+	w.InteractionID = wireids.InteractionID(ix.ID)
+	entry := db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: turn, InteractionID: ix.ID, Work: w}
+	s.work.mu.Lock()
+	s.work.init()
+	s.work.entries[[2]string{"mac", row.SessionID}] = &entry
+	s.work.cards[ix.ID] = ix
+	s.work.loaded = true
+	s.work.mu.Unlock()
+	putPending(s, &pending{ix: ix, local: func(_ context.Context, r proto.Resolution) error {
+		_, err := s.workAnswer(context.Background(), ix.ID, r)
+		return err
+	}})
+
+	before := listed(t, s, "mac", row.SessionID)
+	if before.State != proto.StateNeedsYou || before.PendingInteractions != 1 || !agentArchiveBusy(before) {
+		t.Fatalf("pending stopped session: state %s, pending %d, busy %v", before.State, before.PendingInteractions, agentArchiveBusy(before))
+	}
+	if err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: answerLabel("en", answerHandled)}}); err == nil {
+		t.Fatal("Continue was accepted for a stopped Agent")
+	} else {
+		var rpcErr *rpc.Error
+		if !errors.As(err, &rpcErr) || rpcErr.Code != "agent_stopped" {
+			t.Fatalf("Continue refusal: %v", err)
+		}
+	}
+	if got := ft.f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("Continue sent to a stopped Agent: %v", got)
+	}
+	if got := listed(t, s, "mac", row.SessionID); got.State != proto.StateNeedsYou || got.PendingInteractions != 1 {
+		t.Fatalf("refused answer changed the pending card: %+v", got)
+	}
+
+	if err := s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
+		t.Fatalf("dismiss stopped Agent's work card: %v", err)
+	}
+	after := listed(t, s, "mac", row.SessionID)
+	if after.State != proto.StateOffline || after.PendingInteractions != 0 || agentArchiveBusy(after) {
+		t.Fatalf("after dismiss: state %s, pending %d, busy %v", after.State, after.PendingInteractions, agentArchiveBusy(after))
+	}
+	stored, ok := s.workEntry([2]string{"mac", row.SessionID})
+	if len(s.workCards()) != 0 || !ok || !stored.Work.Deferred {
+		t.Fatal("the manager did not retire the dismissed work card")
+	}
+	if got := ft.f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("dismiss sent a message: %v", got)
 	}
 }

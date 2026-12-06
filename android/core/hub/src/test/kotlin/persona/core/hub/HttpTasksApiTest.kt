@@ -17,12 +17,34 @@ import org.junit.Test
 class HttpTasksApiTest {
     private fun api(server: MockWebServer, lookup: Boolean = false): HttpTasksApi {
         val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
-        return HttpTasksApi({ path, method, body ->
+        // Use the 4-arg requestWithOptions constructor so the test double forwards
+        // TasksRequestOptions.headers (e.g. X-Persona-Features from feed reads, #23057); the
+        // legacy 3-arg bridge drops options and made the feed header assertions fail (#24404).
+        return HttpTasksApi({ path, method, body, options ->
             val rb = body?.toString()?.toRequestBody("application/json".toMediaType())
-            http.newCall(Request.Builder().url(server.url(path)).method(method, rb).build()).execute()
+            val builder = Request.Builder().url(server.url(path)).method(method, rb)
+            options.headers.forEach { (name, value) -> builder.header(name, value) }
+            http.newCall(builder.build()).execute()
         }, kotlinx.coroutines.flow.MutableStateFlow(if (lookup) setOf("sessions_lookup") else emptySet()))
     }
 
+    @Test fun lnModeAndInterceptsUseThePushRoutesAndSkipMalformedRows() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"enabled":true}"""))
+            server.enqueue(MockResponse().setBody("""{"intercepts":[
+                {"at":"2026-11-14T01:00:00.123456789Z","level":"P1","reason":"ln_p1_held","title":"One","future":true},
+                {"at":17,"level":"P2","reason":"ln_p2_silent"},
+                {"at":"2026-11-14T02:00:00Z","level":"P2","reason":"ln_p2_silent","body":"Two"}
+            ]}"""))
+            val api = api(server)
+            assertEquals(true, api.lnMode().enabled)
+            val rows = api.pushIntercepts().intercepts
+            assertEquals(listOf("One", "Two"), rows.map { it.title ?: it.body })
+            assertEquals("/api/v1/push/ln-mode", server.takeRequest().path)
+            assertEquals("/api/v1/push/intercepts", server.takeRequest().path)
+            assertEquals("2026-11-14T01:00:00.123456789Z", rows.first().at)
+        }
+    }
     @Test fun boundAgentLookupEscapesExactIdentityAndRejectsAnUnrelatedRow() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("""{"sessions":[{"machine_id":"box","session_id":"original/1","state":"working"}]}"""))
@@ -147,6 +169,75 @@ class HttpTasksApiTest {
         }
     }
 
+    @Test fun retriesKeepTheEmptyBodyAndLauncherRetrySendsOnlyItsEscapedChoice() = runBlocking {
+        MockWebServer().use { server ->
+            val api = api(server)
+            val id = "todo/start #1"
+            val path = "/api/v1/todos/todo%2Fstart%20%231/retry"
+            server.enqueue(MockResponse().setBody("""{"todo":{"id":"todo/start #1","title":"Reopened","reopened_at":"2026-11-20T10:00:00Z"}}"""))
+            val ordinary = api.retryTask(id)
+            val plain = server.takeRequest()
+            assertEquals("POST", plain.method)
+            assertEquals(path, plain.path)
+            assertEquals("{}", plain.body.readUtf8())
+            assertEquals(id, ordinary.id)
+            assertEquals("2026-11-20T10:00:00Z", ordinary.reopenedAt)
+
+            val launcher = "codex \"review\"\nnext\\model"
+            server.enqueue(MockResponse().setBody("""{"todo":{"id":"todo/start #1","title":"Reopened with another launcher"}}"""))
+            val retried = api.retryTaskOnLauncher(id, launcher)
+            val request = server.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals(path, request.path)
+            // Exact bytes also rule out an extra model field.
+            assertEquals("""{"launcher":"codex \"review\"\nnext\\model"}""", request.body.readUtf8())
+            assertEquals("Reopened with another launcher", retried.title)
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test fun taskStartAnswerUsesOnlySlowLaneAndRestoresItsListedManager() = runBlocking {
+        val choice = persona.core.contracts.api.AssistantManagerChoice
+        val id = "todo/start #1"
+        try {
+            choice.noteItem(listOf("todos", id), "assistant-two")
+            MockWebServer().use { server ->
+                val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+                val slow = mutableListOf<String>()
+                val api = HttpTasksApi({ _, _, _ -> error("a task start answer must use slowRequest") }, null, { path, method, body ->
+                    slow += path
+                    val rb = body?.toString()?.toRequestBody("application/json".toMediaType())
+                    http.newCall(Request.Builder().url(server.url(path)).method(method, rb).build()).execute()
+                })
+                val answer = "Retry \"yes\"\nnow\\terminal"
+                val path = "/api/v1/todos/todo%2Fstart%20%231/start/answer"
+                server.enqueue(MockResponse().setBody("""{"todo":{"id":"todo/start #1","title":"Started","reopened_at":"2026-11-20T10:01:00Z"}}"""))
+                val answered = api.answerTaskStart(id, answer)
+                val request = server.takeRequest()
+                assertEquals("POST", request.method)
+                assertEquals(path, request.path)
+                assertEquals("""{"choice":"Retry \"yes\"\nnow\\terminal"}""", request.body.readUtf8())
+                assertEquals(id, answered.id)
+                assertEquals("Started", answered.title)
+                assertEquals("2026-11-20T10:01:00Z", answered.reopenedAt)
+                assertEquals("assistant-two", answered.manager)
+                assertEquals(listOf(path), slow)
+
+                server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"The start answer was refused","code":"start_answer_refused"}"""))
+                val failure = runCatching { api.answerTaskStart(id, answer) }.exceptionOrNull() as HubFailure
+                assertEquals(409, failure.status)
+                assertEquals("start_answer_refused", failure.code)
+                assertEquals("The start answer was refused", failure.message)
+                server.takeRequest()
+                assertEquals(listOf(path, path), slow)
+                assertEquals(2, server.requestCount)
+            }
+        } finally {
+            choice.reset()
+            choice.forgetItems()
+        }
+    }
+
     @Test fun anOfflineMachineIsSaidInTheHubsWords() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"「公司 Mac」现在离线，等它连上再重试"}"""))
@@ -253,15 +344,20 @@ class HttpTasksApiTest {
                 assertEquals("1", first.requestUrl?.queryParameter("paginate"))
                 assertEquals(since, first.requestUrl?.queryParameter("since"))
                 assertNull(first.requestUrl?.queryParameter("cursor"))
+                assertNull(first.requestUrl?.queryParameter("snapshot"))
                 assertEquals(persona.core.contracts.pushManager(owner), first.requestUrl?.queryParameter("manager"))
+                // The app clips the feed itself, so it declares it and a cold read stays a full one (#23048).
+                assertEquals(FeedFullFeature, first.getHeader("X-Persona-Features"))
                 choice.choose(null, "third-assistant", "different-default")
                 server.enqueue(MockResponse().setBody("""{"items":[],"next_cursor":""}"""))
                 assertEquals("", reader.read(since, cursor).nextCursor)
                 val next = server.takeRequest()
                 assertEquals(cursor, next.requestUrl?.queryParameter("cursor"))
+                assertEquals("0", next.requestUrl?.queryParameter("snapshot"))
                 assertNull(next.requestUrl?.queryParameter("since"))
                 assertNull(next.requestUrl?.queryParameter("paginate"))
                 assertEquals(persona.core.contracts.pushManager(owner), next.requestUrl?.queryParameter("manager"))
+                assertEquals(FeedFullFeature, next.getHeader("X-Persona-Features"))
             }
         } finally { choice.reset(); choice.forgetItems() }
     }

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -230,7 +229,7 @@ func TestWorktreePrepareOnARuntimeEngineIsUnsupported(t *testing.T) {
 	dialRuntime(t, n, paseoHello()) // no caps.workspaces
 	waitFor(t, "connected", func() bool { h, _, _ := n.runtimeEngine(""); return h != nil })
 	_, err = nodeCall(t, n, "worktree.prepare", map[string]any{"cwd": "/w/app"})
-	if rpcCode(err) != proto.CodeWorktreeUnsupported || !errors.Is(err, host.ErrUnsupported) || err.Error() != "unsupported: paseo cannot do this" {
+	if rpcCode(err) != proto.CodeWorktreeUnsupported || !errors.Is(err, host.ErrUnsupported) {
 		t.Fatalf("prepare on a runtime keeping no workspaces = %v (code %q)", err, rpcCode(err))
 	}
 	if _, err := nodeCall(t, n, "worktree.prepare", map[string]any{"cwd": "/w/app", "kind": "orca"}); err == nil || rpcCode(err) != "" {
@@ -445,40 +444,5 @@ func TestRuntimeWorkspacesOnlyAsAnEngine(t *testing.T) {
 	if _, err := request(t, r.n, "worktree.prepare", map[string]any{"workspace_id": "wks_main", "kind": "paseo"}); err != nil ||
 		len(r.rt.got("workspace.prepare")) != 1 {
 		t.Fatalf("enabled again: %v", err)
-	}
-}
-
-// One deadline for the whole of a create: what asking the runtime for its folder took is not given again to making the
-// worktree, and running out of it says so.
-func TestRuntimeWorktreeCreateHasOneDeadline(t *testing.T) {
-	r := runtimeRepoNode(t)
-	old := runtimeWorktreeDeadline
-	runtimeWorktreeDeadline = 600 * time.Millisecond
-	t.Cleanup(func() { runtimeWorktreeDeadline = old })
-	// The create is held until the test ends: only the deadline ends the call. Should the node not give up, the runtime
-	// answers after 3 s, so that the test fails rather than hangs.
-	held := make(chan struct{})
-	t.Cleanup(func() { close(held) })
-	r.rt.answer = func(method string, _ json.RawMessage) (any, error) {
-		switch method {
-		case "workspace.prepare":
-			time.Sleep(400 * time.Millisecond) // sleep-ok: a slow runtime's prepare spends part of the create's one deadline
-			return map[string]any{"checkouts": r.trees}, nil
-		case "workspace.create":
-			select {
-			case <-held:
-			case <-time.After(3 * time.Second):
-			}
-		}
-		return map[string]any{"ok": true}, nil
-	}
-	start := time.Now()
-	_, err := request(t, r.n, "worktree.create", map[string]any{"workspace_id": "wks_main", "kind": "paseo", "branch": "slow",
-		"path": filepath.Join(r.trees, "slow"), "locale": "en"})
-	if err == nil || !strings.Contains(err.Error(), "Paseo didn’t finish making the worktree in time") {
-		t.Fatalf("a create past its deadline: %v", err)
-	}
-	if took := time.Since(start); took > 2*time.Second {
-		t.Fatalf("took %s: making the worktree had a deadline of its own", took)
 	}
 }

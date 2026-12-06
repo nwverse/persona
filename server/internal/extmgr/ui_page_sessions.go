@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/uistream"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -79,6 +80,7 @@ type pageSession struct {
 	manifest                           *extension.Manifest
 	item                               extension.UIItem
 	components                         map[string]bool
+	unsupported                        []string
 	slot                               extension.UISlot
 	tree                               *uistream.Tree
 	fit                                pageFitMemo // FitNative's last answer for this session's renders
@@ -126,6 +128,8 @@ func pageFailureCode(err error) string {
 			return "quota"
 		case "extension-stream.negotiation":
 			return "negotiation"
+		case "hub-extension_ui.unsupported_client":
+			return "unsupported_client"
 		}
 	}
 	return "rejected"
@@ -281,6 +285,8 @@ func (h *Manager) uiStream(ctx context.Context, call extwire.UIStreamCall) (json
 		s.pending = pending
 		nativeVersion := s.native.Version
 		nativeGeneration := s.native.Generation
+		// a graph node's row carries the graph's `key/id`; the source registered the node's callback under the graph's key
+		pressKey := streamEventKey(s.native.View, event)
 		saved := s.tree
 		ps.mu.Unlock()
 		defer func() {
@@ -293,13 +299,13 @@ func (h *Manager) uiStream(ctx context.Context, call extwire.UIStreamCall) (json
 		}()
 		// Reauthorize context/contribution/grants before asking for confirmation and
 		// again after it. No session lock is held over host RPC or the source reader.
-		_, err = h.withUI(ctx, s.extension, s.contribution, uiRequestFromParams(s.params), func(_ *extension.Extension, hp *hubExtension, _ extension.UIItem, _ extension.UISlot, _ extension.UIParams) (extension.ActionResult, error) {
-			if hp.proc != s.process || s.process.Generation() != s.run {
+		_, err = h.withUI(ctx, s.extension, s.contribution, uiRequestFromParams(s.params), func(_ *extension.Extension, hp *hubExtension, item extension.UIItem, _ extension.UISlot, _ extension.UIParams) (extension.ActionResult, error) {
+			if item.ID != s.contribution || hp.proc != s.process || s.process.Generation() != s.run {
 				return extension.ActionResult{}, pageError("expired")
 			}
 			if action.Confirm != "" {
 				input, _ := json.Marshal(action)
-				resolution, askErr := h.waitInteraction(ctx, proto.Interaction{ID: "ix_" + randomHex(12), Kind: proto.IxPermission, ToolName: "extension.ui", Summary: action.Confirm, ToolInput: input, SessionID: s.id, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(uiTimeout)})
+				resolution, askErr := h.waitInteraction(ctx, proto.Interaction{ID: "ix_" + randomHex(12), Kind: proto.IxPermission, ToolName: UIConfirmTool, Summary: action.Confirm, ToolInput: input, SessionID: s.id, DecisionClass: proto.DecisionInPerson, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(uiTimeout)})
 				if askErr != nil || resolution.Allow == nil || !*resolution.Allow || resolution.AnsweredBy != "" {
 					return extension.ActionResult{}, pageError("confirmation")
 				}
@@ -328,13 +334,10 @@ func (h *Manager) uiStream(ctx context.Context, call extwire.UIStreamCall) (json
 		}
 		ps.mu.Unlock()
 		cctx, cancel := context.WithTimeout(ctx, uiTimeout)
-		var result struct {
-			Snapshot pageNative      `json:"snapshot"`
-			Status   string          `json:"status"`
-			Result   json.RawMessage `json:"result"`
-		}
 		// The native render revision is independent of the emitted wire revision.
-		err = s.process.Call(cctx, "ui.page.event", map[string]any{"session": s.id, "ticket": randomHex(16), "interaction": map[string]any{"generation": nativeGeneration, "version": nativeVersion, "eventId": event.EventID, "key": event.Key, "actionId": event.Action, "values": event.Value}}, &result)
+		var result uiPageEventReply
+		result, err = buswire.Call(cctx, s.process, uiPageEventMethod, uiPageEventParams{Session: s.id, Ticket: randomHex(16), Interaction: uiPageInteraction{
+			Generation: nativeGeneration, Version: nativeVersion, EventID: event.EventID, Key: pressKey, ActionID: event.Action, Values: event.Value}})
 		cancel()
 		callErr := err
 		var presentation json.RawMessage
@@ -384,9 +387,10 @@ func (h *Manager) uiStream(ctx context.Context, call extwire.UIStreamCall) (json
 		s.recovering = false
 		s.suspended = true
 		s.expires = time.Now().Add(5 * time.Minute)
-		s.pauseDone = make(chan struct{})
+		done := make(chan struct{})
+		s.pauseDone = done
 		ps.mu.Unlock()
-		if err := h.pagePause(s); err != nil {
+		if err := h.pagePause(s, done); err != nil {
 			return nil, err
 		}
 		return streamFrame("suspended", req.RequestID, s.id), nil
@@ -402,6 +406,7 @@ func (h *Manager) uiStream(ctx context.Context, call extwire.UIStreamCall) (json
 	s.busy = true
 	s.recovering = true
 	visibility := s.visibility
+	prevWho := s.who
 	if req.Request == "resume" {
 		s.who = call.Who
 	}
@@ -421,13 +426,20 @@ func (h *Manager) uiStream(ctx context.Context, call extwire.UIStreamCall) (json
 			ps.mu.Lock()
 			s.busy = false
 			s.recovering = false
+			if !s.closed && req.Request == "resume" && s.visibility == visibility {
+				s.who = prevWho
+			}
 			ps.mu.Unlock()
 			return nil, err
 		}
 	}
-	var native pageNative
+	page := uiPageSnapMethod
+	if method == "resume" {
+		page = uiPageResumeMethod
+	}
 	cctx, cancel := context.WithTimeout(ctx, uiTimeout)
-	err = s.process.Call(cctx, "ui.page."+method, map[string]any{"session": s.id}, &native)
+	var native pageNative
+	native, err = buswire.Call(cctx, s.process, page, extwire.UIPageSessionParams{Session: s.id})
 	cancel()
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -470,4 +482,42 @@ func (h *Manager) uiStream(ctx context.Context, call extwire.UIStreamCall) (json
 	}
 	s.suspended = false
 	return frame, nil
+}
+
+// streamEventKey is the key the source registered event's callback under: a graph node's action is registered under
+// its graph's key (the SDK lowers every node callback with the graph), and a scene pin's under its scene's, while the
+// row an older stream's client pressed carries the graph's or the scene's `key/id`. Action ids are unique within a
+// stream view, so the first node or pin match is the one.
+func streamEventKey(native json.RawMessage, event wire.UIStreamEvent) string {
+	if len(native) == 0 {
+		return event.Key
+	}
+	var view wire.View
+	if json.Unmarshal(native, &view) != nil {
+		return event.Key
+	}
+	for i := range view.Sections {
+		for j := range view.Sections[i].Items {
+			e := &view.Sections[i].Items[j]
+			if e.Type != wire.ComponentGraph && e.Type != wire.ComponentScene && e.Type != wire.ComponentMap {
+				continue
+			}
+			for k := range e.Nodes {
+				if a := e.Nodes[k].Action; a != nil && a.ID == event.Action {
+					return e.Key
+				}
+			}
+			for k := range e.Pins {
+				if a := e.Pins[k].Action; a != nil && a.ID == event.Action {
+					return e.Key
+				}
+			}
+			for k := range e.Markers {
+				if a := e.Markers[k].Action; a != nil && a.ID == event.Action {
+					return e.Key
+				}
+			}
+		}
+	}
+	return event.Key
 }

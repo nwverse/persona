@@ -1,57 +1,20 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// newDispatchService is an assistant on two computers: an agent ("caller-0001") works on "mac", "box" has none. A
-// start on box lists its new session as working, as a node does. The switch is on unless on is false.
-func newDispatchService(t *testing.T, on bool) (*Service, *fakeHub, *memStore) {
-	t.Helper()
-	f := newFakeHub()
-	f.sessions["mac"] = []proto.Session{{SessionID: "caller-0001", Title: "fix the build", Status: proto.StatusWorking, Cwd: "/code/app"}}
-	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "UTC"}
-	if on {
-		f.hello.Agents.Dispatch.Enabled = &on
-	}
-	f.onStart = func(f *fakeHub, _ map[string]any) {
-		f.sessions["box"] = append(f.sessions["box"], proto.Session{SessionID: fmt.Sprintf("s%d", f.agents+1), Status: proto.StatusWorking})
-	}
-	st := &memStore{}
-	return newServiceOn(t, f, st), f, st
-}
-
-func dispatchCall(s *Service, machine, session, name, args string) proto.ToolResult {
-	return s.mcpCall(context.Background(), machine, session, name, json.RawMessage(args), false)
-}
-
-func setStatus(f *fakeHub, machine, id, status string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for i := range f.sessions[machine] {
-		if f.sessions[machine][i].SessionID == id {
-			f.sessions[machine][i].Status = status
-		}
-	}
-}
-
-func toolListed(tools []proto.Tool, name string) bool {
-	for _, t := range tools {
-		if t.Name == name {
-			return true
-		}
-	}
-	return false
-}
 
 // Off by default: an agent is not offered the tools, and a call of one starts nothing.
 func TestDispatchIsOffByDefault(t *testing.T) {
@@ -82,7 +45,7 @@ func TestDispatchToolsAreTheAgentsWhenOn(t *testing.T) {
 // The whole way: an agent on mac hands a subtask to box, the new agent is told who handed it the task, and the
 // caller reads its state and, once it stopped, its final reply.
 func TestDispatchStartsOnAnotherComputerAndReadsTheResult(t *testing.T) {
-	s, f, _ := newDispatchService(t, true)
+	s, f, store := newDispatchService(t, true)
 	r := dispatchCall(s, "mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"run the Linux tests and report failures"}`)
 	out := resultText(r)
 	if r.IsError || !strings.Contains(out, "session s1") {
@@ -110,6 +73,17 @@ func TestDispatchStartsOnAnotherComputerAndReadsTheResult(t *testing.T) {
 	if out := resultText(dispatchCall(s, "mac", "caller-0001", "dispatch_read", `{"session_id":"s1"}`)); !strings.Contains(out, ": working.") || !strings.Contains(out, "not its result yet") {
 		t.Fatalf("read while working: %q", out)
 	}
+	records, err := store.SettingsPrefix(context.Background(), "placement.")
+	if err != nil || len(records) != 1 {
+		t.Fatalf("dispatch placement count = %d, %v", len(records), err)
+	}
+	for _, raw := range records {
+		var p placement
+		if err := json.Unmarshal(raw, &p); err != nil || p.SessionID != "s1" {
+			t.Fatalf("dispatch placement %s, %v", raw, err)
+		}
+		checkPlacementGolden(t, &p, "v1 report box -> box (requested_machine) | box")
+	}
 	// It stops: its last reply comes back as the result.
 	setStatus(f, "box", "s1", proto.StatusDone)
 	f.setItems(proto.Item{ID: "i1", Role: "assistant", Kind: proto.KindText, Text: "2 tests fail on Linux: TestA, TestB"})
@@ -121,6 +95,26 @@ func TestDispatchStartsOnAnotherComputerAndReadsTheResult(t *testing.T) {
 	out = resultText(dispatchCall(s, "mac", "caller-0001", "dispatch_read", `{}`))
 	if !strings.Contains(out, "box (id box): online") || strings.Contains(out, "mac (id mac)") || !strings.Contains(out, "- s1 on box (/code/app): stopped") {
 		t.Fatalf("overview: %q", out)
+	}
+}
+
+func TestDispatchStartsWithMatchingLocalTabAndSessionNames(t *testing.T) {
+	s, f, st := newDispatchService(t, true)
+	f.startReply = func(_ map[string]any, sess *proto.Session) *proto.StartInstead {
+		sess.SlotID, sess.SpaceKind, sess.SlotName = "w1:t1", "herdr", "run-the-linux-tests-2"
+		return nil
+	}
+	result := dispatchCall(s, "mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"run the Linux tests"}`)
+	if result.IsError || len(f.starts) != 1 || f.starts[0]["tab_name"] != "run-the-linux-tests" || f.starts[0]["title"] != f.starts[0]["tab_name"] {
+		t.Fatalf("dispatch: %s, starts %v", resultText(result), f.starts)
+	}
+	waitAgentTabNaming(t, s)
+	// A duplicate label gets a suffix from herdr. Inventory uses that actual label even after the manager restarts.
+	other := newServiceOn(t, f, st)
+	session := proto.Session{SessionID: "s1", Title: "Native prompt", TitleSource: proto.TitleSourcePrompt}
+	other.nameAgentRow("box", &session)
+	if session.Title != "run-the-linux-tests-2" {
+		t.Fatalf("persisted session title = %q", session.Title)
 	}
 }
 
@@ -202,8 +196,8 @@ func TestDispatchLimitsWorkingTasks(t *testing.T) {
 	}
 }
 
-// What is refused starts nothing: the caller's own computer, an unknown one, a work computer, one that is offline,
-// a caller the node did not name, and a work computer's agent.
+// What is refused starts nothing: the caller's own computer, an unknown one, one that is offline,
+// and a caller the node did not name.
 func TestDispatchRefusals(t *testing.T) {
 	cases := []struct {
 		name, machine, session, args, want string
@@ -213,10 +207,6 @@ func TestDispatchRefusals(t *testing.T) {
 		{name: "unknown computer", machine: "mac", session: "caller-0001", args: `{"machine":"nas","cwd":"/c","prompt":"p"}`, want: `unknown computer "nas"`},
 		{name: "missing prompt", machine: "mac", session: "caller-0001", args: `{"machine":"box","cwd":"/c"}`, want: "are required"},
 		{name: "no caller", machine: "mac", session: "", args: `{"machine":"box","cwd":"/c","prompt":"p"}`, want: "cannot tell which agent is calling"},
-		{name: "work computer as the target", machine: "mac", session: "caller-0001", args: `{"machine":"box","cwd":"/c","prompt":"p"}`, want: "work computer",
-			setup: func(f *fakeHub) { f.hello.Assistant.WorkMachines = []string{"box"} }},
-		{name: "work computer's agent", machine: "mac", session: "caller-0001", args: `{"machine":"box","cwd":"/c","prompt":"p"}`, want: "",
-			setup: func(f *fakeHub) { f.hello.Assistant.WorkMachines = []string{"mac"} }},
 		{name: "offline", machine: "mac", session: "caller-0001", args: `{"machine":"box","cwd":"/c","prompt":"p"}`, want: "box is offline",
 			setup: func(f *fakeHub) { f.offline = map[string]bool{"box": true} }},
 	}
@@ -232,6 +222,23 @@ func TestDispatchRefusals(t *testing.T) {
 			}
 			if len(f.agentSent) != 0 || f.agents != 0 {
 				t.Fatalf("an agent was started: %v", f.starts)
+			}
+		})
+	}
+}
+
+// Legacy work-trust metadata on either the target or caller computer no longer blocks dispatch.
+func TestDispatchAllowsLegacyWorkMachine(t *testing.T) {
+	for _, legacy := range []string{"box", "mac"} {
+		t.Run("legacy_work_"+legacy, func(t *testing.T) {
+			s, f, _ := newDispatchService(t, true)
+			f.hello.Assistant.WorkMachines = []string{legacy}
+			r := dispatchCall(s, "mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"build it"}`)
+			if r.IsError {
+				t.Fatalf("legacy work=%s: %q", legacy, resultText(r))
+			}
+			if len(f.starts) != 1 {
+				t.Fatalf("expected 1 start, got %d", len(f.starts))
 			}
 		})
 	}
@@ -363,5 +370,147 @@ func TestDispatchWithoutMainConversationMakesNoTodo(t *testing.T) {
 	}
 	if n := len(s.todosOf(context.Background(), "*")); n != 0 {
 		t.Fatalf("%d todos without a main conversation", n)
+	}
+}
+
+// A dispatched Agent is a supervised task's: on a Claude-family launcher it starts in Allow all, as agent_start's and a
+// planned task's do (dispatchAllowAll); Codex keeps its computer's default, and so does a launcher the computer does
+// not list (nothing is guessed or swapped).
+func TestDispatchClaudeBypassesPermissions(t *testing.T) {
+	for _, tc := range []struct {
+		name, launcher, listed, agent, want string
+	}{
+		{"default Claude", "", "claude", "claude", "bypassPermissions"},
+		{"aliased Claude", "cc-relay", "cc-relay", "claude", "bypassPermissions"},
+		{"Codex", "codex", "codex", "codex", ""},
+		{"not listed", "elsewhere", "claude", "claude", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, _ := newDispatchService(t, true)
+			f.launcherList = []proto.Launcher{{Name: tc.listed, Agent: tc.agent}}
+			input := map[string]any{"machine": "box", "cwd": "/code/app", "prompt": "run the Linux tests"}
+			if tc.launcher != "" {
+				input["launcher"] = tc.launcher
+			}
+			args, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := dispatchCall(s, "mac", "caller-0001", "dispatch_start", string(args))
+			if len(f.starts) != 1 {
+				t.Fatalf("start: %q; starts %v", resultText(r), f.starts)
+			}
+			if got, _ := f.starts[0]["permission_mode"].(string); got != tc.want {
+				t.Fatalf("permission_mode = %q, want %q; start = %v", got, tc.want, f.starts[0])
+			}
+		})
+	}
+}
+
+// `personad tool` waits for dispatch_read as long as the read itself may wait, plus its own short deadline
+// (assistantwire.ReadToolWaits, #14400). A longer wait here would have the command line give up on a read that is
+// still waiting as asked.
+func TestDispatchReadWaitIsTheCommandLines(t *testing.T) {
+	if dispatchWaitMost != assistantwire.DispatchReadWaitMost {
+		t.Fatalf("dispatch_read waits up to %v, but personad tool allows for %v (assistantwire.DispatchReadWaitMost)",
+			dispatchWaitMost, assistantwire.DispatchReadWaitMost)
+	}
+}
+
+func TestDispatchReadComputerStanding(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, state, wording                  string
+		missing, unlisted, away, removed, young, read bool
+	}{
+		{name: "offline computer retains its last list", status: proto.StatusUnknown, away: true,
+			state: "computer offline", wording: "is offline now"},
+		{name: "recent start on offline computer", away: true, missing: true, young: true,
+			state: "computer offline", wording: "is offline now"},
+		{name: "removed computer", removed: true, young: true,
+			state: "computer removed", wording: "no longer one of the computers"},
+		{name: "not in received list", missing: true, state: "not listed", wording: "last reply was not read this time"},
+		{name: "list not received", missing: true, unlisted: true, state: "not read", wording: "read it again later"},
+		{name: "unknown host status", status: proto.StatusUnknown, state: "state unknown", wording: "may not be its result", read: true},
+		{name: "empty host status", state: "state unknown", wording: "may not be its result", read: true},
+		{name: "session offline on connected computer", status: proto.StatusOffline, state: "interrupted", read: true},
+		{name: "young session not listed", young: true, missing: true, state: "working", wording: "not its result yet", read: true},
+		{name: "young session awaits first list", young: true, unlisted: true, missing: true, state: "working", wording: "not its result yet", read: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ft := newFleetTest(t)
+			if !tc.removed {
+				node := ft.d.add("box", "box")
+				node.away, node.unlisted = tc.away, tc.unlisted
+				if !tc.missing {
+					ft.d.setSessions("box", []proto.Session{{SessionID: "s1", Status: tc.status}})
+				}
+			}
+			ft.f.setSessions("box")
+			ft.f.setItems(proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "fixture reply"})
+			age := time.Hour
+			if tc.young {
+				age = time.Second
+			}
+			ctx := context.Background()
+			ft.s.addDispatched(ctx, dispatchTask{FromMachine: "mac", FromSession: "caller", Machine: "box",
+				Session: "s1", Cwd: "/code/app", At: time.Now().Add(-age)})
+			out, err := ft.s.dispatchRead(ctx, "mac", "caller", json.RawMessage(`{"session_id":"s1"}`))
+			if err != nil || !strings.HasPrefix(out, "Task s1 on box (/code/app): "+tc.state+".") ||
+				!strings.Contains(out, tc.wording) || strings.Contains(out, "fixture reply") != tc.read {
+				t.Errorf("state response = %q, error = %v", out, err)
+			}
+			overview, err := ft.s.dispatchRead(ctx, "mac", "caller", json.RawMessage(`{}`))
+			if err != nil || !strings.Contains(overview, "- s1 on box (/code/app): "+tc.state+"\n") {
+				t.Errorf("overview = %q, error = %v", overview, err)
+			}
+			ft.f.mu.Lock()
+			defer ft.f.mu.Unlock()
+			reads := 0
+			for _, call := range ft.f.calls {
+				if call.Device == "box" && call.Method == DeviceSessionItems {
+					reads++
+				}
+			}
+			want := 0
+			if tc.read {
+				want = 1
+			}
+			if reads != want {
+				t.Errorf("transcript calls = %d, want %d", reads, want)
+			}
+		})
+	}
+}
+
+func TestDispatchReadLookupErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		err   error
+		state string
+	}{
+		{"missing computer", ErrNoDevice, "computer removed"},
+		{"lookup failed", errors.New("fixture lookup failed"), "not read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, _ := newDispatchService(t, true)
+			f.answerNode(DeviceSessionGet, func(string, json.RawMessage) (any, error) { return nil, tc.err })
+			s.addDispatched(context.Background(), dispatchTask{FromMachine: "mac", FromSession: "caller-0001", Machine: "box",
+				Session: "s1", Cwd: "/code/app", At: time.Now().Add(-time.Hour)})
+			out, err := s.dispatchRead(context.Background(), "mac", "caller-0001", json.RawMessage(`{"session_id":"s1"}`))
+			if err != nil || !strings.Contains(out, ": "+tc.state+".") {
+				t.Errorf("state response = %q, error = %v", out, err)
+			}
+			overview, err := s.dispatchRead(context.Background(), "mac", "caller-0001", json.RawMessage(`{}`))
+			if err != nil || !strings.Contains(overview, "- s1 on box (/code/app): "+tc.state+"\n") {
+				t.Errorf("overview = %q, error = %v", overview, err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			for _, call := range f.calls {
+				if call.Method == DeviceSessionItems {
+					t.Error("read transcript after a failed lookup")
+				}
+			}
+		})
 	}
 }

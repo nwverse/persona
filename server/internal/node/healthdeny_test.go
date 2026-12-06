@@ -6,6 +6,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/identity"
 )
 
 // The assistant's own conversations are denied the health space's directory and its Claude project directory, for
@@ -35,29 +38,67 @@ func TestHealthDenyRules(t *testing.T) {
 		t.Fatalf("a health conversation denied %q", got)
 	}
 
-	_, flags := n.claudeAssistantMCPAndTools("sess-123", assistant, true)
+	flags := n.claudeAssistantMCPAndTools("sess-123", assistant, true)
 	i := slices.Index(flags, "--disallowedTools")
 	if i < 0 || !slices.Contains(flags[i+1:], "Read(/"+health+"/**)") || slices.Contains(flags[i+1:], "--disallowedTools") {
 		t.Fatalf("flags %q", flags)
 	}
-	if _, flags := n.claudeAssistantMCPAndTools("sess-123", health, true); slices.ContainsFunc(flags, func(f string) bool { return strings.HasPrefix(f, "Read(") }) {
+	if flags := n.claudeAssistantMCPAndTools("sess-123", health, true); slices.ContainsFunc(flags, func(f string) bool { return strings.HasPrefix(f, "Read(") }) {
 		t.Fatalf("a health conversation's flags deny files: %q", flags)
 	}
 }
 
-// On the Agent SDK the deny rules go in the start's settings, next to the ones a settings file already has.
-func TestSDKOptionsCarryTheDenyRules(t *testing.T) {
-	settings := filepath.Join(t.TempDir(), "s.json")
-	if err := os.WriteFile(settings, []byte(`{"permissions":{"deny":["Bash(rm:*)"]}}`), 0o600); err != nil {
+// Every known Claude root contributes its project-specific Read and Edit denies, including a temporary root that
+// discovery expires. Hiding it from session discovery must not make its health transcript or memory readable.
+func TestHealthDenyRulesRetainExpiredTemporaryClaudeRoots(t *testing.T) {
+	n, home := testNode(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	tempRoot := filepath.Join(home, "tmp")
+	if err := os.MkdirAll(filepath.Join(home, ".claude", "projects"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	o, err := sdkStart{id: "s1", cwd: "/home/me/.persona/assistant", settings: settings, deny: []string{"Read(//home/me/.persona/health/**)"}}.options("/bin/claude")
-	if err != nil {
-		t.Fatal(err)
+	usageTempRootsAre(t, tempRoot)
+	n.cdirs = newClaudeDirs()
+	n.cdirs.scan = func() map[int]procEnv { return nil }
+	n.cdirs.scanned = time.Time{}
+	expired := claudeRoot(t, filepath.Join(tempRoot, "expired"))
+	explicit := claudeRoot(t, filepath.Join(tempRoot, "explicit"))
+	nonTemporary := claudeRoot(t, filepath.Join(home, "work", "claude"))
+	n.setKnownClaudeDirsWithExplicit([]string{expired, explicit, nonTemporary}, &[]string{explicit})
+	assistant := filepath.Join(home, ".persona", "assistant")
+	health := filepath.Join(home, ".persona", "health")
+	for _, dir := range []string{assistant, health} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
-	deny := o["settings"].(map[string]any)["permissions"].(map[string]any)["deny"].([]any)
-	if len(deny) != 2 || deny[0] != "Bash(rm:*)" || deny[1] != "Read(//home/me/.persona/health/**)" {
-		t.Fatalf("deny %v", deny)
+	project := func(root string) string {
+		return filepath.Join(root, "projects", nonAlnum.ReplaceAllString(health, "-"))
+	}
+	if got := n.discoverClaudeDirs(filepath.EvalSymlinks); slices.Contains(got, expired) {
+		t.Fatalf("expired temporary root retained in discovery: %v", got)
+	}
+	rules := n.healthDenyRules(assistant)
+	for _, root := range []string{expired, explicit, nonTemporary} {
+		for _, tool := range []string{"Read", "Edit"} {
+			if want := tool + "(/" + project(root) + "/**)"; !slices.Contains(rules, want) {
+				t.Fatalf("root's rule %s missing from %q", want, rules)
+			}
+		}
+	}
+
+	flags := n.claudeAssistantMCPAndTools("sess-123", assistant, true)
+	i := slices.Index(flags, "--disallowedTools")
+	if i < 0 {
+		t.Fatalf("no --disallowedTools in %q", flags)
+	}
+	denied := flags[i+1:]
+	for _, root := range []string{expired, explicit, nonTemporary} {
+		for _, tool := range []string{"Read", "Edit"} {
+			if want := tool + "(/" + project(root) + "/**)"; !slices.Contains(denied, want) {
+				t.Fatalf("launch denies miss %s: %q", want, denied)
+			}
+		}
 	}
 }
 
@@ -67,7 +108,8 @@ func TestHealthReportRules(t *testing.T) {
 	t.Setenv("HOME", home)
 	health := filepath.Join(home, ".persona", "health")
 	reports := "/" + filepath.Join(health, "reports") + "/**"
-	if got := healthReportRules(health); !slices.Equal(got, []string{"Edit(" + reports + ")"}) {
+	// The resolved spelling follows when the directory resolves elsewhere (macOS's /var for a temporary directory).
+	if got := healthReportRules(health); len(got) == 0 || len(got) > 2 || got[0] != "Edit("+reports+")" {
 		t.Fatalf("rules %q", got)
 	}
 	if got := healthReportRules(filepath.Join(home, ".persona", "assistant")); got != nil {
@@ -76,7 +118,7 @@ func TestHealthReportRules(t *testing.T) {
 	if got := healthReportRules("/home/a,b/.persona/health"); got != nil {
 		t.Fatalf("a path with a comma got %q", got)
 	}
-	_, flags := n.claudeAssistantMCPAndTools("sess-123", health, true)
+	flags := n.claudeAssistantMCPAndTools("sess-123", health, true)
 	i := slices.Index(flags, "--allowedTools")
 	if i < 0 || !slices.Contains(strings.Split(flags[i+1], ","), "Edit("+reports+")") {
 		t.Fatalf("flags %q", flags)
@@ -122,5 +164,39 @@ func TestHealthDenyRulesEveryManager(t *testing.T) {
 		if slices.ContainsFunc(rules, func(r string) bool { return strings.Contains(r, "/"+filepath.Base(c.cwd)+"/") }) {
 			t.Fatalf("%s: its own space denied: %q", c.cwd, rules)
 		}
+	}
+}
+
+// The tracks a manager names (assistant.prepare deny_dirs, #13104) are denied like the health space, except to a
+// conversation in that track, and a conversation in one is told as that track's; a name outside the state directory
+// or with a bad slug is dropped; a later list from the same directory replaces the earlier one.
+func TestDenyDirs(t *testing.T) {
+	n, home := testNode(t)
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Cleanup(func() { identity.SetTrackDirs(".persona/assistant", nil) })
+	assistant := filepath.Join(home, ".persona", "assistant")
+	finance := filepath.Join(home, ".persona", "tracks", "qa-finance")
+	n.setDenyDirs(".persona/assistant", []denyDir{{".persona/tracks/qa-finance", "qa-finance"}, {"../elsewhere", "qa-x"}, {"/etc", "qa-y"},
+		{".persona", "qa-z"}, {".persona/tracks/BAD", "BAD"}})
+	if got := namedDenyDirs(); !slices.Equal(got, []string{finance}) {
+		t.Fatalf("kept %q, want only %s", got, finance)
+	}
+	if got := identity.SpaceAt(filepath.Join(finance, "notes")); got != "qa-finance" {
+		t.Fatalf("a folder in the track is told as %q", got)
+	}
+	if rules := n.healthDenyRules(assistant); !slices.Contains(rules, "Read(/"+finance+"/**)") || !slices.Contains(rules, "Edit(/"+finance+"/**)") {
+		t.Fatalf("the assistant's conversation may read the track: %q", rules)
+	}
+	if rules := n.healthDenyRules(finance); slices.ContainsFunc(rules, func(r string) bool { return strings.Contains(r, "qa-finance") }) {
+		t.Fatalf("a conversation of the track is denied its own: %q", rules)
+	}
+	n.setDenyDirs(".persona/assistant", []denyDir{})
+	if rules := n.healthDenyRules(assistant); slices.ContainsFunc(rules, func(r string) bool { return strings.Contains(r, "qa-finance") }) {
+		t.Fatalf("an emptied list still denies: %q", rules)
+	}
+	// What is named is forgotten; the default layout (tracks/<slug>) is still told by its shape (identity.SpaceAt).
+	if got := identity.TrackDirs(); len(got) != 0 {
+		t.Fatalf("an emptied list still names %v", got)
 	}
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -7,16 +9,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-const fallbackRouteError = "API Error: 404 model fallback-model not available at the upstream"
-
-func refusalFallback() *proto.ModelRefusal {
-	return &proto.ModelRefusal{Subtype: "model_refusal_fallback", OriginalModel: "primary-model",
-		FallbackModel: "fallback-model", Category: "synthetic-policy", Scope: "session"}
-}
 
 func TestRefusalFallbackSessionClassification(t *testing.T) {
 	ft := newFleetTestNoStore(t)
@@ -29,12 +25,12 @@ func TestRefusalFallbackSessionClassification(t *testing.T) {
 		{name: "structured node error", text: "The selected route is unavailable", code: proto.TurnErrorModelFallbackUnavailable,
 			fallback: refusalFallback(), wantCode: proto.TurnErrorModelFallbackUnavailable, wantKind: proto.TurnErrorUser},
 		{name: "structured error name", text: "API Error: model_not_found", fallback: refusalFallback(), wantCode: proto.TurnErrorModelFallbackUnavailable, wantKind: proto.TurnErrorUser},
-		{name: "unrelated session", text: fallbackRouteError, wantCode: proto.TurnErrorModelRoute},
-		{name: "cleared fallback", text: fallbackRouteError, code: proto.TurnErrorModelFallbackUnavailable, wantCode: proto.TurnErrorModelRoute},
+		{name: "unrelated session", text: fallbackRouteError, wantCode: proto.TurnErrorModelRoute, wantKind: proto.TurnErrorUser},
+		{name: "cleared fallback", text: fallbackRouteError, code: proto.TurnErrorModelFallbackUnavailable, wantCode: proto.TurnErrorModelRoute, wantKind: proto.TurnErrorUser},
 		{name: "nonmodel 404", text: "API Error: 404 resource not found", fallback: refusalFallback()},
 		{name: "server failure", text: "API Error: 503 model unavailable at upstream", kind: proto.TurnErrorTransient,
 			fallback: refusalFallback(), wantKind: proto.TurnErrorTransient},
-		{name: "unknown refusal", text: fallbackRouteError, fallback: &proto.ModelRefusal{Subtype: "model_refusal_unknown", FallbackModel: "fallback-model"}, wantCode: proto.TurnErrorModelRoute},
+		{name: "unknown refusal", text: fallbackRouteError, fallback: &proto.ModelRefusal{Subtype: "model_refusal_unknown", FallbackModel: "fallback-model"}, wantCode: proto.TurnErrorModelRoute, wantKind: proto.TurnErrorUser},
 		{name: "new turn", text: fallbackRouteError, code: proto.TurnErrorModelFallbackUnavailable, fallback: refusalFallback(), working: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -106,18 +102,19 @@ func TestRefusalFallbackWorkNeverAutoContinues(t *testing.T) {
 // A saved retry from an older manager, or one scheduled before the refusal metadata reached it, must not replay.
 func TestRefusalFallbackCancelsEarlierContinue(t *testing.T) {
 	s, f := workService(t)
-	c := apiErrorTurn("s1", fallbackRouteError)
+	c := apiErrorTurn("s1", "API Error: 503 upstream")
 	f.setSessions("box", c)
 	triage(t, s, c.SessionID)
 	e := entryOf(t, s, c.SessionID)
 	if e.Work.On != proto.WaitTransient || e.WakeAt == nil {
 		t.Fatalf("fixture did not queue a continuation: %+v", e)
 	}
+	c.TurnError, c.LastText = fallbackRouteError, fallbackRouteError
 	c.ModelFallback = refusalFallback()
 	f.setSessions("box", c)
 	ctx := context.Background()
 	s.workTick(ctx, e.WakeAt.Add(time.Second))
-	if got := entryOf(t, s, c.SessionID); got.WakeAt != nil || got.Work.WakeAt != nil {
+	if got := entryOf(t, s, c.SessionID); got.WakeAt != nil || !got.Work.WakeAt.IsZero() {
 		t.Fatalf("old continuation still queued: %+v", got)
 	}
 	s.workTick(ctx, time.Now().Add(time.Hour))
@@ -133,39 +130,40 @@ func TestRefusalFallbackScheduledRunNeverRetries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeHub().withMachine()
 		s := New(Options{Hub: f, Logf: testLogf(t)})
-		s.turnPoll, s.runRetry = time.Second, time.Minute
-		task := Task{ID: "p", Title: "Example check", Prompt: "Check the example", Repeat: repeatInterval, EveryMinutes: 30,
+		s.schedule().SetTurnPoll(time.Second)
+		s.runRetry = time.Minute
+		task := schedule.Task{ID: "p", Title: "Example check", Prompt: "Check the example", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
 			At: time.Now(), Enabled: true, MachineID: "server"}
 		setTasks(s, task)
 		f.items = []proto.Item{{ID: "failure", Role: "assistant", Kind: proto.KindText, Text: fallbackRouteError}}
 		f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking})
-		run := ScheduleRun{RefID: task.ID, Status: runOK, SessionID: "s1"}
-		run.ID = s.recordRun(run)
+		run := schedule.ScheduleRun{RefID: task.ID, Status: schedule.RunOK, SessionID: "s1"}
+		run.ID = s.schedule().RecordRun(run)
 		done := make(chan struct{})
 		go func() {
-			s.watchScheduledRun(run, task, Device{ID: "server", Name: "Example computer"})
+			s.schedule().WatchScheduledRun(run, task, Device{ID: "server", Name: "Example computer"})
 			close(done)
 		}()
 		synctest.Wait()
-		<-time.After(2 * s.turnPoll)
+		<-time.After(2 * s.schedule().TurnPoll())
 		synctest.Wait()
 		c := apiErrorTurn("s1", fallbackRouteError)
 		c.Assistant, c.ModelFallback = true, refusalFallback()
 		f.setSessions("server", c)
 		select {
 		case <-done:
-		case <-time.After(10 * s.turnPoll):
+		case <-time.After(10 * s.schedule().TurnPoll()):
 			t.Fatal("the failed run waited to retry instead of ending")
 		}
 		synctest.Wait()
 		if f.sent() != 0 || retried(s) {
 			t.Fatal("scheduled fallback failure was retried")
 		}
-		sc := s.loadSchedule(context.Background())
-		sc.mu.Lock()
-		defer sc.mu.Unlock()
-		if len(sc.runs) != 1 || sc.runs[0].Status != runFailed || sc.runs[0].Error != fallbackRouteError {
-			t.Fatalf("failure not retained: %+v", sc.runs)
+		sc := s.schedule().LoadSchedule(context.Background())
+		sc.Mu.Lock()
+		defer sc.Mu.Unlock()
+		if len(sc.Runs) != 1 || sc.Runs[0].Status != schedule.RunFailed || sc.Runs[0].Error != fallbackRouteError {
+			t.Fatalf("failure not retained: %+v", sc.Runs)
 		}
 	})
 }

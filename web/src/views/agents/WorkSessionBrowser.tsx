@@ -7,21 +7,25 @@ import { agentLabel } from "../../lib/mentions";
 import { machineWithHub } from "../../lib/mesh";
 import { href, onLinkClick } from "../../lib/router";
 import { runtimeIdentity, runtimeOrder, runtimeParentIdentity, runtimePlace, runtimeRemoval, runtimeSessions } from "../../lib/runtime-list";
-import { SESSIONS_CATALOG_FEATURE } from "../../lib/session-groups";
+import { SESSIONS_CATALOG_FEATURE, SESSIONS_JUST_FINISHED_FEATURE } from "../../lib/session-groups";
 import { readWorkSessionCounts, WorkSessionList, workSessionCountsPath, workSessionQuery, type WorkSessionFilters } from "../../lib/work-session-list";
 import { SESSIONS_LIST_FEATURE } from "../../lib/session-list";
 import { STATE_LABEL } from "../../lib/state-labels";
 import { onHubEvent, useStore } from "../../lib/store";
+import { SESSIONS_SIDE_FOLD_FEATURE } from "../../lib/side-fold";
 import type { AgentState, Machine } from "../../lib/types";
 import { WORK_DIMENSIONS, WORK_SESSION_DIMENSIONS_FEATURE, WORK_SORTS, workSessionItems, type WorkDimension, type WorkFacet, type WorkSession, type WorkSessionDirection, type WorkSessionSort } from "../../lib/work-session-data";
 import { defaultWorkSessionView, readWorkSessionView, writeWorkSessionView, type WorkSessionView } from "../../lib/work-session-preferences";
 import { SessionMark } from "../../ui/AgentMark";
 import { Button, cx, useNow } from "../../ui/atoms";
+import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { SESSION_LIST_METRICS } from "../../ui/list-metrics";
 import { SearchField } from "../../ui/SearchField";
 import { StatusMark } from "../../ui/StatusMark";
 import { PagedSessionList, scrollParent } from "./PagedSessionList";
+import { ListLoading } from "../../ui/ListError";
+import { noteHomeRows, spaceLabel } from "../../lib/space-name";
 
 export interface WorkSessionBrowserProps {
   activeSession?: { machineId: string; sessionId: string };
@@ -71,12 +75,15 @@ function useScopedCounts(path: string | null) {
 }
 
 function Panel({ label, children, onToggle }: { label: string; children: ReactNode; onToggle?: (open: boolean) => void }) {
-  return <details onToggle={onToggle ? (event) => onToggle(event.currentTarget.open) : undefined} className="group min-w-0 rounded-control bg-inset open:basis-full">
-    <summary className={cx(chip, "cursor-pointer select-none list-none shadow-none")}>
-      {label}<Icon name="chevron" size={12} className="group-open:rotate-180" />
-    </summary>
-    <div className="space-y-2 px-2 pb-2">{children}</div>
-  </details>;
+  const [open, setOpen] = useState(false);
+  const toggle = () => {
+    setOpen(!open);
+    onToggle?.(!open);
+  };
+  return <div className={cx("min-w-0 rounded-control bg-inset", open && "basis-full")}>
+    <DisclosureHeader open={open} onToggle={toggle} chevron="end" className={cx(chip, "select-none shadow-none")}>{label}</DisclosureHeader>
+    <DisclosureBody open={open} className="space-y-2 px-2 pb-2">{children}</DisclosureBody>
+  </div>;
 }
 
 function ViewControls({ view, change }: { view: WorkSessionView; change: (next: WorkSessionView) => void }) {
@@ -151,12 +158,12 @@ function DimensionChoices({ dimension, options, selected, toggle, loading }: {
           {!loading && <span className="tabular-nums text-ink-3">{choice.count}</span>}
         </label>
       ))}
-      {!choices.length && <p className="py-1 text-xs text-ink-3">{loading ? t("sidebar.loading") : copy("no_options")}</p>}
+      {!choices.length && (loading ? <ListLoading /> : <p className="py-1 text-xs text-ink-3">{copy("no_options")}</p>)}
     </div>
   </fieldset>;
 }
 
-function WorkSessionRow({ session, name, active, onSelect, now, depth }: {
+export function WorkSessionRow({ session, name, active, onSelect, now, depth }: {
   session: WorkSession; name: string; active: boolean; onSelect?: WorkSessionBrowserProps["onSelect"]; now: number; depth: number;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -168,7 +175,7 @@ function WorkSessionRow({ session, name, active, onSelect, now, depth }: {
     event.preventDefault();
     onSelect(session);
   };
-  const project = session.project_name || session.space_name || baseName(session.repo_root || session.cwd) || copy("unknown_project");
+  const project = session.project_name || spaceLabel(session) || baseName(session.repo_root || session.cwd) || copy("unknown_project");
   const harness = session.harness_name || agentLabel(session);
   const byName = session.project_id?.startsWith("name:");
   const preview = session.activity || session.last_text;
@@ -212,7 +219,7 @@ export function WorkSessionBrowser(props: WorkSessionBrowserProps) {
   const machines = useStore((s) => s.machines);
   if (features.includes(WORK_SESSION_DIMENSIONS_FEATURE)) return <DimensionsBrowser {...props} machines={machines} />;
   if (!features.includes(SESSIONS_LIST_FEATURE) && conn === "connecting") {
-    return <p role="status" className="px-2 py-2 text-xs text-ink-3">{t("sidebar.loading")}</p>;
+    return <ListLoading />;
   }
   return <LegacyBrowser {...props} machines={machines} />;
 }
@@ -220,10 +227,14 @@ export function WorkSessionBrowser(props: WorkSessionBrowserProps) {
 function LegacyBrowser({ activeSession, machines, onSelect }: WorkSessionBrowserProps & { machines: Machine[] }) {
   const now = useNow();
   const catalog = useStore((s) => s.features.includes(SESSIONS_CATALOG_FEATURE));
+  const justFinished = useStore((s) => s.features.includes(SESSIONS_JUST_FINISHED_FEATURE));
+  // a hub that folds side sessions (#7944) leaves them out: nothing to nest under a parent
+  const sideFold = useStore((s) => s.features.includes(SESSIONS_SIDE_FOLD_FEATURE));
+  const machineOrder = useMemo(() => machines.map((m) => m.id), [machines]);
   return <div className="@container/work-sessions">
     <p className="px-2 pt-2 text-xs text-ink-3">{copy("legacy")}</p>
-    <PagedSessionList root={runtimeSessions} path="/sessions" identity={runtimeIdentity} compare={runtimeOrder} removeIdentity={runtimeRemoval} parentOf={runtimeParentIdentity}
-      event="sessions_list" catalog={catalog} placeOf={runtimePlace} label={(dimension, id) => dimension === "machine" ? machineWithHub(id, machines) : id}
+    <PagedSessionList root={runtimeSessions} path="/sessions" identity={runtimeIdentity} compare={runtimeOrder} removeIdentity={runtimeRemoval} parentOf={sideFold ? undefined : runtimeParentIdentity}
+      event="sessions_list" catalog={catalog} justFinished={justFinished} placeOf={runtimePlace} machineOrder={machineOrder} noteRows={noteHomeRows} label={(dimension, id) => dimension === "machine" ? machineWithHub(id, machines) : id}
       renderRow={(session) => <WorkSessionRow session={session} name={machineWithHub(session.machine_id, machines)}
         active={activeSession?.machineId === session.machine_id && activeSession.sessionId === session.session_id}
         onSelect={onSelect} now={now} depth={0} />} />
@@ -362,7 +373,7 @@ function DimensionsBrowser({ activeSession, onSelect, machines }: WorkSessionBro
         </div>;
       })}
     </div>
-    {page.loading && <p role="status" className="px-2 py-2 text-xs text-ink-3">{t("sidebar.loading")}</p>}
+    {page.loading && <ListLoading />}
     {page.error && <div className="px-2 py-2"><p role="alert" className="text-xs text-red">{page.error}</p>
       <Button onClick={() => void list.retry().catch(() => {})}>{t("sidebar.retry")}</Button></div>}
     {page.loaded && !page.loading && !page.error && !page.rows.length &&

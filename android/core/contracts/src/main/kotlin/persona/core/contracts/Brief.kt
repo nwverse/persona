@@ -1,5 +1,7 @@
 package persona.core.contracts
 
+import persona.core.contracts.generated.TodoCardLink
+import persona.core.contracts.generated.TodoCardLinkKind
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -27,6 +29,8 @@ data class BriefRow(
     val recommend: String? = null,
     val machineId: String? = null,
     val sessionId: String? = null,
+    val evidenceLink: String? = null,
+    val links: List<TodoCardLink>? = null,
 ) {
     val isDecision: Boolean get() = outcome?.trim() == "decide"
     val take: BriefTake? get() = when {
@@ -61,7 +65,7 @@ data class BriefFailed(
 data class BriefProgress(val id: String, val title: String = "", val stage: String? = null, val stageKind: String? = null)
 
 /** The settings page of this app a recommended mechanism is turned on at. */
-enum class BriefSetupPage { SessionTriage, SupervisorModel }
+enum class BriefSetupPage { SessionTriage, SupervisorModel, StandingAuthorizations }
 
 /**
  * One line of the week's recommended setup (#5085, docs/assistant/assistant.md "Recommended setup"): [text] is the hub's
@@ -69,13 +73,14 @@ enum class BriefSetupPage { SessionTriage, SupervisorModel }
  */
 data class BriefSetup(val id: String, val text: String, val count: Int = 0) {
     /**
-     * Where this app turns the mechanism on, for those it has a page for: Session triage's three switches, and the
-     * background supervisor's model purpose (#5805). Null for the others (standing authorizations, the remembered kinds
-     * of task, the delegate, leaders and the reviews have no page here) and for a mechanism a newer hub names.
+     * Where this app turns the mechanism on, for those it has a page for: Session triage's three switches, the
+     * background supervisor's model purpose (#5805), and standing authorizations (#9247). Null for the others (the
+     * remembered kinds of task, the delegate, leaders and the reviews have no page here) and for a mechanism a newer hub names.
      */
     val page: BriefSetupPage? get() = when (id) {
         "triage_decide", "triage_auto_continue", "triage_wake" -> BriefSetupPage.SessionTriage
         "supervisor_tier" -> BriefSetupPage.SupervisorModel
+        "standing_authorizations" -> BriefSetupPage.StandingAuthorizations
         else -> null
     }
 }
@@ -115,7 +120,13 @@ private fun briefRow(body: JsonObject): BriefRow? {
     val id = body.text("id")?.takeIf(String::isNotBlank) ?: return null
     return BriefRow(id, body.text("title").orEmpty(), body.text("detail"), body.text("from"), body.long("waited_s") ?: 0,
         (body["nudged"] as? JsonPrimitive)?.contentOrNull == "true", body.text("asked_at"), body.text("verdict"),
-        body.text("outcome"), body.text("recommend"), body.text("machine_id"), body.text("session_id"))
+        body.text("outcome"), body.text("recommend"), body.text("machine_id"), body.text("session_id"),
+        body.text("evidence_link"), (body["links"] as? JsonArray)?.mapNotNull { raw ->
+            val link = raw as? JsonObject ?: return@mapNotNull null
+            val url = link.text("url") ?: return@mapNotNull null
+            TodoCardLink(label = link.text("label").orEmpty(), url = url,
+                kind = link.text("kind")?.let(TodoCardLinkKind::of))
+        })
 }
 
 /** Decode only this item's brief body; another kind never gets a synthetic card. */

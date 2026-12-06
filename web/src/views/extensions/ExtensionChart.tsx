@@ -6,7 +6,8 @@
 // candle's open, high, low, close and volume; a slice's share). A compact chart (a card) draws no axis text: only the
 // marks and the first / last label. The geometry is in lib/extension-ui.ts and lib/extension-ui-v6.ts.
 import { useMemo, useState } from "react";
-import { barSpans, chartExtent, compactNumber, edgeLabels, labelWidth, linear, niceTicks, pointText, seriesColors, sliceColors, stackedShare, thinLabels, type ChartPoint, type SharePart, type UIItem } from "../../lib/extension-ui";
+import { barSpans, chartExtent, compactNumber, edgeLabels, labelWidth, linear, niceTicks, pointText, seriesColors, sliceColors, stackedShare, thinLabels, type SharePart } from "../../lib/extension-ui-presentation";
+import type { ChartPoint, UIItem } from "../../lib/extension-ui";
 import { arcPath, areaBands, candleColors, candleExtent, candleOf, shareText, slices } from "../../lib/extension-ui-v6";
 import { t } from "../../i18n";
 import { cx } from "../../ui/atoms";
@@ -110,7 +111,8 @@ function XYChart({ item, compact }: { item: UIItem; compact?: boolean }) {
   // not tweened.
   const values = useMemo(() => series.flatMap((s) => s.points.map((p) => p.value)), [series]);
   const shape = `${kind}${stacked ? "+" : ""}\n${series.map((s) => s.points.length).join(",")}\n${labels.join("\n")}`;
-  const tween = kind === "candlestick" ? null : useTween(values, shape);
+  // called for every kind, as the chart stays mounted when its kind changes; a candlestick jumps to its new numbers
+  const tween = useTween(values, shape, { jump: kind === "candlestick" ? () => true : undefined });
   const marks = useMemo(() => {
     if (!tween || tween.length !== values.length) return series;
     let at = 0;

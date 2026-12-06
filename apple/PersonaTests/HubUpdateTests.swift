@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Settings › hub and the line over the Agents list (docs/operations/hub-update.md「In the App」), against a FakeHub.
 @MainActor
@@ -21,6 +22,37 @@ struct HubUpdateTests {
         #expect(s.installable && s.latest?.version == "v2-202611021700" && s.lastCheck != nil && s.channelTitle == "发布版")
         let w = try JSON.decoder.decode(HubUpdateStatus.self, from: Data(Self.waiting.utf8))
         #expect(w.working && w.busy.first?.title == "migrate the db" && w.stateTitle == "等 1 个在忙的结束")
+    }
+
+    @Test func decodesControlledUpdatesWithTheExistingEventAndStatusDecoders() throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: repo.appending(path: "spec/fixtures/hub-upgrade/events.json"))
+        let fixture = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let cases = try #require(fixture["cases"] as? [[String: Any]])
+        for sample in cases {
+            let event = try #require(sample["event"] as? [String: Any])
+            let bytes = try JSONSerialization.data(withJSONObject: event)
+            guard case let .hubUpdate(status)? = ServerEvent.decode(bytes) else {
+                Issue.record("Expected a hub_update event")
+                continue
+            }
+            #expect(status.state == sample["state"] as? String)
+            #expect(status.working == sample["working"] as? Bool)
+            if sample["name"] as? String == "pinned Docker" {
+                #expect(!status.canUpdate && status.image?.pinned == true)
+                #expect(status.image?.name == "ghcr.io/nwverse/persona")
+                #expect(status.image?.tag == "1.0.0")
+            } else {
+                #expect(status.canUpdate && status.latest?.held?.isEmpty == false)
+            }
+            #expect(status.stateTitle != String(localized: "Up to Date"))
+            var wire = try #require(event["update"] as? [String: Any])
+            let http = try JSON.decoder.decode(HubUpdateStatus.self, from: JSONSerialization.data(withJSONObject: wire))
+            #expect(status == http)
+            wire.removeValue(forKey: "upgrade")
+            let legacy = try JSON.decoder.decode(HubUpdateStatus.self, from: JSONSerialization.data(withJSONObject: wire))
+            #expect(status == legacy)
+        }
     }
 
     @Test func loadsChecksAndUpdates() async throws {
@@ -56,6 +88,18 @@ struct HubUpdateTests {
         await m.noticeSeen()
         let sent = hub.sent("PUT", "/api/v1/hub/update/settings").compactMap { $0.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Bool] } }
         #expect(sent == [["auto": false], ["auto_notice_seen": true]])
+    }
+
+    @Test func betaSelectionUsesTheAuthoritativeSource() async throws {
+        let hub = FakeHub()
+        hub.on("PUT", "/api/v1/hub/update/settings", json: #"{"version":"0.6.2","build":1,"channel":"release","source":"beta","can_update":true,"state":"idle","busy":[],"auto":false,"auto_notice":false,"confirmed":true}"#)
+        let m = model(hub)
+        await m.setBeta(true)
+        #expect(m.status?.betaUpdates == true)
+        let sent = hub.sent("PUT", "/api/v1/hub/update/settings").compactMap { $0.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] } }
+        #expect(sent == [["source": "beta"]])
+        let older = try JSON.decoder.decode(HubUpdateStatus.self, from: Data(Self.available.utf8))
+        #expect(older.source == nil && !older.betaUpdates)
     }
 
     /// A hub from before updates in the app answers 404: the page says so instead of failing.

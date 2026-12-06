@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -15,13 +16,14 @@ import (
 )
 
 // GET /api/v1/interactions/history (docs/protocol/protocol.md, docs/extensions/extensions.md "Question history"): the
-// cards that were raised and how each ended, newest first. Without since, before or kind it is the newest ≤500 as
-// before; with any of them it pages back by time: a full page carries next_before / next_before_id, the cursor of the
-// next older page (pass them as before and before_id).
+// cards that were raised and how each ended, plus decisions recorded directly as resolved (reversible-setting
+// auto-approval), newest first. Without since, before or kind it is the newest ≤500 as before; with any of them it pages
+// back by time: a full page carries next_before / next_before_id, the cursor of the next older page (pass them as before
+// and before_id).
 //
-// An extension's token (agents.read) is never shown a private card (a Just me turn's), a card of the health space, or
-// one whose space cannot be told; the values filled into a card's fields (a password a permission asked for) are left
-// out of its resolution.
+// An extension's token (agents.read) is never shown a private card (a Just me turn's), a card of a space hidden from
+// extensions, or one whose space cannot be told; the values filled into a card's fields (a password a permission asked for) are left
+// out of its resolution, and the answering device's id and name out of answered_via (#22663).
 
 // historyRecord is a record as the history answers it: Reanswerable says the user may still change the answer (one
 // the assistant gave on their behalf: POST /api/v1/interactions/{id}/reanswer).
@@ -93,6 +95,9 @@ func (s *Service) serveInteractionHistory(w http.ResponseWriter, r *http.Request
 			res.Values = nil
 			rec.Resolution = &res
 		}
+		if ext {
+			rec.AnsweredVia = cardanswer.ForExtension(rec.AnsweredVia)
+		}
 		list = append(list, historyRecord{InteractionRecord: rec, Reanswerable: reanswerable(rec)})
 	}
 	out["interactions"] = list
@@ -113,38 +118,54 @@ func reanswerable(rec db.InteractionRecord) bool {
 		len(rec.Interaction.Questions) > 0
 }
 
+// extensionHidesInteraction reports whether an extension token is barred from seeing or acting on rec:
+// anything extensionHiddenCards hides (private, health directory, listed health session, or empty-cwd
+// unlisted session), plus a conversation noted in a hidden space even when its computer no longer lists it (#12216).
+func (s *Service) extensionHidesInteraction(ctx context.Context, rec db.InteractionRecord) bool {
+	if s.extensionHiddenCards(ctx, true, []db.InteractionRecord{rec})[0] {
+		return true
+	}
+	if sid := rec.Interaction.SessionID; sid != "" {
+		if space, ok := s.notedSpaces(ctx, []string{sid})[sid]; ok && s.extensionHides(ctx, space) {
+			return true
+		}
+	}
+	return false
+}
+
 // extensionHiddenCards says which of recs an extension's token is not shown (none for anyone else): a private card, a
-// card of the health space by its directory or its conversation's space, and a card without a directory whose
-// conversation cannot be found (its machine's list unreadable, or the conversation not in it).
+// card of a space hidden from extensions by its directory or its conversation's space, and a card without a directory
+// whose conversation cannot be found (its machine's list unreadable, or the conversation not in it).
 func (s *Service) extensionHiddenCards(ctx context.Context, ext bool, recs []db.InteractionRecord) []bool {
 	hidden := make([]bool, len(recs))
 	if !ext {
 		return hidden
 	}
 	type listed struct {
-		health map[string]bool // session id → in the health space
-		ok     bool
+		hide map[string]bool // session id → in a space hidden from extensions
+		ok   bool
 	}
 	machines := map[string]*listed{}
 	for i, rec := range recs {
 		ix := rec.Interaction
-		if ix.Private || identity.InHealthSpace(ix.Cwd) {
+		if ix.Private || s.extensionHides(ctx, identity.SpaceAt(ix.Cwd)) {
 			hidden[i] = true
 			continue
 		}
 		l := machines[ix.MachineID]
 		if l == nil {
-			l = &listed{health: map[string]bool{}}
+			l = &listed{hide: map[string]bool{}}
 			if list, err := s.sessions(ctx, ix.MachineID); err == nil {
 				l.ok = true
 				for _, c := range list {
-					l.health[c.SessionID] = spaceOf(c) == SpaceHealth || identity.InHealthSpace(c.Cwd)
+					l.hide[c.SessionID] = s.extensionHides(ctx, spaceOf(c)) ||
+						s.extensionHides(ctx, identity.SpaceAt(c.Cwd))
 				}
 			}
 			machines[ix.MachineID] = l
 		}
-		inHealth, known := l.health[ix.SessionID]
-		hidden[i] = inHealth || ix.Cwd == "" && (!l.ok || !known)
+		hide, known := l.hide[ix.SessionID]
+		hidden[i] = hide || ix.Cwd == "" && (!l.ok || !known)
 	}
 	return hidden
 }

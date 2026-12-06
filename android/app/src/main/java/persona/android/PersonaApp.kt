@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.filter
@@ -38,6 +40,17 @@ class PersonaApp : Application() {
     @Inject lateinit var surfaces: persona.platform.shortcuts.SurfacesRuntime
     val pairingReady = MutableStateFlow(false)
     val pairingRestoreError = MutableStateFlow(false)
+
+    /** Captures debug-only selection before the graph starts; this never creates a core. */
+    val continuityFactory: (String, (persona.core.data.ContinuityAdapter.Applied) -> Unit) -> persona.core.data.ContinuityAdapter by lazy {
+        if (BuildConfig.DEBUG) ContinuitySelection.factory(this)
+        else { chat, _ -> persona.core.data.KotlinContinuityAdapter(chat) }
+    }
+
+    /** Kotlin by default; the optional DEBUG observer is chosen before the graph starts, never on the UI hot path. */
+    val agentListAdapter: persona.core.data.AgentListAdapter by lazy {
+        AgentSortSelection.wrap(this, persona.core.data.AgentListAdapters.create())
+    }
 
     /** Settings › Interface style; device-wide, kept across pairings. */
     val appearance: persona.core.designsystem.AppStyleStore by lazy { persona.core.designsystem.AppStyleStore(this) }
@@ -62,13 +75,22 @@ class PersonaApp : Application() {
         AppText.install(resources)
     }
 
+    /** Device-local diagnostics, independent of the selected hub. */
+    internal val developingPersona by lazy { persona.android.dev.DevelopingPersona(this, scope) }
+
     /** Crashes and ANRs for the hub's `error_reports` (docs/android/android.md "Error reports"). */
-    private val errorReporting by lazy { persona.android.errors.ErrorReporting(this) }
+    private val errorReporting by lazy {
+        persona.android.errors.ErrorReporting(this, developingPersona::recordError, developingPersona::recordExit)
+    }
 
     override fun onCreate() {
         // Before Hilt builds the graph, so a crash there is written too.
         errorReporting.installCrashHandler()
+        continuityFactory // Capture before Hilt, and before a debug Activity can save the next selection.
+        agentListAdapter
+        persona.core.domain.answer.AnswerAdapters.install(AnswerSelection.choose(this))
         super.onCreate()
+        developingPersona.start()
         // The core modules' words (errors, the data repositories' state) in the shown language (docs/protocol/i18n.md).
         persona.core.contracts.CoreText.words = { it.resolve(this) }
         pairings = PairingStore(this)
@@ -79,9 +101,12 @@ class PersonaApp : Application() {
         capsule.start()
         restorePairing()
         errorReporting.start(scope, hub)
+        scope.launch(Dispatchers.IO) {
+            val _ = runCatching { persona.android.assist.AssistScreenshotStore.pruneExpired(this@PersonaApp) }
+        }
         scope.launch {
             connection.state.map { it == persona.core.contracts.api.ConnectionState.Online }.distinctUntilChanged()
-                .collect { online -> if (online) runCatching { personas.refresh() } }
+                .collect { online -> if (online) { val _ = runCatching { personas.refresh() } } }
         }
         // Theme color for the app's other windows (share, the capsule, dialogs): the main one provides the same accent itself.
         scope.launch {
@@ -91,14 +116,42 @@ class PersonaApp : Application() {
         }
         // Light/dark for what Compose does not draw (WebView pages, system dialogs) too: the app's own night mode.
         scope.launch { appearance.scheme.collect { applyNightMode(it) } }
+        // Placed widgets follow AppStyleStore and the active persona package; observe style, theme color,
+        // colour scheme, and active persona in one flow so cold start emits zero redundant refreshes.
+        scope.launch {
+            var previousStyleAccent: Pair<persona.core.designsystem.AppStyle, persona.core.designsystem.ThemeAccent?>? = null
+            kotlinx.coroutines.flow.combine(
+                appearance.style,
+                appearance.color,
+                appearance.scheme,
+                personas.current,
+            ) { style, color, scheme, pack ->
+                val accent = persona.core.designsystem.ThemeColors.accent(color, pack?.manifest?.colors)
+                Triple(style, accent, scheme)
+            }
+                .distinctUntilChanged()
+                .onEach { (style, accent, _) ->
+                    if (previousStyleAccent == null) previousStyleAccent = style to accent
+                }
+                .drop(1)
+                .collect { (style, accent, _) ->
+                    val styleAccent = style to accent
+                    if (styleAccent != previousStyleAccent) {
+                        previousStyleAccent = styleAccent
+                        persona.platform.shortcuts.PersonaWidget.refreshAppearance(this@PersonaApp)
+                        persona.platform.shortcuts.AskPersonaWidget.refreshAppearance(this@PersonaApp)
+                    }
+                    persona.platform.shortcuts.MainChatWidget.refreshAppearance(this@PersonaApp)
+                }
+        }
         // A tiered look moved to another tier: the new tier is downloaded whole before the face changes. The two events
         // are taken off the event flow first, so the download holds up no other live event (#4038).
         scope.launch {
             connection.events.filter { it is persona.core.contracts.PersonasEvent || it is persona.core.contracts.LookEvent }
-                .buffer(kotlinx.coroutines.channels.Channel.UNLIMITED).collect { event ->
-                    if (event is persona.core.contracts.PersonasEvent) runCatching { personas.refresh() }
+                .buffer(64).collect { event ->
+                    if (event is persona.core.contracts.PersonasEvent) { val _ = runCatching { personas.refresh() } }
                     // Another device chose a look (#3200): this phone shows it too.
-                    if (event is persona.core.contracts.LookEvent) runCatching { personas.follow(event.id) }
+                    if (event is persona.core.contracts.LookEvent) { val _ = runCatching { personas.follow(event.id) } }
                 }
         }
     }
@@ -114,7 +167,7 @@ class PersonaApp : Application() {
             true -> android.app.UiModeManager.MODE_NIGHT_YES
             false -> android.app.UiModeManager.MODE_NIGHT_NO
         }
-        runCatching { getSystemService(android.app.UiModeManager::class.java)?.setApplicationNightMode(mode) }
+        val _ = runCatching { getSystemService(android.app.UiModeManager::class.java)?.setApplicationNightMode(mode) }
     }
 
     val deviceName: String get() = "${Build.MANUFACTURER} ${Build.MODEL}".trim()

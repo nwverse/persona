@@ -5,6 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../i18n";
 import type { Todo } from "../lib/todos";
 
 vi.hoisted(() => {
@@ -26,8 +27,12 @@ vi.mock("../lib/api", async (orig) => ({
   api: (path: string, init?: unknown) => api(path, init),
 }));
 
-const { dropTodo, getState } = await import("../lib/store");
+const { dropTodo } = await import("../features/todos/todo-actions");
+const { getState } = await import("../lib/store");
 const { TodosView } = await import("./Todos");
+const { HandoverDialog } = await import("../features/todos/dialogs/lazy-dialogs");
+await HandoverDialog.preload();
+const { Toasts } = await import("../ui/atoms");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -44,7 +49,7 @@ const click = async (el: Element | undefined | null) => {
 const dialog = () => document.querySelector<HTMLElement>("[role=dialog]");
 const listText = () => document.querySelector<HTMLElement>("[data-testid=todos-list-column]")?.textContent ?? "";
 const row = (title: string) =>
-  [...document.querySelectorAll<HTMLElement>("[data-testid=todos-list-column] [role=button]")].find((r) => r.textContent?.includes(title));
+  [...document.querySelectorAll<HTMLElement>("[data-testid=todos-list-column] [data-todo]")].find((r) => r.textContent?.includes(title));
 const menuItems = () => [...document.querySelectorAll<HTMLElement>("[role=menuitem], [role=menuitemradio]")];
 const menuItem = (label: string) => menuItems().find((m) => m.textContent?.trim().startsWith(label));
 const button = (label: string, scope: ParentNode = document) =>
@@ -100,11 +105,11 @@ describe("a to-do row's menu", () => {
     await act(async () => void row("deploy web")!.dispatchEvent(ev));
     await flush();
     expect(ev.defaultPrevented).toBe(true);
-    expect(menuItems().map((m) => m.textContent?.trim())).toEqual(["完成待办", "优先级", "截止日期", "提醒", "交给 Agent…", "删除待办…"]);
+    expect(menuItems().map((m) => m.textContent?.trim())).toEqual(["完成待办", "优先级", "截止日期", "提醒", "交给 Agent…", "选择", "删除待办…"]);
   });
 
   it("opens from the keyboard with Shift+F10 on a focused row", async () => {
-    const el = row("deploy web")!;
+    const el = row("deploy web")!.querySelector<HTMLButtonElement>("[data-testid=todo-row-open]")!;
     el.focus();
     await act(async () => void el.dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true })));
     await flush();
@@ -118,6 +123,44 @@ describe("a to-do row's menu", () => {
     await click(menuItem("完成待办"));
     expect(writes("PATCH")).toEqual([["/todos/t2", { done: true }]]);
     expect(menuItems()).toEqual([]);
+  });
+
+  it("locks completion per row and offers Undo before the list catches up", async () => {
+    let allowPatch!: () => void, allowList!: () => void;
+    const patch = new Promise<void>((resolve) => { allowPatch = resolve; });
+    const list = new Promise<void>((resolve) => { allowList = resolve; });
+    let held = false;
+    api.mockImplementation(async (path, init) => {
+      const request = init as { method?: string; json?: { done: boolean } } | undefined;
+      if (path === "/todos/t1" && request?.method === "PATCH") {
+        if (request.json?.done) await patch;
+        hub[0] = { ...hub[0], done_at: request.json?.done ? iso(0) : null };
+        return { todo: hub[0] };
+      }
+      if (path === "/todos") {
+        const todos = [...hub];
+        if (!held) {
+          held = true;
+          await list;
+        }
+        return { todos };
+      }
+      return fakeHub(path, init);
+    });
+    await act(async () => root.render(<><TodosView selectedId="t1" /><Toasts /></>));
+    const complete = button(t("todos.complete"))!;
+    await act(async () => { complete.click(); complete.click(); });
+    expect(writes("PATCH")).toEqual([["/todos/t1", { done: true }]]);
+    await act(async () => allowPatch());
+    expect(getState().todos[0].done_at).toBeTruthy();
+    expect(api.mock.calls.filter(([path]) => path === "/todos")).toHaveLength(1);
+    const undo = [...document.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent === t("lib-agents.undo")).pop();
+    await click(undo);
+    expect(writes("PATCH")).toEqual([["/todos/t1", { done: true }], ["/todos/t1", { done: false }]]);
+    expect(getState().todos[0].done_at).toBeNull();
+    await act(async () => allowList());
+    expect(getState().todos[0].done_at).toBeNull();
+    expect(api.mock.calls.filter(([path]) => path === "/todos")).toHaveLength(2);
   });
 
   it("sets the priority from its submenu", async () => {

@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -49,6 +50,32 @@ func (d *DB) CreateOwnerSubject(ctx context.Context, issuer, label, administrato
 	})
 	return s, err
 }
+
+// RenameOwnerSubject updates an owner subject's display label with optimistic
+// revision checking and an append-only administrator audit record.
+func (d *DB) RenameOwnerSubject(ctx context.Context, issuer, subject, label, administrator, reason string, expected int64) (OwnerSubject, error) {
+	var s OwnerSubject
+	label = strings.TrimSpace(label)
+	reason = strings.TrimSpace(reason)
+	if issuer == "" || subject == "" || administrator == "" || label == "" || len(label) > 120 || reason == "" || len(reason) > 1000 || expected < 1 {
+		return s, ErrEnrollmentConflict
+	}
+	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		var current OwnerSubject
+		if err := tx.QueryRow(ctx, `SELECT subject::text, label, revision FROM owner_subjects WHERE issuer=$1 AND subject::text=$2 FOR UPDATE`, issuer, subject).Scan(&current.Subject, &current.Label, &current.Revision); err != nil {
+			return err
+		}
+		if current.Revision != expected {
+			return ErrEnrollmentConflict
+		}
+		if err := tx.QueryRow(ctx, `UPDATE owner_subjects SET label=$3, revision=revision+1 WHERE issuer=$1 AND subject::text=$2 RETURNING subject::text, label, revision`, issuer, subject, label).Scan(&s.Subject, &s.Label, &s.Revision); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO owner_enrollment_audit(issuer,subject,revision,action,administrator,reason) VALUES($1,$2,$3,'subject_renamed',$4,$5)`, issuer, s.Subject, s.Revision, administrator, reason)
+		return err
+	})
+	return s, err
+}
 func bindingIn(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, issuer, id string) (OwnerBinding, error) {
@@ -61,7 +88,30 @@ func bindingIn(ctx context.Context, q interface {
 func (d *DB) OwnerBinding(ctx context.Context, issuer, id string) (OwnerBinding, error) {
 	return bindingIn(ctx, d.pool, issuer, id)
 }
-func ordinaryOwnerCredential(role, kind string) bool {
+
+// OwnerBindings returns every recorded owner binding row so an administrator listing
+// device credentials can display enrollment state in one query. Bindings created under
+// another enrolling authority omit their subject UUID and revision while keeping Issuer.
+func (d *DB) OwnerBindings(ctx context.Context, issuer string) ([]OwnerBinding, error) {
+	rows, err := d.pool.Query(ctx, `SELECT credential_id,
+		CASE WHEN issuer = $1 THEN subject::text ELSE NULL END,
+		CASE WHEN issuer = $1 THEN revision ELSE 0 END,
+		retired_at IS NOT NULL,
+		issuer
+		FROM owner_bindings`, issuer)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (OwnerBinding, error) {
+		var b OwnerBinding
+		err := r.Scan(&b.CredentialID, &b.Subject, &b.Revision, &b.Revoked, &b.Issuer)
+		return b, err
+	})
+}
+
+// OrdinaryOwnerCredential reports whether a live device credential's role and kind
+// qualify for sharing owner enrollment.
+func OrdinaryOwnerCredential(role, kind string) bool {
 	if role != "full" {
 		return false
 	}
@@ -70,6 +120,10 @@ func ordinaryOwnerCredential(role, kind string) bool {
 		return false
 	}
 	return true
+}
+
+func ordinaryOwnerCredential(role, kind string) bool {
+	return OrdinaryOwnerCredential(role, kind)
 }
 
 func (d *DB) EnrollOwner(ctx context.Context, issuer, id, subject, administrator, reason string, expected int64) (OwnerBinding, error) {

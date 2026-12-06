@@ -5,8 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/link"
 )
@@ -70,6 +72,73 @@ func TestInstallOnMacUsesAnIndependentLaunchdService(t *testing.T) {
 	}
 }
 
+func TestInstallOnMacRetriesTransientBootstrap(t *testing.T) {
+	f := newFakeEnv(t)
+	f.goos = "darwin"
+	f.pairHere(t)
+	if err := os.MkdirAll(filepath.Dir(f.linkPlistPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.linkPlistPath(), []byte("old agent"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	started := f.now()
+	bootouts, bootstraps := 0, 0
+	f.onCommand = func(call string) (string, error) {
+		switch {
+		case strings.HasPrefix(call, "launchctl bootout"):
+			bootouts++
+		case strings.HasPrefix(call, "launchctl bootstrap"):
+			bootstraps++
+			if bootstraps == 1 {
+				return "Bootstrap failed: 5: Input/output error", errors.New("exit status 5")
+			}
+			f.saveStatus(t, link.Status{State: "connected", Kind: "lan", Address: "https://192.0.2.10:18662", Node: "online"}, 42)
+		}
+		return "", nil
+	}
+	if err := installMac(f.env, false, "", false, nil); err != nil {
+		t.Fatalf("reinstall after a transient bootstrap failure: %v\n%s", err, f.out)
+	}
+	if bootstraps != 2 || bootouts != 1 {
+		t.Fatalf("bootstraps = %d, bootouts = %d; want 2 and 1", bootstraps, bootouts)
+	}
+	if elapsed := f.now().Sub(started); elapsed != time.Second {
+		t.Fatalf("fake clock advanced %s, want the one-second retry delay", elapsed)
+	}
+}
+
+func TestInstallOnMacStopsAfterFiveBootstrapFailures(t *testing.T) {
+	f := newFakeEnv(t)
+	f.goos = "darwin"
+	f.pairHere(t)
+	if err := os.MkdirAll(filepath.Dir(f.linkPlistPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.linkPlistPath(), []byte("old agent"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bootouts, bootstraps := 0, 0
+	f.onCommand = func(call string) (string, error) {
+		switch {
+		case strings.HasPrefix(call, "launchctl bootout"):
+			bootouts++
+		case strings.HasPrefix(call, "launchctl bootstrap"):
+			bootstraps++
+			return "Bootstrap failed: 5: Input/output error", errors.New("exit status 5")
+		}
+		return "", nil
+	}
+	err := installMac(f.env, false, "", false, nil)
+	const want = "launchctl bootstrap 失败：Bootstrap failed: 5: Input/output error"
+	if err == nil || err.Error() != want {
+		t.Fatalf("persistent bootstrap error = %v, want %q", err, want)
+	}
+	if bootstraps != 5 || bootouts != 1 {
+		t.Fatalf("bootstraps = %d, bootouts = %d; want 5 and 1", bootstraps, bootouts)
+	}
+}
+
 func TestInstallOnMacDoesNotFightAnUnmanagedConnector(t *testing.T) {
 	f := newFakeEnv(t)
 	f.goos = "darwin"
@@ -116,4 +185,137 @@ func TestMacServiceStatusIsReadOnly(t *testing.T) {
 	if _, present := raw["tray"]; present {
 		t.Fatal("the retired Windows tray is not a status field")
 	}
+}
+
+func TestSMAppServiceLoadedParsesLaunchctlPrint(t *testing.T) {
+	f := newFakeEnv(t)
+	f.goos = "darwin"
+	f.smAppService = nil
+	f.onCommand = func(call string) (string, error) {
+		if call == "launchctl print gui/1000/"+smAppServiceLinkLabel {
+			return "gui/1000/" + smAppServiceLinkLabel + " = {\n\tstate = running\n}", nil
+		}
+		return "Could not find service", errors.New("exit status 113")
+	}
+	if !f.smAppServiceLoaded(smAppServiceLinkLabel) {
+		t.Fatal("expected loaded SMAppService connector when launchctl print succeeds")
+	}
+	if f.smAppServiceLoaded(smAppServiceNodeLabel) {
+		t.Fatal("expected unloaded SMAppService node on exit status 113")
+	}
+	f.onCommand = func(string) (string, error) { return "", nil }
+	if f.smAppServiceLoaded(smAppServiceLinkLabel) {
+		t.Fatal("empty launchctl output without service block must not report loaded")
+	}
+}
+
+func TestInstallSkipsLegacyPlistAndUsesThinSymlinksWhenSMAppServiceActive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlinks into .app bundles require Unix semantics")
+	}
+	f := newFakeEnv(t)
+	f.goos = "darwin"
+	bundleHelpers := filepath.Join(t.TempDir(), "Persona Link.app", "Contents", "Helpers")
+	if err := os.MkdirAll(bundleHelpers, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bundledLink := filepath.Join(bundleHelpers, "persona-link")
+	bundledNode := filepath.Join(bundleHelpers, "persona-node")
+	if err := os.WriteFile(bundledLink, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bundledNode, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.exe = func() (string, error) { return bundledLink, nil }
+	f.smAppService = nil
+	f.onCommand = func(call string) (string, error) {
+		if call == bundledNode+" node-update-check" {
+			return `{"program":"persona-node"}`, nil
+		}
+		if call == "launchctl print gui/1000/"+smAppServiceLinkLabel ||
+			call == "launchctl print gui/1000/"+smAppServiceNodeLabel {
+			return call[len("launchctl print "):] + " = {\n\tstate = running\n}", nil
+		}
+		return "", errors.New("not found")
+	}
+
+	if err := installMac(f.env, true, bundledNode, true, nil); err != nil {
+		t.Fatalf("installMac: %v\n%s", err, f.out)
+	}
+	if fileExists(f.linkPlistPath()) || fileExists(filepath.Join(f.home, "Library", "LaunchAgents", nodeLabel+".plist")) {
+		t.Fatal("legacy launchd plists must not be created when SMAppService agents are active")
+	}
+	for _, call := range f.calls {
+		if strings.HasPrefix(call, "launchctl bootout") || strings.HasPrefix(call, "launchctl bootstrap") {
+			t.Fatalf("unexpected launchctl mutation while SMAppService active: %q", f.calls)
+		}
+	}
+
+	wantLink := bundledLink
+	if resolved, rerr := filepath.EvalSymlinks(bundledLink); rerr == nil {
+		wantLink = resolved
+	}
+	linkTarget, err := os.Readlink(f.binPath())
+	if err != nil || linkTarget != wantLink {
+		t.Fatalf("bin persona-link symlink = (%q, %v), want %q", linkTarget, err, wantLink)
+	}
+	nodeTarget, err := os.Readlink(f.personaNodeBin())
+	if err != nil || nodeTarget != bundledNode {
+		t.Fatalf("bin persona-node symlink = (%q, %v), want %q", nodeTarget, err, bundledNode)
+	}
+
+	svc := f.macServiceState()
+	if svc == nil || !svc.Installed || svc.Unit != smAppServiceLinkLabel || svc.Active != "loaded" {
+		t.Fatalf("macServiceState = %+v", svc)
+	}
+	nst := nodeStatus(f.env)
+	if !nst.Installed || nst.File != smAppServiceNodeLabel || nst.Running != "loaded" || !nst.HasBin {
+		t.Fatalf("nodeStatus = %+v", nst)
+	}
+
+	f.out.Reset()
+	if err := uninstallMac(f.env); err != nil {
+		t.Fatalf("uninstallMac: %v", err)
+	}
+	if !strings.Contains(f.out.String(), smAppServiceLinkLabel) {
+		t.Fatalf("expected SMAppService uninstall hint, got %q", f.out.String())
+	}
+	f.out.Reset()
+	if err := nodeCmd(f.env, []string{"uninstall"}); err != nil {
+		t.Fatalf("node uninstall: %v", err)
+	}
+	if !strings.Contains(f.out.String(), smAppServiceNodeLabel) {
+		t.Fatalf("expected SMAppService node uninstall hint, got %q", f.out.String())
+	}
+}
+
+func TestInstallOnMacAcceptsStatusWrittenDuringBootstrapAndPrintsSMAppServiceInvite(t *testing.T) {
+	t.Run("status_written_before_bootstrap_returns", func(t *testing.T) {
+		f := newFakeEnv(t)
+		f.goos = "darwin"
+		f.pairHere(t)
+		f.onCommand = func(call string) (string, error) {
+			if strings.HasPrefix(call, "launchctl bootstrap") {
+				f.saveStatus(t, link.Status{State: "connected", Kind: "lan", Address: "https://192.0.2.10:18662", Node: "online", HubName: "Studio"}, 42)
+				f.sleep(100 * time.Millisecond)
+			}
+			return "", nil
+		}
+		if err := install(f.env, []string{"--no-node"}); err != nil {
+			t.Fatalf("installMac missed status written before launchctl bootstrap returned: %v\n%s", err, f.out)
+		}
+	})
+
+	t.Run("smappservice_prints_passive_invite", func(t *testing.T) {
+		f := newFakeEnv(t)
+		f.goos = "darwin"
+		f.smAppService = func(label string) bool { return label == smAppServiceLinkLabel }
+		if err := install(f.env, []string{"--no-node", "--listen", "--addr", "workstation.example.com"}); err != nil {
+			t.Fatalf("install --listen under SMAppService: %v\n%s", err, f.out)
+		}
+		if !strings.Contains(f.out.String(), "persona://connector?addr=workstation.example.com%3A18663&fp=") {
+			t.Fatalf("expected passive pairing invite in output, got:\n%s", f.out)
+		}
+	})
 }

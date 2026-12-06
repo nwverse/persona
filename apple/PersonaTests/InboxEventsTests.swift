@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Inbox phase 1 (docs/assistant/inbox.md): the new item fields as the hub sends them (the phase's fixture, every
 /// state), the sections they put an item in, what a row says, where a chain entry goes, and the suggestion's buttons
@@ -24,6 +25,39 @@ struct InboxEventsTests {
     }
 
     private static let base = #""id":"lark:f1:1","source":"lark","kind":"dm","account":"feishu","account_name":"飞书","title":"t","preview":"p","count":1"#
+
+    // MARK: An assistant row's Markdown (#9041)
+
+    private static let assistant = #""id":"assistant:a1","source":"assistant","kind":"assistant_post","account":"assistant","account_name":"助手","title":"每日早报","count":1"#
+
+    /// A hub that keeps the post's Markdown as `body`: the detail draws it, the row's lines are the hub's plain words.
+    @Test func assistantRowDrawsItsBody() throws {
+        let it = try Self.item("{" + Self.assistant + #","preview":"早报 · 周一 结论：上午一节课…","summary":"早报 · 周一 结论：上午一节课。 今天的课 辅导课 10:30","body":"**早报 · 周一**\n结论：上午一节课。\n\n**今天的课**\n- 辅导课 10:30"}"#)
+        #expect(it.body == "**早报 · 周一**\n结论：上午一节课。\n\n**今天的课**\n- 辅导课 10:30")
+        #expect(it.markdownBody == it.body && !it.markdownInSummary)
+        #expect(it.lineSummary == it.summary && it.linePreview == it.preview)
+        #expect(it.repeatsSummary, "a long summary's preview is its first words with an ellipsis: drawn once")
+        #expect(it.onlyTitleAndSummary("每日早报\n" + (it.body ?? "")), "a context of the title and the body adds nothing")
+    }
+
+    /// A row from a hub before #9041: its summary is the Markdown run into one line, drawn as Markdown in the detail and
+    /// without the marks in the list.
+    @Test func olderAssistantRowLosesItsMarksInLines() throws {
+        let raw = "**早报 · 周一** 结论：上午一节课。 **今天的课** - **辅导课：10:30–12:20** - 有小测，不补…"
+        let it = try Self.item("{" + Self.assistant + #","preview":"**早报 · 周一** 结论：上午一节课。 **今天的课** - **辅导…","summary":""# + raw + #""}"#)
+        #expect(it.markdownInSummary && it.markdownBody == raw)
+        #expect(it.lineSummary == "早报 · 周一 结论：上午一节课。 今天的课 辅导课：10:30–12:20 有小测，不补…")
+        #expect(it.linePreview == "早报 · 周一 结论：上午一节课。 今天的课 辅导…")
+        #expect(it.repeatsSummary)
+        #expect(InboxItem.withoutMarks("今天的课 - **辅导课** 本周要交*…") == "今天的课 辅导课 本周要交…", "a mark the cut left alone goes too")
+    }
+
+    /// Any other row keeps its AI summary as it is, dashes and all, and has no Markdown text.
+    @Test func otherRowsKeepTheirSummary() throws {
+        let it = try Self.item("{" + Self.base + #","summary":"10:00 - 11:00 **评审** 改期"}"#)
+        #expect(it.markdownBody == nil && !it.markdownInSummary)
+        #expect(it.lineSummary == "10:00 - 11:00 **评审** 改期" && it.linePreview == "p")
+    }
 
     // MARK: Decoding and sections
 
@@ -317,5 +351,274 @@ struct InboxEventsTests {
         let outcome = await m.confirm(.init(version: 1, kind: "reply", text: "好"))
         #expect(outcome == .failed("不确定发出去了没有", nil))
         #expect(applied.items.isEmpty && m.error == "不确定发出去了没有")
+    }
+
+    // MARK: Non-409 embedded item backfill and localized error wording
+
+    private static let keptHandoffItemJSON = #"""
+    {"id":"lark:oc_demo1:100","source":"lark","kind":"dm","account":"feishu","account_name":"飞书","title":"张三","preview":"p","count":3,
+     "status":"action","suggestion":{"version":2,"kind":"handoff","text":"转交给目标会话","machine_id":"m1","conversation":{"machine_id":"m1","session_id":"conv-1"}}}
+    """#
+
+    private static let clearedHandoffItemJSON = #"""
+    {"id":"lark:oc_demo1:100","source":"lark","kind":"dm","account":"feishu","account_name":"飞书","title":"张三","preview":"p","count":3,
+     "status":"action","handling":{"state":"failed","error":"转交结果不确定"}}
+    """#
+
+    private static func apiError(status: Int, json: String, requestID: String? = nil) throws -> APIError {
+        let data = Data(json.utf8)
+        return APIError(
+            status: status,
+            message: APIError.message(in: data) ?? "",
+            fields: APIError.fields(in: data),
+            requestID: requestID,
+            details: try JSON.decoder.decode(JSONValue.self, from: data),
+            rawBody: data
+        )
+    }
+
+    @Test(arguments: ["busy", "conversation_busy"])
+    func busyRefusalKeepsSuggestionAndAllowsImmediateRetry(code: String) async throws {
+        let hub = FakeHub(), applied = Applied()
+        let words = "目标会话正在忙，请稍后再试"
+        let errJSON = #"{"code":"\#(code)","error":"\#(words)","delivered":"none","retryable":true,"item":\#(Self.keptHandoffItemJSON)}"#
+        let err = try Self.apiError(status: 409, json: errJSON, requestID: "req-busy")
+        var attempts = 0
+        hub.on("POST", Self.path) { _ in
+            attempts += 1
+            if attempts == 1 { throw err }
+            return Data(Self.answered.utf8)
+        }
+        let m = model(hub, applied)
+        let suggestion = InboxItem.Suggestion(version: 2, kind: "handoff", text: "转交给目标会话", machineID: "m1")
+
+        let first = await m.confirm(suggestion)
+        guard case .failed(let message, let item)? = first else { Issue.record("expected failed: \(String(describing: first))"); return }
+        #expect(message == words)
+        #expect(item?.suggestion?.version == 2 && item?.currentSuggestion?.text == "转交给目标会话")
+        #expect(applied.items.last?.currentSuggestion?.version == 2)
+        #expect(m.error == words && m.notice == nil && m.busy == nil)
+        #expect(InboxSuggestionEditor.closes(.failed(message, item)) == false)
+
+        // Confirming again in place must not stay locked after a delivered:none refusal.
+        let retry = await m.confirm(suggestion)
+        guard case .done(let doneItem)? = retry else { Issue.record("expected retry to succeed: \(String(describing: retry))"); return }
+        #expect(doneItem.triage == .working)
+        #expect(m.error == nil && m.busy == nil && attempts == 2)
+    }
+
+    @Test func nodeUnreachableAndReconnectingDecodeEmbeddedItemWithLocalizedMessage() async throws {
+        let cases: [(code: String, rawMessage: String, expectedLocalized: String, userMessage: String)] = [
+            (
+                "node_unreachable",
+                "machine studio is offline",
+                String(localized: "This computer is offline: Persona Link isn't running, or the computer is asleep."),
+                "Studio 当前不在线，请唤醒电脑后再试。"
+            ),
+            (
+                "node_reconnecting",
+                "machine connection is reconnecting",
+                String(localized: "The connection to this computer just dropped and is reconnecting, so this request wasn't sent. Wait a few seconds and try again."),
+                "和 Studio 的连接刚断开，正在重连，这次请求还没有发出。请稍等几秒再试。"
+            ),
+        ]
+        let suggestion = InboxItem.Suggestion(version: 2, kind: "handoff", text: "转交给目标会话", machineID: "m1")
+
+        for tc in cases {
+            // Without user_message: must decode embedded item and show localized business copy, never raw English.
+            let noUMJSON = #"{"code":"\#(tc.code)","error":"\#(tc.rawMessage)","delivered":"none","retryable":true,"item":\#(Self.keptHandoffItemJSON)}"#
+            let noUMErr = try Self.apiError(status: 503, json: noUMJSON, requestID: "req-503")
+            let hub = FakeHub(), applied = Applied()
+            var attempts = 0
+            hub.on("POST", Self.path) { _ in
+                attempts += 1
+                if attempts == 1 { throw noUMErr }
+                return Data(Self.answered.utf8)
+            }
+            let m = model(hub, applied)
+            let outcome = await m.confirm(suggestion)
+            guard case .failed(let message, let item)? = outcome else { Issue.record("expected failed for \(tc.code)"); continue }
+            #expect(item?.currentSuggestion?.version == 2)
+            #expect(applied.items.last?.currentSuggestion?.version == 2)
+            #expect(message.hasPrefix(tc.expectedLocalized), "\(tc.code) got: \(message)")
+            #expect(!message.contains(tc.rawMessage), "\(tc.code) leaked raw English: \(message)")
+            #expect(m.error == message && m.busy == nil)
+            #expect(InboxSuggestionEditor.closes(.failed(message, item)) == false)
+
+            // Retry immediately after transient 503 delivered:none succeeds.
+            guard case .done? = await m.confirm(suggestion) else { Issue.record("retry blocked after \(tc.code)"); continue }
+            #expect(m.error == nil && attempts == 2)
+
+            // With user_message: prefers computer-named localized user_message and still decodes embedded item.
+            let withUMJSON = #"{"code":"\#(tc.code)","error":"\#(tc.rawMessage)","delivered":"none","retryable":true,"machine_name":"Studio","user_message":"\#(tc.userMessage)","item":\#(Self.keptHandoffItemJSON)}"#
+            let withUMErr = try Self.apiError(status: 503, json: withUMJSON, requestID: "req-um")
+            let withUMOutcome = InboxSuggestionOutcome.of(withUMErr)
+            guard case .failed(let umText, let umItem) = withUMOutcome else { Issue.record("expected failed for \(tc.code) with user_message"); continue }
+            #expect(umItem?.currentSuggestion?.version == 2)
+            #expect(umText.hasPrefix(tc.userMessage), "\(tc.code) user_message got: \(umText)")
+            #expect(umText.contains("503") && umText.contains("req-um"))
+        }
+    }
+
+    @Test func inDoubtErrorDecodesClearedItemToRemoveOldSuggestionCard() async throws {
+        let hub = FakeHub(), applied = Applied()
+        let words = "无法确认是否送达，请检查结果后再发送。"
+        let errJSON = #"{"code":"assistant_in_doubt","error":"\#(words)","delivered":"unknown","retryable":false,"item":\#(Self.clearedHandoffItemJSON)}"#
+        let err = try Self.apiError(status: 502, json: errJSON, requestID: "req-502")
+        hub.on("POST", Self.path) { _ in throw err }
+        let m = model(hub, applied)
+        let outcome = await m.confirm(.init(version: 2, kind: "handoff", text: "转交给目标会话", machineID: "m1"))
+        guard case .failed(let message, let item)? = outcome else { Issue.record("expected failed: \(String(describing: outcome))"); return }
+        #expect(message == words)
+        let cleared = try #require(item)
+        #expect(cleared.suggestion == nil && cleared.currentSuggestion == nil)
+        #expect(cleared.handling?.state == "failed")
+        #expect(applied.items.last?.currentSuggestion == nil)
+        #expect(m.error == words && m.busy == nil)
+        #expect(InboxSuggestionEditor.closes(.failed(message, item)) == true)
+
+        let card = HandoffCardBody(version: 2, kind: "reply", text: "转交给目标会话", title: "张三", source: "lark")
+        #expect(HandoffCardState.of(card, conversation: "conv-1", item: cleared, newest: true) == .replaced)
+    }
+
+    @Test func notFoundAndDeletedErrorsDecodeEmbeddedItem() async throws {
+        for (status, code, words) in [
+            (404, "not_found", "目标会话不存在"),
+            (410, "conversation_deleted", "目标会话已被删除"),
+        ] {
+            let hub = FakeHub(), applied = Applied()
+            let errJSON = #"{"code":"\#(code)","error":"\#(words)","delivered":"none","retryable":false,"item":\#(Self.clearedHandoffItemJSON)}"#
+            let err = try Self.apiError(status: status, json: errJSON)
+            hub.on("POST", Self.path) { _ in throw err }
+            let m = model(hub, applied)
+            let outcome = await m.confirm(.init(version: 2, kind: "handoff", text: "转交给目标会话"))
+            guard case .failed(let message, let item)? = outcome else { Issue.record("expected failed for \(status)"); continue }
+            #expect(message == words)
+            #expect(item?.id == "lark:oc_demo1:100" && item?.currentSuggestion == nil)
+            #expect(applied.items.last?.id == "lark:oc_demo1:100")
+            #expect(m.error == words && m.busy == nil)
+        }
+    }
+
+    @Test func emptyItemIDEmptyMessageAndInternal5xxFallBackSafely() throws {
+        // An embedded item with an empty or whitespace-only id must be ignored rather than corrupting the store.
+        for badID in ["", "   "] {
+            let badIDJSON = #"{"code":"not_found","error":"missing","item":{"id":"\#(badID)","source":"lark","kind":"dm","account":"feishu","account_name":"飞书","title":"t","preview":"p","count":1}}"#
+            let badIDErr = try Self.apiError(status: 404, json: badIDJSON)
+            #expect(InboxSuggestionOutcome.of(badIDErr) == .failed("missing", nil))
+        }
+
+        // Blank server message falls back to non-empty HTTP status text with request ID instead of empty or bare request suffix.
+        let blankErr = APIError(status: 502, message: "   ", fields: ["code": "assistant_in_doubt"], requestID: "req-blank")
+        guard case .failed(let blankWords, nil) = InboxSuggestionOutcome.of(blankErr) else { Issue.record("expected failed"); return }
+        #expect(!blankWords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        #expect(blankWords.contains(HTTPURLResponse.localizedString(forStatusCode: 502)))
+        #expect(blankWords.contains("req-blank"))
+
+        // Non-HTTP status (< 100) with blank message falls back to a non-empty localized prompt.
+        let zeroErr = APIError(status: 0, message: "   ")
+        #expect(InboxSuggestionOutcome.of(zeroErr) == .failed(String(localized: "Try again later."), nil))
+
+        // Blank requestID on a 5xx business error must not append an empty request suffix.
+        let blankReqErr = APIError(
+            status: 503,
+            message: "machine studio is offline",
+            fields: ["code": "node_unreachable", "delivered": "none"],
+            requestID: "   "
+        )
+        let expectedOffline = String(localized: "This computer is offline: Persona Link isn't running, or the computer is asleep.")
+        #expect(InboxSuggestionOutcome.of(blankReqErr) == .failed(expectedOffline, nil))
+
+        // 5xx internal without user_message hides raw diagnostic exceptions behind the localized generic message.
+        let internalErr = APIError(status: 502, message: "private internal panic", fields: ["code": "internal"], requestID: "req-int")
+        guard case .failed(let internalWords, nil) = InboxSuggestionOutcome.of(internalErr) else { Issue.record("expected failed"); return }
+        #expect(!internalWords.contains("private internal panic"))
+        #expect(internalWords.contains("502") && internalWords.contains("req-int"))
+
+        // user_message takes precedence over OutboundSenderError shortcut; without user_message the shortcut stays active.
+        let customSenderUM = "Studio 上的发件人权限已变更，请重新选择。"
+        let senderWithUM = APIError(
+            status: 400,
+            message: "selected_sender invalid",
+            fields: ["code": "outbound_sender_changed", "user_message": customSenderUM]
+        )
+        #expect(InboxSuggestionOutcome.of(senderWithUM) == .failed(customSenderUM, nil))
+        let senderWithoutUM = APIError(status: 400, message: "selected_sender invalid", fields: ["code": "outbound_sender_changed"])
+        #expect(InboxSuggestionOutcome.of(senderWithoutUM) == .failed(String(localized: "Available senders changed. Choose an available sender and try again."), nil))
+    }
+
+    @Test func doneItemKeepsErrorVisibleAfterEditorCloses() async throws {
+        let doneItemJSON = #"""
+        {"id":"lark:oc_demo1:100","source":"lark","kind":"dm","account":"feishu","account_name":"飞书","title":"张三","preview":"p","count":3,
+         "done_at":"2026-11-05T10:00:00Z","done_by":"user"}
+        """#
+        let words = "这条收件箱已处理"
+        let errJSON = #"{"code":"inbox_item_done","error":"\#(words)","delivered":"none","retryable":false,"item":\#(doneItemJSON)}"#
+        let err = try Self.apiError(status: 409, json: errJSON)
+        let hub = FakeHub(), applied = Applied()
+        hub.on("POST", Self.path) { _ in throw err }
+        let m = model(hub, applied)
+
+        let outcome = await m.confirm(.init(version: 2, kind: "handoff", text: "转交给目标会话"))
+        guard case .failed(let message, let item)? = outcome else { Issue.record("expected failed"); return }
+        let doneItem = try #require(item)
+        #expect(message == words && doneItem.isDone)
+        #expect(applied.items.last?.isDone == true && m.error == words)
+        #expect(InboxSuggestionEditor.closes(.failed(message, doneItem)) == true)
+
+        // Parent InboxEventBlocks keeps showing model.error when item.isDone hides both the card and the instruction row.
+        #expect(InboxEventBlocks.fallbackBanner(for: doneItem, error: m.error, notice: nil) == .error(words))
+        #expect(InboxEventBlocks.fallbackBanner(for: doneItem, error: m.error, notice: "建议已更新") == .error(words))
+        #expect(InboxEventBlocks.fallbackBanner(for: doneItem, error: nil, notice: "建议已更新") == .notice("建议已更新"))
+
+        // Open items without a suggestion show error in statusAndInstruction, so fallbackBanner never duplicates error.
+        let openCleared = try JSON.decoder.decode(InboxItem.self, from: Data(Self.clearedHandoffItemJSON.utf8))
+        #expect(InboxEventBlocks.fallbackBanner(for: openCleared, error: words, notice: nil) == nil)
+        #expect(InboxEventBlocks.fallbackBanner(for: openCleared, error: words, notice: "建议已更新") == .notice("建议已更新"))
+
+        // Open items with an active suggestion render both error and notice inside InboxSuggestionCard.
+        let openWithSuggestion = try JSON.decoder.decode(InboxItem.self, from: Data(Self.keptHandoffItemJSON.utf8))
+        #expect(InboxEventBlocks.fallbackBanner(for: openWithSuggestion, error: words, notice: "建议已更新") == nil)
+    }
+
+    @Test func mismatchedEmbeddedItemIsIgnoredAndDoesNotCloseEditor() async throws {
+        let foreignDoneItemJSON = #"""
+        {"id":"lark:oc_other:999","source":"lark","kind":"dm","account":"feishu","account_name":"飞书","title":"李四","preview":"p","count":1,
+         "done_at":"2026-11-05T10:00:00Z","done_by":"user"}
+        """#
+        let words = "无法确认是否送达，请检查结果后再发送。"
+        let doubtErr = try Self.apiError(
+            status: 502,
+            json: #"{"code":"assistant_in_doubt","error":"\#(words)","delivered":"unknown","retryable":false,"item":\#(foreignDoneItemJSON)}"#
+        )
+        let hub = FakeHub(), applied = Applied()
+        hub.on("POST", Self.path) { _ in throw doubtErr }
+        let m = model(hub, applied)
+
+        let outcome = await m.confirm(.init(version: 2, kind: "handoff", text: "转交给目标会话"))
+        #expect(outcome == .failed(words, nil))
+        #expect(applied.items.isEmpty)
+        #expect(m.error == words && m.busy == nil)
+        #expect(InboxSuggestionEditor.closes(.failed(words, nil)) == false)
+
+        // Same isolation on 409 suggestion_stale and 409 inbox_retry_stale.
+        let staleErr = try Self.apiError(
+            status: 409,
+            json: #"{"code":"suggestion_stale","error":"建议已更新","item":\#(foreignDoneItemJSON)}"#
+        )
+        #expect(InboxSuggestionOutcome.of(staleErr, expectedItemID: "lark:oc_demo1:100") == .stale(nil))
+
+        let retryStaleErr = try Self.apiError(
+            status: 409,
+            json: #"{"code":"inbox_retry_stale","error":"无需重试","item":\#(foreignDoneItemJSON)}"#
+        )
+        let retryModel = InboxSuggestionModel(
+            itemID: "lark:oc_demo1:100",
+            send: { _, _ in throw retryStaleErr },
+            retry: { _ in throw retryStaleErr },
+            apply: { applied.items.append($0) }
+        )
+        #expect(await retryModel.retry() == .stale(nil))
+        #expect(applied.items.isEmpty && retryModel.notice == "无需重试")
     }
 }

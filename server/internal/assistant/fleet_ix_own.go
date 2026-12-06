@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +19,9 @@ import (
 // answerQuestion resolves the pending question id of machine's session with answers, as the assistant answered it
 // (and why, "" when it did not say); false when it is no longer pending.
 func (s *Service) answerQuestion(machine, session, id string, answers map[string]string, reason string) (bool, error) {
+	if strings.HasPrefix(id, "orcaitem_") {
+		return false, fmt.Errorf("interaction %s is an Orca item only the owner can answer, in Orca", id)
+	}
 	ix, ok := s.pendingIx(id)
 	if !ok {
 		return false, nil
@@ -68,6 +72,12 @@ func (s *Service) interactionOutcome(ctx context.Context, id string) string {
 // away, and nothing is said about it. One it still reports a while after its answer went, with no answer waiting for
 // it, retries delivery from its durable outcome rather than asking the user again.
 func (s *Service) askOnPhone(list []proto.Interaction) {
+	s.reconcilePhoneAsks(list, nil)
+}
+
+// canWithdraw limits a partial inventory to the cards its source actually read.
+// A complete published snapshot accounts for every card and leaves it nil.
+func (s *Service) reconcilePhoneAsks(list []proto.Interaction, canWithdraw func(string) bool) {
 	f := &s.fleet
 	f.askMu.Lock()
 	defer f.askMu.Unlock()
@@ -77,6 +87,24 @@ func (s *Service) askOnPhone(list []proto.Interaction) {
 	now := map[string]bool{}
 	for _, ix := range list {
 		now[ix.ID] = true
+		f.mu.Lock()
+		p := f.interactions[ix.ID]
+		prepared := p != nil && p.prepared != nil && !p.prepared.terminal
+		// A snapshot taken before the owner answered a prepared approval still lists its card: it was answered, not
+		// asked again, so no waiter puts it back on the phone, whether its pending is finishing or gone (#21671).
+		ended, wasPrepared := f.preparedEnded[ix.ID]
+		answered := p != nil && p.prepared != nil && p.prepared.terminal ||
+			p == nil && wasPrepared && time.Since(ended) < askAgainAfter
+		f.mu.Unlock()
+		if answered {
+			continue
+		}
+		if prepared {
+			// The original caller and the prepared timer own this operation's whole
+			// lifecycle, before and after clarification. A snapshot waiter must not
+			// cancel the shared card when its own snapshot withdraws.
+			continue
+		}
 		if q := f.asked[ix.ID]; q != nil {
 			if q.ended.IsZero() || time.Since(q.ended) < askAgainAfter || s.answerKept(ix.ID) {
 				continue
@@ -85,6 +113,9 @@ func (s *Service) askOnPhone(list []proto.Interaction) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		q := &askedOne{cancel: cancel}
+		if ix.ToolName == sessionReviewTool {
+			q.ready = make(chan struct{})
+		}
 		f.asked[ix.ID] = q
 		go func(ix proto.Interaction) {
 			defer func() {
@@ -92,7 +123,17 @@ func (s *Service) askOnPhone(list []proto.Interaction) {
 				q.ended = time.Now()
 				f.askMu.Unlock()
 			}()
-			r, err := s.waitOwnedQuestion(ctx, ix)
+			r, err := s.waitOwnedQuestionReady(ctx, ix, q.ready)
+			if q.ready != nil {
+				select {
+				case <-q.ready:
+				default:
+					// History may already hold an answer, or its read may have failed
+					// before this waiter could register. Release callers in either case.
+					q.registrationErr = err
+					close(q.ready)
+				}
+			}
 			if err != nil {
 				if ctx.Err() == nil {
 					s.logf("assistant: question %s: %v", ix.ID, err)
@@ -101,6 +142,9 @@ func (s *Service) askOnPhone(list []proto.Interaction) {
 			}
 			if r.Dismiss && ctx.Err() != nil {
 				return // withdrawn: it knows
+			}
+			if ix.ToolName == workCardTool && workResolutionSends(ix, r) {
+				return // delivered in the authenticated resolve request before its outcome was recorded
 			}
 			if r.Dismiss && r.Reason == "" && r.AnsweredBy == "" && len(r.Answers) == 0 && s.ownQuestionExpired(ix) {
 				r.Reason = proto.DismissedExpired // its card expired unanswered: the question becomes a to-do (ask_todo.go)
@@ -113,7 +157,7 @@ func (s *Service) askOnPhone(list []proto.Interaction) {
 		}(ix)
 	}
 	for id, q := range f.asked {
-		if !now[id] {
+		if !now[id] && (canWithdraw == nil || canWithdraw(id)) {
 			q.cancel()
 			delete(f.asked, id)
 		}
@@ -125,6 +169,10 @@ func (s *Service) askOnPhone(list []proto.Interaction) {
 type askedOne struct {
 	cancel context.CancelFunc
 	ended  time.Time
+	// A stored review can appear in the app's inventory before its ordinary
+	// question waiter registers. Only that review's caller waits on ready.
+	ready           chan struct{}
+	registrationErr error
 }
 
 // askAgainAfter is how long a question the assistant still reports after its answer went may stay off the phone.
@@ -150,6 +198,9 @@ var answerRetryAfter = 10 * time.Second
 // keepAnswer holds act, which the Action did not take (err), until until; false when err is final (its question or
 // card is gone): nothing is kept.
 func (s *Service) keepAnswer(act Action, err error, until time.Time) bool {
+	if strings.HasPrefix(act.InteractionID, workCardPrefix) && nodeMayHaveTaken(err) {
+		return false // a legacy callback must not resend an answer that may already be held by the receiver
+	}
 	var re *rpc.Error
 	if errors.As(err, &re) && re.Code == assistantwire.CodeGone {
 		return false
@@ -226,4 +277,23 @@ func (s *Service) deliverAnswers() {
 			s.logf("assistant: answer %s: %v", a.act.InteractionID, err)
 		}
 	}
+}
+
+// notePreparedEndedLocked records that prepared approval p's card left the pending map (s.fleet.mu held), and forgets
+// records older than askAgainAfter.
+func (s *Service) notePreparedEndedLocked(p *pending) {
+	if p == nil || p.prepared == nil {
+		return
+	}
+	now := time.Now()
+	f := &s.fleet
+	if f.preparedEnded == nil {
+		f.preparedEnded = map[string]time.Time{}
+	}
+	for id, at := range f.preparedEnded {
+		if now.Sub(at) >= askAgainAfter {
+			delete(f.preparedEnded, id)
+		}
+	}
+	f.preparedEnded[p.ix.ID] = now
 }

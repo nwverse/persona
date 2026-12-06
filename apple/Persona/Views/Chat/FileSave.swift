@@ -77,7 +77,10 @@ final class FileSaveModel {
             } catch {
                 guard !error.isCancellation else { return }
                 Haptics.error()
-                model.toast = Toast(String(localized: "Couldn’t download “\(name)”: \(error.localizedDescription)"), style: .error)
+                let detail = ref.entry != nil
+                    ? (ArchiveProblem.of(error, listing: false)?.message ?? error.localizedDescription)
+                    : error.localizedDescription
+                model.toast = Toast(String(localized: "Couldn’t download “\(name)”: \(detail)"), style: .error)
             }
         }
     }
@@ -148,7 +151,7 @@ final class FileSaveModel {
             return
         }
         do {
-            // `@Sendable`: Photos runs the block on its own queue, where main-actor code is a crash (BackgroundCallbackTests).
+            // `@Sendable`: Photos runs the block on its own queue, where main-actor code is a crash (test_apple_background_callbacks.py).
             try await PHPhotoLibrary.shared().performChanges { @Sendable in
                 let options = PHAssetResourceCreationOptions()
                 options.originalFilename = name

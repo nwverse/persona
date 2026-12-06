@@ -61,11 +61,12 @@ func TestWorkflowAndMonitorBackground(t *testing.T) {
 	if len(meta.Background) != 2 || meta.Background[0].ID != "bqke1prjm" {
 		t.Fatalf("background after the notification: %+v", meta.Background)
 	}
-	if w := meta.Workflows[0]; w.Running || w.Status != proto.WorkflowCompleted || w.EndedAt == nil {
+	if w := meta.Workflows[0]; w.Running || w.Status != proto.WorkflowCompleted || w.EndedAt.IsZero() {
 		t.Fatalf("ended run: %+v", w)
 	}
 	// A TaskStop kills the other one.
 	ParseLine(11, []byte(`{"type":"assistant","uuid":"a4","timestamp":"2026-11-05T14:31:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu4","name":"TaskStop","input":{"task_id":"wq1"}}]}}`), meta)
+	ParseLine(12, []byte(`{"type":"user","uuid":"u4","timestamp":"2026-11-05T14:31:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu4","content":"Stopped task wq1"}]}}`), meta)
 	if w := meta.Workflows[1]; w.Running || w.Status != proto.WorkflowKilled {
 		t.Fatalf("stopped run: %+v", w)
 	}

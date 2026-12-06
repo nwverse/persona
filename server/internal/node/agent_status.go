@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // agent is the live agent of session id, with its status as liveStatus says.
@@ -23,13 +25,17 @@ func (n *Node) agent(id string) (host.Agent, bool) {
 }
 
 // liveStatus is an agent's status with its own signs of work over its host's: a Claude's as claudeStatus says, a
-// Codex's as codexStatus says; any other agent's is its host's.
+// Codex's as codexStatus says, AGY's as agyStatus says; other agents use their host or send grace.
 func (n *Node) liveStatus(id string, a host.Agent, now time.Time) string {
 	switch a.Agent {
 	case "claude":
 		return n.claudeStatus(id, a, now)
 	case "codex":
 		return n.codexStatus(id, a)
+	case agyAgent:
+		return n.agyStatus(id, a, now)
+	case cursorAgent:
+		return n.workAgentStatus(a, now)
 	}
 	return a.AgentStatus
 }
@@ -59,6 +65,68 @@ func (n *Node) codexStatus(id string, a host.Agent) string {
 	return a.AgentStatus
 }
 
+// codexBlockedStaleGrace: how long after herdr reports blocked a rollout's advancing turn activity must continue before
+// herdr's blocked status is treated as stale.
+const codexBlockedStaleGrace = 10 * time.Second
+
+// codexFreshWorking: how recently a Codex rollout must have had turn activity to override a stale host blocked status.
+const codexFreshWorking = 45 * time.Second
+
+// noteBlockedAt records when session id entered StatusBlocked (or clears it once it leaves), returning the entry time.
+func (n *Node) noteBlockedAt(id string, blocked bool, now time.Time) time.Time {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !blocked {
+		delete(n.blockedAt, id)
+		return time.Time{}
+	}
+	if n.blockedAt == nil {
+		n.blockedAt = map[string]time.Time{}
+	}
+	since, ok := n.blockedAt[id]
+	if !ok {
+		since = now
+		n.blockedAt[id] = now
+	}
+	return since
+}
+
+// codexRolloutWorkingOverBlocked reports whether a Codex session whose host reports StatusBlocked is provably running
+// a turn in its rollout: an open turn in the current tail with fresh turn-scoped activity advancing well after
+// blocked began, neither its app-server thread, screen approval, nor an open blocking rollout ask is waiting, and a
+// fresh screen read confirms no approval or terminal dialog is visible.
+func (n *Node) codexRolloutWorkingOverBlocked(ctx context.Context, id, pane, path string, m quickMeta, blockedSince, now time.Time) bool {
+	if blockedSince.IsZero() || !m.turnOpen || m.turnClosed {
+		return false
+	}
+	latest := m.turnActivityAt
+	if latest.IsZero() || !latest.After(blockedSince.Add(codexBlockedStaleGrace)) || now.Sub(latest) >= codexFreshWorking {
+		return false
+	}
+	if _, t, err := n.codexOwner(id); err == nil && t.status == proto.StatusBlocked {
+		return false
+	}
+	if n.cx.hasApproval(id) || n.cx.hasBlockingAsk(id, path) {
+		return false
+	}
+	if pane == "" || n.hosts == nil {
+		return false
+	}
+	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	text, err := n.dialogScreen(rctx, pane)
+	if err != nil {
+		return false
+	}
+	if d := screen.ReadCodex(text); d.Approval != nil || d.Question != nil || d.View == screen.CodexTranscript {
+		if d.Approval != nil {
+			n.cx.setApproval(id, true)
+		}
+		return false
+	}
+	return screen.ParseDialog(text) == nil && !screen.Choosing(text)
+}
+
 // codexSpinner: the frames of the spinner Codex animates in its terminal title while a turn runs, as herdr's own Codex
 // detection reads them (its osc_title_working rule).
 const codexSpinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -80,6 +148,38 @@ func codexSpinnerTitle(title string) bool {
 // claudeFresh: how recently a Claude transcript with an open turn must have been written to count as at work.
 const claudeFresh = 45 * time.Second
 
+// claudeBlockedStaleGrace allows a real blocked request time to appear before transcript activity overrides it.
+const claudeBlockedStaleGrace = 10 * time.Second
+
+// claudeFreshWorking bounds the age of transcript activity that can heal a stale blocked status.
+const claudeFreshWorking = 45 * time.Second
+
+// claudeTranscriptWorkingOverBlocked heals a stale host status only while the transcript advances without a request.
+func (n *Node) claudeTranscriptWorkingOverBlocked(ctx context.Context, id string, a host.Agent, path string, m quickMeta, blockedSince, now time.Time) bool {
+	if blockedSince.IsZero() || !m.turnOpen || m.turnClosed {
+		return false
+	}
+	latest := m.turnActivityAt
+	if latest.IsZero() {
+		latest = m.lastTextAt
+	}
+	if latest.IsZero() || !latest.After(blockedSince.Add(claudeBlockedStaleGrace)) || now.Sub(latest) >= claudeFreshWorking {
+		return false
+	}
+	if n.activeAsks.active(id) || n.ccPlugins.hasActivePermission(id) || n.allowDialog(id) != "" {
+		return false
+	}
+	if a.PaneID != "" && n.hosts != nil {
+		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		text, err := n.dialogScreen(rctx, a.PaneID)
+		if err != nil || screen.ParseDialog(text) != nil || screen.Choosing(text) || n.claudeDialogOn(id, a, true) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // claudeStatus is a Claude's status with its own signs of work over its host's (#2069: herdr 0.9.3 said done through a
 // whole turn started from the phone, so the app showed it as finished while it searched code). When the host says
 // done, idle or does not know:
@@ -89,7 +189,9 @@ const claudeFresh = 45 * time.Second
 //   - otherwise, or while the hooks have said nothing yet, it is working while its terminal title shows Claude Code's
 //     spinner, or its transcript has a turn started and not finished (no turn_duration, no interrupt) written to
 //     within claudeFresh. A transcript whose turn has finished keeps the host's word: a title read just before Claude
-//     redrew it says nothing then.
+//     redrew it says nothing then;
+//   - before both, a turn whose message Claude Code took back (Esc before any reply, judged from the transcript and
+//     the terminal together: withdrawn.go) is over, hooks or not.
 //
 // Tern reports no state at all: there the Claude's own word (ternClaudeStatus) comes before both.
 //
@@ -106,9 +208,11 @@ func (n *Node) claudeStatus(id string, a host.Agent, now time.Time) string {
 			m, mod, hasFile = n.meta(p, st), st.ModTime(), true
 		}
 	}
-	if a.AgentStatus == proto.StatusUnknown && host.ParsePane(a.PaneID).Kind == host.Tern {
-		if s := n.ternClaudeStatus(id, a.PaneID, hasFile); s != "" {
-			return s
+	if a.AgentStatus == proto.StatusUnknown {
+		if k := host.ParsePane(a.PaneID).Kind; k == host.Tern || k == host.Rex {
+			if s := n.ternClaudeStatus(id, a.PaneID, hasFile); s != "" {
+				return s
+			}
 		}
 	}
 	// When the transcript last said something: its newest timed line, not its mtime (#5967); the mtime when the tail has
@@ -118,6 +222,10 @@ func (n *Node) claudeStatus(id string, a host.Agent, now time.Time) string {
 	}
 	fresh := hasFile && now.Sub(mod) < claudeFresh
 	spinner := claudeSpinnerTitle(a.RawTitle)
+	// An open turn whose message Claude took back is over; one that may be is looked at in the terminal (withdrawn.go).
+	if hasFile && m.claudeTurn && !m.turnClosed && n.atRestOpen(id, a, m) {
+		return a.AgentStatus
+	}
 	if t, ok := n.hooks.get(id); ok {
 		if t.pid > 0 && !processAlive(t.pid, t.start) {
 			n.hooks.forget(id) // a dead process' turn is over, and a reused pid is not it
@@ -140,8 +248,8 @@ func (n *Node) claudeStatus(id string, a host.Agent, now time.Time) string {
 	return a.AgentStatus
 }
 
-// ternClaudeStatus is what a Claude in a Tern block says of itself, "" when it says nothing. Tern reports no agent
-// state (ternAgent), so a Claude there was judged by its transcript alone (#6312): a question it asked read as working
+// ternClaudeStatus is what a Claude in a Tern or Rex block says of itself, "" when it says nothing. Neither reports agent
+// state (ternAgent, rexAgent), so a Claude there was judged by its transcript alone (#6312): a question it asked read as working
 // while the transcript was fresh, then as unknown, which the overview does not list, and it never needed the user.
 // Claude Code keeps its own state in its sessions/<pid>.json (the pid of the block's claude, the file that names its
 // session): busy, idle (or shell: idle with background commands running), or waiting while a dialog of its own has the
@@ -175,15 +283,13 @@ func (n *Node) ternClaudeStatus(id, pane string, hasFile bool) string {
 	return s
 }
 
-// restingClaude: a Claude Code in a herdr or Tern pane whose host says its turn is over (or does not know), so a
+// restingClaude: a Claude Code in a herdr, Tern or Orca pane whose host says its turn is over (or does not know), so a
 // dialog on its screen is what it waits on (dialogstatus.go). herdr: where it was seen (#2553). Tern: a Claude Code
-// that does not mark a dialog of its own waiting (ternClaudeStatus) shows it only there. Orca reports its own
-// permission state, and botmux sessions have no screen of theirs to read.
+// that does not mark a dialog of its own waiting (ternClaudeStatus) shows it only there. Orca: it reports permission
+// dialogs and the dialogs it recognises as blocked, any other as the turn being over (#17042); its plain screen text
+// is enough to read a dialog. botmux sessions have no screen of theirs to read.
 func restingClaude(a host.Agent, status string) bool {
-	if a.Agent != "claude" || a.PaneID == "" {
-		return false
-	}
-	if k := host.ParsePane(a.PaneID).Kind; k != host.Herdr && k != host.Tern {
+	if a.Agent != "claude" || a.PaneID == "" || !screenPolledPane(a.PaneID) {
 		return false
 	}
 	return status == proto.StatusDone || status == proto.StatusIdle || status == proto.StatusUnknown

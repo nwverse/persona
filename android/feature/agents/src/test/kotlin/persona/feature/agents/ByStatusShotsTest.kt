@@ -31,7 +31,7 @@ import persona.core.navigation.Navigator
 import java.io.File
 
 /**
- * By Status with an agent in every state (#4338 A5), light and dark, as it opens and with Seen opened from its header.
+ * By Status with an agent in every state (#4338 A5), light and dark, as it opens and with Idle opened from its header.
  * The sessions are the hub's JSON. PNGs in `build/by-status-shots/`.
  */
 @RunWith(AndroidJUnit4::class)
@@ -46,6 +46,7 @@ class ByStatusShotsTest {
         """"session_id":"awaiting","title":"Pick a release name","state":"idle","awaits_reply":true""",
         """"session_id":"working","title":"Fix the login bug","state":"working"""",
         """"session_id":"background","title":"Watch the CI run","state":"working","background_waiting":true,"background_working":true""",
+        """"session_id":"finished","title":"Ship the release notes","state":"idle","work":{"phase":"done","line":"Release notes merged","just_finished":true}""",
         """"session_id":"waiting","title":"Nightly report","state":"idle","loop":{"kind":"cron"}""",
         """"session_id":"muted","title":"Side experiment","state":"working"""",
         """"session_id":"seen1","title":"Update the docs","state":"idle"""",
@@ -98,7 +99,7 @@ class ByStatusShotsTest {
             out.resolve("$name-${if (dark) "dark" else "light"}.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
         }
         save("by-status")
-        rule.onNodeWithText("Seen").performClick()
+        rule.onNodeWithText("Idle").performClick()
         rule.waitForIdle()
         save("by-status-seen-open")
         // A chosen quick filter takes its own state's color (#4338 A11).

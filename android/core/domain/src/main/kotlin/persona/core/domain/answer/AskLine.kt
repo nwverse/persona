@@ -9,6 +9,7 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
 import persona.core.contracts.parseTime
 import persona.core.domain.plainMarkdown
+import persona.core.domain.waitsAsCodex
 import persona.core.domain.sort.replyLine
 import persona.core.domain.sort.workLine
 import persona.core.contracts.toolDisplayName
@@ -66,6 +67,8 @@ private val Whitespace = Regex("\\s+")
 /** Each session's card that came first (then by id), the one its row speaks of; the chat lists the rest after it. */
 fun List<Interaction>.firstBySession(): Map<SessionKey, Interaction> = groupBy { it.sessionKey }.mapValues { (_, cards) ->
     cards.minWith(EarliestFirst)
+} + groupBy { it.homeKey }.mapValues { (home, cards) ->
+    cards.filter { it.sessionKey == home }.minWithOrNull(EarliestFirst) ?: cards.minWith(EarliestFirst)
 }
 
 private val EarliestFirst = compareBy<Interaction> { parseTime(it.createdAt) ?: Instant.MAX }.thenBy { it.id }
@@ -79,7 +82,7 @@ fun Todo.waitingCard(lead: Session?, cards: Map<SessionKey, Interaction>): Inter
 
 /** What a session's row says it waits for (#3964): its own [card]'s [askLine] while it needs you; null otherwise. */
 fun Session.askingLine(card: Interaction?): CoreText? =
-    card?.takeIf { agentState == AgentState.NeedsYou && it.sessionKey == key }?.askLine()
+    card?.takeIf { foldedState == AgentState.NeedsYou && it.homeKey == key }?.askLine()
 
 /**
  * The line under an agent row's title: what its card asks while it waits for you ([askingLine]), else why its host says
@@ -88,7 +91,7 @@ fun Session.askingLine(card: Interaction?): CoreText? =
  * its work stands once the hub triaged its turn (docs/assistant/agent-work.md), else its last words.
  */
 fun Session.rowLine(card: Interaction?, now: Instant, muted: Boolean = false): CoreText? = askingLine(card)
-    ?: CoreText.of(Key.CodexWaiting).takeIf { awaitingFirstMessage && agentState == AgentState.Idle }
+    ?: CoreText.of(Key.CodexWaiting).takeIf { waitsAsCodex && agentState == AgentState.Idle }
     ?: reasonPreview?.let(CoreText::plain)
     ?: replyLine?.takeIf { awaitsReply && agentState == AgentState.Idle && !muted }?.let(CoreText::plain)
     ?: workLine(now) ?: lastText?.takeIf(String::isNotBlank)?.let(CoreText::plain)

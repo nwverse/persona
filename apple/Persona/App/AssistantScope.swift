@@ -77,7 +77,14 @@ nonisolated enum AssistantBadges {
         for s in sessions where s.group == group && bySession[s.key] == nil { bySession[s.key] = s }
         var agents: [String: Set<SessionKey>] = [:]
         var tally: [String: Int] = [:]
+        // A card its task's supervisor holds is the supervisor's (`Interaction.supervisorHeld`): it counts nowhere, and
+        // neither does a session in Needs You whose cards are all held (`AgentsNeedsYou.rows`).
+        var held: Set<SessionKey> = []
         for ix in interactions where ix.group == group {
+            if ix.supervisorHeld {
+                if !ix.isSessionless { held.insert(ix.sessionKey) }
+                continue
+            }
             if ix.isSessionless {
                 tally[roster.owner(ix.manager), default: 0] += 1
                 continue
@@ -87,7 +94,9 @@ nonisolated enum AssistantBadges {
             guard counts(key, session) else { continue }
             agents[roster.owner(ix.manager ?? session?.manager), default: []].insert(key)
         }
-        for s in bySession.values where !s.assistant && s.countedState == .needsYou && counts(s.key, s) {
+        let open = Set(agents.values.joined())
+        for s in bySession.values where !s.assistant && s.countedState == .needsYou && counts(s.key, s)
+            && (!held.contains(s.key) || open.contains(s.key)) {
             agents[roster.owner(s.manager), default: []].insert(s.key)
         }
         for (manager, keys) in agents { tally[manager, default: 0] += keys.count }
@@ -146,8 +155,10 @@ extension AppModel {
     /// The pending cards the pages list: the current assistant's agents' (a card is its own manager's, else its
     /// session's), and every other group's.
     var scopedInteractions: [Interaction] {
-        guard let scope = assistantScope else { return pendingInteractions }
-        return pendingInteractions.filter { scope.has($0.manager ?? latest($0.sessionKey)?.manager, group: $0.group) }
+        let session = cardSessionResolver()
+        let visible = directoryVisibleInteractions(reading: session)
+        guard let scope = assistantScope else { return visible }
+        return visible.filter { scope.has($0.manager ?? session($0.sessionKey)?.manager, group: $0.group) }
     }
 
     /// The computers the pages list: the current assistant's, and every other group's.
@@ -163,11 +174,18 @@ extension AppModel {
         return sessions.filter { scope.has($0.manager, group: $0.group) }
     }
 
-    /// Each installed assistant's count for the switcher (`AssistantBadges.counts`), by manager id; empty with one
-    /// assistant.
+    /// Each installed assistant's complete switcher count, by manager id.
     var assistantBadges: [String: Int] {
         guard let group = hub?.group, let roster = managerRosters[group], roster.isMulti else { return [:] }
-        return AssistantBadges.counts(roster: roster, waiting: assistantWaiting, inbox: inboxNeedsYou[group] ?? [:])
+        let legacy = usesLegacySwitcherCounts(in: group)
+            ? AssistantBadges.counts(roster: roster, waiting: assistantWaiting, inbox: inboxNeedsYou[group] ?? [:])
+            : [:]
+        var badges: [String: Int] = [:]
+        for manager in roster.installed {
+            let resolution = resolveNavigationCounts([.agentsNeedsYou, .personaCards, .inboxUnread], in: [group: .manager(manager.id)])
+            if let number = resolution.number(legacy: { legacy[manager.id] }), number > 0 { badges[manager.id] = number }
+        }
+        return badges
     }
 
     /// Whether an assistant other than the current one has something waiting: the mark on the sidebar's head.

@@ -571,9 +571,9 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 - **Severity**: P2. **Platform**: iOS.
 - **Location**: `apple/Persona/Views/Chats/ChatsView.swift:2570`, `apple/Persona/Views/Chats/ChatsView.swift:2597`, `apple/Persona/Views/Settings/AssistantProactiveViews.swift:1063`, `apple/Persona/Views/Settings/AssistantProactiveViews.swift:1066`, `apple/Persona/Views/Assistant/AssistantSidebar.swift:1396`.
 - **Violates**: [Gestures][gest] and [Context menus](https://developer.apple.com/design/human-interface-guidelines/context-menus): every action also exists elsewhere.
-- **Problem**: Agents rows deliberately have no swipe, so Pin, Interrupt, Close and Mark as Seen live only in a long-press menu. Memory entries delete only by swipe on iOS (the menu copy is macOS only; a Delete in the detail view was not found). Swipe actions reach VoiceOver and Switch Control as custom actions, which limits the harm. Drawer Archive has swipe plus menu.
-- **Evidence**: `#if os(macOS)` around the memory context menu.
-- **Fix**: drop the macOS guard on the memory menu and add Delete to its detail; add Pin and Mark as Seen to the chat's More menu; add named accessibility actions on rows.
+- **Problem**: Agents rows deliberately have no swipe, so Pin, Interrupt, Close and Mark as Seen live only in a long-press menu. Memory entries now offer a visible Delete with confirmation in the detail view (#18015). Swipe actions reach VoiceOver and Switch Control as custom actions, which limits the harm. Drawer Archive has swipe plus menu.
+- **Evidence**: the Agents row still depends on its long-press menu.
+- **Remaining fix**: add Pin and Mark as Seen to the chat's More menu and add named accessibility actions on rows.
 
 #### HIG-061 Image viewer disables system dismiss, shows a back chevron as Close, no escape action
 - **Severity**: P2. **Platform**: iOS.
@@ -601,7 +601,7 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 
 #### HIG-064 iPad has no menu-bar commands and little pointer support
 - **Severity**: P2. **Platform**: iPadOS.
-- **Location**: the retired native Mac app command set, `apple/Persona/DesignSystem/ShellComposerBar.swift:213`, `apple/Persona/DesignSystem/Styling.swift:45`, `apple/Persona/DesignSystem/MacHover.swift:33`, `apple/Persona/Views/Session/Terminal/TerminalInput.swift:262`.
+- **Location**: the retired native Mac app command set, `apple/Persona/DesignSystem/ShellComposerBar.swift:213`, `apple/Persona/DesignSystem/Styling.swift:45`, `apple/Persona/Views/Session/Terminal/TerminalInput.swift:262` (the Mac's hover modifiers went in #13399).
 - **Violates**: [Design principles][dp] ("Consider a variety of input methods"); the keyboard and pointing pages were not in the digest, so this is a recommendation.
 - **Problem**: the Mac app has full commands; the iOS target has none, so the iPad shortcut overlay lacks New Chat, Search, Settings or tab switching. Hover effects are visionOS only; system buttons and glass `.interactive()` still respond, so the gap is custom tappable rows.
 - **Evidence**: `.hoverEffect(isEnabled: interactive)` inside a visionOS block only.
@@ -646,6 +646,7 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 - **Problem**: the first launch after pairing shows the system alert over the first screen, with no screen saying what will be sent. The code comment justifies the early grant (approval pushes are core) and the HIG exception for obviously required features partly applies. Repeated call sites do not re-prompt (the system asks once). The Notification settings page and Open Settings button are good.
 - **Evidence**: `try? await center.requestAuthorization(options: [.alert, .sound, .badge, .timeSensitive])`.
 - **Fix**: add one explainer step after pairing with a single Continue button that triggers the request; elsewhere only register when already granted. Consider provisional authorization.
+- **Resolved** (#18008): launch, pairing and sign-out only register when already allowed (`PushRegistrar.registerIfPossible`); the prompt comes from `PushRegistrar.requestPermission`, behind a one-sentence ask on the checklist and on the main screen once a Needs you card or a working agent appears (`apple/Persona/Views/Assistant/PushPermissionAsk.swift`).
 
 #### HIG-070 Haptic types do not match meaning
 - **Severity**: P2. **Platform**: iOS.
@@ -670,6 +671,7 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 - **Problem**: approvals, questions, plans, screens, elicitations and the to-do decision push all break through Focus. Defensible when an agent is blocked on a person, and quiet hours downgrade to passive, but form-fill and recommendation cards are lower urgency. The per-kind selection code was not reviewed. No in-app per-kind setting exists; the view points to system Settings.
 - **Evidence**: `"interruption-level": "time-sensitive"`.
 - **Fix**: keep time-sensitive for permission and plan approvals; use active for the rest; optionally add a per-kind break-through preference.
+- **Resolved** (#18008): `time-sensitive` only for P0 permissions and screen dialogs; questions, plans, forms and decisions are `active`, P2 cards and summaries `passive` (`server/internal/hub/push_interruption.go`). Plans stay `active`: a plan waits for the user without holding a tool call. In the foreground, another chat's non-urgent notification is an in-app banner (`apple/Persona/App/ForegroundNotice.swift`).
 
 #### HIG-073 Notification Deny action is styled destructive
 - **Severity**: P2. **Platform**: iOS.
@@ -711,13 +713,13 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 - **Evidence**: `static let surface = Color.clear`.
 - **Fix**: a system background for system families and clear only for accessory families; check light, dark, tinted and clear.
 
-#### HIG-078 Retired PersonaLink menu mixed hard-coded Chinese with localized strings
-- **Severity**: P2 (historical). **Platform**: retired macOS menu bar UI, removed in #6770.
-- **Location**: the retired Mac menu bar UI, retained in git history rather than as a current repository path.
+#### HIG-078 PersonaLink menu mixed hard-coded Chinese with localized strings (fixed)
+- **Severity**: P2 (fixed). **Platform**: macOS menu bar App (Persona Link).
+- **Location**: `apple/PersonaLink/App/Sources/PersonaLink/MenuView.swift`, `apple/PersonaLink/App/Sources/PersonaLink/Resources/Localizable.xcstrings`.
 - **Violates**: [Layout](https://developer.apple.com/design/human-interface-guidelines/layout): test localizations; [Writing][writing]: one consistent voice.
-- **Problem**: row titles used plain strings, bypassing the retired package's catalog. The desktop setup now uses its three-language resources, and the connector uses terminal localization.
-- **Evidence**: `MenuRow(title: <hard-coded Chinese>, ...)` versus `MenuRow(title: linkText("Set Web Address…"), ...)`.
-- **Resolution**: the menu bar UI and its separate catalog are removed, not carried into Electron.
+- **Problem**: the menu bar App removed in #6770 had row titles in plain strings, bypassing its catalog.
+- **Evidence**: then `MenuRow(title: <hard-coded Chinese>, ...)` next to `MenuRow(title: linkText(...), ...)`.
+- **Resolution**: the restored App (`apple/PersonaLink/App`) takes every title from its catalog through `linkText`, in en, zh-Hans and ja; `scripts/i18n/apple_l10n.py`'s `link_problems` fails a `linkText` key missing from the catalog and any hard-coded Chinese or Japanese literal in its sources.
 
 #### HIG-079 Live Activity secondary text is regular weight
 - **Severity**: P2. **Platform**: Live Activity.
@@ -727,13 +729,13 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 - **Evidence**: `Text(FleetText.line(item)).font(.caption).foregroundStyle(secondary).lineLimit(1)`.
 - **Fix**: a shared medium-weight caption style, starting with the needs-you request line; use one secondary opacity.
 
-#### HIG-080 Retired PersonaLink menu rows highlighted only on hover
-- **Severity**: P2 (historical). **Platform**: retired macOS menu bar UI, removed in #6770.
-- **Location**: the retired Mac menu bar UI, retained in git history rather than as a current repository path.
+#### HIG-080 PersonaLink menu rows highlighted only on hover (fixed)
+- **Severity**: P2 (fixed). **Platform**: macOS menu bar App (Persona Link).
+- **Location**: `apple/PersonaLink/App/Sources/PersonaLink/MenuView.swift` (`MenuItem`, `MenuItemStyle`).
 - **Violates**: [Buttons][btn]: always include a press state for a custom button; [Accessibility][a11y]: support Full Keyboard Access.
-- **Problem**: rows were plain buttons whose accent fill came only from hover; keyboard focus had no highlight.
-- **Evidence**: `Button(action: action) { content(hover && !disabled) }.buttonStyle(.plain).onHover { hover = $0 }`.
-- **Resolution**: the custom menu bar interaction is removed; Link controls live in the Electron setup window and its keyboard/accessibility behavior.
+- **Problem**: in the menu bar App removed in #6770, rows were plain buttons whose accent fill came only from hover; keyboard focus had no highlight.
+- **Evidence**: then `Button(action: action) { content(hover && !disabled) }.buttonStyle(.plain).onHover { hover = $0 }`.
+- **Resolution**: the restored App's rows use `MenuItemStyle`: the accent under the pointer or with keyboard focus (`.focused`, the system focus ring replaced by the same highlight), and darker while pressed.
 
 #### HIG-081 Mac Link panel header buttons rely on tooltips
 - **Severity**: P2. **Platform**: macOS.

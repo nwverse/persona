@@ -22,6 +22,83 @@ class NotificationExecutionTest {
     private val now = Instant.parse("2030-01-01T00:00:00Z")
     private val request = Interaction("request", machineId = "machine", sessionId = "session", kind = "permission")
 
+    @Test fun liveAlertRetriesPreferencesAndPresentationThenAcknowledgesOnce() = kotlinx.coroutines.test.runTest {
+        var preferencesRead = 0
+        var presentations = 0
+        val posts = mutableListOf<String?>()
+        val acknowledgments = mutableListOf<String>()
+        val sessions = object : SessionsRepository {
+            override val machines = MutableStateFlow<List<Machine>>(emptyList())
+            override val sessions = MutableStateFlow<List<Session>>(emptyList())
+            override suspend fun refresh() = Unit
+        }
+        val delivery = NotificationDelivery(Center(request), sessions, { false }, { _, _, _ -> }, {}, {},
+            groupPreferences = { if (++preferencesRead == 1) null else DeviceNotificationPreferences() },
+            postWithPreferences = { event, _ ->
+                if (++presentations == 1) throw java.io.IOException("temporarily unavailable")
+                posts += event.id
+            }, acknowledge = acknowledgments::add)
+        val event = NotifyEvent("alert", "", "", id = "notice", deliveryId = "delivery")
+        val job = async { delivery.accept(event) }
+        testScheduler.runCurrent()
+        assertTrue(acknowledgments.isEmpty())
+        job.await()
+        assertEquals(listOf("notice"), posts)
+        assertEquals(listOf("delivery"), acknowledgments)
+        assertTrue(testScheduler.currentTime in 1..8_000)
+        delivery.accept(event)
+        assertEquals(listOf("notice"), posts)
+        assertEquals(listOf("delivery", "delivery"), acknowledgments)
+    }
+
+    @Test fun aRefusedAcknowledgmentRetriesWithoutRepostingAndStopsAtThreeAttempts() = kotlinx.coroutines.test.runTest {
+        val receipts = NotificationReceipts()
+        var posts = 0
+        var attempts = 0
+        receipts.deliver("delivery", { attempts++; false }) { posts++; true }
+        assertEquals(1, posts)
+        assertEquals(3, attempts)
+        assertEquals(750L, testScheduler.currentTime)
+        receipts.deliver("delivery", { attempts++; true }) { posts++; true }
+        assertEquals(1, posts)
+        assertEquals(4, attempts)
+    }
+
+    @Test fun ordinaryAlertAtHandlerBacklogLimitIsPresentedOnceAcrossReplay() = kotlinx.coroutines.test.runTest {
+        val resume = CompletableDeferred<Unit>()
+        val posted = mutableListOf<String?>()
+        val sessions = object : SessionsRepository {
+            override val machines = MutableStateFlow<List<Machine>>(emptyList())
+            override val sessions = MutableStateFlow<List<Session>>(emptyList())
+            override suspend fun refresh() = Unit
+        }
+        val receipts = NotificationReceipts()
+        val acknowledgments = mutableListOf<String>()
+        fun service() = NotificationDelivery(Center(request), sessions, { false }, { _, _, _ -> }, { posted += it.id }, {},
+            preferences = { resume.await(); DeviceNotificationPreferences() }, receipts = receipts,
+            acknowledge = acknowledgments::add)
+        val alert = requireNotNull(ServerEvent.decode("""{"type":"notify","kind":"alert","machine_id":"","session_id":"","id":"unique-alert","delivery_id":"delivery-1"}"""))
+        var sent = 0
+        val job = async {
+            kotlinx.coroutines.flow.flow {
+                emit(NotifyEvent("alert", "", "", id = "stall"))
+                repeat(64) { emit(InteractionResolvedEvent("resolved-$it")); sent++ }
+                emit(alert)
+                sent++
+            }.notificationEvents().collect(service()::accept)
+        }
+        testScheduler.runCurrent()
+        assertEquals(64, sent)
+        assertTrue(posted.isEmpty())
+        assertTrue(acknowledgments.isEmpty())
+        resume.complete(Unit)
+        job.await()
+        assertEquals(listOf("delivery-1"), acknowledgments)
+        kotlinx.coroutines.flow.flowOf(alert).notificationEvents().collect(service()::accept)
+        assertEquals(listOf("stall", "unique-alert"), posted)
+        assertEquals(listOf("delivery-1", "delivery-1"), acknowledgments)
+    }
+
     @Test fun extensionAlertsRespectInputAndVisibilityWithoutRefreshingForSessionlessMessages() = runBlocking {
         val center = Center(request)
         var refreshes = 0
@@ -58,6 +135,20 @@ class NotificationExecutionTest {
         delivery.accept(sessionless)
         assertEquals(2, posted.size)
         assertEquals(0, center.refreshes)
+    }
+
+    @Test fun unfinishedNotificationsRetryAndLegacyFramesNeedNoAcknowledgment() = runBlocking {
+        val receipts = NotificationReceipts()
+        val ack = mutableListOf<String>()
+        var processed = 0
+        receipts.deliver("retry", ack::add) { false }
+        assertTrue(runCatching { receipts.deliver("retry", ack::add) { error("presentation failed") } }.isFailure)
+        assertTrue(ack.isEmpty())
+        receipts.deliver("retry", ack::add) { processed++; true }
+        receipts.deliver("retry", ack::add) { error("already handled") }
+        repeat(2) { receipts.deliver(null, ack::add) { processed++; true } }
+        assertEquals(3, processed)
+        assertEquals(listOf("retry", "retry"), ack)
     }
 
     @Test fun deadlineGuardsAnswerAndApprovalEvenWhenPersistenceCrossesTheDeadline() = runBlocking {
@@ -98,6 +189,50 @@ class NotificationExecutionTest {
             it.substringBefore('=') to java.net.URLDecoder.decode(it.substringAfter('='), "UTF-8")
         }
         assertEquals(mapOf("target" to "terminal", "machine" to "machine & test", "session" to "session/分支"), parameters)
+    }
+
+    @Test fun staleNotificationOccurrenceCannotAnswerItsReplacement() = runBlocking {
+        val original = request.copy(createdAt = "2030-01-01T00:00:00.000000001Z")
+        val replacement = original.copy(createdAt = "2030-01-01T00:00:00.000000002Z")
+        val center = Center(original).apply { remote = replacement }
+        val executor = NotificationActionExecutor(center, { error("A stale occurrence must not be claimed") }, { now })
+        assertEquals(NotificationActionResult.Gone, executor.execute(original.id, "allow", null, { false },
+            createdAt = original.createdAt))
+        assertEquals(1, center.refreshes)
+        assertEquals(0, center.writes)
+    }
+
+    @Test fun staleNotificationChoiceCannotSubmitAfterAnIrreversibleRefresh() = runBlocking {
+        val card = request.copy(kind = "question", questions = listOf(
+            Question("Continue?", options = listOf(QuestionOption("Continue"))),
+        ))
+        val center = Center(card).apply { remote = card.copy(reversible = false) }
+        val executor = NotificationActionExecutor(center, { error("An irreversible action must not be claimed") }, { now })
+        assertEquals(NotificationActionResult.Invalid, executor.execute(card.id, "answer.0", null, { false }))
+        assertEquals(1, center.refreshes)
+        assertEquals(0, center.writes)
+    }
+
+    @Test fun aStaleAllowCannotApproveASecretHandoffRevealedByRefresh() = runBlocking {
+        val handoff = JsonCodec.decodeFromString<Interaction>(
+            """{"id":"request","machine_id":"machine","session_id":"session","kind":"permission","tool_name":"secret_handoff","tool_input":{"variables":[{"name":"TOKEN"}]}}""")
+        val center = Center(request).apply { remote = handoff }
+        val executor = NotificationActionExecutor(center, { error("A hand-off must not be claimed") }, { now })
+        assertEquals(NotificationActionResult.Invalid, executor.execute(request.id, "allow", null, { false }))
+        assertEquals(1, center.refreshes)
+        assertEquals(0, center.writes)
+    }
+
+    @Test fun staleNotificationChoiceCannotSubmitAfterScreenDialogBecomesMultiSelect() = runBlocking {
+        val single = request.copy(
+            kind = "screen",
+            dialog = ScreenDialog(options = listOf(DialogOption("1", "Alpha"), DialogOption("2", "Beta")), multi = false),
+        )
+        val center = Center(single).apply { remote = single.copy(dialog = single.dialog?.copy(multi = true)) }
+        val executor = NotificationActionExecutor(center, { error("A multi-select screen dialog must not be claimed") }, { now })
+        assertEquals(NotificationActionResult.Invalid, executor.execute(single.id, "option.1", null, { false }))
+        assertEquals(1, center.refreshes)
+        assertEquals(0, center.writes)
     }
 
     @Test fun refreshExpiryLockAndDurableClaimGuardEveryResolve() = runBlocking {
@@ -342,6 +477,102 @@ class NotificationExecutionTest {
         delivery.accept(notice.copy(quiet = true))
         assertEquals(listOf(false, true), hushed)
         assertEquals(listOf(null, null), deliveryPreferences)
+    }
+
+    private fun prepared(expiresAt: String, id: String = "request") = JsonCodec.decodeFromString<Interaction>(
+        """{"id":"$id","machine_id":"machine","session_id":"session","kind":"permission",""" +
+            """"expires_at":"$expiresAt","can_clarify":true}""",
+    )
+
+    @Test fun aPreparedNotificationActionUsesTheHubsExtendedDeadline() = runBlocking {
+        val current = prepared(now.plusSeconds(3_600).toString())
+        val center = Center(current)
+        val executor = NotificationActionExecutor(center, { true }, { now })
+        assertEquals(NotificationActionResult.Submitted, executor.execute(current.id, "allow", null, { false },
+            expiresAt = now.minusSeconds(1).toString()))
+        assertEquals(1, center.refreshes)
+        assertEquals(1, center.writes)
+        assertEquals(true, center.last?.allow)
+    }
+
+    @Test fun aPreparedActionStillChecksActualExpiryAndWhetherTheCardIsGone() = runBlocking {
+        val delivered = prepared(now.plusSeconds(60).toString())
+        val expiredCenter = Center(delivered).apply { remote = prepared(now.toString()) }
+        val goneCenter = Center(delivered).apply { remote = null }
+        var claims = 0
+        fun executor(center: Center) = NotificationActionExecutor(center, { claims++; true }, { now })
+        val results = listOf(expiredCenter, goneCenter).map { center ->
+            executor(center).execute(delivered.id, "allow", null, { false },
+                expiresAt = now.minusSeconds(1).toString())
+        }
+        assertEquals(listOf(NotificationActionResult.Expired, NotificationActionResult.Gone), results)
+        assertEquals(listOf(1, 1), listOf(expiredCenter.refreshes, goneCenter.refreshes))
+        assertEquals(0, claims)
+        assertEquals(0, expiredCenter.writes + goneCenter.writes)
+    }
+
+    @Test fun theServerStillRejectsAStalePreparedExecution() = runBlocking {
+        val current = prepared(now.plusSeconds(3_600).toString())
+        val center = Center(current).apply { onResolve = { throw InteractionGoneException("stale") } }
+        val executor = NotificationActionExecutor(center, { true }, { now })
+        assertEquals(NotificationActionResult.Gone, executor.execute(current.id, "allow", null, { false },
+            expiresAt = now.minusSeconds(1).toString()))
+        assertEquals(1, center.refreshes)
+        assertEquals(1, center.writes)
+    }
+
+    @Test fun anOldHubNotificationDeadlineStillFailsClosedBeforeARefresh() = runBlocking {
+        val center = Center(request.copy(expiresAt = now.plusSeconds(3_600).toString()))
+        val executor = NotificationActionExecutor(center, { error("An old expired action must not be claimed") }, { now })
+        assertEquals(NotificationActionResult.Expired, executor.execute(request.id, "allow", null, { false },
+            expiresAt = now.minusSeconds(1).toString()))
+        assertEquals(0, center.refreshes)
+        assertEquals(0, center.writes)
+    }
+
+    @Test fun anUpdatedPreparedCardRedrawsOnlyItsDeliveredNotification() = runBlocking {
+        val original = prepared(now.plusSeconds(60).toString())
+        val updated = prepared(now.plusSeconds(3_600).toString())
+        val center = Center(original)
+        val sessions = object : SessionsRepository {
+            override val machines = MutableStateFlow<List<Machine>>(emptyList())
+            override val sessions = MutableStateFlow(listOf(Session(machineId = "machine", sessionId = "session")))
+            override suspend fun refresh() = Unit
+        }
+        val notified = mutableSetOf<String>()
+        val posted = mutableListOf<Interaction>()
+        val retracted = mutableListOf<String>()
+        val delivery = NotificationDelivery(center, sessions, { false },
+            { ix, _, _ -> posted += ix; notified += ix.id }, { fail("Not an alert") }, { retracted += it },
+            notified = { notified })
+        val notice = NotifyEvent("interaction", "machine", "session", interactionId = original.id)
+        delivery.accept(notice)
+        center.remote = updated
+        delivery.accept(InteractionEvent(updated))
+        // An interaction update is not a new push for a card this device never delivered.
+        center.remote = prepared(now.plusSeconds(7_200).toString(), id = "unseen")
+        delivery.accept(InteractionEvent(center.remote!!))
+        delivery.accept(InteractionResolvedEvent(original.id))
+        assertEquals(listOf(original, updated), posted)
+        assertEquals(listOf(original.id), retracted)
+    }
+
+    @Test fun interactionSnapshotsNeverRepostDismissedOrOrdinaryCards() = runBlocking {
+        val delivered = prepared(now.plusSeconds(3_600).toString())
+        for (current in listOf(request, delivered)) {
+            val center = Center(current)
+            val sessions = object : SessionsRepository {
+                override val machines = MutableStateFlow<List<Machine>>(emptyList())
+                override val sessions = MutableStateFlow(listOf(Session(machineId = "machine", sessionId = "session")))
+                override suspend fun refresh() = Unit
+            }
+            val posted = mutableListOf<Interaction>()
+            val delivery = NotificationDelivery(center, sessions, { false },
+                { ix, _, _ -> posted += ix }, { fail("Not an alert") }, {},
+                notified = { setOf(current.id) }, showing = { emptySet() })
+            delivery.accept(InteractionEvent(current))
+            assertEquals(emptyList<Interaction>(), posted)
+        }
     }
 
     private class Center(request: Interaction) : InteractionCenter {

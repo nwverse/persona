@@ -135,11 +135,15 @@ func TestTerminalFramesFanOutFromAWholeFrame(t *testing.T) {
 // termNode is a node as the hub sees it for terminals: terminal.watch (attach_busy while busy and not a takeover;
 // control true unless old), terminal.unwatch, and the events the hub sends, all recorded in order.
 type termNode struct {
-	mu    sync.Mutex
-	log   []string
-	args  map[string]string // the params of each other request, by method
-	busy  bool
-	old   bool
+	mu      sync.Mutex
+	log     []string
+	args    map[string]string // the params of each other request, by method
+	answers map[string]any    // optional raw responses for compatibility fixtures; an error is answered as the call's error
+	busy    bool
+	old     bool
+	// fits: the terminal cannot be streamed but can be fitted (Orca): a control with fit is answered fitted, any other
+	// watch unsupported (terminal_fit_test.go).
+	fits  bool
 	hub   *Hub
 	where *Machine
 }
@@ -157,12 +161,22 @@ func newTermNode(t *testing.T) *termNode {
 			Control *struct {
 				Cols, Rows int
 				Takeover   bool
+				Fit        bool
 			} `json:"control"`
 		}
 		_ = json.Unmarshal(params, &p)
 		tn.mu.Lock()
 		defer tn.mu.Unlock()
 		switch {
+		case method == "terminal.watch" && tn.fits && p.Control != nil && p.Control.Fit:
+			tn.log = append(tn.log, fmt.Sprintf("fit %dx%d takeover=%v", p.Control.Cols, p.Control.Rows, p.Control.Takeover))
+			if tn.busy && !p.Control.Takeover {
+				return nil, &rpc.Error{Code: "attach_busy", Message: "attach_busy: Orca's phone app has it"}
+			}
+			return map[string]any{"cols": p.Control.Cols, "rows": p.Control.Rows, "control": true, "fitted": true}, nil
+		case method == "terminal.watch" && tn.fits:
+			tn.log = append(tn.log, "plain")
+			return nil, &rpc.Error{Code: "error", Message: "unsupported: this herdr cannot stream a terminal (needs herdr terminal session observe)"}
 		case method == "terminal.watch" && p.Control != nil:
 			tn.log = append(tn.log, fmt.Sprintf("control %dx%d takeover=%v", p.Control.Cols, p.Control.Rows, p.Control.Takeover))
 			if tn.busy && !p.Control.Takeover {
@@ -181,6 +195,12 @@ func newTermNode(t *testing.T) *termNode {
 			tn.args = map[string]string{}
 		}
 		tn.args[method] = string(params)
+		if answer, ok := tn.answers[method]; ok {
+			if err, failed := answer.(error); failed {
+				return nil, err
+			}
+			return answer, nil
+		}
 		return map[string]any{}, nil
 	}
 	nodeSide.OnEvent = func(event string, params json.RawMessage) {

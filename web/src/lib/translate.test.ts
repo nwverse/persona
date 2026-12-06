@@ -10,7 +10,7 @@ vi.mock("./api", () => ({
 }));
 
 import {
-  detectLanguage, family, getTranslatePrefs, hubTranslation, isForeign, languageName, MAILS_KEPT, parseChats, requestTranslation,
+  detectLanguage, family, getTranslatePrefs, hubTranslation, isForeign, languageName, larkChatChoices, MAILS_KEPT, parseChats, requestTranslation,
   resetTranslateForTests, setTranslatePrefs, strippedHTML, TEXTS_KEPT, translateCacheSizesForTests, translateMail, translatesChat,
   translatesMail, translationOf,
 } from "./translate";
@@ -83,6 +83,13 @@ describe("isForeign", () => {
 });
 
 describe("prefs", () => {
+  it("keeps each Feishu chat's photo when choosing chats to translate", async () => {
+    const group = { id: "g", name: "Review", avatar: "/agent/v1/media/group", avatar_url: "/api/v1/avatars/lark/Zw?lark_account=2", is_group: true };
+    const person = { id: "p", name: "Alex", avatar: "/agent/v1/media/alex" };
+    calls.reply = (path) => ({ conversations: path === "/lark/pinned" ? [group] : [group, person] });
+    expect(await larkChatChoices("paired")).toEqual([group, person]);
+  });
+
   it("defaults to off, Simplified Chinese, mail on, no chats", () => {
     expect(getTranslatePrefs()).toEqual({ enabled: false, target: "zh-Hans", mail: true, chats: [] });
   });
@@ -136,6 +143,24 @@ describe("translations", () => {
     requestTranslation("skip", "zh-Hans"); // failed: not again this visit
     await vi.advanceTimersByTimeAsync(350);
     expect(calls.list).toHaveLength(1);
+  });
+
+  it("does not re-queue a text that is already in flight", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let finish!: (value: { texts: string[] }) => void;
+    calls.reply = () => new Promise<{ texts: string[] }>((resolve) => { finish = resolve; });
+
+    requestTranslation("In flight greeting", "zh-Hans");
+    await vi.advanceTimersByTimeAsync(350);
+    expect(calls.list).toHaveLength(1);
+
+    // Same text requested again before the first POST settles must not trigger a second POST.
+    requestTranslation("In flight greeting", "zh-Hans");
+    finish({ texts: ["译：In flight greeting"] });
+    await vi.advanceTimersByTimeAsync(350);
+
+    expect(calls.list).toHaveLength(1);
+    expect(translationOf("In flight greeting", "zh-Hans")).toBe("译：In flight greeting");
   });
 
   it("asks for a mail's translation once", async () => {

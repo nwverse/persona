@@ -1,6 +1,6 @@
 {
-  "label": "同时显示 botmux 会话",
-  "footer": "这台电脑装了 botmux 时，botmux 里的会话和所选引擎的会话一起列出。关掉后不再列出，也不再运行 botmux。",
+  "label": "同时显示聊天应用会话（BotMux）",
+  "footer": "显示在这台电脑上通过 BotMux 从聊天应用启动的会话。关闭后，这些会话将不再显示或运行。",
   "save_failed": "保存失败：{error}",
   "on": "开",
   "off": "关"

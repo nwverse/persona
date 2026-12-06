@@ -1,10 +1,14 @@
 package assistant
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 
-	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -60,19 +64,33 @@ func activityText(l i18n.Lang, s string) string {
 // queuedFrom starts a queued message another session sent (transcript/user_text.go applyQueue).
 const queuedFrom = "【来自 "
 
-// localizeSession rewrites s's node-written lines in l: its activity, a background command's stand-in description, the
-// sender of a queued message, what its workflow agents' and subagents' latest tool calls do. The node's slices are
-// shared: changed ones are copied.
+// runtimeFailureText is a runtime session's last words in l when they are its bridge's own for an agent that stopped on
+// a failure (transcript.RuntimeError…: Paseo's, #8133); its agent's own words stay as they are.
+func runtimeFailureText(l i18n.Lang, s string) string {
+	if s == transcript.RuntimeError {
+		return tt(l, "runtime_error")
+	}
+	if cause, ok := strings.CutPrefix(s, transcript.RuntimeErrorLead); ok {
+		return tt(l, "runtime_error_cause", i18n.Args{"error": cause})
+	}
+	return s
+}
+
+// localizeSession rewrites s's node-written lines in l: its activity, a runtime bridge's last words for a failure, a
+// background command's stand-in description, the sender of a queued message, what its workflow agents' and subagents'
+// latest tool calls do. The node's slices are shared: changed ones are copied.
 func localizeSession(l i18n.Lang, s *proto.Session) {
 	if l == i18n.ZhHans || !i18n.Valid(l) {
 		return
 	}
 	s.Activity = activityText(l, s.Activity)
+	if s.SourceKind == proto.SourceRuntime {
+		s.LastText = runtimeFailureText(l, s.LastText)
+	}
 	localizeWorkflows(l, s)
 	localizeSubagents(l, s)
-	s.RuntimeFallback = runtimeFallbackText(l, s.RuntimeFallback)
-	s.ReadOnlyReason = claudeLiveText(l, s.ReadOnlyReason)
-	s.AttentionReason = claudeLiveText(l, s.AttentionReason)
+	s.ReadOnlyReason = localizeReadOnlyReason(l, s.ReadOnlyReason)
+	s.AttentionReason = localizeAttentionReason(l, s.AttentionReason)
 	copied := false
 	for i, b := range s.Background {
 		if b.Description == "超时转到后台的命令" {
@@ -170,13 +188,19 @@ func workLogLine(sess proto.Session) string {
 }
 
 // claudeLiveTexts are what the node says about a Claude session outside Persona's terminals (proto/claudelive.go),
-// with their keys.
+// with their keys. The pre-#5965 attention sentence and the pre-#22853 agy terminal sentence stay as aliases so an older
+// node is still localized.
 var claudeLiveTexts = map[string]string{
-	proto.ReadOnlyClaudeBg:        "read_only_claude_bg",
-	proto.ReadOnlyClaudeNoInbox:   "read_only_claude_no_inbox",
-	proto.ReadOnlyClaudeInbox:     "read_only_claude_inbox",
-	proto.AttentionClaudeComputer: "attention_claude_computer",
-	proto.AttentionClaudeAnswer:   "attention_claude_answer",
+	proto.ReadOnlyClaudeBg:                  "read_only_claude_bg",
+	proto.ReadOnlyClaudeNoInbox:             "read_only_claude_no_inbox",
+	proto.ReadOnlyClaudeInbox:               "read_only_claude_inbox",
+	proto.ReadOnlyAgyTerminal:               "read_only_agy_terminal",
+	proto.ReadOnlyAgyTerminalBefore22853:    "read_only_agy_terminal",
+	proto.AttentionClaudeComputer:           "attention_claude_computer",
+	proto.AttentionClaudeComputerBefore5965: "attention_claude_computer",
+	proto.AttentionClaudeDesktopComputer:    "attention_claude_desktop_computer",
+	proto.AttentionClaudePluginPassedOver:   "attention_claude_plugin_passed_over",
+	proto.AttentionClaudeAnswer:             "attention_claude_answer",
 }
 
 // claudeLiveText is one of them in l; anything else stays as it is.
@@ -187,54 +211,73 @@ func claudeLiveText(l i18n.Lang, s string) string {
 	return s
 }
 
-// runtimeFallbacks are the node's reasons for running an Agent SDK conversation on the CLI (proto.Fallback*) and their
-// keys; the cause after one that takes it stays as it is.
-var runtimeFallbacks = []struct {
-	text, key string
-	cause     bool
-}{
-	{proto.FallbackReadBridge, "fallback_read_bridge", true},
-	{proto.FallbackNoBridge, "fallback_no_bridge", false},
-	{proto.FallbackWriteBridge, "fallback_write_bridge", true},
-	{proto.FallbackNoBridgeScript, "fallback_no_bridge_script", false},
-	{proto.FallbackNoNode, "fallback_no_node", true},
-	{proto.FallbackNoClaude, "fallback_no_claude", true},
-}
-
-// shellLauncherHead, shellLauncherTail: proto.FallbackShellLauncher around the launcher's name.
-var shellLauncherHead, shellLauncherTail, _ = strings.Cut(proto.FallbackShellLauncher, "%s")
-
-// runtimeFallbackText is the node's RuntimeFallback in l; one it does not know stays as it is.
-func runtimeFallbackText(l i18n.Lang, s string) string {
-	if s == "" {
-		return s
+func localizeAttentionReason(l i18n.Lang, s string) string {
+	if got := claudeLiveText(l, s); got != s {
+		return got
 	}
-	for _, f := range runtimeFallbacks {
-		if cause, ok := strings.CutPrefix(s, f.text); ok && (cause == "" || f.cause) {
-			return tt(l, f.key, i18n.Args{"cause": cause})
-		}
-	}
-	if rest, ok := strings.CutPrefix(s, shellLauncherHead); ok {
-		if name, ok := strings.CutSuffix(rest, shellLauncherTail); ok {
-			return tt(l, "fallback_shell_launcher", i18n.Args{"launcher": name})
-		}
+	if s == tt(i18n.Default, "work_agent_first_dialog") {
+		return tt(l, "work_agent_first_dialog")
 	}
 	return s
 }
 
-// startErrorText is a failed start's start_error in l: for a start the node refused with a code the hub words itself
-// (a launcher or claude the new tab's shell does not have, node/shellmiss.go, #1642) that sentence, naming machine,
-// for every app in the user's language; else the node's text as it is. The code and its details stay on the session.
-func startErrorText(l i18n.Lang, machine string, s proto.Session) string {
-	if s.StartErrorCode == "" {
-		return s.StartError
+type localizedKeyArgs struct {
+	key  string
+	args i18n.Args
+}
+
+var codexHistoryReadOnlyTexts = sync.OnceValue(buildCodexHistoryReadOnlyTexts)
+
+func buildCodexHistoryReadOnlyTexts() map[string]localizedKeyArgs {
+	out := map[string]localizedKeyArgs{}
+	add := func(key string, args i18n.Args) {
+		out[i18n.T(i18n.Default, key, args)] = localizedKeyArgs{key: key, args: args}
 	}
-	data := map[string]any{"machine_name": machine}
-	for k, v := range s.StartErrorArgs {
-		data[k] = v
+	for _, holder := range []string{"Codex", "app-server"} {
+		add("codex-history.stalled_turn", i18n.Args{"holder": holder})
 	}
-	if text := apierr.Sentence(l, s.StartErrorCode, data); text != "" {
-		return text
+	for _, key := range []string{
+		"codex-history.shared_socket_gone",
+		"codex-history.shared_endpoint_invalid",
+		"codex-history.shared_unreachable",
+		"codex-history.shared_home_mismatch",
+		"codex-history.shared_not_loaded",
+	} {
+		add(key, nil)
 	}
-	return s.StartError
+	return out
+}
+
+func localizeReadOnlyReason(l i18n.Lang, s string) string {
+	if got := claudeLiveText(l, s); got != s {
+		return got
+	}
+	if match, ok := codexHistoryReadOnlyTexts()[s]; ok {
+		return i18n.T(l, match.key, match.args)
+	}
+	return s
+}
+
+// startFailureText is why an agent did not start on machine with launcher, for the task it was for: the hub's
+// sentence in the user's language for a coded refusal (a launcher the new terminal tab cannot run, #1642) or for words
+// that name one (a missing directory, Claude Code's sign-in screen: startfailure.WordsText, #24265), else err's text.
+func (s *Service) startFailureText(ctx context.Context, machine, launcher string, err error) string {
+	code, args := models.CodedStartRefusal(err)
+	if code == proto.CodeStartOutcomeUnknown || code == proto.CodeStartIdempotencyExpired {
+		return i18n.T(s.lang(ctx), "assistant-tasks.start_outcome_unknown")
+	}
+	var checkout taskCheckoutRefusal
+	if code == proto.CodeCheckoutDirty && errors.As(err, &checkout) {
+		return checkout.Text(s.lang(ctx))
+	}
+	if code == "" {
+		if text := s.linkFailureText(ctx, machine, err); text != "" { // machine busy or link down (#7511)
+			return text
+		}
+		if text := startfailure.WordsText(s.lang(ctx), s.machineName(machine), launcher, err.Error()); text != "" {
+			return text
+		}
+		return err.Error()
+	}
+	return startfailure.Text(s.lang(ctx), s.machineName(machine), proto.Session{StartError: err.Error(), StartErrorCode: code, StartErrorArgs: args})
 }

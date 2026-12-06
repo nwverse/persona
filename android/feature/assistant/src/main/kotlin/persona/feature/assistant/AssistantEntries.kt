@@ -8,15 +8,26 @@ import persona.core.navigation.AssistantSettingsRoute
 import persona.core.navigation.ChatRoute
 import persona.core.navigation.ConversationKind
 import persona.core.navigation.Navigator
+import persona.core.navigation.SavedPromptsRoute
+import persona.core.navigation.SettingsPage
+import persona.core.navigation.SettingsPageRoute
+import persona.core.navigation.StarredMessagesRoute
+import persona.core.navigation.UsageCalendarRoute
 import persona.feature.assistant.settings.AssistantSettingsScreen
+import persona.feature.assistant.settings.LocalSavedPromptsStore
+import persona.feature.assistant.settings.SavedPromptsPage
 
 fun EntryProviderScope<NavKey>.assistantEntries(
     navigator: Navigator,
     content: @Composable () -> Unit = { ConnectedAssistant(navigator) },
 ) {
     entry<AssistantRoute> { AssistantAppHost(navigator) { content() } }
+    entry<StarredMessagesRoute> { AssistantAppHost(navigator) { StarredMessagesDestination(navigator) } }
+    entry<UsageCalendarRoute> { AssistantAppHost(navigator) { UsageCalendarDestination(navigator) } }
     // Settings › AI › Assistant: the same page the Persona tab opens in place, as a page of its own.
     entry<AssistantSettingsRoute> { AssistantAppHost(navigator) { AssistantSettingsPage(navigator) } }
+    // Settings › Saved Prompts: the current assistant's reusable `/` prompts, opened directly from Settings home.
+    entry<SavedPromptsRoute> { AssistantAppHost(navigator) { SavedPromptsDestination(navigator) } }
 }
 
 @Composable
@@ -30,7 +41,25 @@ private fun AssistantSettingsPage(navigator: Navigator) {
         }
         return
     }
-    AssistantSettingsScreen(management, host.machines, onBack = navigator::back,
+    AssistantSettingsScreen(management, host.machines, onBack = navigator::back, conversations = host.conversations,
         onOpenConversation = { navigator.navigate(ChatRoute(it.machineId, it.sessionId, ConversationKind.Assistant)) },
-        onModelConfiguration = { purpose, owner -> navigator.navigate(persona.core.navigation.ModelPurposeRoute(purpose, owner)) })
+        onModelConfiguration = { purpose, owner -> navigator.navigate(persona.core.navigation.ModelPurposeRoute(purpose, owner)) },
+        onStandingAuthorizations = { navigator.navigate(SettingsPageRoute(SettingsPage.StandingAuthorizations)) })
+}
+
+@Composable
+private fun SavedPromptsDestination(navigator: Navigator) {
+    val store = LocalSavedPromptsStore.current
+    if (store == null) {
+        persona.core.designsystem.JListPage(title = androidx.compose.ui.res.stringResource(R.string.assistant_saved_prompts_title), onBack = navigator::back) {
+            item {
+                persona.core.designsystem.JEmptyState(
+                    androidx.compose.ui.res.stringResource(R.string.assistant_saved_prompts_unavailable),
+                    androidx.compose.ui.res.stringResource(R.string.assistant_saved_prompts_unavailable_detail),
+                )
+            }
+        }
+        return
+    }
+    androidx.compose.runtime.key(store) { SavedPromptsPage(store, onBack = navigator::back) }
 }

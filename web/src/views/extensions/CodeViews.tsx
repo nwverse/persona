@@ -6,17 +6,18 @@
 import { Fragment, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { NativeMediaContext } from "./native-media";
 import type { Avatar as WireAvatar } from "../../lib/extension-wire";
-import { ago } from "../../lib/format";
+import { When } from "../../ui/When";
 import { ancestors, buildTree, filterEntries, highlightLines, languageOf, statusMark, useHighlighter, type Comment, type Token, type TreeNode } from "../../lib/code-view";
 import { findIn, isGenerated, lineLink, lineTyped, overlay, type Span } from "../../lib/code-review";
 import { composing } from "../../lib/send-history";
+import { columnAfter, navClick, navigateValues, navKey, type NavIntent } from "../../lib/code-navigate";
+import { currentPlatform, modName } from "../../lib/platform";
 import { useReview } from "./review-context";
 import { initials, rowIcon, toneOf, type UIAction, type UIItem, type UITone } from "../../lib/extension-ui";
 import { imageSrc } from "../../lib/extension-ui-v6";
 import { t } from "../../i18n";
-import { Button, cx, Spinner, toast } from "../../ui/atoms";
+import { Button, cx, Pill, Spinner, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
-import { Pill } from "../settings/SettingsParts";
 import { ROW_ICON, ViewMarkdown } from "./ViewBody";
 import { nativeIcon } from "../../ui/ExtensionNative";
 import { scopeLocal, useNativeState, type NativeLocal } from "./native-state";
@@ -24,13 +25,22 @@ import "./code-view.css";
 
 /** What a code component needs from the page: to send an action with values, and which one is under way. */
 export interface CodeHandlers {
-  act: (a: UIAction, values?: Record<string, string>) => void;
+  /** Sends an action. A page that can tell resolves to whether it was done (false: not sent, cancelled or failed); a
+   *  box clears what was typed unless it is false. */
+  act: (a: UIAction, values?: Record<string, string>) => void | Promise<boolean>;
   busy: string;
   /** Scroll to a file's diff on the page (a file tree without an action). */
   reveal?: (path: string) => void;
   local?: NativeLocal;
   canFetch?: () => boolean;
   fetch?: import("./review-context").ReviewApi["fetch"];
+}
+
+/** Runs `then` (clear a box, close it) once what `act` returned says the action was done: at once when the page cannot
+ *  tell, never when it was not done. */
+export function whenDone(sent: void | Promise<boolean>, then: () => void) {
+  if (sent instanceof Promise) void sent.then((ok) => ok && then());
+  else then();
 }
 
 export const PILL: Record<UITone, "green" | "orange" | "red" | undefined> = { neutral: undefined, positive: "green", caution: "orange", danger: "red" };
@@ -317,7 +327,9 @@ function Found({ tokens, text, spans, current }: { tokens?: Token[] | null; text
 /**
  * A file: line numbers, highlighting, the highlighted lines, and the rest to load when it was cut. To read it: find
  * in it (⌘/Ctrl+F while in it, Enter for the next), go to a line, long lines wrapped or not (kept in this browser), and
- * lines picked on their numbers (shift for a range) to copy a link to them on the site (line_url, UI version 5).
+ * lines picked on their numbers (shift for a range) to copy a link to them on the site (line_url, UI version 5). With
+ * navigate (UI version 13), a name in it is followed the way IntelliJ does: ⌘-click or ⌘B (Ctrl elsewhere) to its
+ * definition, ⌥F7 to its usages, ⌘[ (Ctrl+Alt+←) back; the extension answers with the page to show.
  */
 export function CodeView({ item, act, busy, local }: { item: UIItem } & CodeHandlers) {
   const text = item.text ?? "";
@@ -370,6 +382,36 @@ export function CodeView({ item, act, busy, local }: { item: UIItem } & CodeHand
       setPick((p) => (p && p.start === n && p.end === n ? null : { start: n, end: n }));
     }
   };
+  const nav = item.navigate;
+  const platform = currentPlatform();
+  const mac = platform === "mac";
+  // where a caret (a text node and an offset in it) is in the code: the line and the column, in characters
+  const spotOf = (node: Node | null, offset: number) => {
+    const el = node && (node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement);
+    const span = el?.closest<HTMLElement>("[data-code-line]");
+    if (!node || !span || !rowsRef.current?.contains(span)) return null;
+    const i = Number(span.dataset.codeLine);
+    const before = document.createRange();
+    before.selectNodeContents(span);
+    before.setEnd(node, offset);
+    return { line: start + i, column: columnAfter(before.toString()), text: lines[i] ?? "" };
+  };
+  const follow = (intent: NavIntent, at?: ReturnType<typeof spotOf>) => {
+    if (!nav || busy) return;
+    if (intent !== "back" && !at) return;
+    act(nav, navigateValues(item.path ?? "", intent, at ?? undefined));
+  };
+  const caret = () => {
+    const sel = window.getSelection();
+    return sel && sel.rangeCount ? spotOf(sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset) : null;
+  };
+  const pointAt = (x: number, y: number) => {
+    const d = document as Document & { caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null };
+    const p = d.caretPositionFromPoint?.(x, y);
+    if (p) return spotOf(p.offsetNode, p.offset);
+    const r = document.caretRangeFromPoint?.(x, y);
+    return r ? spotOf(r.startContainer, r.startOffset) : null;
+  };
   const tbtn = "flex size-7 shrink-0 items-center justify-center rounded-[8px] transition-colors hover:bg-hover hover:text-ink";
   return (
     <div
@@ -378,6 +420,13 @@ export function CodeView({ item, act, busy, local }: { item: UIItem } & CodeHand
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
           e.preventDefault();
           setTool("find");
+          return;
+        }
+        const intent = nav && !composing(e.nativeEvent) ? navKey(e, mac) : null;
+        if (intent && !(e.target as Element).closest?.("input, textarea")) {
+          e.preventDefault();
+          e.stopPropagation();
+          follow(intent, intent === "back" ? undefined : caret());
         }
       }}
     >
@@ -439,7 +488,17 @@ export function CodeView({ item, act, busy, local }: { item: UIItem } & CodeHand
           )}
         </div>
       )}
-      <div className={cx("code-hl bg-inset font-mono text-[12px]", !wrap && "overflow-x-auto")} style={{ lineHeight: `${LH}px` }}>
+      <div
+        className={cx("code-hl bg-inset font-mono text-[12px] outline-none", !wrap && "overflow-x-auto")}
+        style={{ lineHeight: `${LH}px` }}
+        tabIndex={nav ? -1 : undefined}
+        title={nav ? t("extensions-codeviews.navigate_hint", { mod: modName(platform), alt: mac ? "⌥" : "Alt", back: mac ? "⌘[" : "Ctrl+Alt+←" }) : undefined}
+        onClick={(e) => {
+          if (!nav || !navClick(e, mac)) return;
+          e.preventDefault();
+          follow("definition", pointAt(e.clientX, e.clientY));
+        }}
+      >
         <div ref={rowsRef} className={cx("py-1.5", !wrap && "min-w-max")}>
           {lines.map((l, i) => {
             const n = start + i;
@@ -456,7 +515,7 @@ export function CodeView({ item, act, busy, local }: { item: UIItem } & CodeHand
                 >
                   {n}
                 </button>
-                <span className={cx("pr-6 text-ink", wrap ? "min-w-0 flex-1 break-all whitespace-pre-wrap" : "whitespace-pre")}>
+                <span data-code-line={i} className={cx("pr-6 text-ink", wrap ? "min-w-0 flex-1 break-all whitespace-pre-wrap" : "whitespace-pre")}>
                   <Found tokens={tokens?.[i]} text={l} spans={spansAt.get(i)} current={cur} />
                 </span>
               </div>
@@ -497,7 +556,7 @@ export function CommentLine({ c }: { c: Comment }) {
         <span className="min-w-0 flex-1 break-words">
           <span className="font-medium text-ink-2">{c.author}</span> {c.body}
         </span>
-        {c.at && <time dateTime={c.at} className="shrink-0 tabular-nums">{ago(c.at)}</time>}
+        <When at={c.at} className="shrink-0" />
       </div>
     );
   return (
@@ -506,7 +565,7 @@ export function CommentLine({ c }: { c: Comment }) {
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-center gap-2 whitespace-nowrap">
           <span className="truncate text-[12.5px] font-semibold text-ink">{c.author}</span>
-          {c.at && <time dateTime={c.at} title={new Date(c.at).toLocaleString()} className="shrink-0 text-[11.5px] text-ink-3 tabular-nums">{ago(c.at)}</time>}
+          <When at={c.at} className="shrink-0 text-[11.5px] text-ink-3" />
           {c.badge?.text && <Pill tone={PILL[toneOf(c.badge.tone as UITone)]}>{c.badge.text}</Pill>}
         </div>
         {c.body && (
@@ -549,12 +608,12 @@ export function Box({ value, onChange, placeholder, autoFocus, onSubmit, disable
 }
 
 /** A small comment box: text and one button (a reply, an inline comment), with cancel when it can close. */
-function MiniComposer({ placeholder, send, busy, disabled, onCancel, autoFocus, local }: { placeholder: string; send: (body: string) => void; busy: boolean; disabled: boolean; onCancel?: () => void; autoFocus?: boolean; local?: NativeLocal }) {
+function MiniComposer({ placeholder, send, busy, disabled, onCancel, autoFocus, local }: { placeholder: string; send: (body: string) => void | Promise<boolean>; busy: boolean; disabled: boolean; onCancel?: () => void; autoFocus?: boolean; local?: NativeLocal }) {
   const [body, setBody] = useNativeState(local, "body", "");
   const go = () => {
     if (!body.trim() || disabled) return;
-    send(body.trim());
-    if (!local) setBody("");
+    // kept until it has gone: a send that failed leaves the text to send again
+    whenDone(send(body.trim()), () => { if (!local) setBody(""); });
   };
   return (
     <div className="flex flex-col gap-2">
@@ -602,8 +661,9 @@ export function CommentThread({ item, act, busy, local }: { item: UIItem } & Cod
               disabled={!!busy}
               onCancel={() => setReplying(false)}
               send={(body) => {
-                act(item.reply!, { body });
-                if (!local) setReplying(false);
+                const sent = act(item.reply!, { body });
+                whenDone(sent, () => { if (!local) setReplying(false); });
+                return sent;
               }}
             />
           ) : (

@@ -1,10 +1,19 @@
+import PersonaWire
 import SwiftUI
 
 /// Answering a decision on its row (#3804, docs/assistant/todos.md "Decisions the owner can answer"): which option of
 /// a round is armed, which answer is on its way, and what became of it. Kept here by round, not in the row, so the same
-/// decision drawn in the Needs You tray and on the task board says the same thing, and a row
-/// drawn again (scrolled away and back) still says what happened. Every answer goes through
+/// decision drawn in the Needs You tray, on the task board, on a V1 To-dos row and in its `AskCard` says the same thing,
+/// and a row drawn again (scrolled away and back) still says what happened. Every answer goes through
 /// `POST /api/v1/todos/{id}/accept`, as the recommendation's Take always did.
+///
+/// While To-dos is V1 (#10465; DESIGN_SYSTEM 4.8 "To-dos"; `Hold`), a chosen answer is held instead: written with its op
+/// id to `TodoOutbox` at the tap, "✓ You chose … · Undo" for `Theme.Motion.todoUndo`, then sent (through the asks route
+/// while the hub lists `todo_asks`), at once when the scene leaves the foreground, and again at launch with the same op
+/// id. Its ask counts as answered from the tap on (`TodoCountsSource`). A round answered elsewhere meanwhile says
+/// "Answered elsewhere", with no error haptic; one nobody can say reached the Agent says so, and is never sent again.
+/// Nothing undoes a decision on the hub, so Undo works only while it is held. The fixed answers are not held: they go
+/// at once, through the asks route while the hub lists it.
 @MainActor @Observable final class DecisionAnswers {
     /// Where answering a round stands.
     enum State: Equatable, Sendable {
@@ -18,17 +27,61 @@ import SwiftUI
         case answered(String)
         /// 409: that round was over (asked again since, or answered elsewhere).
         case alreadyHandled
+        /// V1: the owner chose this answer (its words, "You chose …"): held on this device, then sent; the row says so
+        /// instead of its buttons, with Undo while it is held (`canUndo`).
+        case chosen(String)
+        /// V1: the round ended before this device's answer reached it (answered on another device, asked again): the
+        /// first answer anywhere won.
+        case elsewhere
+        /// V1: nobody can say whether this device's answer reached the Agent (`TodoOutbox.Sent.inDoubt`): never sent
+        /// again; the to-do's view says next whether the round still waits.
+        case unsure
 
         /// The round is over for this row: no button sends anything again.
         var ended: Bool {
             switch self {
-            case .answered, .alreadyHandled: true
+            case .answered, .alreadyHandled, .chosen, .elsewhere, .unsure: true
             case .busy, .sentBack: false
             }
         }
     }
 
-    static let shared = DecisionAnswers()
+    /// What V1 holds an answer with: the outbox it waits in, the numbers its ask leaves at once, and how its to-do's view
+    /// names the ask. nil while V1 is off: every answer goes at once, as before.
+    struct Hold {
+        var outbox: TodoOutbox
+        var counts: TodoCountsSource
+        /// The id the to-do's view lists for its decision asked at `round` ("" when its view lists none).
+        var askID: @MainActor (_ todo: String, _ round: String) -> String
+        /// The to-do's assistant (its `manager` stamp), whose route the answer goes through.
+        var manager: @MainActor (_ todo: String) -> String?
+        /// How long an answer waits for Undo: longer while VoiceOver or Switch Control runs, whose users reach Undo
+        /// through the row's actions.
+        var window: @MainActor () -> Duration = { Theme.Motion.todoUndo }
+        var toast: @MainActor (Toast) -> Void
+        /// A fixed answer to the decision asked at `round`, not held: through the asks route while the hub lists it, else
+        /// today's accept route (`TodoStore.respond`).
+        var respond: @MainActor (_ todo: String, _ round: String, _ response: String) async throws -> Void
+
+        /// The app's, while To-dos is V1: made once, since every read of a round's state asks for it.
+        static var live: Hold? { TodosV1.shared.isOn ? app : nil }
+
+        private static let app: Hold = {
+            let store = TodoStore.shared
+            return Hold(outbox: .shared, counts: store.countsSource, askID: { store.askID(todo: $0, round: $1) },
+                        manager: { store.byID[$0]?.manager }, window: {
+                            #if canImport(UIKit)
+                            if UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning {
+                                return Theme.Motion.todoUndoAssistive
+                            }
+                            #endif
+                            return Theme.Motion.todoUndo
+                        }, toast: { AppModel.shared.toast = $0 },
+                        respond: { try await store.respond(todo: $0, round: $1, response: $2) })
+        }()
+    }
+
+    static let shared = DecisionAnswers(hold: { Hold.live })
 
     private(set) var states: [String: State] = [:]
     /// The option a first tap armed, for a decision that takes two (`TodoAsk.needsConfirmation`).
@@ -39,36 +92,145 @@ import SwiftUI
     @ObservationIgnored private let failed: (String) -> Void
     /// After an answer was taken (or found already handled): the to-do's state changed on the hub.
     @ObservationIgnored private let taken: () -> Void
+    @ObservationIgnored private let hold: @MainActor () -> Hold?
 
     init(api: @escaping (String) -> APIClient? = { AppModel.shared.api($0) },
          failed: @escaping (String) -> Void = { AppModel.shared.toast = Toast($0, style: .error) },
-         taken: @escaping () -> Void = { TasksStore.shared.reloadTodos() }) {
+         taken: @escaping () -> Void = { TasksStore.shared.reloadTodos() },
+         hold: @escaping @MainActor () -> Hold? = { nil }) {
         self.api = api
         self.failed = failed
         self.taken = taken
+        self.hold = hold
     }
 
     /// A round of a to-do on a hub: the same round on two surfaces is one answer.
-    static func key(todo: String, ask: TodoAsk, group: String) -> String { "\(group)|\(todo)|\(ask.askedAt)" }
+    static func key(todo: String, ask: TodoAsk, group: String) -> String { key(todo: todo, round: ask.askedAt, group: group) }
 
-    func state(todo: String, ask: TodoAsk, group: String) -> State? { states[Self.key(todo: todo, ask: ask, group: group)] }
+    /// A round by its moment, so the list's `asked_at` and the view's `round` meet however the hub spelled the time; an
+    /// ask without a round (a retry) by its id, which is never parsed (`todo:retry@…` fails every parser, the slowest
+    /// last; P4).
+    static func key(todo: String, round: String, group: String) -> String {
+        let moment = round.first?.isASCII == true && round.first?.isNumber == true
+            ? JSON.parseDate(round).map { String($0.timeIntervalSince1970) } ?? round : round
+        return "\(group)|\(todo)|\(moment)"
+    }
+
+    /// The round a held answer keeps on this device: its step's when it is a step's ask on its parent's row.
+    static func key(_ entry: TodoOutbox.Entry, _ answer: TodoOutbox.AskAnswer) -> String {
+        key(todo: answer.step ?? entry.todo, round: answer.round ?? answer.ask, group: entry.hub)
+    }
+
+    func state(todo: String, ask: TodoAsk, group: String) -> State? { state(todo: todo, round: ask.askedAt, group: group) }
+
+    /// What answering the round stands at: an answer still in the outbox says it was chosen, also after a relaunch.
+    func state(todo: String, round: String, group: String) -> State? {
+        let key = Self.key(todo: todo, round: round, group: group)
+        if let held = heldAnswer(key, group: group) { return .chosen(held.answer.label) }
+        return states[key]
+    }
+
     func armedOption(todo: String, ask: TodoAsk, group: String) -> Int? { armed[Self.key(todo: todo, ask: ask, group: group)] }
+    func armedOption(todo: String, round: String, group: String) -> Int? { armed[Self.key(todo: todo, round: round, group: group)] }
+
+    /// The answer chosen for the round still waits out its Undo window here, unsent.
+    func canUndo(todo: String, round: String, group: String) -> Bool {
+        guard let hold = hold(), let held = heldAnswer(Self.key(todo: todo, round: round, group: group), group: group)
+        else { return false }
+        return hold.outbox.holds(held.id)
+    }
 
     /// A tap on option `index`. A step that cannot be undone, or that other people will see, takes two: the first
-    /// arms the option ("Confirm: …"), the second on the same one sends it. Any other decision sends at once.
+    /// arms the option ("Confirm: …"), the second on the same one sends it. Any other decision sends at once (V1:
+    /// holds it).
     func choose(_ index: Int, of ask: TodoAsk, todo: String, group: String) async {
         let options = ask.decisionOptions
         guard options.indices.contains(index) else { return }
         let key = Self.key(todo: todo, ask: ask, group: group)
-        guard Self.free(states[key]) else { return }
+        guard Self.free(state(todo: todo, ask: ask, group: group)) else { return }
         if ask.needsConfirmation, armed[key] != index {
             armed[key] = index
             return
         }
         let label = options[index].label
+        if let hold = hold() {
+            let answer = TodoOutbox.AskAnswer(ask: hold.askID(todo, ask.askedAt), kind: OwnerAskKind.decision, round: ask.askedAt,
+                                              option: label, label: String(localized: "You chose \(label) [To-dos Answers]"))
+            held(answer, todo: todo, group: group, key: key, hold)
+            return
+        }
         await send(key, group: group, answer: "option:\(index)", done: .answered(String(localized: "Answered: \(label)"))) {
             try await $0.acceptTodo(todo, askedAt: ask.askedAt, option: label)
         }
+    }
+
+    /// An answer to one of a V1 to-do's own asks (a row's OK or Retry, an `AskCard`'s option): held through its Undo
+    /// window, then sent. `arm`: an option that takes two taps (an open decision) is armed by the first, as `choose`.
+    /// While V1 is off (a card drawn before the gate went), at once through today's routes. `todo` is the row's; a step's
+    /// ask lifted onto it is kept, and answered through today's routes, as the step's.
+    func answer(_ answer: TodoOutbox.AskAnswer, todo: String, group: String, arm option: Int? = nil) async {
+        let round = answer.round ?? answer.ask
+        let target = answer.step ?? todo
+        let key = Self.key(todo: target, round: round, group: group)
+        guard Self.free(state(todo: target, round: round, group: group)) else { return }
+        if let option, armed[key] != option {
+            armed[key] = option
+            return
+        }
+        if let hold = hold() {
+            held(answer, todo: todo, group: group, key: key, hold)
+            return
+        }
+        await send(key, group: group, answer: answer.option.map { "option:" + $0 } ?? answer.kind,
+                   done: .answered(String(localized: "Answered: \(answer.label)"))) {
+            if answer.kind == OwnerAskKind.retry {
+                _ = try await $0.retryTodo(target)
+            } else if let round = answer.round {
+                try await $0.acceptTodo(target, askedAt: round, option: answer.option, response: answer.response)
+            } else {
+                // No round to answer by (an ask the accept route cannot name): nothing went.
+                throw APIError(status: 409, message: String(localized: "Already handled"), fields: ["code": TodoAskRefusal.stale])
+            }
+        }
+    }
+
+    /// Undo on an answer still held: taken back, nothing sent, and its ask counts again. Said when it has gone already,
+    /// since nothing undoes a decision on the hub.
+    @discardableResult
+    func undo(todo: String, round: String, group: String) -> Bool {
+        let key = Self.key(todo: todo, round: round, group: group)
+        guard let hold = hold(), let held = heldAnswer(key, group: group) else { return false }
+        guard hold.outbox.holds(held.id), hold.outbox.takeBack(held.id) else {
+            Haptics.error()
+            hold.toast(Toast(String(localized: "It can't be undone anymore. [To-dos Toast]"), style: .error))
+            return false
+        }
+        Haptics.tap()
+        states[key] = nil
+        armed[key] = nil
+        return true
+    }
+
+    /// How a held answer's send ended (`TodoOutbox.Deps.settled`): taken, its words stay until the to-do's view moves
+    /// it on; answered elsewhere, said so (no error haptic); nobody sure it reached the Agent, said so; refused (or let
+    /// go unsent), its buttons back (the outbox said why). The first three keep its ask out of the numbers until the
+    /// view stops listing it.
+    func settled(_ entry: TodoOutbox.Entry, _ sent: TodoOutbox.Sent) {
+        guard case .answer(let a) = entry.write else { return }
+        let key = Self.key(entry, a)
+        switch sent {
+        case .done:
+            states[key] = .chosen(a.label)
+        case .elsewhere:
+            states[key] = .elsewhere
+        case .inDoubt:
+            states[key] = .unsure
+        case .refused, .notSent, .unknown:
+            states[key] = nil
+            return
+        }
+        if !a.ask.isEmpty { hold()?.counts.answered(a.ask, of: entry.todo) }
+        taken()
     }
 
     /// One of the fixed answers ("You Decide", "This Isn't What I Asked For", "Tell Me the Background First"): never armed,
@@ -76,14 +238,38 @@ import SwiftUI
     /// leaves the round open on the hub, and the others end it there, which the to-dos read after it says.
     func respond(_ response: TodoAsk.Response, to ask: TodoAsk, todo: String, group: String) async {
         let key = Self.key(todo: todo, ask: ask, group: group)
-        guard Self.free(states[key]) else { return }
+        guard Self.free(state(todo: todo, ask: ask, group: group)) else { return }
+        let hold = hold()
         await send(key, group: group, answer: "response:\(response.rawValue)", done: .sentBack) {
-            try await $0.acceptTodo(todo, askedAt: ask.askedAt, response: response.rawValue)
+            if let hold {
+                try await hold.respond(todo, ask.askedAt, response.rawValue)
+            } else {
+                try await $0.acceptTodo(todo, askedAt: ask.askedAt, response: response.rawValue)
+            }
         }
     }
 
     /// No request of the round is out and it has not ended: a tap may send.
     private static func free(_ state: State?) -> Bool { state == nil || state == .sentBack }
+
+    /// V1: `answer` into the outbox for its Undo window; its ask leaves the numbers at once (`TodoOutbox.answering`).
+    private func held(_ answer: TodoOutbox.AskAnswer, todo: String, group: String, key: String, _ hold: Hold) {
+        guard hold.outbox.add(.answer(answer), todo: todo, manager: hold.manager(todo), hold: hold.window(), hub: group) != nil else {
+            let why = String(localized: "Not connected to a hub [Todo Store 04f822]")
+            failed(String(localized: "Couldn't send your answer. \(why)"))
+            return
+        }
+        Haptics.tap()
+        armed[key] = nil
+        states[key] = .chosen(answer.label)
+    }
+
+    /// The outbox's latest answer to round `key`, while one is there: by its round, so two answers held on one to-do
+    /// (two rounds, or a step's ask and its parent's) each keep their own.
+    private func heldAnswer(_ key: String, group: String) -> (id: UUID, answer: TodoOutbox.AskAnswer)? {
+        guard let hold = hold() else { return nil }
+        return hold.outbox.lastAnswer(hub: group) { Self.key($0, $1) == key }.map { ($0.entry.id, $0.answer) }
+    }
 
     private func send(_ key: String, group: String, answer: String, done: State, _ call: (APIClient) async throws -> Void) async {
         guard let api = api(group) else {
@@ -123,26 +309,28 @@ struct TodoAskRow: View {
     var deferrable = false
     /// False where a line right above already says the title (a Needs You row opened in place).
     var showsTitle = true
+    /// After Ask in Main Chat opened the main chat: the tray or the board steps aside for it.
+    var openedChat: (() -> Void)? = nil
 
     var body: some View {
-        #if os(macOS)
-        // The native Mac app is frozen (docs/apple/mac.md): it keeps the one button it had.
-        BriefAcceptRow(row: ask.row(for: todo), group: group, open: open, decision: deferrable ? todo : nil, showsTitle: showsTitle)
-        #else
         if ask.decisionOptions.isEmpty {
-            BriefAcceptRow(row: ask.row(for: todo), group: group, open: open, decision: deferrable ? todo : nil, showsTitle: showsTitle)
+            BriefAcceptRow(row: ask.row(for: todo), group: group, open: open, decision: deferrable ? todo : nil, card: ask.card,
+                           showsTitle: showsTitle)
         } else {
-            DecisionRow(todo: todo, ask: ask, group: group, open: open, showsTitle: showsTitle, deferrable: deferrable)
+            DecisionRow(todo: todo, ask: ask, group: group, open: open, showsTitle: showsTitle, deferrable: deferrable,
+                        openedChat: openedChat)
         }
-        #endif
     }
 }
 
 /// A decision that can be answered on its row (#3804; the web's views/assistant/DecisionRow.tsx): what is to be decided,
 /// where the task came from and where it stands, what each option leads to (the recommended one first and marked),
 /// what happens when nobody answers, then the options as buttons (the recommended one the only solid one), as many as
-/// fit, and "Other…", which opens the task to answer in words. The options that do not fit and the answers that are no
-/// option ("You Decide", "This Isn't What I Asked For", "Tell Me the Background First") are in its ⋯ menu.
+/// fit, and "Other…", which opens the task to answer in words. Its ⋯ menu (#24224, as the web's) has, in the Needs You
+/// tray, **Put It Aside** (Later, Don't handle) and **Answer Another Way**: Ask in Main Chat, the answers that are no
+/// option ("You Decide", "This Isn't What I Asked For", "Tell Me the Background First") and the options that do not fit;
+/// elsewhere only the second group, without its title. Which of Later, Don't handle, Ask in Main Chat and Other… it has
+/// is the hub's (`CardActions`). A decision with options is answered by one of them: no Complete Directly.
 struct DecisionRow: View {
     var todo: TodoItem
     var ask: TodoAsk
@@ -150,13 +338,24 @@ struct DecisionRow: View {
     var open: (() -> Void)? = nil
     /// False where a line right above already says the title (a Needs You row opened in place).
     var showsTitle = true
-    /// Later and Don't handle under the options (the Needs You tray), as `BriefAcceptRow` has them for a decision.
+    /// Later and Don't handle in the ⋯ (the Needs You tray), as `BriefAcceptRow` has them for a decision.
     var deferrable = false
+    /// After Ask in Main Chat opened the main chat: the tray or the board steps aside for it.
+    var openedChat: (() -> Void)? = nil
     var answers: DecisionAnswers = .shared
-    /// Complete Directly (#3038) goes through the briefing's actions, as `BriefAcceptRow`'s button does.
+    /// A Complete Directly the row's round had under way (#3038, as `BriefAcceptRow`'s button): the row waits for it.
     var actions: BriefActions = .shared
+    @State private var showSecondOpinion = false
+
+    private var secondOpinionEnabled: Bool {
+        AppModel.shared.features(group).contains(CrossModelReviewWire.secondOpinionFeature)
+    }
 
     private var options: [TodoAsk.Option] { ask.decisionOptions }
+    /// Later, Don't handle, Ask in Main Chat and Other…, as the hub declares them (`CardActions`).
+    private var secondary: CardActions.Decision {
+        CardActions.decision(ask.card, todo: todo, tray: deferrable, options: true)
+    }
     private var state: DecisionAnswers.State? { answers.state(todo: todo.id, ask: ask, group: group) }
     private var armed: Int? { answers.armedOption(todo: todo.id, ask: ask, group: group) }
     /// Complete Directly's request for this round, or what it came to.
@@ -181,70 +380,48 @@ struct DecisionRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                Text(ask.questionLine)
-                    .font(Theme.Font.secondaryMedium)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                    .accessibilityIdentifier("decision.question")
-                if let background = ask.background, !background.isEmpty {
-                    Text(background)
-                        .font(Theme.Font.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .accessibilityIdentifier("decision.background")
-                }
-                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                    ForEach(Array(options.enumerated()), id: \.offset) { index, option in
-                        leads(option, recommended: index == 0)
-                    }
-                }
-                .padding(.top, Theme.Space.xxs)
-                if let waits = DecisionWaitingLines.line(for: ask) {
-                    Text(waits)
-                        .font(Theme.Font.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("decision.default")
-                }
+                // Keyed by round (`ask.askedAt`) so reusing a row on the same `todo.id` recreates
+                // `@State` (`expanded`, `cuts`) and every `ClampMeasure` even when a new round has
+                // the exact same measured height as the previous one.
+                DecisionRowTextBody(ask: ask, options: options)
+                    .id(ask.askedAt)
+                TodoCardLinks(links: ask.links, legacy: ask.link)
                 // Held for the briefing (#5803): nothing was pushed for it, which is why it did not ring.
                 if ask.isForBriefing, state?.ended != true { BriefHeldMark(id: todo.id) }
                 footer.padding(.top, Theme.Space.xs)
-                if deferrable, state?.ended != true, completion == nil || completion == .busy {
-                    DecisionDeferButtons(todo: todo, busy: busy)
+                if secondOpinionEnabled, state?.ended != true {
+                    if showSecondOpinion {
+                        SecondOpinionPanel(
+                            target: .decision(todo: todo, ask: ask),
+                            group: group,
+                            manager: AppModel.shared.itemManager(todo.manager),
+                            autoRun: true
+                        ) {
+                            withAnimation(Theme.Motion.standard) { showSecondOpinion = false }
+                        }
+                    } else {
+                        Button {
+                            Haptics.tap()
+                            withAnimation(Theme.Motion.standard) { showSecondOpinion = true }
+                        } label: {
+                            Label("Second opinion", systemImage: Theme.Icon.reviewChanges)
+                                .font(Theme.Font.captionStrong)
+                                .foregroundStyle(Theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy)
+                        .accessibilityIdentifier("decision.second-opinion.\(todo.id)")
+                    }
                 }
                 // A go-ahead the owner gave three times carries a suggested rule (#5802), under the row as on
                 // `BriefAcceptRow`.
                 RuleSuggestionLine(suggestion: ask.suggestion, card: .todo(todo.id, round: ask.askedAt), group: group)
             }
             .padding(.vertical, Theme.Space.xs)
+            .onChange(of: todo.id) { _, _ in showSecondOpinion = false }
+            .onChange(of: ask.askedAt) { _, _ in showSecondOpinion = false }
             .accessibilityElement(children: .contain)
         }
-    }
-
-    /// An option and what choosing it leads to, the recommended one marked.
-    private func leads(_ option: TodoAsk.Option, recommended: Bool) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.flush) {
-            // The tag beside the label while both fit on its line, under it when not: beside a long label or at the
-            // large text sizes the tag kept its width and squeezed the label to a character a line.
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
-                    optionLabel(option)
-                    if recommended { RecommendedTag() }
-                }
-                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                    optionLabel(option)
-                    if recommended { RecommendedTag() }
-                }
-            }
-            if let leadsTo = option.leadsTo, !leadsTo.isEmpty {
-                Text(leadsTo).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private func optionLabel(_ option: TodoAsk.Option) -> some View {
-        Text(option.label).font(Theme.Font.captionStrong).lineLimit(2).fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: Answers
@@ -255,6 +432,17 @@ struct DecisionRow: View {
             outcome(text)
         case .alreadyHandled?:
             outcome(String(localized: "Already handled"))
+        case .chosen(let text)?:
+            // V1: held on this device, then sent; Undo while it is held.
+            AskChosenLine(text: text, undo: answers.canUndo(todo: todo.id, round: ask.askedAt, group: group)
+                ? { _ = answers.undo(todo: todo.id, round: ask.askedAt, group: group) } : nil)
+                .accessibilityIdentifier("decision.chosen.\(todo.id)")
+        case .elsewhere?:
+            AskChosenLine(text: String(localized: "Answered elsewhere [To-dos Answers]"), elsewhere: true)
+                .accessibilityIdentifier("decision.elsewhere.\(todo.id)")
+        case .unsure?:
+            AskChosenLine(text: String(localized: "Not sure your answer went through [To-dos Answers]"), elsewhere: true)
+                .accessibilityIdentifier("decision.unsure.\(todo.id)")
         case .busy?, .sentBack?, nil:
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 // A fixed answer was given ("Tell Me the Background First"): the decision still waits, and can still
@@ -302,25 +490,41 @@ struct DecisionRow: View {
     }
 
     /// The options as buttons (`buttonIndices`), "Other…", and the menu with the rest; each a finger's height
-    /// (`buttonLabelHeight`), as `BriefAcceptRow`'s buttons and Later / Don't handle under them are.
+    /// (`buttonLabelHeight`), as `BriefAcceptRow`'s buttons and Later / Don't handle beside them are.
     @ViewBuilder private func controls(shown: Int) -> some View {
         let indices = buttonIndices(shown: shown)
+        let secondary = secondary
         ForEach(indices, id: \.self) { index in
             optionButton(options[index], index: index)
         }
-        Button {
-            if let open { open() } else { TasksStore.shared.detailTask = todo.id }
-        } label: {
-            Text("Other…").lineLimit(1).buttonLabelHeight()
+        if secondary.writeOther != nil {
+            Button {
+                if let open { open() } else { TasksStore.shared.detailTask = todo.id }
+            } label: {
+                Text("Other…").lineLimit(1).buttonLabelHeight()
+            }
+            .font(Theme.Font.captionStrong)
+            .themedButton()
+            .fixedSize()
+            .disabled(busy)
+            .accessibilityLabel(String(localized: "Open \(todo.title) to answer another way"))
+            .accessibilityIdentifier("decision.other.\(todo.id)")
         }
-        .font(Theme.Font.captionStrong)
-        .themedButton()
-        .fixedSize()
-        .disabled(busy)
-        .accessibilityLabel(String(localized: "Open \(todo.title) to answer another way"))
-        .accessibilityIdentifier("decision.other.\(todo.id)")
+        if Self.hasMenu(secondary, options: options.count, shown: indices.count, responses: !ask.fixedResponses.isEmpty)
+            || completion == .busy
+            || secondOpinionEnabled {
+            more(secondary, without: indices)
+        }
+    }
+
+    /// Whether the ⋯ has anything in it: something put aside, another way to answer, or an option with no button.
+    static func hasMenu(_ secondary: CardActions.Decision, options: Int, shown: Int, responses: Bool) -> Bool {
+        secondary.later != nil || secondary.dismiss != nil || secondary.askInMain != nil || responses || shown < options
+    }
+
+    private func more(_ secondary: CardActions.Decision, without indices: [Int]) -> some View {
         Menu {
-            menuItems(without: indices)
+            menuItems(secondary, without: indices)
         } label: {
             // An icon-only themed button takes its glyph's size (docs/lessons/ios.md): a line of the buttons' own
             // text gives it their height, and the icon token its width. While Complete Directly is out it spins.
@@ -362,9 +566,65 @@ struct DecisionRow: View {
         .accessibilityIdentifier(armed == index ? "decision.option.\(index).armed" : "decision.option.\(index)")
     }
 
-    /// The options that have no button, each with what it leads to; the fixed answers, each with what it does; and
-    /// Complete Directly (#3038), which ends the task without sending anything to its agent.
-    @ViewBuilder private func menuItems(without shown: [Int]) -> some View {
+    /// **Put It Aside** where the row has Later or Don't handle (the Needs You tray), then **Answer Another Way** (titled
+    /// only after the first): Ask in Main Chat, the fixed answers, each with what it does, and the options that have no
+    /// button, each with what it leads to (the web's order, #23314).
+    @ViewBuilder private func menuItems(_ secondary: CardActions.Decision, without shown: [Int]) -> some View {
+        let aside = secondary.later != nil || secondary.dismiss != nil
+        if aside {
+            Section(String(localized: "Put It Aside")) {
+                if secondary.later != nil {
+                    Button {
+                        withAnimation(Theme.Motion.state) { TasksStore.shared.laterDecision(todo) }
+                    } label: {
+                        Text("Later [Task Views 9d2ca2]")
+                    }
+                    .disabled(TasksStore.shared.busyDecisions.contains(todo.id))
+                }
+                if let dismiss = secondary.dismiss {
+                    Button {
+                        Task { await TasksStore.shared.dismissDecision(todo) }
+                    } label: {
+                        Text("Do not handle [Task Draft]")
+                    }
+                    .disabled(dismiss.disabled || TasksStore.shared.busyDecisions.contains(todo.id))
+                }
+            }
+        }
+        if aside {
+            Section(String(localized: "Answer Another Way")) { anotherWay(secondary, without: shown) }
+        } else {
+            anotherWay(secondary, without: shown)
+        }
+        if secondOpinionEnabled {
+            Section {
+                Button {
+                    withAnimation(Theme.Motion.standard) { showSecondOpinion.toggle() }
+                } label: {
+                    Label(showSecondOpinion ? String(localized: "Hide") : String(localized: "Second opinion"),
+                          systemImage: showSecondOpinion ? Theme.Icon.close : Theme.Icon.reviewChanges)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func anotherWay(_ secondary: CardActions.Decision, without shown: [Int]) -> some View {
+        if secondary.askInMain != nil {
+            Button {
+                if AskAboutDecision.open(todo, ask: ask) { openedChat?() }
+            } label: {
+                Text("Ask in Main Chat")
+                Text("Talk it over with Persona in the main chat first")
+            }
+        }
+        ForEach(ask.fixedResponses, id: \.self) { response in
+            Button {
+                Task { await answers.respond(response, to: ask, todo: todo.id, group: group) }
+            } label: {
+                Text(Self.title(response))
+                Text(Self.detail(response))
+            }
+        }
         ForEach(options.indices.filter { !shown.contains($0) }, id: \.self) { index in
             let option = options[index]
             Button {
@@ -372,26 +632,6 @@ struct DecisionRow: View {
             } label: {
                 Text(label(option, index: index))
                 if let leadsTo = option.leadsTo, !leadsTo.isEmpty { Text(leadsTo) }
-            }
-        }
-        let responses = ask.fixedResponses
-        if !responses.isEmpty {
-            Section {
-                ForEach(responses, id: \.self) { response in
-                    Button {
-                        Task { await answers.respond(response, to: ask, todo: todo.id, group: group) }
-                    } label: {
-                        Text(Self.title(response))
-                        Text(Self.detail(response))
-                    }
-                }
-            }
-        }
-        Section {
-            Button {
-                Task { await actions.completeDirectly(ask.row(for: todo), group: group) }
-            } label: {
-                Text("Complete Directly")
             }
         }
     }
@@ -413,38 +653,38 @@ struct DecisionRow: View {
     }
 }
 
-/// Later (this app session) and Don't handle (kept by the hub, undoable) under a decision's options in the Needs You
-/// tray (docs/design/task-cards.md D9): the same two buttons `BriefAcceptRow` has for a decision without options.
-private struct DecisionDeferButtons: View {
-    var todo: TodoItem
-    /// An answer of the row is out.
-    var busy: Bool
-    private var store: TasksStore { .shared }
-
-    var body: some View {
-        let waiting = busy || store.busyDecisions.contains(todo.id)
-        FlowLayoutRow(spacing: Theme.Space.s) {
-            Button {
-                withAnimation(Theme.Motion.state) { store.laterDecision(todo) }
-            } label: {
-                Text("Later [Task Views 9d2ca2]").lineLimit(1).buttonLabelHeight()
-            }
-            .font(Theme.Font.captionStrong)
-            .themedButton()
-            .disabled(waiting || TasksStore.decisionKey(todo) == nil)
-            .accessibilityLabel(String(localized: "Later: \(todo.title)"))
-            .accessibilityIdentifier("decision.later.\(todo.id)")
-            Button {
-                Task { await store.dismissDecision(todo) }
-            } label: {
-                Text("Do not handle [Task Draft]").lineLimit(1).buttonLabelHeight()
-            }
-            .font(Theme.Font.captionStrong)
-            .themedButton()
-            .disabled(waiting || todo.decisionReview == nil)
-            .accessibilityLabel(String(localized: "Don't handle: \(todo.title)"))
-            .accessibilityIdentifier("decision.dismiss.\(todo.id)")
+/// Ask in Main Chat on a task decision (#24224; the web's `useAskAboutDecision`, #14880): the decision as context in
+/// the main chat's composer (its question, its options with what each leads to, the recommendation, and a word to
+/// Persona to talk it over and leave the decision open), then the main chat with its keyboard up. Nothing is sent.
+@MainActor enum AskAboutDecision {
+    /// False when there is no main chat to open (the hub has not set one up yet), said in a toast.
+    @discardableResult
+    static func open(_ todo: TodoItem, ask: TodoAsk, model: AppModel = .shared) -> Bool {
+        guard let main = model.assistantMain else {
+            model.toast = Toast(String(localized: "Persona's main chat isn't set up yet"), style: .error)
+            return false
         }
+        let ref = context(todo, ask: ask)
+        var refs = model.composerContexts[main] ?? []
+        // Asked twice, the decision is over the box once.
+        if !refs.contains(where: { $0.url == ref.url && $0.text == ref.text }) { refs.append(ref) }
+        model.composerContexts[main] = refs
+        Haptics.tap()
+        model.openAssistantConversation(main)
+        model.composerFocus = main
+        return true
+    }
+
+    /// The decision as the composer's context block: it opens the to-do (`persona://task/`), as the @ menu's to-do does.
+    nonisolated static func context(_ todo: TodoItem, ask: TodoAsk) -> ContextRef {
+        let options = ask.decisionOptions
+        let lines = options.map { o in o.leadsTo.map { $0.isEmpty ? "- \(o.label)" : "- \(o.label): \($0)" } ?? "- \(o.label)" }
+        let recommended = [ask.recommend, options.first?.label].compactMap { $0 }.first { !$0.isEmpty }
+        let text = ([ask.questionLine, ""] + lines
+            + (recommended.map { ["", String(localized: "Recommended: \($0)")] } ?? [])
+            + ["", String(localized: "The owner is asking about this pending decision. Explain the background or consequences and leave it open until the owner explicitly decides in a separate message or on the card.")])
+            .joined(separator: "\n")
+        return ContextRef(kind: "context", title: String(localized: "To-do · \(todo.title)"), url: "persona://task/\(todo.id)", text: text)
     }
 }
 
@@ -471,5 +711,103 @@ private struct DecisionDeferButtons: View {
         if lines.count >= 64 { lines.removeAll() }
         lines[key] = Line(text: text)
         return text
+    }
+}
+
+/// Expandable text body of `DecisionRow` (question, background, option labels/leadsTo, waiting line, and toggle).
+/// Isolated as its own view so `.id(ask.askedAt)` resets both `@State` and every `ClampMeasure` on a new round.
+private struct DecisionRowTextBody: View {
+    var ask: TodoAsk
+    var options: [TodoAsk.Option]
+    @State private var expanded = false
+    /// Clamped field ids whose natural height exceeds their collapsed line limit at the current width and Dynamic Type size.
+    @State private var cuts: Set<Int> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            Text(ask.questionLine)
+                .font(Theme.Font.secondaryMedium)
+                .lineLimit(expanded ? nil : 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .background { ClampMeasure(text: AttributedString(ask.questionLine), lines: 5, font: Theme.Font.secondaryMedium, id: 0, cuts: $cuts) }
+                .textSelection(.enabled)
+                .accessibilityIdentifier("decision.question")
+            if let background = ask.background, !background.isEmpty {
+                Text(background)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(expanded ? nil : 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background { ClampMeasure(text: AttributedString(background), lines: 2, font: Theme.Font.caption, id: 1, cuts: $cuts) }
+                    .accessibilityIdentifier("decision.background")
+            }
+            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                    leads(option, index: index, recommended: index == 0)
+                }
+            }
+            .padding(.top, Theme.Space.xxs)
+            if let waits = DecisionWaitingLines.line(for: ask) {
+                Text(waits)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(expanded ? nil : 3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background { ClampMeasure(text: AttributedString(waits), lines: 3, font: Theme.Font.caption, id: 2, cuts: $cuts) }
+                    .accessibilityIdentifier("decision.default")
+            }
+            if !cuts.isEmpty || expanded {
+                Button {
+                    expanded.toggle()
+                } label: {
+                    Text(expanded ? String(localized: "Show less") : String(localized: "Show full text"))
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("decision.expand")
+            }
+        }
+    }
+
+    /// An option and what choosing it leads to, the recommended one marked.
+    private func leads(_ option: TodoAsk.Option, index: Int, recommended: Bool) -> some View {
+        let labelId = 10 + index * 2
+        let leadsId = labelId + 1
+        return VStack(alignment: .leading, spacing: Theme.Space.flush) {
+            // The tag beside the label while both fit on its line, under it when not: beside a long label or at the
+            // large text sizes the tag kept its width and squeezed the label to a character a line.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
+                    optionLabel(option, clampId: labelId)
+                    if recommended { RecommendedTag() }
+                }
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    optionLabel(option, clampId: labelId)
+                    if recommended { RecommendedTag() }
+                }
+            }
+            if let leadsTo = option.leadsTo, !leadsTo.isEmpty {
+                Text(leadsTo)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(expanded ? nil : 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background { ClampMeasure(text: AttributedString(leadsTo), lines: 2, font: Theme.Font.caption, id: leadsId, cuts: $cuts) }
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func optionLabel(_ option: TodoAsk.Option, clampId: Int) -> some View {
+        Text(option.label)
+            .font(Theme.Font.captionStrong)
+            .lineLimit(expanded ? nil : 2)
+            .fixedSize(horizontal: false, vertical: true)
+            .background { ClampMeasure(text: AttributedString(option.label), lines: 2, font: Theme.Font.captionStrong, id: clampId, cuts: $cuts) }
     }
 }

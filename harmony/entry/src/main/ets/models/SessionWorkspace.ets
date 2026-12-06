@@ -1,8 +1,52 @@
+import { util } from '@kit.ArkTS';
+import { FolderCrumb, folderCrumbs, parentFolder, joinedFilePath, isWithinFolderPath, duplicateTargetName } from './WorkspaceBrowser';
 import { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
 import { segment } from './HubRepository';
 import { HubTransport, HttpFailure } from '../platform/HubTransport';
 import { FileTransfer, transferMachineTrustedOnline } from './FileTransfer';
+import type { FileInfoData } from '../core/FilePermissions';
+import { parseFileInfoResponse } from '../core/FilePermissions';
+import type { TerminalControlState } from '../core/TerminalFit';
+import {
+  buildTerminalSubscribePayload,
+  canSendTerminalKeysFallback
+} from '../core/TerminalFit';
+import type {
+  FileConflictDetail,
+  FileEditEligibility,
+  FileOperationStatus,
+  FileZipResult,
+  MachineFilePreviewResult,
+  NormalizedEditText,
+  ResolvedMachineFilePath
+} from '../core/RemoteFileEdit';
+import {
+  FILE_EDIT_MAX_BYTES,
+  MACHINE_FILE_SENSITIVE_CONFIRM_CODE,
+  buildFileMkdirPayload,
+  checkFileEditEligibility,
+  copyFileName,
+  normalizeEditText,
+  parseFileConflictDetail,
+  parseFileOperationStatus,
+  parseFileZipResponse,
+  parseMachineFilePreviewResponse,
+  resolveMachineFilePath,
+  restoreEditText,
+  sha256HexUtf8,
+  splitMkdirTarget
+} from '../core/RemoteFileEdit';
+import type { ArchiveListing } from '../core/FileArchive';
+import {
+  FILE_ARCHIVE_FEATURE,
+  buildArchiveEntryPath,
+  buildArchiveListPath,
+  demoArchiveEntryData,
+  demoArchiveListing,
+  isArchiveFile,
+  parseArchiveListResponse
+} from '../core/FileArchive';
 
 const TRANSFER_LIMIT: number = 32 * 1024 * 1024;
 const TERMINAL_COLS_MIN: number = 10;
@@ -10,11 +54,68 @@ const TERMINAL_COLS_MAX: number = 240;
 const TERMINAL_ROWS_MIN: number = 4;
 const TERMINAL_ROWS_MAX: number = 100;
 
+function decodeBase64ToBytes(raw: string): Uint8Array {
+  const clean = raw.replace(/[\r\n\s]+/g, '');
+  if (!clean) return new Uint8Array(0);
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const lookup = new Int16Array(128).fill(-1);
+  for (let i = 0; i < alphabet.length; i++) lookup[alphabet.charCodeAt(i)] = i;
+  let padding = 0;
+  if (clean.endsWith('==')) padding = 2;
+  else if (clean.endsWith('=')) padding = 1;
+  const outLen = Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+  const out = new Uint8Array(outLen);
+  let pos = 0;
+  for (let i = 0; i + 3 < clean.length; i += 4) {
+    const c0 = clean.charCodeAt(i);
+    const c1 = clean.charCodeAt(i + 1);
+    const c2 = clean.charCodeAt(i + 2);
+    const c3 = clean.charCodeAt(i + 3);
+    const v0 = c0 < 128 ? lookup[c0] : -1;
+    const v1 = c1 < 128 ? lookup[c1] : -1;
+    const v2 = c2 === 61 ? 0 : c2 < 128 ? lookup[c2] : -1;
+    const v3 = c3 === 61 ? 0 : c3 < 128 ? lookup[c3] : -1;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return new Uint8Array(0);
+    const triplet = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    if (pos < outLen) out[pos++] = (triplet >> 16) & 0xff;
+    if (pos < outLen) out[pos++] = (triplet >> 8) & 0xff;
+    if (pos < outLen) out[pos++] = triplet & 0xff;
+  }
+  return out;
+}
+
+function encodeUtf8String(text: string): Uint8Array {
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+        i++;
+      }
+    }
+    if (cp < 0x80) bytes.push(cp);
+    else if (cp < 0x800) { bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)); }
+    else if (cp < 0x10000) { bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
+    else { bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
+  }
+  return new Uint8Array(bytes);
+}
+
+function needsBinaryPreviewBytes(name: string, mime: string): boolean {
+  const lowerMime = mime.split(';')[0].trim().toLowerCase();
+  if (lowerMime.startsWith('audio/') || (lowerMime.startsWith('image/') && lowerMime !== 'image/svg+xml')) return true;
+  return /\.(mp3|m4a|aac|wav|flac|aif|aiff|caf|m4b|oga|ogg|opus|png|jpe?g|gif|webp|bmp)$/i.test(name);
+}
+
 export class WorkspaceEntry {
   name: string = '';
   path: string = '';
   directory: boolean = false;
   symlink: boolean = false;
+  linkTarget: string = '';
+  linkBroken: boolean = false;
   size: number = 0;
   mtime: string = '';
   ignored: boolean = false;
@@ -83,6 +184,34 @@ export interface DownloadedWorkspaceFile {
   contentType: string;
 }
 
+export interface QuickFileWriteOutcome {
+  ok: boolean;
+  status: number;
+  conflict?: FileConflictDetail;
+  path: string;
+  revision: string;
+  mtime: string;
+  error: string;
+}
+
+export interface MachineFileSaveOutcome {
+  ok: boolean;
+  status: number;
+  sensitiveConfirmationRequired: boolean;
+  sensitiveReason: string;
+  conflict?: FileConflictDetail;
+  revision: string;
+  mtime: string;
+  sha256: string;
+  error: string;
+}
+
+export interface MachineFilePreviewOutcome {
+  ok: boolean;
+  preview?: MachineFilePreviewResult;
+  error: string;
+}
+
 function query(parts: string[]): string { return parts.join('&'); }
 
 function blankGrid(cols: number, rows: number): string[][] {
@@ -140,6 +269,14 @@ export class SessionWorkspace {
   @Trace cwd: string = '';
   @Trace currentPath: string = '';
   @Trace entries: WorkspaceEntry[] = [];
+  @Trace folderBack: string[] = [];
+  @Trace folderForward: string[] = [];
+  @Trace findNames: string[] = [];
+  @Trace findRoot: string = '';
+  @Trace findBusy: boolean = false;
+  @Trace findError: string = '';
+  @Trace findTruncated: boolean = false;
+  private findEpoch: number = 0;
   @Trace fileBusy: boolean = false;
   @Trace fileReadBusy: boolean = false;
   @Trace fileError: string = '';
@@ -151,13 +288,46 @@ export class SessionWorkspace {
   @Trace selectedFileMime: string = '';
   @Trace selectedFileText: string = '';
   @Trace selectedFileIsText: boolean = false;
+  @Trace selectedFileBase64: string = '';
+  @Trace selectedFileBytes: ArrayBuffer | undefined = undefined;
+  @Trace selectedFileBytesBusy: boolean = false;
   @Trace fileOffset: number = 0;
   @Trace fileNext: number = 0;
   @Trace fileHasMore: boolean = false;
+  @Trace selectedFileRevision: string = '';
+  @Trace selectedFileMtime: string = '';
+  @Trace selectedFileSha256: string = '';
+  @Trace fileOperation: FileOperationStatus | undefined = undefined;
+  @Trace fileOperationBusy: boolean = false;
+  @Trace lastZipResult: FileZipResult | undefined = undefined;
   @Trace gitBusy: boolean = false;
   @Trace gitError: string = '';
   @Trace gitStatus: Record<string, Object> = {};
+  @Trace gitPrAnswer: Record<string,Object> = {};
+  @Trace gitPrError: string = '';
+  @Trace gitPrBusy: boolean = false;
+  private gitPrKey: string = '';
+  private gitPrEpoch: number = 0;
+  @Trace gitStashBusy: boolean = false;
+  @Trace gitStashError: string = '';
+  private gitStashEpoch: number = 0;
+  @Trace private fileGitMarks: Map<string,string> = new Map<string,string>();
+  private fileGitEpoch: number = 0;
   @Trace gitFiles: WorkspaceGitFile[] = [];
+  @Trace gitCommits: Record<string,Object>[] = [];
+  @Trace gitMoreCommits: boolean = false;
+  @Trace gitHistoryBusy: boolean = false;
+  @Trace gitHistoryError: string = '';
+  @Trace gitCommitHash: string = '';
+  @Trace gitShow: Record<string,Object> = {};
+  @Trace gitShowBusy: boolean = false;
+  @Trace gitShowError: string = '';
+  private gitFirst: string = '';
+  private gitSkip: number = 0;
+  private gitStatusEpoch: number = 0;
+  private gitHistoryEpoch: number = 0;
+  private gitShowEpoch: number = 0;
+  private gitDiffEpoch: number = 0;
   @Trace gitDiff: string = '';
   @Trace gitDiffError: string = '';
   @Trace gitDiffBusy: boolean = false;
@@ -166,6 +336,7 @@ export class SessionWorkspace {
   @Trace gitDiffTruncated: boolean = false;
   @Trace gitWriteBusy: boolean = false;
   @Trace gitWriteState: string = 'idle';
+  @Trace gitPullState: string = '';
   @Trace gitWriteError: string = '';
   @Trace gitBranches: WorkspaceBranch[] = [];
   @Trace gitStashes: Record<string, Object>[] = [];
@@ -175,12 +346,10 @@ export class SessionWorkspace {
   @Trace fileWriteError: string = '';
   @Trace fileConflictName: string = '';
   @Trace trashUndo: WorkspaceTrashItem[] = [];
-  @Trace screenText: string = '';
-  @Trace screenError: string = '';
-  @Trace screenBusy: boolean = false;
-  @Trace screenKeyBusy: boolean = false;
-  @Trace screenControlRequested: boolean = false;
-  @Trace screenRevision: number = 0;
+  @Trace terminalTextMode: boolean = false;
+  @Trace textKeyBusy: boolean = false;
+  private textPollBusy: boolean = false;
+  private textControlLease: number = 0;
   @Trace previewServers: WorkspacePreviewServer[] = [];
   @Trace previewError: string = '';
   @Trace previewState: string = 'idle';
@@ -195,6 +364,11 @@ export class SessionWorkspace {
   @Trace terminalError: string = '';
   @Trace terminalControlState: string = 'off';
   @Trace terminalControlRequested: boolean = false;
+  @Trace terminalFitted: boolean = false;
+  @Trace terminalFittable: boolean = false;
+  @Trace terminalFitCols: number = 0;
+  @Trace terminalFitRows: number = 0;
+  @Trace terminalTakenBack: boolean = false;
   @Trace terminalCols: number = 80;
   @Trace terminalRows: number = 24;
   @Trace terminalGridCols: number = 80;
@@ -216,6 +390,7 @@ export class SessionWorkspace {
   private visible: boolean = false;
   private connectionReady: boolean = false;
   private terminalSubscribed: boolean = false;
+  private terminalAskedFit: boolean = false;
   private terminalEpoch: string = '';
   private terminalSeq: number = 0;
   private terminalGrid: string[][] = blankGrid(80, 24);
@@ -226,7 +401,6 @@ export class SessionWorkspace {
   private terminalOscEscape: boolean = false;
   private terminalPending: Uint8Array = new Uint8Array(0);
   private terminalPollTimer: number = -1;
-  private screenPollTimer: number = -1;
   private previewPollTimer: number = -1;
   private fsRefreshTimer: number = -1;
   private revision: number = 0;
@@ -255,19 +429,23 @@ export class SessionWorkspace {
     const manager = row.manager || model.profile.manager;
     this.fileTransfer.bind(model, machine, manager);
     this.cwd = cwd;
-    this.currentPath = cwd;
+    this.currentPath = cwd; this.folderBack = []; this.folderForward = []; this.resetFileFind();
     this.entries = [];
     this.fileBusy = false; this.fileReadBusy = false;
-    this.gitStatus = {};
+    this.gitPrKey=''; this.gitPrEpoch++; this.gitPrAnswer={}; this.gitPrError=''; this.gitPrBusy=false;
+    this.gitStashEpoch++; this.gitStashError=''; this.gitStashBusy=false; this.fileGitEpoch++; this.fileGitMarks=new Map<string,string>();
+    this.gitStatus = {}; this.gitFirst = ''; this.gitSkip = 0; this.gitCommits = []; this.gitMoreCommits = false;
+    this.gitHistoryError = ''; this.gitHistoryBusy = false; this.gitHistoryEpoch++; this.closeGitShow(); this.closeGitDiff();
     this.gitFiles = [];
     this.gitBusy = false; this.gitDiffBusy = false;
     this.gitBranches = [];
     this.gitStashes = [];
-    this.gitWriteBusy = false; this.gitWriteState = 'idle'; this.gitWriteError = '';
+    this.gitWriteBusy = false; this.gitWriteState = 'idle'; this.gitWriteError = ''; this.gitPullState = '';
     this.fileWriteBusy = false; this.fileWriteState = 'idle'; this.fileWriteError = ''; this.fileConflictName = ''; this.trashUndo = [];
+    this.selectedFileRevision = ''; this.selectedFileMtime = ''; this.selectedFileSha256 = '';
+    this.fileOperation = undefined; this.fileOperationBusy = false; this.lastZipResult = undefined;
     this.fileError = '';
     this.gitError = '';
-    this.screenText = ''; this.screenError = ''; this.screenRevision = 0; this.screenBusy = false; this.screenControlRequested = false;
     this.previewServers = []; this.previewError = ''; this.previewState = 'idle'; this.previewFrame = undefined;
     this.previewMessage = ''; this.previewPort = 0; this.previewPath = '/'; this.previewName = '';
     this.previewExternalUrl = '';
@@ -342,13 +520,65 @@ export class SessionWorkspace {
   }
 
   canEditFiles(): boolean {
-    return this.current() && this.visible && this.tab === 0 && this.feature('file_edit') &&
-      this.machineTrustedOnline() && this.sessionWritable() && !this.fileWriteBusy && !this.hasPendingFilesEdit();
+    return this.current() && this.visible && this.tab === 0 && (this.model?.demo === true ||
+      this.feature('file_edit') && this.machineTrustedOnline() && this.sessionWritable()) &&
+      !this.fileWriteBusy && !this.hasPendingFilesEdit();
   }
 
-  canWriteGit(): boolean {
-    return this.current() && this.visible && this.tab === 1 && this.feature('git_write') &&
-      this.machineTrustedOnline() && this.sessionWritable() && Wire.bool(this.gitStatus, 'is_repo') && !this.gitWriteBusy && !this.hasPendingGitWrite();
+  canWriteTextFiles(): boolean {
+    return this.current() && this.visible && (this.tab === 0 || this.fileSheetOpen) &&
+      (this.model?.demo === true || this.feature('file_write') && this.machineTrustedOnline() && this.sessionWritable()) &&
+      !this.fileWriteBusy && !this.hasPendingFilesEdit();
+  }
+
+  canMkdirFiles(): boolean {
+    return this.current() && this.visible && this.tab === 0 &&
+      (this.model?.demo === true || (this.feature('file_mkdir') || this.feature('file_write') || this.feature('file_edit')) &&
+        this.machineTrustedOnline() && this.sessionWritable()) && !this.fileWriteBusy && !this.hasPendingFilesEdit();
+  }
+
+  canCopyFiles(): boolean {
+    return this.current() && this.visible && this.tab === 0 &&
+      (this.model?.demo === true || (this.feature('file_copy') || this.feature('file_write') || this.feature('file_edit')) &&
+        this.machineTrustedOnline() && this.sessionWritable()) && !this.fileWriteBusy && !this.hasPendingFilesEdit();
+  }
+
+  canZipFiles(): boolean {
+    return this.current() && this.visible && this.tab === 0 &&
+      (this.model?.demo === true || this.feature('file_zip') && this.machineTrustedOnline()) && !this.fileOperationBusy;
+  }
+
+  canPreviewArchives(): boolean {
+    return this.current() && (this.model?.demo === true || this.feature(FILE_ARCHIVE_FEATURE));
+  }
+
+  isSelectedFileArchive(): boolean {
+    return !!this.selectedFile && isArchiveFile(this.selectedFileName || this.selectedFile);
+  }
+
+  fileEditEligibility(): FileEditEligibility {
+    return checkFileEditEligibility(
+      this.selectedFileIsText ? this.selectedFileText : undefined,
+      this.selectedFileSize,
+      this.fileTruncated,
+      this.fileNext
+    );
+  }
+
+  private writableGitTarget(): boolean {
+    return this.current() && this.visible && this.tab===1 && this.machineTrustedOnline() && this.sessionWritable() &&
+      Wire.bool(this.gitStatus,'is_repo') && !this.gitWriteBusy && !this.hasPendingGitWrite();
+  }
+
+  canWriteGit(): boolean { return this.writableGitTarget() && this.feature('git_write'); }
+
+  canPullGit(): boolean {
+    return this.writableGitTarget() && !this.gitHistoryBusy && !!Wire.text(this.gitStatus,'branch') &&
+      !!Wire.text(this.gitStatus,'upstream') && !Wire.bool(this.gitStatus,'gone');
+  }
+
+  hasGitPullIssue(): boolean {
+    return this.gitPullState==='failed' || this.gitPullState==='pending' || this.gitPullState==='unknown';
   }
 
   canUsePreview(): boolean {
@@ -357,15 +587,6 @@ export class SessionWorkspace {
 
   canStartPreview(): boolean {
     return this.canUsePreview() && this.sessionWritable() && !this.hasPending(this.requestPath('/preview/start'));
-  }
-
-  canControlScreen(): boolean {
-    if (!this.current() || !this.visible || this.tab !== 3 || this.screenKeyBusy || this.hasPending(this.screenKeysPath()) ||
-      !this.machineTrustedOnline() || !this.sessionWritable()) return false;
-    const data = this.model?.selected.data();
-    const caps = data ? Wire.object(data, 'capabilities') : Wire.payload([], []);
-    const sourced = !!data && !!Wire.text(data, 'source_kind');
-    return !sourced || Wire.bool(caps, 'terminal');
   }
 
   private hasPending(path: string): boolean {
@@ -380,7 +601,7 @@ export class SessionWorkspace {
   private hasPendingFilesEdit(): boolean {
     const prefix = this.requestPath('/files/');
     const records = this.model?.repo().mutations?.blocked() || [];
-    return records.some((record) => record.method === 'POST' && record.path.startsWith(prefix));
+    return records.some((record) => ['POST', 'PUT'].includes(record.method) && record.path.startsWith(prefix));
   }
 
   private hasPendingUpload(): boolean {
@@ -395,14 +616,15 @@ export class SessionWorkspace {
     return records.some((record) => record.method === 'POST' && record.path.startsWith(prefix));
   }
 
-  private async request(path: string, method: string = 'GET', body: Record<string, Object> = {}): Promise<Record<string, Object>> {
+  private async request(path: string, method: string = 'GET', body: Record<string, Object> = {},
+    extraAdmission?: () => boolean, acknowledged?: (value:Record<string,Object>) => boolean): Promise<Record<string, Object>> {
     if (!this.current()) throw new Error('scope_changed');
     const model = this.model;
     if (!model || !model.connected || !this.connectionReady) throw new Error('offline');
     const revision = this.revision, target = this.ownerTarget, tab = this.tab;
     const admit = (): boolean => revision === this.revision && target === this.ownerTarget && tab === this.tab &&
-      this.visible && this.connectionReady && this.current() && model.connected;
-    return model.repo().call(path, method, body, '', admit);
+      this.visible && this.connectionReady && this.current() && model.connected && (!extraAdmission || extraAdmission());
+    return model.repo().call(path,method,body,'',admit,false,acknowledged);
   }
 
   private requestPath(suffix: string): string { return '/api/v1/machines/' + segment(this.machineId) + suffix; }
@@ -417,17 +639,18 @@ export class SessionWorkspace {
   }
 
   selectTab(value: number): void {
-    const next = Math.max(0, Math.min(4, value));
+    // Restored links to the former terminal snapshot tab now open the unified terminal.
+    const next = value === 3 ? 2 : Math.max(0, Math.min(4, value));
     if (next === this.tab && this.visible) return;
     if (next !== this.tab) {
       this.revision++;
-      this.fileListEpoch++;
-      this.fileBusy = false; this.fileReadBusy = false; this.gitBusy = false; this.gitDiffBusy = false; this.screenBusy = false;
-      this.screenKeyBusy = false;
+      this.gitStashEpoch++; this.gitStashBusy=false; this.gitPrEpoch++; if (this.gitPrBusy) this.gitPrKey=''; this.gitPrBusy=false;
+      this.fileListEpoch++; if (this.findBusy) this.resetFileFind();
+      this.gitStatusEpoch++; this.gitHistoryEpoch++; this.gitHistoryBusy=false; this.closeGitShow(); this.closeGitDiff();
+      this.fileBusy = false; this.fileReadBusy = false; this.gitBusy = false; this.gitDiffBusy = false;
       this.fileWriteBusy = false; this.gitWriteBusy = false;
     }
     if (this.tab === 2 && next !== 2) this.releaseTerminal(true);
-    if (this.tab === 3 && next !== 3) this.stopScreen(true);
     if (this.tab === 4 && next !== 4) this.closePreview();
     this.tab = next;
     if (this.visible) this.activateTab(next);
@@ -437,32 +660,103 @@ export class SessionWorkspace {
     if (!this.current()) return;
     if (value === 0) {
       this.releaseTerminal(true);
-      this.stopScreen(true); this.closePreview();
+      this.closePreview();
       this.sendFsWatch([this.currentPath || this.cwd], false);
       this.loadFiles();
+      this.loadFileGitMarks();
     } else if (value === 1) {
       this.releaseTerminal(true);
-      this.stopScreen(true); this.closePreview();
+      this.closePreview();
       this.sendFsWatch([], true);
       this.loadGit();
     } else if (value === 2) {
-      this.stopScreen(true); this.closePreview();
+      this.closePreview();
       this.sendFsWatch([], false);
       this.startTerminal(false);
-    } else if (value === 3) {
-      this.releaseTerminal(true); this.closePreview(); this.sendFsWatch([], false);
-      this.startScreenPoll();
     } else {
-      this.releaseTerminal(true); this.stopScreen(true); this.sendFsWatch([], false);
+      this.releaseTerminal(true); this.sendFsWatch([], false);
       this.loadPreviewServers();
     }
   }
 
-  async openPath(path: string): Promise<void> {
-    const value = path.trim();
-    if (!value || !this.current()) return;
-    this.currentPath = value;
+  private resetFileFind():void {
+    this.findEpoch++; this.findNames=[]; this.findRoot=''; this.findBusy=false; this.findTruncated=false; this.findError='';
+  }
+
+  private async browse(path:string):Promise<void> {
+    if (path !== this.currentPath) {
+      this.entries=[]; this.hasMoreEntries=false; this.fileError=''; this.resetFileFind(); this.sendFsWatch([],false);
+    }
+    this.currentPath=path;
     await this.loadFiles();
+  }
+
+  async openPath(path: string): Promise<void> {
+    const value=path.trim();
+    if (!value || !this.current() || !this.visible || this.tab !== 0) return;
+    if (value !== this.currentPath) {
+      this.folderBack=this.folderBack.concat([this.currentPath]).slice(-50); this.folderForward=[];
+    }
+    await this.browse(value);
+  }
+
+  async historyFolder(forward:boolean):Promise<void> {
+    if (!this.current() || !this.visible || this.tab !== 0) return;
+    const stack=forward ? this.folderForward : this.folderBack;
+    if (!stack.length) return;
+    const next=stack[stack.length-1];
+    if (forward) { this.folderForward=stack.slice(0,-1); this.folderBack=this.folderBack.concat([this.currentPath]).slice(-50); }
+    else { this.folderBack=stack.slice(0,-1); this.folderForward=this.folderForward.concat([this.currentPath]).slice(-50); }
+    await this.browse(next);
+  }
+
+  crumbs(): FolderCrumb[] {
+    const machine=this.model?.machines.find((row:ResourceRow) => row.id === this.machineId);
+    return folderCrumbs(this.currentPath,machine ? Wire.text(machine.data(),'home') : '',this.cwd);
+  }
+
+  fileGitMark(entry:WorkspaceEntry):string {
+    return this.fileGitMarks.get(entry.path.replace(/\\/g,'/')) || '';
+  }
+
+  async loadFileGitMarks():Promise<void> {
+    if (!this.current() || !this.visible || this.tab!==0 || !this.connectionReady) return;
+    const rev=this.revision, target=this.ownerTarget, epoch=++this.fileGitEpoch;
+    const live=():boolean => epoch===this.fileGitEpoch && this.activeRevision(rev,target,0);
+    try {
+      const state=await this.request(this.requestPath('/git/status?cwd='+segment(this.cwd)));
+      if (!live()) return;
+      const marks=new Map<string,string>(), root=Wire.text(state,'root').replace(/\\/g,'/').replace(/\/+$/,'');
+      if (root && Wire.bool(state,'is_repo')) {
+        for (const item of Wire.rows(state,'files')) {
+          const file=this.gitFile(item);
+          const components=file.path.replace(/\\/g,'/').split('/').filter((name:string) => !!name);
+          let current=root;
+          for (const name of components) {
+            current+='/'+name;
+            if (!marks.has(current)) marks.set(current,file.mark);
+          }
+        }
+      }
+      this.fileGitMarks=marks;
+    } catch (_) {
+      if (live()) this.fileGitMarks=new Map<string,string>();
+    }
+  }
+
+  async loadFileIndex(force:boolean=false):Promise<void> {
+    if (!this.current() || !this.visible || this.tab !== 0) return;
+    const path=this.currentPath || this.cwd, revision=this.revision;
+    if (!force && this.findRoot===path) return;
+    const epoch=++this.findEpoch; this.findRoot=path; this.findNames=[]; this.findTruncated=false; this.findBusy=true; this.findError='';
+    const live=():boolean => epoch===this.findEpoch && this.activeRevision(revision,this.ownerTarget,0) && path===this.currentPath;
+    try {
+      const reply=await this.request(this.requestPath('/fs/find?cwd='+segment(path)));
+      if (!live()) return;
+      if (!Array.isArray(reply['files'])) throw new Error('session_find_unavailable');
+      this.findNames=Wire.strings(reply,'files'); this.findTruncated=Wire.bool(reply,'truncated');
+    } catch (error) { if (live()) this.findError=this.message(error as Error); }
+    finally { if (epoch===this.findEpoch) this.findBusy=false; }
   }
 
   hide(): void {
@@ -471,13 +765,11 @@ export class SessionWorkspace {
     this.fileTransfer.hide();
     this.resetBusyState();
     if (this.fsRefreshTimer !== -1) clearTimeout(this.fsRefreshTimer);
-    if (this.terminalPollTimer !== -1) clearTimeout(this.terminalPollTimer);
-    if (this.screenPollTimer !== -1) clearTimeout(this.screenPollTimer);
     if (this.previewPollTimer !== -1) clearTimeout(this.previewPollTimer);
-    this.fsRefreshTimer = -1; this.terminalPollTimer = -1; this.screenPollTimer = -1; this.previewPollTimer = -1;
+    this.fsRefreshTimer = -1; this.previewPollTimer = -1;
     this.sendFsWatch([], false, true);
     this.releaseTerminal(true);
-    this.stopScreen(false); this.closePreview();
+    this.closePreview();
     this.connectionReady = false;
   }
 
@@ -502,14 +794,11 @@ export class SessionWorkspace {
     this.terminalSubscribed = false;
     this.fsWatchPath = '';
     this.fsWatchGit = false;
-    if (this.terminalPollTimer !== -1) clearTimeout(this.terminalPollTimer);
     if (this.fsRefreshTimer !== -1) clearTimeout(this.fsRefreshTimer);
-    if (this.screenPollTimer !== -1) clearTimeout(this.screenPollTimer);
     if (this.previewPollTimer !== -1) clearTimeout(this.previewPollTimer);
-    this.terminalPollTimer = -1; this.fsRefreshTimer = -1; this.screenPollTimer = -1; this.previewPollTimer = -1;
-    this.screenControlRequested = false;
+    this.fsRefreshTimer = -1; this.previewPollTimer = -1;
     this.releaseTerminal(false);
-    this.stopScreen(false); this.closePreview();
+    this.closePreview();
   }
 
   onBinary(_payload: ArrayBuffer): void {
@@ -521,9 +810,62 @@ export class SessionWorkspace {
     let event: Record<string, Object>;
     try { event = typeof raw === 'string' ? Wire.parse(raw) : raw; } catch (_) { return; }
     const type = Wire.text(event, 'type');
-    if (type === 'terminal' || type === 'terminal_control') {
+    if (type === 'terminal' || type === 'terminal_control' || type === 'terminal.end') {
+      if (!this.terminalSubscribed || this.terminalTextMode) return;
       if (Wire.text(event, 'machine_id') !== this.machineId || Wire.text(event, 'session_id') !== this.sessionId || this.tab !== 2) return;
-      if (type === 'terminal_control') { this.terminalControlState = Wire.text(event, 'state', 'off'); return; }
+      if (type === 'terminal.end') {
+        const reason = Wire.text(event, 'reason');
+        if (reason === 'taken_back' || reason === 'taken') {
+          this.terminalTakenBack = true;
+          this.terminalControlState = 'off';
+          this.terminalControlRequested = false;
+          this.terminalFitted = false;
+          this.terminalFitCols = 0;
+          this.terminalFitRows = 0;
+          this.terminalError = Wire.text(event, 'error') || 'terminal_taken_back';
+        }
+        return;
+      }
+      if (type === 'terminal_control') {
+        const nextState = Wire.text(event, 'state', 'off');
+        if (nextState === 'fitted') {
+          if (this.terminalControlRequested) {
+            this.terminalControlState = 'fitted';
+            this.terminalFitted = true;
+            this.terminalFittable = true;
+            this.terminalTakenBack = false;
+            this.terminalFitCols = Wire.number(event, 'cols', this.terminalCols);
+            this.terminalFitRows = Wire.number(event, 'rows', this.terminalRows);
+            this.terminalError = '';
+            this.pollTerminal();
+          } else {
+            this.terminalControlState = 'off';
+            this.terminalFitted = false;
+            this.sendTerminalSubscribe(false, false);
+          }
+          return;
+        }
+        if (nextState === 'active') {
+          this.terminalControlState = 'active';
+          this.terminalFitted = false;
+          this.terminalTakenBack = false;
+          this.terminalError = '';
+          return;
+        }
+        if (nextState === 'taken' || nextState === 'taken_back') {
+          this.terminalControlState = nextState;
+          this.terminalControlRequested = false;
+          this.terminalFitted = false;
+          this.terminalFitCols = 0;
+          this.terminalFitRows = 0;
+          this.terminalTakenBack = true;
+          this.terminalError = Wire.text(event, 'error') || 'terminal_taken_back';
+          return;
+        }
+        this.terminalControlState = nextState;
+        this.terminalFitted = false;
+        return;
+      }
       this.receiveTerminal(event);
       return;
     }
@@ -570,6 +912,7 @@ export class SessionWorkspace {
         const row = new WorkspaceEntry();
         row.name = Wire.text(item, 'name'); row.path = this.joinPath(serverPath, row.name);
         row.directory = Wire.bool(item, 'dir'); row.symlink = Wire.bool(item, 'symlink');
+        row.linkTarget = Wire.text(item,'link_target'); row.linkBroken = Wire.bool(item,'link_broken');
         row.size = Wire.number(item, 'size'); row.mtime = Wire.text(item, 'mtime'); row.ignored = Wire.bool(item, 'ignored');
         return row;
       });
@@ -584,25 +927,17 @@ export class SessionWorkspace {
 
   private joinPath(parent: string, name: string): string {
     if (parent.endsWith('/')) return parent + name;
-    return parent + '/' + name;
+    return joinedFilePath(parent,name);
   }
 
   async openEntry(entry: WorkspaceEntry): Promise<void> {
-    if (entry.directory) {
-      this.currentPath = entry.path;
-      await this.loadFiles();
-      this.sendFsWatch([this.currentPath], false);
-    } else await this.openFile(entry.path, entry.name);
+    if (entry.directory) await this.openPath(entry.path);
+    else await this.openFile(entry.path,entry.name);
   }
 
   openParent(): void {
-    if (!this.currentPath || this.currentPath === this.cwd) return;
-    let normalized = this.currentPath;
-    while (normalized.length > 1 && normalized.endsWith('/')) normalized = normalized.slice(0, -1);
-    const slash = normalized.lastIndexOf('/');
-    const parent = slash > 0 ? normalized.slice(0, slash) : this.cwd;
-    this.currentPath = parent.length < this.cwd.length ? this.cwd : parent;
-    this.loadFiles();
+    const parent=parentFolder(this.currentPath);
+    if (parent) this.openPath(parent);
   }
 
   async openFile(path: string, name: string): Promise<void> {
@@ -613,8 +948,15 @@ export class SessionWorkspace {
     this.selectedFileName = name;
     this.selectedFileSize = 0; this.selectedFileMime = '';
     this.selectedFileText = ''; this.selectedFileIsText = false;
+    this.selectedFileRevision = ''; this.selectedFileMtime = ''; this.selectedFileSha256 = '';
+    this.selectedFileBase64 = ''; this.selectedFileBytes = undefined; this.selectedFileBytesBusy = false;
     this.fileOffset = 0; this.fileNext = 0; this.fileHasMore = false;
     this.fileSheetOpen = true;
+    if (isArchiveFile(name || path)) {
+      this.fileReadEpoch++;
+      this.fileReadBusy = false;
+      return;
+    }
     await this.readFilePage(selected, 0, revision, false);
   }
 
@@ -629,19 +971,94 @@ export class SessionWorkspace {
       if (epoch !== this.fileReadEpoch || revision !== this.revision || !this.current() || !this.fileSheetOpen || this.selectedFile !== path) return;
       this.selectedFileName = Wire.text(result, 'name', this.selectedFileName);
       this.selectedFileSize = Wire.number(result, 'size'); this.selectedFileMime = Wire.text(result, 'mime');
+      this.selectedFileRevision = Wire.text(result, 'revision', this.selectedFileRevision);
+      this.selectedFileMtime = Wire.text(result, 'mtime', this.selectedFileMtime);
       const textValue = result['text'];
       this.selectedFileIsText = typeof textValue === 'string';
-      if (typeof textValue === 'string') this.selectedFileText = append ? this.selectedFileText + textValue : textValue;
+      if (typeof textValue === 'string') {
+        this.selectedFileText = append ? this.selectedFileText + textValue : textValue;
+        const explicitSha = Wire.text(result, 'sha256');
+        if (explicitSha) {
+          this.selectedFileSha256 = explicitSha;
+        } else if (!append && !Wire.bool(result, 'truncated')) {
+          this.selectedFileSha256 = sha256HexUtf8(this.selectedFileText);
+        }
+      }
       this.fileOffset = Wire.number(result, 'offset', offset);
       this.fileNext = Wire.number(result, 'next');
       this.fileHasMore = this.fileNext > 0 && Wire.bool(result, 'truncated', true);
       this.fileTruncated = Wire.bool(result, 'truncated');
+      const dataValue = result['data'];
+      if (!this.selectedFileIsText && typeof dataValue === 'string' && dataValue.length > 0) {
+        this.selectedFileBase64 = dataValue as string;
+        const decoded = decodeBase64ToBytes(this.selectedFileBase64);
+        if (decoded.byteLength > 0) {
+          this.selectedFileBytes = decoded.buffer.slice(decoded.byteOffset, decoded.byteOffset + decoded.byteLength) as ArrayBuffer;
+        }
+      }
       if (!this.selectedFileIsText && !Wire.has(result, 'stream') && Wire.has(result, 'data')) this.selectedFileIsText = false;
+      if (!this.selectedFileIsText && !this.selectedFileBytes && needsBinaryPreviewBytes(this.selectedFileName, this.selectedFileMime)) {
+        void this.loadSelectedFileBytes(path, epoch, revision);
+      }
     } catch (error) {
       if (epoch === this.fileReadEpoch && revision === this.revision && this.current() && this.fileSheetOpen) this.fileError = this.message(error as Error);
     } finally {
       if (epoch === this.fileReadEpoch && revision === this.revision) this.fileReadBusy = false;
     }
+  }
+
+  private async loadSelectedFileBytes(path: string, epoch: number, revision: number): Promise<void> {
+    this.selectedFileBytesBusy = true;
+    try {
+      const bytes = await this.fetchFileBytesForPath(path);
+      if (epoch !== this.fileReadEpoch || revision !== this.revision || !this.current() || !this.fileSheetOpen || this.selectedFile !== path) return;
+      if (bytes && bytes.byteLength > 0) {
+        this.selectedFileBytes = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      }
+    } catch (_) {
+      // Leave bytes undefined so binary fallback or error state displays cleanly.
+    } finally {
+      if (epoch === this.fileReadEpoch && revision === this.revision) this.selectedFileBytesBusy = false;
+    }
+  }
+
+  async fetchFileBytesForPath(path: string): Promise<Uint8Array | undefined> {
+    if (!this.current() || !path) return undefined;
+    const target = this.ownerTarget, generation = this.ownerGeneration, model = this.model;
+    if (!model) return undefined;
+    if (model.demo) {
+      const result = await this.request(this.requestPath('/file?' + query([
+        'path=' + segment(path), 'cwd=' + segment(this.cwd)
+      ])));
+      if (!this.sameOwner(target, generation)) return undefined;
+      if (typeof result['data'] === 'string' && (result['data'] as string).length > 0) {
+        const decoded = decodeBase64ToBytes(result['data'] as string);
+        return decoded.byteLength > 0 ? decoded : undefined;
+      }
+      if (typeof result['text'] === 'string') {
+        return encodeUtf8String(result['text'] as string);
+      }
+      return undefined;
+    }
+    if (this.feature('file_download')) {
+      const response = await model.repo().transport.requestBytes(this.requestPath('/file/download?' + query([
+        'path=' + segment(path), 'cwd=' + segment(this.cwd)
+      ])), 'GET');
+      if (!this.sameOwner(target, generation) || response.data.byteLength > TRANSFER_LIMIT) return undefined;
+      return new Uint8Array(response.data);
+    }
+    const result = await this.request(this.requestPath('/file?' + query([
+      'path=' + segment(path), 'cwd=' + segment(this.cwd)
+    ])));
+    if (!this.sameOwner(target, generation)) return undefined;
+    if (typeof result['data'] === 'string' && (result['data'] as string).length > 0) {
+      const decoded = decodeBase64ToBytes(result['data'] as string);
+      return decoded.byteLength > 0 ? decoded : undefined;
+    }
+    if (typeof result['text'] === 'string') {
+      return encodeUtf8String(result['text'] as string);
+    }
+    return undefined;
   }
 
   loadMoreText(): void {
@@ -651,7 +1068,10 @@ export class SessionWorkspace {
     this.readFilePage(path, offset, revision, true);
   }
 
-  closeFile(): void { this.fileSheetOpen = false; this.fileReadEpoch++; this.fileReadBusy = false; }
+  closeFile(): void {
+    this.fileSheetOpen = false; this.fileReadEpoch++; this.fileReadBusy = false;
+    this.selectedFileBase64 = ''; this.selectedFileBytes = undefined; this.selectedFileBytesBusy = false;
+  }
 
   async uploadFile(name: string, bytes: ArrayBuffer): Promise<void> {
     if (!this.canUploadFiles()) throw new Error('write_unavailable');
@@ -780,27 +1200,598 @@ export class SessionWorkspace {
     return { data: result.data, name: this.selectedFileName || path.split('/').pop() || 'download', contentType: result.contentType };
   }
 
-  async loadGit(): Promise<void> {
-    if (!this.current() || !this.visible || this.tab !== 1) return;
+  async loadArchiveListing(path: string): Promise<ArchiveListing> {
+    if (!this.current() || !path) throw new Error('offline');
+    if (this.model?.demo) return demoArchiveListing(path, this.selectedFileName);
+    if (!this.machineId) throw new Error('offline');
+    const target = this.ownerTarget, generation = this.ownerGeneration;
+    const url = buildArchiveListPath(this.machineId, path, this.cwd);
+    const result = await this.request(url);
+    if (!this.sameOwner(target, generation)) throw new Error('scope_changed');
+    return parseArchiveListResponse(result);
+  }
+
+  async downloadArchiveEntry(
+    path: string,
+    entryPath: string,
+    revision: string,
+    inline: boolean = false
+  ): Promise<DownloadedWorkspaceFile> {
+    if (!this.current() || !path || !entryPath) throw new Error('offline');
+    if (this.model?.demo) return demoArchiveEntryData(entryPath);
+    if (!this.machineId) throw new Error('offline');
+    const model = this.model;
+    if (!model) throw new Error('offline');
+    const target = this.ownerTarget, generation = this.ownerGeneration;
+    const url = buildArchiveEntryPath(this.machineId, path, entryPath, this.cwd, revision, inline);
+    const result = await model.repo().transport.requestBytes(url, 'GET');
+    if (!this.sameOwner(target, generation)) throw new Error('scope_changed');
+    if (result.data.byteLength > TRANSFER_LIMIT) throw new Error('transfer_limit');
+    return {
+      data: result.data,
+      name: entryPath.split('/').pop() || 'entry',
+      contentType: result.contentType
+    };
+  }
+
+  async statFileInfo(path: string): Promise<FileInfoData | undefined> {
+    if (!this.current() || !path) throw new Error('offline');
+    const target = this.ownerTarget, generation = this.ownerGeneration;
+    const url = this.requestPath('/stat?' + query(['path=' + segment(path), 'cwd=' + segment(this.cwd), 'detail=1']));
+    const result = await this.request(url);
+    if (!this.sameOwner(target, generation)) throw new Error('scope_changed');
+    return parseFileInfoResponse(result);
+  }
+
+  async chmodFile(path: string, mode: number): Promise<number> {
+    if (!this.current() || !path) throw new Error('write_unavailable');
+    const target = this.ownerTarget, generation = this.ownerGeneration;
+    const cleanMode = mode & 0o777;
+    const result = await this.request(this.requestPath('/files/chmod'), 'POST', Wire.payload(['path', 'cwd', 'mode'], [path, this.cwd, cleanMode]));
+    if (!this.sameOwner(target, generation)) throw new Error('scope_changed');
+    return Wire.number(result, 'mode', cleanMode);
+  }
+
+  async reloadSelectedFile(): Promise<boolean> {
+    if (!this.current() || !this.selectedFile) return false;
+    const path = this.selectedFile, revision = this.revision;
+    this.fileError = '';
+    this.fileSheetOpen = true;
+    await this.readFilePage(path, 0, revision, false);
+    return !this.fileError;
+  }
+
+  private errorDetailRecord(error: Error): Record<string, Object> {
+    if (error instanceof HttpFailure && error.rawBody) {
+      const parsed = Wire.parse(error.rawBody);
+      if (Object.keys(parsed).length > 0) return parsed;
+    }
+    const obj = error as Object as Record<string, Object>;
+    return obj && typeof obj === 'object' ? obj : {};
+  }
+
+  async writeQuickFile(
+    path: string,
+    text: string,
+    create: boolean = false,
+    revisionGuard: string = '',
+    sha256Guard: string = '',
+    force: boolean = false,
+    lineEnding: 'lf' | 'crlf' = 'lf',
+    hasBom: boolean = false
+  ): Promise<QuickFileWriteOutcome> {
+    if (!this.canWriteTextFiles() || !path.trim()) {
+      return { ok: false, status: 0, path, revision: '', mtime: '', error: 'write_unavailable' };
+    }
+    const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
+    const url = this.requestPath('/files/write');
+    const wireText = restoreEditText(text, { body: text, crlf: lineEnding === 'crlf', bom: hasBom });
+    const body = Wire.payload(['path', 'cwd', 'text'], [path, this.cwd, wireText]);
+    if (create) body['create'] = true;
+    if (revisionGuard) body['revision'] = revisionGuard;
+    if (sha256Guard) body['sha256'] = sha256Guard;
+    if (force) body['force'] = true;
+    this.fileWriteBusy = true; this.fileWriteState = 'busy'; this.fileWriteError = '';
+    try {
+      const res = await this.request(url, 'POST', body);
+      if (!this.sameOwner(target, generation)) {
+        return { ok: false, status: 0, path, revision: '', mtime: '', error: 'request_updated' };
+      }
+      const outPath = Wire.text(res, 'path', path);
+      const nextRev = Wire.text(res, 'revision');
+      const nextMtime = Wire.text(res, 'mtime');
+      const nextSize = Wire.number(res, 'size', wireText.length);
+      this.fileWriteState = 'acknowledged';
+      this.fileWriteError = '';
+      if (this.selectedFile === outPath) {
+        this.selectedFileText = wireText;
+        this.selectedFileIsText = true;
+        this.selectedFileSize = nextSize;
+        if (nextRev) this.selectedFileRevision = nextRev;
+        if (nextMtime) this.selectedFileMtime = nextMtime;
+        this.selectedFileSha256 = sha256HexUtf8(wireText);
+      }
+      this.loadFiles().catch(() => {});
+      return { ok: true, status: 200, path: outPath, revision: nextRev, mtime: nextMtime, error: '' };
+    } catch (error) {
+      const failure = error as HttpFailure;
+      const status = failure instanceof HttpFailure ? failure.status : Wire.number(error as Object as Record<string, Object>, 'status', 0);
+      const detail = this.errorDetailRecord(error as Error);
+      const code = failure instanceof HttpFailure ? failure.code : this.message(error as Error);
+      if (this.sameOwner(target, generation)) {
+        if (status === 409) {
+          this.fileWriteState = 'conflict';
+          this.fileWriteError = code || 'file_changed';
+          const parsed = parseFileConflictDetail(409, code || 'file_changed', detail);
+          return { ok: false, status: 409, conflict: parsed, path, revision: parsed.revision, mtime: parsed.mtime, error: this.fileWriteError };
+        }
+        this.fileWriteState = failure instanceof HttpFailure && failure.resultUnknown ? (failure.resultPending ? 'pending' : 'unknown') : 'failed';
+        this.fileWriteError = this.message(error as Error);
+      }
+      return { ok: false, status, path, revision: '', mtime: '', error: code || 'failed' };
+    } finally {
+      if (rev === this.revision) this.fileWriteBusy = false;
+    }
+  }
+
+  async loadMachineFilePreview(
+    path: string,
+    root: string = '',
+    applyToSelected: boolean = true
+  ): Promise<MachineFilePreviewOutcome> {
+    if (!this.current() || !path.trim()) {
+      return { ok: false, error: 'offline' };
+    }
+    const target = this.ownerTarget, generation = this.ownerGeneration;
+    const resolved: ResolvedMachineFilePath = root ? { path: path.trim(), root: root.trim() } : resolveMachineFilePath(path, this.cwd);
+    const params: string[] = ['path=' + segment(resolved.path), 'max_bytes=' + String(FILE_EDIT_MAX_BYTES)];
+    if (resolved.root) params.push('root=' + segment(resolved.root));
+    try {
+      const res = await this.request(this.requestPath('/files/preview?' + query(params)));
+      if (!this.sameOwner(target, generation)) {
+        return { ok: false, error: 'request_updated' };
+      }
+      const preview = parseMachineFilePreviewResponse(res);
+      if (applyToSelected && this.selectedFile === path) {
+        if (preview.name) this.selectedFileName = preview.name;
+        this.selectedFileSize = preview.size;
+        if (preview.mime) this.selectedFileMime = preview.mime;
+        if (preview.revision) this.selectedFileRevision = preview.revision;
+        if (preview.mtime) this.selectedFileMtime = preview.mtime;
+        if (preview.sha256) this.selectedFileSha256 = preview.sha256;
+        if (!preview.binary && !preview.truncated) {
+          this.selectedFileText = preview.text;
+          this.selectedFileIsText = true;
+        }
+      }
+      return { ok: true, preview, error: '' };
+    } catch (error) {
+      return { ok: false, error: this.message(error as Error) };
+    }
+  }
+
+  async saveMachineFileContent(
+    path: string,
+    text: string,
+    expectedMtime: string,
+    expectedSha256: string,
+    expectedRevision: string = '',
+    confirmSensitive: boolean = false,
+    root: string = '',
+    lineEnding: 'lf' | 'crlf' = 'lf',
+    hasBom: boolean = false
+  ): Promise<MachineFileSaveOutcome> {
+    if (!this.canWriteTextFiles() || !path.trim()) {
+      return {
+        ok: false, status: 0, sensitiveConfirmationRequired: false, sensitiveReason: '',
+        revision: '', mtime: '', sha256: '', error: 'write_unavailable'
+      };
+    }
+    if (!expectedMtime.trim() || !expectedSha256.trim()) {
+      return {
+        ok: false, status: 400, sensitiveConfirmationRequired: false, sensitiveReason: '',
+        revision: '', mtime: '', sha256: '', error: 'invalid_request'
+      };
+    }
+    const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
+    const url = this.requestPath('/files/content');
+    const resolved: ResolvedMachineFilePath = root ? { path: path.trim(), root: root.trim() } : resolveMachineFilePath(path, this.cwd);
+    const wireText = restoreEditText(text, { body: text, crlf: lineEnding === 'crlf', bom: hasBom });
+    const body = Wire.payload(
+      ['path', 'text', 'expected_mtime', 'expected_sha256'],
+      [resolved.path, wireText, expectedMtime, expectedSha256]
+    );
+    if (resolved.root) body['root'] = resolved.root;
+    if (expectedRevision) body['expected_revision'] = expectedRevision;
+    if (confirmSensitive) body['confirm_sensitive'] = true;
+    this.fileWriteBusy = true; this.fileWriteState = 'busy'; this.fileWriteError = '';
+    try {
+      const res = await this.request(url, 'PUT', body);
+      if (!this.sameOwner(target, generation)) {
+        return {
+          ok: false, status: 0, sensitiveConfirmationRequired: false, sensitiveReason: '',
+          revision: '', mtime: '', sha256: '', error: 'request_updated'
+        };
+      }
+      const nextRev = Wire.text(res, 'revision');
+      const nextMtime = Wire.text(res, 'mtime');
+      const nextSha = Wire.text(res, 'sha256', sha256HexUtf8(wireText));
+      const nextSize = Wire.number(res, 'size', wireText.length);
+      this.fileWriteState = 'acknowledged';
+      this.fileWriteError = '';
+      if (this.selectedFile === path) {
+        this.selectedFileText = wireText;
+        this.selectedFileIsText = true;
+        this.selectedFileSize = nextSize;
+        if (nextRev) this.selectedFileRevision = nextRev;
+        if (nextMtime) this.selectedFileMtime = nextMtime;
+        this.selectedFileSha256 = nextSha;
+      }
+      this.loadFiles().catch(() => {});
+      return {
+        ok: true, status: 200, sensitiveConfirmationRequired: false, sensitiveReason: '',
+        revision: nextRev, mtime: nextMtime, sha256: nextSha, error: ''
+      };
+    } catch (error) {
+      const failure = error as HttpFailure;
+      const status = failure instanceof HttpFailure ? failure.status : Wire.number(error as Object as Record<string, Object>, 'status', 0);
+      const detail = this.errorDetailRecord(error as Error);
+      const code = failure instanceof HttpFailure ? failure.code : this.message(error as Error);
+      const conflict = parseFileConflictDetail(status, code || '', detail);
+      if (this.sameOwner(target, generation)) {
+        if (status === 412 || code === MACHINE_FILE_SENSITIVE_CONFIRM_CODE) {
+          this.fileWriteState = 'idle';
+          this.fileWriteError = '';
+          return {
+            ok: false, status: 412, sensitiveConfirmationRequired: true,
+            sensitiveReason: conflict.sensitive_reason || code || 'sensitive_file',
+            revision: '', mtime: '', sha256: '', error: ''
+          };
+        }
+        if (status === 409) {
+          this.fileWriteState = 'conflict';
+          this.fileWriteError = code || 'file_changed';
+          return {
+            ok: false, status: 409, sensitiveConfirmationRequired: false, sensitiveReason: '',
+            conflict, revision: conflict.revision, mtime: conflict.mtime, sha256: conflict.sha256,
+            error: this.fileWriteError
+          };
+        }
+        this.fileWriteState = failure instanceof HttpFailure && failure.resultUnknown ? (failure.resultPending ? 'pending' : 'unknown') : 'failed';
+        this.fileWriteError = this.message(error as Error);
+      }
+      return {
+        ok: false, status, sensitiveConfirmationRequired: false, sensitiveReason: '',
+        revision: '', mtime: '', sha256: '', error: code || 'failed'
+      };
+    } finally {
+      if (rev === this.revision) this.fileWriteBusy = false;
+    }
+  }
+
+  async saveSelectedAsCopy(text: string, lineEnding: 'lf' | 'crlf' = 'lf', hasBom: boolean = false): Promise<QuickFileWriteOutcome> {
+    if (!this.selectedFile) {
+      return { ok: false, status: 0, path: '', revision: '', mtime: '', error: 'file_not_selected' };
+    }
+    const existing = new Set<string>(this.entries.map((entry: WorkspaceEntry) => entry.name));
+    const parent = parentFolder(this.selectedFile) || this.currentPath || this.cwd;
+    const baseName = this.selectedFileName || this.selectedFile.split('/').pop() || 'file';
+    let copyIdx = 1;
+    let targetName = copyFileName(baseName, copyIdx);
+    while (existing.has(targetName) && copyIdx < 500) {
+      copyIdx++;
+      targetName = copyFileName(baseName, copyIdx);
+    }
+    const targetPath = this.joinPath(parent, targetName);
+    return this.writeQuickFile(targetPath, text, true, '', '', false, lineEnding, hasBom);
+  }
+
+  async makeFolder(nameOrPath: string): Promise<boolean> {
+    const split = splitMkdirTarget(nameOrPath, this.currentPath || this.cwd);
+    if (!this.canMkdirFiles() || !split) {
+      this.fileWriteError = 'invalid_name';
+      return false;
+    }
+    const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
+    this.fileWriteBusy = true; this.fileWriteState = 'busy'; this.fileWriteError = '';
+    try {
+      await this.request(
+        this.requestPath('/files/mkdir'),
+        'POST',
+        buildFileMkdirPayload(split.dir, split.name, this.cwd)
+      );
+      if (this.sameOwner(target, generation)) {
+        this.fileWriteState = 'acknowledged';
+        this.fileWriteError = '';
+      }
+      this.loadFiles().catch(() => {});
+      return true;
+    } catch (error) {
+      if (this.sameOwner(target, generation)) {
+        const failure = error as HttpFailure;
+        this.fileWriteState = failure instanceof HttpFailure && failure.resultUnknown ? (failure.resultPending ? 'pending' : 'unknown') : 'failed';
+        this.fileWriteError = this.message(error as Error);
+      }
+      return false;
+    } finally {
+      if (rev === this.revision) this.fileWriteBusy = false;
+    }
+  }
+
+  async copyFiles(paths: string[], directory: string, conflict: string = '', name: string = ''): Promise<boolean> {
+    const targetDir = directory.trim();
+    if (!this.canCopyFiles() || !paths.length || !targetDir) throw new Error('write_unavailable');
+    if (conflict && !['keep', 'replace'].includes(conflict)) throw new Error('invalid_conflict');
+    for (const p of paths) {
+      if (isWithinFolderPath(p, targetDir)) {
+        this.fileWriteState = 'failed';
+        this.fileWriteError = 'session_tools_copy_into_self';
+        return false;
+      }
+    }
+    const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
+    const body: Record<string, Object> = Wire.payload(['paths', 'cwd', 'dir'], [paths as Object, this.cwd, targetDir]);
+    if (conflict) body['conflict'] = conflict;
+    if (name.trim()) body['name'] = name.trim();
+    this.fileWriteBusy = true; this.fileWriteState = 'busy'; this.fileWriteError = ''; this.fileConflictName = '';
+    try {
+      await this.request(this.requestPath('/files/copy'), 'POST', body);
+      if (this.sameOwner(target, generation)) {
+        this.fileWriteState = 'acknowledged';
+        this.fileWriteError = '';
+      }
+      this.loadFiles().catch(() => {});
+      return true;
+    } catch (error) {
+      if (this.sameOwner(target, generation)) {
+        const failure = error as HttpFailure;
+        if (failure instanceof HttpFailure && failure.status === 409 && failure.code === 'exists' && !conflict) {
+          this.fileConflictName = paths[0].split('/').pop() || paths[0];
+          this.fileWriteState = 'conflict';
+        } else {
+          this.fileWriteState = failure instanceof HttpFailure && failure.resultUnknown ? (failure.resultPending ? 'pending' : 'unknown') : 'failed';
+          this.fileWriteError = this.message(error as Error);
+        }
+      }
+      return false;
+    } finally {
+      if (rev === this.revision) this.fileWriteBusy = false;
+    }
+  }
+
+  async duplicateEntry(entry: WorkspaceEntry): Promise<boolean> {
+    if (!entry.path || !entry.name || !this.canCopyFiles()) return false;
+    const dir = parentFolder(entry.path) || this.currentPath || this.cwd;
+    const existing = this.entries.map((item: WorkspaceEntry) => item.name);
+    let attempt = 2;
+    let nextName = duplicateTargetName(entry.name, attempt);
+    while (existing.includes(nextName) && attempt < 50) {
+      attempt++;
+      nextName = duplicateTargetName(entry.name, attempt);
+    }
+    return this.copyFiles([entry.path], dir, 'keep', nextName);
+  }
+
+  async pollFileOperation(operationId: string): Promise<FileOperationStatus | undefined> {
+    if (!this.current() || !operationId.trim()) return undefined;
+    const target = this.ownerTarget, generation = this.ownerGeneration;
+    try {
+      const raw = await this.request(this.requestPath('/files/operations/' + segment(operationId)));
+      if (!this.sameOwner(target, generation)) return undefined;
+      const parsed = parseFileOperationStatus(raw);
+      this.fileOperation = parsed;
+      return parsed;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  async zipFiles(paths: string[], dir: string = '', name: string = ''): Promise<FileZipResult | undefined> {
+    if (!this.canZipFiles() || !paths.length || paths.length > 1000) return undefined;
+    const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
+    const operationId = util.generateRandomUUID();
+    const body: Record<string, Object> = Wire.payload(['paths', 'cwd'], [paths as Object, this.cwd]);
+    if (dir.trim()) body['dir'] = dir.trim();
+    if (name.trim()) body['name'] = name.trim();
+    body['operation_id'] = operationId;
+    this.fileOperationBusy = true;
+    this.fileWriteError = '';
+    this.fileOperation = {
+      id: operationId, kind: 'zip', state: 'running',
+      files_done: 0, files_total: paths.length, bytes_done: 0, bytes_total: 0
+    };
+    let pollTimer: number = -1;
+    let pollingStopped = false;
+    const schedulePoll = (): void => {
+      if (pollingStopped) return;
+      pollTimer = setTimeout(() => {
+        if (pollingStopped || !this.sameOwner(target, generation) || rev !== this.revision) return;
+        this.pollFileOperation(operationId).then((op?: FileOperationStatus) => {
+          if (!pollingStopped && (!op || op.state === 'running' || op.state === 'pending')) {
+            schedulePoll();
+          }
+        }).catch(() => {});
+      }, 650);
+    };
+    schedulePoll();
+    try {
+      const raw = await this.request(this.requestPath('/files/zip'), 'POST', body);
+      pollingStopped = true;
+      if (pollTimer !== -1) clearTimeout(pollTimer);
+      if (!this.sameOwner(target, generation)) return undefined;
+      const result = parseFileZipResponse(raw);
+      this.lastZipResult = result;
+      this.fileOperation = {
+        id: operationId, kind: 'zip', state: 'done',
+        files_done: result.files, files_total: result.files,
+        bytes_done: result.size, bytes_total: result.size
+      };
+      if (dir.trim()) this.loadFiles().catch(() => {});
+      return result;
+    } catch (error) {
+      pollingStopped = true;
+      if (pollTimer !== -1) clearTimeout(pollTimer);
+      if (this.sameOwner(target, generation)) {
+        const msg = this.message(error as Error);
+        this.fileWriteError = msg;
+        this.fileOperation = {
+          id: operationId, kind: 'zip', state: 'failed',
+          files_done: 0, files_total: paths.length, bytes_done: 0, bytes_total: 0
+        };
+      }
+      return undefined;
+    } finally {
+      pollingStopped = true;
+      if (pollTimer !== -1) clearTimeout(pollTimer);
+      if (rev === this.revision) this.fileOperationBusy = false;
+    }
+  }
+
+  async downloadZipArchive(paths: string[], archiveName: string = 'archive.zip'): Promise<DownloadedWorkspaceFile> {
+    const model = this.model;
+    if (!model || !this.current() || !paths.length) throw new Error('file_not_selected');
+    const zipped = await this.zipFiles(paths, '', archiveName);
+    if (!zipped || !zipped.path) throw new Error(this.fileWriteError || 'zip_failed');
+    if (zipped.size > TRANSFER_LIMIT) throw new Error('transfer_limit');
     const revision = this.revision;
+    const response = await model.repo().transport.requestBytes(this.requestPath('/file/download?' + query([
+      'path=' + segment(zipped.path), 'cwd=' + segment(this.cwd)
+    ])), 'GET');
+    if (revision !== this.revision || !this.current()) throw new Error('scope_changed');
+    if (response.data.byteLength > TRANSFER_LIMIT) throw new Error('transfer_limit');
+    return { data: response.data, name: zipped.name || archiveName, contentType: response.contentType || 'application/zip' };
+  }
+
+  private applyGitStatus(result:Record<string,Object>, forcePr:boolean):void {
+    if (Wire.text(this.gitStatus,'branch')!==Wire.text(result,'branch') ||
+        Wire.text(this.gitStatus,'root')!==Wire.text(result,'root') ||
+        Wire.text(this.gitStatus,'upstream')!==Wire.text(result,'upstream') || Wire.bool(result,'gone')) {
+      if (this.gitPullState==='failed') this.gitWriteError='';
+      this.gitPullState='';
+    }
+    const first=Wire.rows(result,'commits'), head=Wire.text(Wire.object(result,'head'),'hash') || (first.length ? Wire.text(first[0],'hash') : '');
+    const identity=JSON.stringify([Wire.text(result,'branch'),head,first.map((c:Record<string,Object>) => Wire.text(c,'hash'))]);
+    if (identity !== this.gitFirst) {
+      this.gitFirst=identity; this.gitHistoryEpoch++; this.gitHistoryBusy=false; this.gitHistoryError='';
+      this.gitCommits=first; this.gitSkip=first.length; this.gitMoreCommits=first.length>=30;
+    } else this.gitCommits=first.concat(this.gitCommits.slice(first.length));
+    this.gitStatus = result;
+    this.gitFiles=Wire.rows(result,'files').map((item:Record<string,Object>) => this.gitFile(item));
+    if (Array.isArray(result['stashes'])) this.gitStashes=Wire.rows(result,'stashes');
+    else if (!Wire.number(result,'stashes')) this.gitStashes=[];
+    this.loadGitPullRequest(forcePr);
+    this.sendFsWatch([], true);
+  }
+
+  async loadGit(forcePr:boolean=false): Promise<void> {
+    if (!this.current() || !this.visible || this.tab !== 1) return;
+    const revision = this.revision, epoch=++this.gitStatusEpoch;
+    const current=():boolean => this.activeRevision(revision,this.ownerTarget,1) && epoch===this.gitStatusEpoch;
     this.gitBusy = true;
     this.gitError = '';
     try {
       const result = await this.request(this.requestPath('/git/status?cwd=' + segment(this.cwd)));
-      if (revision !== this.revision || !this.current()) return;
-      this.gitStatus = result;
-      this.gitFiles = Wire.rows(result, 'files').map((item: Record<string, Object>) => {
-        const file = new WorkspaceGitFile();
-        file.path = Wire.text(item, 'path'); file.originalPath = Wire.text(item, 'orig_path');
-        file.index = Wire.text(item, 'index', '.'); file.worktree = Wire.text(item, 'worktree', '.');
-        file.added = Wire.number(item, 'added'); file.deleted = Wire.number(item, 'deleted'); file.binary = Wire.bool(item, 'binary');
-        return file;
-      });
-      this.gitStashes = Wire.rows(result, 'stashes');
-      this.sendFsWatch([], true);
+      if (!current()) return;
+      this.applyGitStatus(result,forcePr);
     } catch (error) {
-      if (revision === this.revision && this.current()) this.gitError = this.message(error as Error);
-    } finally { if (revision === this.revision) this.gitBusy = false; }
+      if (current()) this.gitError = this.message(error as Error);
+    } finally { if (current()) this.gitBusy = false; }
+  }
+
+  private gitFile(item:Record<string,Object>):WorkspaceGitFile {
+    const file=new WorkspaceGitFile();
+    file.path=Wire.text(item,'path'); file.originalPath=Wire.text(item,'orig_path');
+    file.index=Wire.text(item,'index','.'); file.worktree=Wire.text(item,'worktree','.');
+    file.added=Wire.number(item,'added'); file.deleted=Wire.number(item,'deleted'); file.binary=Wire.bool(item,'binary');
+    return file;
+  }
+
+  gitStashCount():number {
+    return typeof this.gitStatus['stashes']==='number' ? Wire.number(this.gitStatus,'stashes') : this.gitStashes.length;
+  }
+
+  async loadGitStashes():Promise<void> {
+    const model=this.model;
+    if (!model || !this.canWriteGit()) return;
+    const rev=this.revision, target=this.ownerTarget, epoch=++this.gitStashEpoch;
+    const live=():boolean => epoch===this.gitStashEpoch && this.activeRevision(rev,target,1);
+    this.gitStashBusy=true; this.gitStashError='';
+    try {
+      // Stash enumeration is a read-only POST. A read timeout must never block later writes in the journal.
+      const data=Wire.parse(await model.repo().transport.request(this.requestPath('/git/stash'),'POST',
+        JSON.stringify(Wire.payload(['cwd','op'],[this.cwd,'list']))));
+      if (live()) this.gitStashes=Wire.rows(data,'stashes');
+    } catch (error) { if (live()) this.gitStashError=this.message(error as Error); }
+    finally { if (live()) this.gitStashBusy=false; }
+  }
+
+  branchPushedForPr():boolean {
+    return !!Wire.text(this.gitStatus,'branch') && !!Wire.text(this.gitStatus,'upstream') &&
+      !Wire.bool(this.gitStatus,'gone') && Wire.number(this.gitStatus,'ahead')===0;
+  }
+
+  async loadGitPullRequest(force:boolean=false):Promise<void> {
+    const branch=Wire.text(this.gitStatus,'branch');
+    if (!this.current() || !this.visible || this.tab!==1 || !this.feature('git_write') || !Wire.bool(this.gitStatus,'is_repo') || !branch) {
+      this.gitPrEpoch++; this.gitPrKey=''; this.gitPrAnswer={}; this.gitPrError=''; this.gitPrBusy=false; return;
+    }
+    const key=JSON.stringify([branch,Wire.text(this.gitStatus,'upstream'),Wire.bool(this.gitStatus,'gone'),
+      Wire.number(this.gitStatus,'ahead'),Wire.text(Wire.object(this.gitStatus,'head'),'hash')]);
+    if (this.gitPrKey===key && !force) return;
+    if (this.gitPrKey!==key) this.gitPrAnswer={};
+    const rev=this.revision, target=this.ownerTarget, epoch=++this.gitPrEpoch;
+    const live=():boolean => this.activeRevision(rev,target,1) && epoch===this.gitPrEpoch && this.gitPrKey===key;
+    this.gitPrKey=key; this.gitPrBusy=true; this.gitPrError='';
+    try {
+      const answer=await this.request(this.requestPath('/git/pr?cwd='+segment(this.cwd)));
+      if (!live()) return;
+      if (Wire.text(answer,'branch')!==branch) { this.gitPrKey=''; this.gitPrError='session_git_pr_read_failed'; }
+      else this.gitPrAnswer=answer;
+    } catch (error) { if (live()) this.gitPrError=this.message(error as Error); }
+    finally { if (live()) this.gitPrBusy=false; }
+  }
+
+  createPullRequest(branch:string,title:string,description:string,base:string,draft:boolean):Promise<boolean> {
+    if (!title.trim() || branch!==Wire.text(this.gitStatus,'branch') || !this.branchPushedForPr() ||
+      Wire.text(this.gitPrAnswer,'branch')!==branch || Wire.number(Wire.object(this.gitPrAnswer,'pr'),'number')>0) return Promise.resolve(false);
+    const body=Wire.payload(['cwd','title','body','draft'],[this.cwd,title.trim(),description,draft]);
+    if (base.trim()) body['base']=base.trim();
+    return this.gitMutation('pr',body);
+  }
+
+  async olderGitCommits():Promise<void> {
+    if (!this.current() || !this.visible || this.tab!==1 || !this.gitMoreCommits || this.gitHistoryBusy) return;
+    const revision=this.revision, target=this.ownerTarget, first=this.gitFirst, skip=this.gitSkip, epoch=++this.gitHistoryEpoch;
+    const live=():boolean => this.activeRevision(revision,target,1) && first===this.gitFirst && epoch===this.gitHistoryEpoch;
+    this.gitHistoryBusy=true; this.gitHistoryError='';
+    try {
+      const result=await this.request(this.requestPath('/git/log?cwd='+segment(this.cwd)+'&skip='+skip+'&limit=50'));
+      if (!live()) return;
+      if (!Array.isArray(result['commits'])) throw new Error('session_git_history_error');
+      const page=Wire.rows(result,'commits'), seen=new Set<string>(this.gitCommits.map((c:Record<string,Object>) => Wire.text(c,'hash')));
+      const distinct=page.filter((c:Record<string,Object>) => { const hash=Wire.text(c,'hash'); if (!hash || seen.has(hash)) return false; seen.add(hash); return true; });
+      this.gitCommits=this.gitCommits.concat(distinct); this.gitSkip=skip+page.length;
+      this.gitMoreCommits=page.length>0 && Wire.bool(result,'has_more',page.length===50);
+    } catch (error) { if (live()) this.gitHistoryError=this.message(error as Error); }
+    finally { if (live()) this.gitHistoryBusy=false; }
+  }
+
+  async showGitCommit(hash:string):Promise<void> {
+    if (!this.current() || !this.visible || this.tab!==1 || !/^[0-9a-f]{7,64}$/i.test(hash) ||
+      !this.gitCommits.some((c:Record<string,Object>) => Wire.text(c,'hash')===hash)) return;
+    const rev=this.revision, target=this.ownerTarget, epoch=++this.gitShowEpoch;
+    const live=():boolean => this.activeRevision(rev,target,1) && this.gitCommitHash===hash && epoch===this.gitShowEpoch;
+    this.gitCommitHash=hash; this.gitShow={}; this.gitShowError=''; this.gitShowBusy=true;
+    try {
+      const result=await this.request(this.requestPath('/git/show?cwd='+segment(this.cwd)+'&hash='+segment(hash)));
+      if (!live()) return;
+      if (Wire.text(Wire.object(result,'commit'),'hash')!==hash) throw new Error('session_git_history_error');
+      this.gitShow=result;
+    } catch (error) { if (live()) this.gitShowError=this.message(error as Error); }
+    finally { if (live()) this.gitShowBusy=false; }
+  }
+  closeGitShow():void {
+    this.gitShowEpoch++; this.gitCommitHash=''; this.gitShow={}; this.gitShowBusy=false; this.gitShowError='';
   }
 
   async loadGitBranches(): Promise<void> {
@@ -815,34 +1806,109 @@ export class SessionWorkspace {
         branch.hash = Wire.text(item, 'hash'); branch.subject = Wire.text(item, 'subject'); branch.date = Wire.text(item, 'date');
         return branch;
       });
-    } catch (error) { if (revision === this.revision && this.current()) this.gitWriteError = this.message(error as Error); }
+    } catch (error) {
+      if (revision === this.revision && this.current()) {
+        if (this.hasGitPullIssue()) this.gitPullState='';
+        this.gitWriteError = this.message(error as Error);
+      }
+    }
   }
 
   private async gitMutation(operation: string, body: Record<string, Object>): Promise<boolean> {
-    if (!['stage', 'commit', 'push', 'switch', 'stash'].includes(operation) || !this.canWriteGit()) return false;
-    const revision = this.revision, target = this.ownerTarget, generation = this.ownerGeneration, path = this.requestPath('/git/' + operation);
-    this.gitWriteBusy = true; this.gitWriteState = 'busy'; this.gitWriteError = '';
+    if (!['stage','commit','push','switch','stash','pr','pull'].includes(operation)) return false;
+    if (!(operation==='pull' ? this.canPullGit() : this.canWriteGit())) return false;
+    const revision=this.revision, target=this.ownerTarget, generation=this.ownerGeneration;
+    const path=this.requestPath('/git/'+operation), branch=Wire.text(this.gitStatus,'branch');
+    const upstream=Wire.text(this.gitStatus,'upstream'), root=Wire.text(this.gitStatus,'root');
+    const samePullTarget=():boolean => branch===Wire.text(this.gitStatus,'branch') && root===Wire.text(this.gitStatus,'root') &&
+      upstream===Wire.text(this.gitStatus,'upstream') && !Wire.bool(this.gitStatus,'gone');
+    this.gitWriteBusy=true; this.gitWriteState='busy'; this.gitWriteError='';
+    this.gitPullState=operation==='pull' ? 'pulling' : '';
     try {
-      await this.request(path, 'POST', body);
+      let result:Record<string,Object>;
+      if (operation==='pull') {
+        // A dirty snapshot may already be stale after the user cleans the checkout on the host.
+        // Re-read it before sending the write, preserving the current branch and session.
+        if (this.gitFiles.length>0) {
+          const status=await this.request(this.requestPath('/git/status?cwd='+segment(this.cwd)));
+          if (!this.activeRevision(revision,target,1) || !samePullTarget()) throw new Error('request_updated');
+          this.gitStatusEpoch++; this.gitBusy=false;
+          this.applyGitStatus(status,false);
+          if (!samePullTarget()) throw new Error('request_updated');
+          if (this.gitFiles.length>0) {
+            this.gitPullState='failed'; this.gitWriteState='failed'; this.gitWriteError='session_git_pull_uncommitted_changes';
+            return false;
+          }
+        }
+        result=await this.request(path,'POST',body,() => samePullTarget() && this.machineTrustedOnline() && this.sessionWritable(),
+          (value:Record<string,Object>) => {
+            const status=Wire.object(value,'status');
+            return typeof value['updated']==='boolean' && Wire.bool(status,'is_repo') && Wire.text(status,'branch')===branch &&
+              (!root || Wire.text(status,'root')===root);
+          });
+      } else if (operation==='pr') {
+        result=await this.request(path,'POST',body,() => this.branchPushedForPr() && Wire.text(this.gitStatus,'branch')===branch,
+          (value:Record<string,Object>) => Wire.text(value,'branch')===branch && Wire.number(Wire.object(value,'pr'),'number')>0);
+      } else {
+        result=await this.request(path,'POST',body);
+      }
+      const returned=Wire.object(result,'status');
+      if (operation==='pull' && this.activeRevision(revision,target,1) && samePullTarget()) {
+        this.gitStatusEpoch++; this.gitBusy=false; this.gitError='';
+        this.applyGitStatus(returned,true);
+        this.gitPullState=Wire.bool(result,'updated') ? 'updated' : 'current';
+      }
+      if (operation==='stage' && this.activeRevision(revision,target,1) && Wire.bool(returned,'is_repo') && Array.isArray(returned['files'])) {
+        this.gitFiles=Wire.rows(returned,'files').map((file:Record<string,Object>) => this.gitFile(file));
+      }
+      if (operation==='pr' && this.sameOwner(target,generation) && Wire.text(result,'branch')===Wire.text(this.gitStatus,'branch')) {
+        this.gitPrEpoch++; this.gitPrKey=''; this.gitPrBusy=false; this.gitPrAnswer=result;
+      }
       if (this.sameOwner(target, generation)) { this.gitWriteState = 'acknowledged'; this.gitWriteError = ''; }
       // The POST is durably acknowledged before this best-effort read; a read failure cannot make the write retryable.
-      this.loadGit().catch(() => {});
+      if (operation!=='pull') this.loadGit().catch(() => {});
       return true;
     } catch (error) {
       if (this.sameOwner(target, generation)) {
+        this.gitPullState='';
         const failure = error as HttpFailure;
         this.gitWriteState = failure instanceof HttpFailure && failure.resultUnknown ? (failure.resultPending ? 'pending' : 'unknown') : 'failed';
-        this.gitWriteError = this.message(error as Error);
+        const code=failure instanceof HttpFailure ? failure.code : '';
+        const refusal=operation==='pull' && ['no_directory','not_a_repository','detached_head','no_upstream','uncommitted_changes','not_fast_forward'].includes(code);
+        this.gitWriteError=refusal ? 'session_git_pull_'+code : this.message(error as Error);
+        if (operation==='pull') {
+          if (this.activeRevision(revision,target,1) && samePullTarget()) this.gitPullState=this.gitWriteState;
+          else if (this.gitWriteState==='failed') this.gitWriteError='';
+        }
       }
       return false;
-    } finally { if (revision === this.revision) this.gitWriteBusy = false; }
+    } finally {
+      if (revision===this.revision) {
+        this.gitWriteBusy=false;
+        if (this.gitPullState==='pulling') this.gitPullState='';
+      }
+    }
   }
+
+  pullGit():Promise<boolean> { return this.gitMutation('pull',Wire.payload(['cwd'],[this.cwd])); }
 
   stageGitFile(file: WorkspaceGitFile, unstage: boolean = false): Promise<boolean> {
     if (!file.path) return Promise.resolve(false);
     const body = Wire.payload(['cwd', 'paths'], [this.cwd, [file.path] as Object]);
     if (unstage) body['unstage'] = true;
     return this.gitMutation('stage', body);
+  }
+
+  allFilesStaged():boolean {
+    return this.gitFiles.length>0 && this.gitFiles.every((file:WorkspaceGitFile) => file.staged && !file.unstaged);
+  }
+
+  toggleAllGitFiles():Promise<boolean> {
+    const paths=this.gitFiles.map((file:WorkspaceGitFile) => file.path).filter((path:string) => !!path);
+    if (!paths.length || paths.length!==this.gitFiles.length) return Promise.resolve(false);
+    const body=Wire.payload(['cwd','paths'],[this.cwd,paths as Object]);
+    if (this.allFilesStaged()) body['unstage']=true;
+    return this.gitMutation('stage',body);
   }
 
   commitGit(message: string): Promise<boolean> {
@@ -873,96 +1939,26 @@ export class SessionWorkspace {
     return this.gitMutation('stash', Wire.payload(fields, values));
   }
 
-  async openGitDiff(file: WorkspaceGitFile): Promise<void> {
-    this.gitDiffPath = file.path;
-    this.gitDiffStaged = file.staged && !file.unstaged;
+  async openGitDiff(file:WorkspaceGitFile, staged?:boolean):Promise<void> {
+    this.gitDiffPath=file.path;
+    this.gitDiffStaged=staged === undefined ? file.staged && !file.unstaged : staged && file.staged;
     await this.loadGitDiff();
   }
 
-  async loadGitDiff(): Promise<void> {
-    if (!this.gitDiffPath || !this.current()) return;
-    const revision = this.revision, path = this.gitDiffPath;
-    this.gitDiffError = ''; this.gitDiff = ''; this.gitDiffBusy = true;
+  async loadGitDiff():Promise<void> {
+    if (!this.gitDiffPath || !this.current() || !this.visible || this.tab!==1) return;
+    const revision=this.revision, target=this.ownerTarget, path=this.gitDiffPath, staged=this.gitDiffStaged, epoch=++this.gitDiffEpoch;
+    const live=():boolean => this.activeRevision(revision,target,1) && this.gitDiffPath===path && this.gitDiffStaged===staged && this.gitDiffEpoch===epoch;
+    this.gitDiffError=''; this.gitDiff=''; this.gitDiffTruncated=false; this.gitDiffBusy=true;
     try {
-      const result = await this.request(this.requestPath('/git/diff?' + query([
-        'cwd=' + segment(this.cwd), 'path=' + segment(path), 'staged=' + (this.gitDiffStaged ? '1' : '0')
-      ])));
-      if (revision !== this.revision || !this.current() || this.gitDiffPath !== path) return;
-      this.gitDiff = Wire.text(result, 'diff'); this.gitDiffTruncated = Wire.bool(result, 'truncated');
-    } catch (error) { if (revision === this.revision && this.current()) this.gitDiffError = this.message(error as Error); }
-    finally { if (revision === this.revision) this.gitDiffBusy = false; }
+      const result=await this.request(this.requestPath('/git/diff?'+query(['cwd='+segment(this.cwd),'path='+segment(path),'staged='+(staged?'1':'0')])));
+      if (!live()) return;
+      this.gitDiff=Wire.text(result,'diff'); this.gitDiffTruncated=Wire.bool(result,'truncated');
+    } catch (error) { if (live()) this.gitDiffError=this.message(error as Error); }
+    finally { if (live()) this.gitDiffBusy=false; }
   }
 
-  closeGitDiff(): void { this.gitDiffPath = ''; this.gitDiff = ''; this.gitDiffError = ''; }
-
-  private canReadScreen(): boolean {
-    if (!this.current() || !this.visible || this.tab !== 3 || !this.machineTrustedOnline()) return false;
-    const data = this.model?.selected.data();
-    const caps = data ? Wire.object(data, 'capabilities') : Wire.payload([], []);
-    const sourced = !!data && !!Wire.text(data, 'source_kind');
-    return !sourced || Wire.bool(caps, 'terminal');
-  }
-
-  private startScreenPoll(): void {
-    this.screenControlRequested = false;
-    this.screenError = '';
-    if (!this.canReadScreen()) { this.screenError = 'screen_unavailable'; return; }
-    this.pollScreen();
-  }
-
-  private pollScreen(): void {
-    if (!this.canReadScreen() || this.screenBusy) return;
-    const revision = this.revision, target = this.ownerTarget;
-    this.screenBusy = true;
-    this.request('/api/v1/sessions/' + segment(this.machineId) + '/' + segment(this.sessionId) + '/screen?lines=60&source=visible')
-      .then((result: Record<string, Object>) => {
-        if (!this.activeRevision(revision, target, 3)) return;
-        this.screenText = Wire.text(result, 'text'); this.screenRevision++; this.screenError = '';
-      }).catch((error: Error) => {
-        if (this.activeRevision(revision, target, 3)) this.screenError = this.message(error);
-      }).finally(() => {
-        if (revision !== this.revision) return;
-        this.screenBusy = false;
-        if (this.visible && this.tab === 3 && this.current()) this.screenPollTimer = setTimeout(() => this.pollScreen(), 1200);
-      });
-  }
-
-  refreshScreen(): void {
-    if (!this.screenBusy) { this.screenError = ''; this.pollScreen(); }
-  }
-
-  private stopScreen(clear: boolean): void {
-    if (this.screenPollTimer !== -1) clearTimeout(this.screenPollTimer);
-    this.screenPollTimer = -1; this.screenBusy = false; this.screenKeyBusy = false; this.screenControlRequested = false;
-    if (clear) this.screenText = '';
-  }
-
-  enableScreenControl(): boolean {
-    if (!this.canControlScreen()) return false;
-    this.screenControlRequested = true;
-    return true;
-  }
-
-  revokeScreenControl(): void { this.screenControlRequested = false; }
-
-  async sendScreenKeys(keys: string[], text: string, expectedRevision: number): Promise<boolean> {
-    if (!this.screenControlRequested || this.screenKeyBusy || !this.canControlScreen() || expectedRevision !== this.screenRevision || (!keys.length && !text)) return false;
-    const safeKeys = keys.filter((key: string) => ['enter', 'esc', 'tab', 'backspace', 'up', 'down', 'left', 'right', 'ctrl+c', 'ctrl+d'].includes(key));
-    if (keys.length && safeKeys.length !== keys.length) return false;
-    const revision = this.revision, screenRevision = this.screenRevision;
-    this.screenKeyBusy = true;
-    try {
-      await this.request(this.screenKeysPath(), 'POST', Wire.payload(['keys', 'text'], [safeKeys as Object, text]));
-      if (revision === this.revision && this.current() && screenRevision === this.screenRevision) this.pollScreen();
-      return true;
-    } catch (error) {
-      if (revision === this.revision && this.current()) {
-        this.screenError = this.message(error as Error);
-        if (this.hasPending(this.screenKeysPath())) this.screenControlRequested = false;
-      }
-      return false;
-    } finally { if (revision === this.revision) this.screenKeyBusy = false; }
-  }
+  closeGitDiff():void { this.gitDiffEpoch++; this.gitDiffPath=''; this.gitDiff=''; this.gitDiffTruncated=false; this.gitDiffError=''; this.gitDiffBusy=false; }
 
   async loadPreviewServers(): Promise<void> {
     if (!this.current() || !this.visible || this.tab !== 4) return;
@@ -1129,12 +2125,15 @@ export class SessionWorkspace {
     if (this.previewState !== 'unsupported') this.previewState = 'idle';
   }
 
+  private canReadTerminal(): boolean {
+    if (!this.visible || this.tab !== 2 || !this.connectionReady || !this.current() || !this.model?.connected) return false;
+    const data = this.model!.selected.data();
+    return !Wire.text(data, 'source_kind') || Wire.bool(Wire.object(data, 'capabilities'), 'terminal');
+  }
+
   canControlTerminal(): boolean {
-    if (!this.current() || !this.visible || this.tab !== 2 || !this.feature('terminal_control') ||
-      !this.machineTrustedOnline() || !this.sessionWritable()) return false;
-    const data = this.model?.selected.data();
-    const caps = data ? Wire.object(data, 'capabilities') : Wire.payload([], []);
-    return !data || !Wire.text(data, 'source_kind') || Wire.bool(caps, 'terminal');
+    return this.canReadTerminal() && this.machineTrustedOnline() && this.sessionWritable() &&
+      (this.terminalTextMode ? !this.hasPending(this.screenKeysPath()) : this.feature('terminal_control'));
   }
 
   private startTerminal(continuing: boolean): void {
@@ -1147,26 +2146,58 @@ export class SessionWorkspace {
 
   setTerminalControl(on: boolean): void {
     if (!this.current() || !this.visible || this.tab !== 2) return;
-    if (on && !this.canControlTerminal()) {
-      this.terminalControlState = 'unsupported';
+    if (on && !this.canControlTerminal()) return;
+    this.terminalControlRequested = on;
+    if (this.terminalTextMode) {
+      this.textControlLease++;
+      this.terminalControlState = on ? 'active' : 'off';
       return;
     }
-    this.terminalControlRequested = on;
+    this.terminalTakenBack = false;
+    this.terminalError = '';
     if (on) {
       this.terminalControlState = 'starting';
       this.sendTerminalSubscribe(false, false);
-    }
-    else {
+    } else {
       this.terminalControlState = 'off';
+      this.terminalFitted = false;
+      this.terminalFitCols = 0;
+      this.terminalFitRows = 0;
       this.sendTerminalSubscribe(false, false);
     }
   }
 
   takeOverTerminal(): void {
-    if (!this.canControlTerminal()) return;
+    if (this.terminalTextMode || !this.canControlTerminal()) return;
     this.terminalControlRequested = true;
+    this.terminalTakenBack = false;
     this.terminalControlState = 'starting';
+    this.terminalError = '';
     this.sendTerminalSubscribe(false, true);
+  }
+
+  canUseFallbackKeys(): boolean {
+    return this.current() && this.visible && this.tab === 2 && this.machineTrustedOnline() && this.sessionWritable() &&
+      canSendTerminalKeysFallback(this.terminalControlState as TerminalControlState, this.terminalControlRequested);
+  }
+
+  async sendTerminalFallbackKeys(keys: string[], text: string): Promise<boolean> {
+    if (!this.canUseFallbackKeys() || (!keys.length && !text)) return false;
+    const safeKeys = keys.filter((key: string) => ['enter', 'esc', 'tab', 'backspace', 'up', 'down', 'left', 'right', 'ctrl+c', 'ctrl+d'].includes(key));
+    if (keys.length && safeKeys.length !== keys.length) return false;
+    const revision = this.revision;
+    try {
+      await this.request(this.screenKeysPath(), 'POST', Wire.payload(['keys', 'text'], [safeKeys as Object, text]));
+      if (revision === this.revision && this.current() && this.visible && this.tab === 2) {
+        this.pollTerminal();
+      }
+      return true;
+    } catch (error) {
+      if (revision === this.revision && this.current()) {
+        this.terminalError = this.message(error as Error);
+      }
+      return false;
+    }
   }
 
   resizeTerminal(cols: number, rows: number): void {
@@ -1175,29 +2206,72 @@ export class SessionWorkspace {
     const nextRows = Math.max(TERMINAL_ROWS_MIN, Math.min(TERMINAL_ROWS_MAX, Math.floor(rows)));
     if (nextCols === this.terminalCols && nextRows === this.terminalRows) return;
     this.terminalCols = nextCols; this.terminalRows = nextRows;
-    if (this.terminalControlRequested && ['active', 'starting'].includes(this.terminalControlState)) {
+    if (!this.terminalTextMode && this.terminalControlRequested && ['active', 'starting'].includes(this.terminalControlState)) {
       const control = Wire.payload(['cols', 'rows'], [nextCols, nextRows]);
       const body = Wire.payload(['type', 'machine_id', 'session_id', 'control'], ['terminal_input', this.machineId, this.sessionId, control]);
       this.sendSocket(body);
     }
   }
 
+  async submitTerminalInput(text: string): Promise<boolean> {
+    if (!text || !this.terminalControlRequested || this.terminalControlState !== 'active' || !this.canControlTerminal()) return false;
+    if (this.terminalTextMode) return this.sendTextModeKeys(['enter'], text);
+    this.sendTerminalText(text);
+    this.sendTerminalKey('enter');
+    return true;
+  }
+
+  private async sendTextModeKeys(keys: string[], text: string): Promise<boolean> {
+    const revision = this.revision, lease = this.textControlLease;
+    // Check outstanding writes before the repository journals this request as pending.
+    if (!this.terminalTextMode || this.textKeyBusy || !this.terminalControlRequested || !this.canControlTerminal()) return false;
+    const admitted = (): boolean => this.revision === revision && this.textControlLease === lease && this.terminalTextMode &&
+      this.terminalControlRequested && this.canReadTerminal() && this.machineTrustedOnline() && this.sessionWritable();
+    this.textKeyBusy = true;
+    try {
+      await this.request(this.screenKeysPath(), 'POST', Wire.payload(['keys', 'text'], [keys as Object, text]), admitted);
+      return true;
+    } catch (error) {
+      if (revision === this.revision && this.current()) {
+        this.terminalError = this.message(error as Error);
+        if (this.hasPending(this.screenKeysPath())) this.setTerminalControl(false);
+      }
+      return false;
+    } finally { if (revision === this.revision) this.textKeyBusy = false; }
+  }
+
   sendTerminalText(text: string): void {
-    if (this.terminalControlState !== 'active' || !this.terminalControlRequested || !text ||
-      !this.current() || !this.visible || this.tab !== 2 || !this.model?.connected || !this.connectionReady) return;
+    if (!text || !this.current() || !this.visible || this.tab !== 2) return;
+    if (this.terminalControlState === 'fitted') {
+      void this.sendTerminalFallbackKeys(['enter'], text);
+      return;
+    }
+    if (this.terminalTextMode || this.terminalControlState !== 'active' || !this.terminalControlRequested ||
+      !this.model?.connected || !this.connectionReady) return;
     let terminalBytes = text;
     if (/\n/.test(text)) terminalBytes = '\u001b[200~' + text.replace(/\r\n/g, '\n').replace(/\n/g, '\r') + '\u001b[201~';
     this.sendTerminalBytes(terminalBytes);
   }
 
   private sendTerminalBytes(text: string): void {
-    if (this.terminalControlState !== 'active' || !this.terminalControlRequested || !text ||
+    if (this.terminalTextMode || this.terminalControlState !== 'active' || !this.terminalControlRequested || !text ||
       !this.current() || !this.visible || this.tab !== 2 || !this.model?.connected || !this.connectionReady) return;
     const body = Wire.payload(['type', 'machine_id', 'session_id', 'text'], ['terminal_input', this.machineId, this.sessionId, text]);
     this.sendSocket(body);
   }
 
   sendTerminalKey(key: string): void {
+    if (this.terminalTextMode) {
+      const snapshotKey = key === 'escape' ? 'esc' : key.replace('ctrl_', 'ctrl+');
+      if (['enter', 'tab', 'esc', 'backspace', 'up', 'down', 'left', 'right', 'ctrl+c', 'ctrl+d'].includes(snapshotKey))
+        this.sendTextModeKeys([snapshotKey], '');
+      return;
+    }
+    if (this.terminalControlState === 'fitted') {
+      const mapped = key === 'escape' ? 'esc' : key === 'ctrl_c' ? 'ctrl+c' : key === 'ctrl_d' ? 'ctrl+d' : key;
+      void this.sendTerminalFallbackKeys([mapped], '');
+      return;
+    }
     let text: string = '';
     switch (key) {
       case 'enter': text = '\r'; break;
@@ -1217,19 +2291,22 @@ export class SessionWorkspace {
 
   private sendTerminalSubscribe(continuing: boolean, takeover: boolean): void {
     if (!this.current() || !this.visible || this.tab !== 2 || !this.model?.connected) return;
-    const fields: string[] = ['type', 'machine_id', 'session_id'];
-    const values: Object[] = ['terminal_subscribe', this.machineId, this.sessionId];
-    if (this.terminalControlRequested) {
-      const control = Wire.payload(['cols', 'rows'], [this.terminalCols, this.terminalRows]);
-      fields.push('control'); values.push(control);
-    }
-    if (takeover) { fields.push('takeover'); values.push(true); }
-    if (continuing && this.terminalEpoch) {
-      fields.push('epoch'); values.push(this.terminalEpoch);
-      fields.push('after_seq'); values.push(this.terminalSeq);
-    }
+    const features = this.model.features || [];
+    this.terminalAskedFit = this.terminalControlRequested && features.includes('terminal_control') && features.includes('terminal_fit');
+    const payload = buildTerminalSubscribePayload({
+      machineId: this.machineId,
+      sessionId: this.sessionId,
+      controlRequested: this.terminalControlRequested,
+      cols: this.terminalCols,
+      rows: this.terminalRows,
+      takeover,
+      continuing,
+      epoch: this.terminalEpoch,
+      seq: this.terminalSeq,
+      features
+    });
     this.terminalSubscribed = true;
-    this.sendSocket(Wire.payload(fields, values));
+    this.sendSocket(payload);
   }
 
   private sendSocket(body: Record<string, Object>): void {
@@ -1245,35 +2322,67 @@ export class SessionWorkspace {
       const body = Wire.payload(['type', 'machine_id', 'session_id'], ['terminal_unsubscribe', this.machineId, this.sessionId]);
       this.sendSocket(body);
     }
+    this.terminalTextMode = false;
+    this.textPollBusy = false;
+    this.textKeyBusy = false;
     this.terminalSubscribed = false;
+    this.terminalAskedFit = false;
     this.terminalControlRequested = false;
     this.terminalControlState = 'off';
+    this.terminalFitted = false;
+    this.terminalFitCols = 0;
+    this.terminalFitRows = 0;
+    this.terminalTakenBack = false;
   }
 
   private beginTerminalPoll(): void {
-    this.terminalControlState = 'unsupported';
+    if (this.terminalTextMode || this.terminalControlState === 'fitted') return;
+    this.terminalTextMode = true;
+    this.terminalControlRequested = false;
+    this.terminalControlState = 'off';
+    this.terminalEpoch = '';
+    this.terminalSeq = 0;
     this.pollTerminal();
   }
 
-  private pollTerminal(): void {
-    if (!this.visible || this.tab !== 2 || !this.current()) return;
-    const revision = this.revision;
-    this.request('/api/v1/sessions/' + segment(this.machineId) + '/' + segment(this.sessionId) + '/screen?lines=60&source=visible')
-      .then((result: Record<string, Object>) => {
-        if (revision !== this.revision || !this.visible || this.tab !== 2 || !this.current()) return;
-        this.terminalText = Wire.text(result, 'text'); this.terminalError = '';
-      }).catch((error: Error) => { if (revision === this.revision) this.terminalError = this.message(error); })
-      .finally(() => {
-        if (revision === this.revision && this.visible && this.tab === 2) this.terminalPollTimer = setTimeout(() => this.pollTerminal(), 1000);
-      });
+  // Text mode and a terminal fitted to the phone both read the visible screen instead of the stream.
+  private snapshotTerminal(): boolean { return this.terminalTextMode || this.terminalControlState === 'fitted'; }
+
+  private async pollTerminal(): Promise<void> {
+    if (!this.snapshotTerminal() || this.textPollBusy || !this.visible || this.tab !== 2 || !this.current() || !this.connectionReady) return;
+    const revision = this.revision, target = this.ownerTarget;
+    const current = (): boolean => this.snapshotTerminal() && this.activeRevision(revision, target, 2);
+    if (!this.canReadTerminal()) { this.terminalError = 'session_tools_terminal_unavailable'; return; }
+    this.textPollBusy = true;
+    try {
+      const result = await this.request('/api/v1/sessions/' + segment(this.machineId) + '/' + segment(this.sessionId) + '/screen?lines=60&source=visible');
+      if (current()) { this.terminalText = Wire.text(result, 'text'); if (!this.terminalTakenBack) this.terminalError = ''; }
+    } catch (error) {
+      if (current()) this.terminalError = this.message(error as Error);
+    } finally {
+      if (current()) {
+        this.textPollBusy = false;
+        this.terminalPollTimer = setTimeout(() => this.pollTerminal(), 1000);
+      }
+    }
   }
 
   private receiveTerminal(event: Record<string, Object>): void {
     const error = Wire.text(event, 'error');
     if (error) {
-      this.terminalSubscribed = false;
-      if (Wire.bool(event, 'unsupported')) this.beginTerminalPoll();
-      else this.terminalError = error;
+      if (Wire.bool(event, 'unsupported')) {
+        if (this.terminalAskedFit && this.terminalControlState === 'busy') {
+          this.terminalFittable = true;
+        }
+        if (this.terminalControlState === 'fitted' || this.terminalFittable) {
+          this.terminalFittable = true;
+          this.pollTerminal();
+          return;
+        }
+        this.beginTerminalPoll();
+      } else {
+        this.terminalError = error;
+      }
       return;
     }
     const epoch = Wire.text(event, 'epoch'), seq = Wire.number(event, 'seq'), data = Wire.text(event, 'data');
@@ -1331,8 +2440,13 @@ export class SessionWorkspace {
       return;
     }
     if (this.terminalEscape === 2) {
-      this.terminalCsi += char;
-      if (code >= 0x40 && code <= 0x7e) { this.applyCsi(this.terminalCsi); this.terminalCsi = ''; this.terminalEscape = 0; }
+      if (code >= 0x40 && code <= 0x7e) {
+        this.applyCsi(this.terminalCsi, char);
+        this.terminalCsi = '';
+        this.terminalEscape = 0;
+      } else {
+        this.terminalCsi += char;
+      }
       return;
     }
     if (code === 0x1b) { this.terminalEscape = 1; return; }
@@ -1348,12 +2462,12 @@ export class SessionWorkspace {
     this.terminalCursorColumn = Math.min(this.terminalGridCols, this.terminalCursorColumn + 1);
   }
 
-  private applyCsi(value: string): void {
-    const final = value.charAt(value.length - 1);
-    const nums = value.replace(/^[?=>!]+/, '').replace(/[ -/]+/g, '').split(';');
-    const first = nums[0] ? Number(nums[0]) : (final === 'J' || final === 'K' ? 0 : 1);
-    const second = Number(nums[1] || '1');
+  private applyCsi(parameters: string, final: string): void {
     if (final === 'm' || final === 'h' || final === 'l' || final === 'n' || final === 'c') return;
+    if (!/^[0-9;]*$/.test(parameters)) return;
+    const nums = parameters.split(';');
+    const first = Number(nums[0]) || (final === 'J' || final === 'K' ? 0 : 1);
+    const second = Number(nums[1]) || 1;
     if (final === 'J') {
       if (first === 2 || first === 3) this.terminalGrid = blankGrid(this.terminalGridCols, this.terminalGridRows);
       else if (first === 0) for (let row = this.terminalCursorRow; row < this.terminalGridRows; row++) {
@@ -1402,14 +2516,16 @@ export class SessionWorkspace {
   private renderTerminal(): string { return this.terminalGrid.map((row: string[]) => row.join('').replace(/ +$/, '')).join('\n'); }
 
   private message(error: Error): string {
+    if (error instanceof HttpFailure && error.userMessage) return error.userMessage;
     const text = error.message || 'failed';
     return text === 'scope_changed' ? 'request_updated' : text;
   }
 
   private resetBusyState(): void {
-    this.fileListEpoch++; this.fileReadEpoch++;
+    this.fileListEpoch++; this.fileReadEpoch++; this.fileGitEpoch++; this.resetFileFind();
+    this.gitStashEpoch++; this.gitStashBusy=false; this.gitPrEpoch++; if (this.gitPrBusy) this.gitPrKey=''; this.gitPrBusy=false;
+    this.gitStatusEpoch++; this.gitHistoryEpoch++; this.gitHistoryBusy=false; this.closeGitShow(); this.closeGitDiff();
     this.fileBusy = false; this.fileReadBusy = false; this.fileWriteBusy = false;
     this.gitBusy = false; this.gitDiffBusy = false; this.gitWriteBusy = false;
-    this.screenBusy = false; this.screenKeyBusy = false;
   }
 }

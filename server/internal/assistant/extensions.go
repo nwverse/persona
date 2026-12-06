@@ -4,9 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
+	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The manager carries the extensions, the connectors and the bots too (internal/extmgr, docs/extensions/extensions.md "Who owns what"):
@@ -17,6 +26,7 @@ import (
 
 // Extensions is the manager's extensions, connectors and bots (internal/extmgr.Manager).
 type Extensions interface {
+	waterExtensions
 	Hello(res json.RawMessage)
 	BusUp() // returns once its report went: the outbox goes after it (outbox.go)
 	Request(ctx context.Context, method string, params json.RawMessage) (any, bool, error)
@@ -26,6 +36,27 @@ type Extensions interface {
 	// AssistantSaid takes the assistant's events that are its (handled false: they go to the hub).
 	AssistantSaid(event string, params json.RawMessage) bool
 	http.Handler
+}
+
+// waterExtensions exposes only the legacy water migration, never arbitrary extension files.
+type waterExtensions interface {
+	WaterExtension(ctx context.Context, readState bool) (*assistantwire.WaterExtension, error)
+	DisableWaterExtension(w http.ResponseWriter, r *http.Request, storageKey string) bool
+}
+
+func (b *BusHub) WaterExtension(ctx context.Context, readState bool) (*assistantwire.WaterExtension, error) {
+	if e := b.opts.Extensions; e != nil {
+		return e.WaterExtension(ctx, readState)
+	}
+	return nil, nil
+}
+
+func (b *BusHub) DisableWaterExtension(w http.ResponseWriter, r *http.Request, storageKey string) bool {
+	if e := b.opts.Extensions; e != nil {
+		return e.DisableWaterExtension(w, r, storageKey)
+	}
+	apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("assistant-health_intake.unavailable")) // as the Health module answers
+	return false
 }
 
 // localAppCall is an app.call the manager's extensions answer.
@@ -75,6 +106,9 @@ type ExtensionTools interface {
 	// ConnectorTool says whether name is a connector's tool (an extension's), not Cua's or ego's: what a guest
 	// conversation may be given (guest.go).
 	ConnectorTool(name string) bool
+	// ToolAccess classifies an extension-owned tool without executing it. Read-only connector tools and subscription
+	// reads may be used by an Inbox handling chat; writes, computer control and unknown extension actions may not.
+	ToolAccess(name string) (known, readOnly bool)
 	AssistantSummary(ctx context.Context, tool, summary string) (string, bool)
 	AssistantLark(ctx context.Context) (proto.AssistantLark, error)
 	// AnswerComputerElicit answers the node's computer.elicit (LCU runtime confirmations on the phone/web cards).
@@ -102,21 +136,85 @@ func (s *Service) ownerHeard(session string) {
 	}
 }
 
+// domainTrackKinds is the in-process source of extension-owned track kinds.
+type domainTrackKinds interface {
+	DomainTrackKindsJSON(context.Context) (json.RawMessage, error)
+}
+
 // SetExtensions gives the service the extensions' tools (before Run).
 func (s *Service) SetExtensions(e ExtensionTools) {
 	s.ext = e
+	s.integrationReads, _ = e.(integrationReads)
+	s.trackKindsExt, _ = e.(domainTrackKinds)
 	s.heard, _ = e.(ownerHeard)
-	if r, ok := e.(launcherSecrets); ok {
+	if r, ok := e.(models.LauncherSecrets); ok {
 		s.refs = r
 	}
 	s.trans, _ = e.(transcribers)
+	s.repoExt, _ = e.(repository.Extensions)
+	s.repoStarted = nil
+	if started, ok := e.(interface{ Started() <-chan struct{} }); ok && s.repoExt != nil {
+		s.repoStarted = started.Started()
+	}
 	s.transcriptionReadinessReset()
+	s.setMemorySources(e) // the memory extensions' entries (memory_extension_source.go)
+	s.setExtensionPreparedExecutor(e)
 }
 
 // AskCard is askHub for the extensions in this process: a card of theirs (a mail send, Cua's apps, persona_settings),
 // waited for like a hook's; ctx ending withdraws it.
 func (s *Service) AskCard(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	return s.askHub(ctx, ix)
+}
+
+// AskPreparedCard is the extensions' prepared-assistant-operation bridge. Only
+// callers that supply an executable owner operation get CanClarify.
+func (s *Service) AskPreparedCard(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error) {
+	ix.SenderOptions, ix.DefaultSender = nil, ""
+	return s.waitPreparedCard(ctx, ix, op)
+}
+
+func (b *BusHub) applyPreparedHub(ctx context.Context, interactionID string, r proto.Resolution) (string, error) {
+	out, err := buswire.Call(ctx, b.client, assistantwire.FleetApprovalApplyMethod,
+		assistantwire.FleetApprovalApply{InteractionID: wireids.InteractionID(interactionID), Resolution: r})
+	if err != nil {
+		return "", busError(err)
+	}
+	if out.Stale {
+		return "", approvalops.ErrStale
+	}
+	return out.Text, nil
+}
+
+func (b *BusHub) discardPreparedHub(ctx context.Context, interactionID, status string) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, _ = buswire.Call(ctx, b.client, assistantwire.FleetApprovalDiscardMethod,
+		assistantwire.FleetApprovalDiscard{
+			InteractionID: wireids.InteractionID(interactionID),
+			Status:        assistantwire.FleetApprovalDiscardStatus(status),
+		})
+}
+
+// askPreparedHub coordinates a hub-owned retained setting. Only its opaque ID
+// and replacement scope are public; the apply closure remains in the hub.
+func (b *BusHub) askPreparedHub(ctx context.Context, ix proto.Interaction, replacement string) (approvalops.Outcome, error) {
+	ix.SenderOptions, ix.DefaultSender = nil, ""
+	deniedText := "The user declined the change: nothing changed."
+	unansweredText := prompts.RenderSettingUnanswered()
+	op := approvalops.Operation{
+		Replacement: replacement,
+		Denied:      deniedText,
+		Unanswered:  unansweredText,
+		Durable:     buildHubSettingDurable(ix, replacement, deniedText, unansweredText),
+		Apply: func(ctx context.Context, r proto.Resolution) (string, error) {
+			return b.applyPreparedHub(ctx, ix.ID, r)
+		},
+		Discard: func(ctx context.Context, status string) {
+			b.discardPreparedHub(ctx, ix.ID, status)
+		},
+	}
+	return b.svc.waitPreparedCard(ctx, ix, op)
 }
 
 // mainMachine is where the assistant's conversations run (the extensions give only it the skills' gated commands).
@@ -126,4 +224,6 @@ func (s *Service) mainMachine(ctx context.Context) string { return s.settings(ct
 func (s *Service) userTZ() string { return s.settings(context.Background()).Timezone }
 
 // toolsNow are the assistant's tools (a connector's may not shadow one).
-func (s *Service) toolsNow() []proto.Tool { return s.Tools(context.Background()) }
+func (s *Service) toolsNow() []proto.Tool {
+	return append(s.Tools(context.Background()), toolsNamed(healthToolNames)...)
+}

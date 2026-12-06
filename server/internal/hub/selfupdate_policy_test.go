@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"os"
 	"path/filepath"
@@ -30,7 +31,7 @@ func TestHubOnlyUpdateNeverFetchesOrInstallsNodePackages(t *testing.T) {
 	if err := h.upd.begin(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "Hub-only restart", func() bool { return len(execs()) == 1 })
+	waitForUpdate(t, h.upd, "Hub-only restart", func() bool { return len(execs()) == 1 })
 	var pending update.Pending
 	if ok, err := update.Load(update.PendingPath(h.upd.dir), &pending); !ok || err != nil {
 		t.Fatalf("pending %v %v", ok, err)
@@ -38,7 +39,7 @@ func TestHubOnlyUpdateNeverFetchesOrInstallsNodePackages(t *testing.T) {
 	if pending.Nodes != "" {
 		t.Fatalf("staged nodes: %s", pending.Nodes)
 	}
-	h.upd.updateNodes(context.Background(), t.TempDir(), pending.FromVersion)
+	h.upd.updateNodes(update.Pending{Nodes: t.TempDir(), FromVersion: pending.FromVersion})
 	if _, err := os.Stat(nodes); !os.IsNotExist(err) {
 		t.Fatalf("node directory recreated: %v", err)
 	}
@@ -68,12 +69,12 @@ func TestHubOnlyUpdateSetsAsideOldNodeBuilds(t *testing.T) {
 	h := newTestHub(t)
 	h.version = "v2"
 
-	h.upd.updateNodes(context.Background(), "", "v2") // the same version again: still the hub's own
+	h.upd.updateNodes(update.Pending{FromVersion: "v2"}) // the same version again: still the hub's own
 	if _, err := os.Stat(filepath.Join(nodes, "personad-linux-arm64")); err != nil {
 		t.Fatalf("a reinstall of the same version moved the hub's own build: %v", err)
 	}
 
-	h.upd.updateNodes(context.Background(), "", "v1")
+	h.upd.updateNodes(update.Pending{FromVersion: "v1"})
 	if _, err := os.Stat(filepath.Join(nodes, "personad-linux-arm64")); !os.IsNotExist(err) {
 		t.Fatalf("the v1 build still passes for v2: %v", err)
 	}
@@ -87,12 +88,14 @@ func TestHubOnlyUpdateSetsAsideOldNodeBuilds(t *testing.T) {
 		}
 	}
 
-	h.cfg.AutoUpdateNodes = true // node updates on: the release's builds replace them instead (TestUpdateNodesBinariesInPlace)
+	// Node updates on: the release's builds replace them (TestUpdateNodesBinariesInPlace), and one the release does not
+	// bring goes aside all the same (TestUpdateNodesSetsAsideWhatTheReleaseDoesNotCarry).
+	h.cfg.AutoUpdateNodes = true
 	write("personad-linux-amd64", "v2 build")
 	h.version = "v3"
-	h.upd.updateNodes(context.Background(), "", "v2")
-	if _, err := os.Stat(filepath.Join(nodes, "personad-linux-amd64")); err != nil {
-		t.Fatalf("set aside with node updates on: %v", err)
+	h.upd.updateNodes(update.Pending{FromVersion: "v2"})
+	if _, err := os.Stat(filepath.Join(nodes, "personad-linux-amd64")); !os.IsNotExist(err) {
+		t.Fatalf("the v2 build still passes for v3 with node updates on: %v", err)
 	}
 }
 
@@ -138,6 +141,23 @@ func TestHubOnlySlotKeepsRemoteAgentsIndependent(t *testing.T) {
 	}
 }
 
+func TestUpdateBusyIgnoresDisplayMirrorCards(t *testing.T) {
+	p := newPublisher(t, "v2-202611021700", 202611021700)
+	h, m, _, _ := updatingHub(t, p, "release")
+	h.slot = &hubedge.Slot{}
+	setSessions(m,
+		proto.Session{SessionID: "main", Title: "Main", Assistant: true, Status: proto.StatusIdle, State: proto.StateNeedsYou, PendingInteractions: 1},
+		proto.Session{SessionID: "side", Title: "Remote task", Status: proto.StatusIdle, State: proto.StateNeedsYou, PendingInteractions: 1, Host: proto.EngineHerdr},
+	)
+	unwaited := proto.Interaction{ID: "ix_main_later", MachineID: "box", SessionID: "main", Kind: proto.IxQuestion,
+		ToolName: "ask_user", Resumable: true, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(2 * time.Hour)}
+	origin, mirror := mirrorPairForTest("ix_remote_permission")
+	h.takeFleetInteractions([]proto.Interaction{unwaited, origin, mirror})
+	if busy := h.updateBusy(); len(busy) != 0 {
+		t.Fatalf("a display copy alone made Main block a hub-only update: %+v", busy)
+	}
+}
+
 // A conversation waiting only on the assistant's ask_user cards asked without waiting does not hold the update: no turn
 // waits on them and they outlive a restart (#7392). A waiting question's card, another card next to it, a card the
 // hub was not shown, or a running turn still do.
@@ -171,5 +191,86 @@ func TestUpdateDoesNotWaitForQuestionsAskedWithoutWaiting(t *testing.T) {
 		if busy := h.updateBusy(); (len(busy) == 1) != c.busy || len(busy) > 1 {
 			t.Errorf("%s: busy %+v, want busy %v", c.name, busy, c.busy)
 		}
+	}
+}
+
+// Orca's terminals belong to the Orca app, not to the node, so on a remote node that is not resident an Orca session
+// does not hold a Hub-only switch, as herdr's does not (#17049); a fleet update and a local node still wait for it.
+func TestHubOnlySlotKeepsRemoteOrcaAgentsIndependent(t *testing.T) {
+	p := newPublisher(t, "v2-202611021700", 202611021700)
+	h, m, _, _ := updatingHub(t, p, "release")
+	h.slot = &hubedge.Slot{}
+	working := proto.Session{SessionID: "orca-task", Status: proto.StatusWorking, Host: proto.EngineOrca}
+	waiting := proto.Session{SessionID: "orca-question", Status: proto.StatusBlocked, State: proto.StateNeedsYou, Host: proto.EngineOrca}
+	setSessions(m, working, waiting)
+	if busy := h.updateBusy(); len(busy) != 0 {
+		t.Fatalf("remote Orca sessions held a Hub-only switch: %+v", busy)
+	}
+	h.cfg.AutoUpdateNodes = true
+	if len(h.updateBusy()) != 2 {
+		t.Fatal("fleet update did not wait for Orca's agents")
+	}
+	h.cfg.AutoUpdateNodes = false
+	m.cfg.Kind = "local"
+	if len(h.updateBusy()) != 2 {
+		t.Fatal("local Orca agents were not protected")
+	}
+}
+
+func TestUpdateBusyRunnerCapabilityMatrix(t *testing.T) {
+	for _, capability := range []bool{false, true} {
+		for _, resident := range []bool{false, true} {
+			for _, local := range []bool{false, true} {
+				for _, slots := range []bool{false, true} {
+					for _, auto := range []bool{false, true} {
+						p := newPublisher(t, "v2-202611021700", 202611021700)
+						h, m, _, _ := updatingHub(t, p, "release")
+						h.cfg.AutoUpdateNodes = auto
+						if slots {
+							h.slot = &hubedge.Slot{}
+						} else {
+							h.slot = nil
+						}
+						if local {
+							m.cfg.Kind = "local"
+						}
+						m.info.NodeUpdate = resident
+						m.info.Protocol = nodeproto.Version
+						if capability {
+							m.info.Capabilities = []string{nodeproto.NodeRunner}
+						}
+						setSessions(m, proto.Session{SessionID: "conversation", Status: proto.StatusWorking}, proto.Session{SessionID: "approval", State: proto.StateNeedsYou})
+						wantBusy := !(slots && !local && resident && (capability || !auto))
+						got := h.updateBusy()
+						if (len(got) > 0) != wantBusy {
+							t.Fatalf("runner=%v resident=%v local=%v slot=%v auto=%v busy=%+v", capability, resident, local, slots, auto, got)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestUpdateBusyRunnerStillProtectsDeploymentAndLegacyHandshake(t *testing.T) {
+	p := newPublisher(t, "v2-202611021700", 202611021700)
+	h, m, _, _ := updatingHub(t, p, "release")
+	h.cfg.AutoUpdateNodes = true
+	h.slot = &hubedge.Slot{}
+	setSessions(m, proto.Session{SessionID: "conversation", Status: proto.StatusWorking})
+	m.mu.Lock()
+	m.info.NodeUpdate = true
+	m.info.Capabilities = []string{nodeproto.NodeRunner}
+	m.info.Protocol = 0
+	m.mu.Unlock()
+	if len(h.updateBusy()) != 1 {
+		t.Fatal("pre-handshake peer incorrectly trusted")
+	}
+	m.mu.Lock()
+	m.info.Protocol = nodeproto.Version
+	m.snap = &proto.Machine{Deploying: true}
+	m.mu.Unlock()
+	if got := h.updateBusy(); len(got) != 1 || got[0].SessionID != "" {
+		t.Fatalf("deploying computer not protected: %+v", got)
 	}
 }

@@ -2,6 +2,7 @@
 // parsing into sheets of display text, column letters and widths, and what a selection copies. No DOM: the worker
 // (sheets.worker.ts) runs the parsing, SheetView.tsx draws; tested in sheets.test.ts.
 import type { WorkBook } from "xlsx";
+import { DOCUMENT_TEXT_CHARS, WORKBOOK_ROWS, WORKBOOK_SHEETS } from "./document-preview-limits";
 
 /** A merged block of cells, inclusive on both ends (0-based). */
 export interface Merge {
@@ -26,15 +27,33 @@ export interface Sheet {
 /** Rows kept per sheet: beyond this the viewer says it shows only the start. */
 export const MAX_ROWS = 500_000;
 /** Cells kept per workbook, across sheets (a wide sheet hits this before MAX_ROWS). */
-export const MAX_CELLS = 20_000_000;
+export const MAX_CELLS = 250_000;
 
 /** Which separator a delimited text file uses: TSV by name, else the commonest of , ; tab on the first lines. */
 export function separatorOf(name: string, text: string): string {
   const ext = name.toLowerCase().split(".").pop() ?? "";
   if (ext === "tsv" || ext === "tab") return "\t";
   const head = text.slice(0, 4096).split(/\r?\n/).slice(0, 5).join("\n");
-  const count = (c: string) => head.split(c).length - 1;
-  const [best] = [",", ";", "\t"].map((c) => [c, count(c)] as const).sort((a, b) => b[1] - a[1]);
+  const counts: Record<string, number> = { ",": 0, ";": 0, "\t": 0 };
+  let quoted = false, fieldStart = true;
+  for (let i = head.charCodeAt(0) === 0xfeff ? 1 : 0; i < head.length; i++) {
+    const c = head[i];
+    if (quoted) {
+      if (c === '"') {
+        if (head[i + 1] === '"') i++;
+        else quoted = false;
+      }
+    } else if (c === '"' && fieldStart) {
+      quoted = true;
+      fieldStart = false;
+    } else {
+      const separator = c === "," || c === ";" || c === "\t";
+      if (separator) counts[c]++;
+      // A quote inside an unquoted value (inch") is literal, as in parseDelimited.
+      fieldStart = separator || c === "\n" || c === "\r";
+    }
+  }
+  const [best] = [",", ";", "\t"].map((c) => [c, counts[c]] as const).sort((a, b) => b[1] - a[1]);
   return best[1] > 0 ? best[0] : ",";
 }
 
@@ -112,37 +131,48 @@ export function delimitedSheet(name: string, text: string): Sheet {
 export function workbookSheets(XLSX: typeof import("xlsx"), wb: WorkBook): Sheet[] {
   const out: Sheet[] = [];
   let cells = 0;
-  for (const name of wb.SheetNames) {
+  let chars = 0;
+  const omittedSheets = wb.SheetNames.length > WORKBOOK_SHEETS;
+  for (const name of wb.SheetNames.slice(0, WORKBOOK_SHEETS)) {
     const ws = wb.Sheets[name];
     if (!ws) continue;
     const ref = ws["!ref"];
     if (!ref) {
-      out.push({ name, rows: [], cols: 0, merges: [], widths: [], cut: false });
+      out.push({ name, rows: [], cols: 0, merges: [], widths: [], cut: omittedSheets || Boolean(ws["!fullref"]) });
       continue;
     }
     const range = XLSX.utils.decode_range(ref);
-    const cols = range.e.c + 1;
-    const budget = Math.max(0, Math.min(MAX_ROWS, Math.floor((MAX_CELLS - cells) / Math.max(1, cols))));
+    const cols = Math.min(range.e.c + 1, 1024);
+    const budget = Math.max(0, Math.min(WORKBOOK_ROWS, Math.floor((MAX_CELLS - cells) / Math.max(1, cols))));
     const all = range.e.r + 1;
     const keep = Math.min(all, budget);
     const rows: string[][] = [];
     const dense = (ws as unknown as { "!data"?: ({ w?: string; v?: unknown } | undefined)[][] })["!data"];
-    for (let r = 0; r < keep; r++) {
+    let textCut = false;
+    for (let r = 0; r < keep && !textCut; r++) {
       const line: string[] = [];
       let last = -1;
       for (let c = 0; c < cols; c++) {
         const cell = dense ? dense[r]?.[c] : (ws[XLSX.utils.encode_cell({ r, c })] as { w?: string; v?: unknown } | undefined);
         const text = cell ? (cell.w ?? (cell.v == null ? "" : String(cell.v))) : "";
-        line.push(text);
-        if (text !== "") last = c;
+        const available = DOCUMENT_TEXT_CHARS - chars;
+        textCut = text.length > available;
+        const shown = textCut ? text.slice(0, available) : text;
+        chars += shown.length;
+        line.push(shown);
+        if (shown !== "") last = c;
+        if (textCut) break;
       }
       line.length = last + 1;
       rows.push(line);
     }
-    cells += keep * cols;
-    const merges = (ws["!merges"] ?? []).map((m) => ({ r0: m.s.r, c0: m.s.c, r1: m.e.r, c1: m.e.c })).filter((m) => m.r0 < keep);
-    const widths = (ws["!cols"] ?? []).map((c) => (c?.wpx ? c.wpx : c?.wch ? Math.round(c.wch * 7 + 10) : undefined));
-    out.push({ name, rows, cols, merges, widths, cut: keep < all });
+    cells += rows.length * cols;
+    const allMerges = ws["!merges"] ?? [];
+    const merges = allMerges.slice(0, 2048).filter(m => m.s.r < rows.length && m.s.c < cols)
+      .map(m => ({ r0: m.s.r, c0: m.s.c, r1: Math.min(m.e.r, rows.length - 1), c1: Math.min(m.e.c, cols - 1) }));
+    const widths = (ws["!cols"] ?? []).slice(0, cols).map((c) => (c?.wpx ? c.wpx : c?.wch ? Math.round(c.wch * 7 + 10) : undefined));
+    const cut = omittedSheets || textCut || keep < all || cols <= range.e.c || allMerges.length > 2048 || Boolean(ws["!fullref"] && ws["!fullref"] !== ref);
+    out.push({ name, rows, cols, merges, widths, cut });
   }
   return out;
 }
@@ -209,9 +239,11 @@ export function columnAt(offsets: number[], x: number): number {
   return lo;
 }
 
+const NUMERIC_RE = /^(?:[-+]?[$¥€£]?\s?\d[\d,]*(\.\d+)?([eE][-+]?\d+)?%?|\([$¥€£]?\s?\d[\d,]*(\.\d+)?([eE][-+]?\d+)?%?\))$/;
+
 /** A cell that reads as a number (right-aligned, like spreadsheets do): 1,234.5 · -3 · 12% · $4 · ¥4 · 1e5. */
 export function looksNumeric(s: string): boolean {
-  return s.length > 0 && s.length < 40 && /^[-+(]?[$¥€£]?\s?\d[\d,]*(\.\d+)?([eE][-+]?\d+)?%?\)?$/.test(s.trim());
+  return s.length > 0 && s.length < 40 && NUMERIC_RE.test(s.trim());
 }
 
 /** A rectangle of cells, normalized so r0 ≤ r1 and c0 ≤ c1. */
@@ -273,7 +305,7 @@ export function rangeSummary(rows: string[][], r: Range): { count: number; sum?:
         const neg = /^\(.*\)$/.test(v.trim()) || v.trim().startsWith("-");
         const x = parseFloat(v.replace(/[^\d.eE+-]/g, "").replace(/^[-+]/, ""));
         if (Number.isFinite(x)) {
-          sum += (neg ? -x : x) / (v.trim().endsWith("%") ? 100 : 1);
+          sum += (neg ? -x : x) / (v.trim().replace(/^\((.*)\)$/, "$1").endsWith("%") ? 100 : 1);
           nums++;
         }
       }

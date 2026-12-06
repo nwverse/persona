@@ -1,9 +1,19 @@
 {
   "copy": "Copy",
+  "translate": "Translate",
+  "translating": "Translating…",
+  "show_original": "Show original",
+  "translation_failed": "Translation failed. Please try again.",
+  "stop_translating": "Stop translating",
+  "translation_display": "Show translation as",
+  "translation_bilingual": "Original and translation",
+  "translation_only": "Translation only",
+  "translation_same": "This reply is already in your language.",
   "select_text": "Select text",
   "quote": "Quote",
   "me": "me",
   "edit": "Edit as new",
+  "edit_in_place": "Edit",
   "fork": "Start a new session",
   "copy_message": "Copy message",
   "copy_reply": "Copy reply",
@@ -14,5 +24,7 @@
   "context_title": "{title} · Message",
   "fork_chat": "Start a new chat",
   "cut_short": "This reply did not complete. Its content is for reference only.",
-  "save_as_prompt": "Save as Prompt…"
+  "save_as_prompt": "Save as Prompt…",
+  "pick": "Select messages",
+  "scroll_to_top": "Scroll to top of message"
 }

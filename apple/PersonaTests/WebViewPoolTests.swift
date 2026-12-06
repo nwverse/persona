@@ -81,4 +81,71 @@ struct WebViewPoolTests {
         #expect(pool.existing(for: dev) == nil)
         #expect(pool.view(for: dev) !== shown)
     }
+    /// A preloaded link (one nobody opened yet) is kept in memory, not in WebKit's disk cache; a link opened without a
+    /// preloaded view still loads in the default store (#8352).
+    @Test func aPreloadedPageIsKeptInMemoryNotOnDisk() async throws {
+        let pool = WebViewPool()
+        let url = URL(string: "https://example.invalid/preload/\(UUID().uuidString)")!
+        pool.preload([url])
+        for _ in 0..<200 where pool.existing(for: url) == nil { try await Task.sleep(for: .milliseconds(50)) }
+        let preloaded = try #require(pool.existing(for: url))
+        #expect(!preloaded.configuration.websiteDataStore.isPersistent)
+        #expect(pool.view(for: link).configuration.websiteDataStore.isPersistent)
+    }
+
+    /// Preloads carry the default store's cookies, so a signed-in site preloads signed in.
+    @Test func preloadsCarryTheDefaultStoresCookies() async throws {
+        let name = "persona-test-\(UUID().uuidString)"
+        let cookie = try #require(HTTPCookie(properties: [.name: name, .value: "1", .domain: "example.invalid", .path: "/"]))
+        let defaults = WKWebsiteDataStore.default().httpCookieStore
+        await defaults.setCookie(cookie)
+        defer { Task { await defaults.deleteCookie(cookie) } }
+        let pool = WebViewPool()
+        let url = URL(string: "https://example.invalid/preload/\(UUID().uuidString)")!
+        pool.preload([url])
+        for _ in 0..<200 where pool.existing(for: url) == nil { try await Task.sleep(for: .milliseconds(50)) }
+        let preloaded = try #require(pool.existing(for: url))
+        let cookies = await preloaded.configuration.websiteDataStore.httpCookieStore.allCookies()
+        #expect(cookies.contains { $0.name == name })
+    }
+
+    @Test func selectableWebViewInstallsNavigationAndUIDelegatesAndHandlesProcessTermination() throws {
+        let view = SelectableWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        #expect(view.navigationDelegate != nil)
+        #expect(view.uiDelegate != nil)
+
+        view.navigationDelegate?.webViewWebContentProcessDidTerminate?(view)
+        #expect(view.pageState.loadError == .processTerminated)
+    }
+
+    @Test func jsDialogsAndExternalTargetBlankFollowInAppRules() async throws {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let view = SelectableWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: config)
+        view.pageState.isPresented = true
+        defer { view.pageState.dismissPendingPrompts() }
+
+        // Alert / confirm / prompt dialogs enqueue cleanly and resolve with safe defaults on dismiss.
+        var alertDone = false
+        var confirmResult: Bool?
+        var promptResult: String?
+        view.pageState.enqueueDialog(WebDialog(.alert(message: "hi", done: { alertDone = true })))
+        view.pageState.enqueueDialog(WebDialog(.confirm(message: "sure?", done: { confirmResult = $0 })))
+        view.pageState.enqueueDialog(WebDialog(.prompt(message: "name?", defaultText: "ada", done: { promptResult = $0 })))
+        #expect(view.pageState.pendingDialog != nil)
+        view.pageState.pendingDialog?.finishAlert()
+        view.pageState.advanceDialog()
+        #expect(alertDone)
+        view.pageState.pendingDialog?.finishConfirm(true)
+        view.pageState.advanceDialog()
+        #expect(confirmResult == true)
+        view.pageState.pendingDialog?.finishPrompt("grace")
+        view.pageState.advanceDialog()
+        #expect(promptResult == "grace")
+        #expect(view.pageState.pendingDialog == nil)
+
+        // Loopback trust policy only accepts hosts+ports actively owned by PortForwarder.
+        #expect(!PortForwarder.shared.isForwardedLoopback(host: "example.com", port: 443))
+        #expect(!PortForwarder.shared.isForwardedLoopback(host: "localhost", port: 65534))
+    }
 }

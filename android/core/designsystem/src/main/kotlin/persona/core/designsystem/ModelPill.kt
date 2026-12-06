@@ -20,6 +20,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -28,15 +30,16 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 
 /**
  * How much of the model pill the composer has room for (the web's container rules on the composer card, #5032): from 600
  * the whole pill; under it a narrower one whose model name gives way first; under 520 a step smaller; under 420 (a phone)
- * the provider's tile and the chevron alone. By the composer's own width in dp.
+ * the provider's tile and the chevron alone. [AgentComposer] is the compact Agent toolbar's model and effort in words.
  */
 enum class ModelPillWidth {
-    Wide, Narrow, Small, Compact;
+    Wide, Narrow, Small, Compact, AgentComposer;
 
     companion object {
         fun of(composerDp: Float): ModelPillWidth = when {
@@ -67,6 +70,16 @@ data class ModelPillContent(
     val loading: String? = null,
     /** The model's list could not be read and no model is known: the warning in the danger color. */
     val failed: Boolean = false,
+    /** On an engine handoff the target's mark stays visible in the compact Agent composer. */
+    val pendingEngine: Boolean = false,
+    /** Non-standard acknowledged live speed (`fast`, `ultrafast`); null for Standard or unreported (#14495). */
+    val speed: String? = null,
+    /**
+     * The runtime the setup runs on, as people read it ("Claude Code", "Antigravity CLI"), named in words before the
+     * model with its mark: one model runs on several runtimes, and a phone's pill would otherwise read the same on each.
+     * Null: not named (an Agent chat, whose engine is the chat's own).
+     */
+    val runtime: String? = null,
 )
 
 /** A provider's letter tile (the web's `ProviderMark`): its first letter in a small framed square, in the secondary ink. */
@@ -100,8 +113,13 @@ fun JModelPill(
     enabled: Boolean = true,
 ) {
     val palette = PersonaTheme.palette
+    val agentComposer = width == ModelPillWidth.AgentComposer
     val small = width == ModelPillWidth.Small || width == ModelPillWidth.Compact
-    val text = if (small) PersonaTheme.type.micro else PersonaTheme.type.caption
+    val text = when {
+        agentComposer -> PersonaTheme.type.callout
+        small -> PersonaTheme.type.micro
+        else -> PersonaTheme.type.caption
+    }
     val mark = if (small) Tokens.Size.markXS else Tokens.Size.markS
     val chevron = if (small) Tokens.Size.markXS else Tokens.Size.markS
     Row(
@@ -121,12 +139,15 @@ fun JModelPill(
         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
     ) {
         if (content.pending) JIcon(PhIcons.Clock, null, size = mark, tint = palette.ink3)
-        JProviderTile(content.provider, size = mark)
+        if (!agentComposer || content.model == null && content.loading == null) JProviderTile(content.provider, size = mark)
         when {
             width == ModelPillWidth.Compact -> {
-                // only the tile: a spinner or the warning stays inside the compact pill
+                // only the tile: a spinner, warning, or active speed mark stays inside the compact pill
                 if (content.loading != null) JSpinner(Modifier.size(mark))
                 else if (content.failed) JIcon(PhIcons.Warning, null, size = mark, tint = palette.danger.dot)
+                else if (!content.pending) content.speed?.let { speed ->
+                    JSpeedMark(speed, size = mark, tint = palette.ink2, modifier = Modifier.testTag("pill-speed-$speed"))
+                }
             }
             content.loading != null -> {
                 JSpinner(Modifier.size(mark))
@@ -136,17 +157,41 @@ fun JModelPill(
             else -> {
                 if (width == ModelPillWidth.Wide && content.pending)
                     Text(content.provider, Modifier.widthIn(max = Tokens.Size.box80), style = text, color = palette.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                else content.runtime?.takeIf(String::isNotBlank)?.let { runtime ->
+                    // the runtime leads with its mark: the same model on another runtime must read differently
+                    if (agentComposer) content.engine?.let { JAgentMark(it, size = Tokens.Size.markXS) }
+                    Text(runtime, Modifier.widthIn(max = Tokens.Size.box120), style = text,
+                        color = if (content.pending) palette.ink3 else palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (content.model != null) Text("·", style = text, color = palette.ink3, maxLines = 1)
+                }
                 content.model?.let {
                     // the name gives way first: at most this much below the widest composer
                     Text(it, Modifier.weight(1f, fill = false).widthIn(max = if (width == ModelPillWidth.Wide) Tokens.Size.box150 * 2 else Tokens.Size.box120),
-                        style = text, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        style = if (agentComposer) text.copy(fontWeight = FontWeight.SemiBold) else text,
+                        color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                content.engine?.let { JAgentMark(it, size = Tokens.Size.markXS) }
-                content.effort?.let { Text(it, style = text, color = palette.ink, maxLines = 1, softWrap = false) }
+                if (!agentComposer || content.pendingEngine && content.runtime.isNullOrBlank()) content.engine?.let { JAgentMark(it, size = Tokens.Size.markXS) }
+                content.effort?.let { Text(it, style = text, color = if (agentComposer) palette.ink2 else palette.ink, maxLines = 1, softWrap = false) }
+                if (!content.pending) content.speed?.let { speed ->
+                    JSpeedMark(speed, size = Tokens.Size.markXS, tint = palette.ink2, modifier = Modifier.testTag("pill-speed-$speed"))
+                }
                 if (content.ultracode) JIcon(PhIcons.Stack, null, size = Tokens.Size.markXS, tint = palette.ink2)
             }
         }
-        JIcon(PhIcons.CaretDown, null, size = chevron, tint = palette.ink2)
+        if (!agentComposer || content.model == null && content.loading == null)
+            JIcon(PhIcons.CaretDown, null, size = chevron, tint = palette.ink2)
+    }
+}
+
+/** Single bolt for Fast, paired bolts for Ultrafast (web `SpeedMark.tsx`, #14495). */
+@Composable
+internal fun JSpeedMark(speed: String?, size: Dp, tint: Color, modifier: Modifier = Modifier) {
+    when (speed) {
+        "fast" -> JIcon(PersonaIcons.speed, null, modifier = modifier, size = size, tint = tint)
+        "ultrafast" -> Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+            JIcon(PersonaIcons.speed, null, size = size, tint = tint)
+            JIcon(PersonaIcons.speed, null, size = size, tint = tint)
+        }
     }
 }
 

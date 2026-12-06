@@ -11,7 +11,11 @@ import persona.core.contracts.CoreText
  * before it, a document). [kind] is `context`, `edit`, `instructions`, `doc`…; [url] is null when missing or blank;
  * [body] may be empty, and the hub may have cut it (it then ends with the Chinese "…(truncated, N bytes total)" mark).
  */
-data class MessageContext(val kind: String, val title: String, val url: String?, val body: String) {
+data class MessageContext(
+    val kind: String, val title: String, val url: String?, val body: String,
+    /** Its other attributes as written (a forward's `msg`, `role`, `author`, `chat`, `machine`, `time`…), decoded. */
+    val attributes: Map<String, String> = emptyMap(),
+) {
     /** What a row calls it: the title, else the link, else "Quote". */
     val label: CoreText get() = (title.takeIf(String::isNotBlank) ?: url)?.let(CoreText::plain) ?: CoreText.of(Key.ContextQuote)
 }
@@ -24,8 +28,6 @@ const val INTERJECT_CONTEXT_TITLE = "插话" // i18n-ignore: canonical hub promp
 fun MessageContext.isInterjectContext(): Boolean =
     (kind.ifBlank { "context" }) == "context" && title == INTERJECT_CONTEXT_TITLE
 
-// The canonical context tag used by the hub, nodes and apps.
-private val contextBlock = ProtocolCompatibility.contextBlock
 private val contextAttribute = Regex("([\\w-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
 
 /** Whether [text] has a context block's opening tag. */
@@ -38,18 +40,23 @@ fun hasContextTag(text: String): Boolean = ProtocolCompatibility.hasContextTag(t
  */
 fun parseContexts(text: String): Pair<List<MessageContext>, String> {
     if (!hasContextTag(text)) return emptyList<MessageContext>() to text.trim()
-    val contexts = contextBlock.findAll(text).map { block ->
-        val attributes = contextAttribute.findAll(block.groupValues[1]).associate {
+    val blocks = ProtocolCompatibility.findContextBlocks(text)
+    if (blocks.isEmpty()) return emptyList<MessageContext>() to text.trim()
+    val contexts = blocks.mapNotNull { block ->
+        val attributes = contextAttribute.findAll(block.attributes).associate {
             it.groupValues[1] to decodeXmlEntities(it.groupValues[2].ifEmpty { it.groupValues[3] })
         }
+        val kind = attributes["kind"].orEmpty().ifBlank { "context" }
+        if (kind == "message-source") return@mapNotNull null
         MessageContext(
-            kind = attributes["kind"].orEmpty().ifBlank { "context" },
+            kind = kind,
             title = attributes["title"].orEmpty().trim(),
             url = attributes["url"]?.trim()?.takeIf { it.isNotEmpty() },
-            body = decodeXmlEntities(block.groupValues[2]).trim('\n', '\r').takeIf { it.isNotBlank() }.orEmpty(),
+            body = decodeXmlEntities(block.body).trim('\n', '\r').takeIf { it.isNotBlank() }.orEmpty(),
+            attributes = attributes - setOf("kind", "title", "url"),
         )
-    }.filterNot { it.kind == "message-source" }.toList()
-    return contexts to contextBlock.replace(text, "").trim()
+    }
+    return contexts to ProtocolCompatibility.stripContextBlocks(text, "", trimTrailingWhitespace = true).trim()
 }
 
 /** The five XML entities a context's attributes are written with; `&amp;` last, so `&amp;lt;` stays `&lt;`. */

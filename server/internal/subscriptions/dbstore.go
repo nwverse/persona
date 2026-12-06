@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -15,13 +17,14 @@ type DB interface {
 	CreateSubscription(ctx context.Context, r db.SubscriptionRow) error
 	UpdateSubscription(ctx context.Context, r db.SubscriptionRow, prev int64) (bool, error)
 	DeleteSubscription(ctx context.Context, id string) error
+	DeleteSubscriptionAt(ctx context.Context, id string, prev int64) (bool, error)
 	LeaseSubscription(ctx context.Context, id string, now, until time.Time) (bool, error)
 	SubscriptionSeen(ctx context.Context, id string, uids []string) (map[string]bool, error)
-	CommitSubscriptionRun(ctx context.Context, id string, merge func(data []byte, revision int64) ([]byte, error),
+	CommitSubscriptionRun(ctx context.Context, id string, merge func(data []byte, revision int64, claimed map[string]bool) ([]byte, error),
 		seen []db.SubscriptionSeenRow, items []db.SubscriptionItemRow, read []string, now time.Time) error
 	SubscriptionItems(ctx context.Context, id string, q db.SubscriptionItemsQuery) ([]db.SubscriptionItemRow, error)
 	SubscriptionItem(ctx context.Context, id, uid string) (*db.SubscriptionItemRow, error)
-	PruneSubscriptionItems(ctx context.Context, id string, before time.Time) error
+	PruneSubscriptionItems(ctx context.Context, id string, before time.Time, keep []string) error
 }
 
 // DBStore is the Store in the manager's database.
@@ -36,31 +39,40 @@ type kept struct {
 }
 
 type keptRun struct {
-	Tool            string        `json:"tool"`
-	ToolFingerprint string        `json:"tool_fingerprint"`
-	SourceMin       int           `json:"source_min,omitempty"`
-	MaxCallsPerHour int           `json:"max_calls_per_hour,omitempty"`
-	SinceAt         *time.Time    `json:"since_at,omitempty"`
-	Continuation    *Continuation `json:"continuation,omitempty"`
-	ShapeMisses     int           `json:"shape_misses,omitempty"`
-	SnapshotHash    string        `json:"snapshot_hash,omitempty"`
-	RunState        string        `json:"run_state,omitempty"`
-	Runs            []Run         `json:"runs,omitempty"`
-	InboxFrom       *time.Time    `json:"inbox_from,omitempty"`
-	InboxCatchup    *time.Time    `json:"inbox_catchup,omitempty"`
-	KBFrom          *time.Time    `json:"kb_from,omitempty"`
-	CatchupFrom     *time.Time    `json:"catchup_from,omitempty"`
-	Baseline        *time.Time    `json:"baseline,omitempty"`
-	InboxGroup      string        `json:"inbox_group,omitempty"`
-	InboxGroupFrom  *time.Time    `json:"inbox_group_from,omitempty"`
-	Migrated        *time.Time    `json:"migrated,omitempty"`
+	Tool            string                   `json:"tool"`
+	ToolFingerprint string                   `json:"tool_fingerprint"`
+	SourceMin       int                      `json:"source_min,omitempty"`
+	MaxCallsPerHour int                      `json:"max_calls_per_hour,omitempty"`
+	SinceAt         *time.Time               `json:"since_at,omitempty"`
+	Continuation    *Continuation            `json:"continuation,omitempty"`
+	ShapeMisses     int                      `json:"shape_misses,omitempty"`
+	SnapshotHash    string                   `json:"snapshot_hash,omitempty"`
+	SyncFailure     connectorwire.SyncHealth `json:"sync_failure,omitzero"`
+	// Only a provider rejection goes here. The older sync_reconnect_since
+	// also represented host unavailability and cannot authorize immediate P0.
+	SyncReconnectSince time.Time  `json:"confirmed_sync_reconnect_since,omitzero"`
+	LastSyncP0At       time.Time  `json:"last_sync_p0_at,omitzero"`
+	LastSyncP1At       time.Time  `json:"last_sync_p1_at,omitzero"`
+	RunState           string     `json:"run_state,omitempty"`
+	Runs               []Run      `json:"runs,omitempty"`
+	InboxFrom          *time.Time `json:"inbox_from,omitempty"`
+	InboxCatchup       *time.Time `json:"inbox_catchup,omitempty"`
+	KBFrom             *time.Time `json:"kb_from,omitempty"`
+	CatchupFrom        *time.Time `json:"catchup_from,omitempty"`
+	Baseline           *time.Time `json:"baseline,omitempty"`
+	InboxGroup         string     `json:"inbox_group,omitempty"`
+	InboxGroupFrom     *time.Time `json:"inbox_group_from,omitempty"`
+	Migrated           *time.Time `json:"migrated,omitempty"`
+	Answer             []string   `json:"answer,omitempty"`
+	AnswerAt           *time.Time `json:"answer_at,omitempty"`
 }
 
 func encode(s Subscription) ([]byte, error) {
 	return json.Marshal(kept{Subscription: s, Keep: keptRun{Tool: s.Tool, ToolFingerprint: s.ToolFingerprint, SourceMin: s.SourceMin,
 		MaxCallsPerHour: s.MaxCallsPerHour, SinceAt: s.SinceAt, Continuation: s.Continuation, ShapeMisses: s.ShapeMisses, SnapshotHash: s.SnapshotHash,
 		RunState: s.RunState, Runs: s.Runs, InboxFrom: s.InboxFrom, InboxCatchup: s.InboxCatchup, KBFrom: s.KBFrom,
-		CatchupFrom: s.CatchupFrom, Baseline: s.Baseline, InboxGroup: s.InboxGroup, InboxGroupFrom: s.InboxGroupFrom, Migrated: s.Migrated}})
+		CatchupFrom: s.CatchupFrom, Baseline: s.Baseline, InboxGroup: s.InboxGroup, InboxGroupFrom: s.InboxGroupFrom, Migrated: s.Migrated,
+		Answer: s.Answer, AnswerAt: s.AnswerAt, LastSyncP0At: s.lastSyncP0At, LastSyncP1At: s.lastSyncP1At, SyncReconnectSince: s.syncReconnectSince, SyncFailure: s.syncFailure}})
 }
 
 func decode(data []byte) (Subscription, error) {
@@ -74,6 +86,12 @@ func decode(data []byte) (Subscription, error) {
 	s.InboxFrom, s.InboxCatchup, s.KBFrom = k.Keep.InboxFrom, k.Keep.InboxCatchup, k.Keep.KBFrom
 	s.CatchupFrom, s.Baseline = k.Keep.CatchupFrom, k.Keep.Baseline
 	s.InboxGroup, s.InboxGroupFrom, s.Migrated = k.Keep.InboxGroup, k.Keep.InboxGroupFrom, k.Keep.Migrated
+	s.Answer, s.AnswerAt = k.Keep.Answer, k.Keep.AnswerAt
+	s.lastSyncP0At, s.lastSyncP1At, s.syncReconnectSince = k.Keep.LastSyncP0At, k.Keep.LastSyncP1At, k.Keep.SyncReconnectSince
+	s.syncFailure = k.Keep.SyncFailure
+	if s.AnswerAt != nil && s.Answer == nil {
+		s.Answer = []string{} // an answer with no rows, kept as none
+	}
 	return s, nil
 }
 
@@ -141,6 +159,10 @@ func (d *DBStore) DeleteSubscription(ctx context.Context, id string) error {
 	return d.db.DeleteSubscription(ctx, id)
 }
 
+func (d *DBStore) DeleteSubscriptionAt(ctx context.Context, id string, prev int64) (bool, error) {
+	return d.db.DeleteSubscriptionAt(ctx, id, prev)
+}
+
 func (d *DBStore) LeaseSubscription(ctx context.Context, id string, now, until time.Time) (bool, error) {
 	return d.db.LeaseSubscription(ctx, id, now, until)
 }
@@ -149,7 +171,7 @@ func (d *DBStore) SeenKeys(ctx context.Context, id string, uids []string) (map[s
 	return d.db.SubscriptionSeen(ctx, id, uids)
 }
 
-func (d *DBStore) CommitRun(ctx context.Context, c RunCommit) error {
+func (d *DBStore) CommitRun(ctx context.Context, c RunCommit) (RunCommit, error) {
 	seen := make([]db.SubscriptionSeenRow, len(c.Seen))
 	for i, k := range c.Seen {
 		seen[i] = db.SubscriptionSeenRow{UID: k.UID, ContentHash: k.ContentHash}
@@ -158,22 +180,27 @@ func (d *DBStore) CommitRun(ctx context.Context, c RunCommit) error {
 	for _, it := range c.Items {
 		b, err := json.Marshal(it)
 		if err != nil {
-			return err
+			return RunCommit{}, err
 		}
 		items = append(items, db.SubscriptionItemRow{UID: it.UID, Data: b})
 	}
-	return d.db.CommitSubscriptionRun(ctx, c.Sub.ID, func(data []byte, revision int64) ([]byte, error) {
+	// A deleted subscription never calls merge, so it has no claimed outcome either.
+	committed := claimedRun(c, nil)
+	err := d.db.CommitSubscriptionRun(ctx, c.Sub.ID, func(data []byte, revision int64, claimed map[string]bool) ([]byte, error) {
+		committed = claimedRun(c, claimed)
 		cur, err := decode(data)
 		if err != nil {
 			return nil, err
 		}
-		applyRun(&cur, c, revision == c.Revision)
+		applyRun(&cur, committed, revision == committed.Revision)
 		return encode(cur)
 	}, seen, items, c.Read, c.Now)
+	return committed, err
 }
 
 func (d *DBStore) HeldItems(ctx context.Context, id string, q ItemQuery) ([]Held, error) {
-	rows, err := d.db.SubscriptionItems(ctx, id, db.SubscriptionItemsQuery{After: q.After, Since: q.Since, Limit: q.Limit, Newest: q.Newest})
+	rows, err := d.db.SubscriptionItems(ctx, id, db.SubscriptionItemsQuery{After: q.After, Since: q.Since, Limit: q.Limit, Newest: q.Newest,
+		UIDs: q.UIDs})
 	if err != nil {
 		return nil, err
 	}
@@ -202,6 +229,46 @@ func (d *DBStore) HeldItem(ctx context.Context, id, uid string) (*Held, error) {
 	return &Held{Seq: r.Seq, Stored: r.CreatedAt, Item: it}, nil
 }
 
-func (d *DBStore) PruneItems(ctx context.Context, id string, before time.Time) error {
-	return d.db.PruneSubscriptionItems(ctx, id, before)
+func (d *DBStore) PruneItems(ctx context.Context, id string, before time.Time, keep []string) error {
+	return d.db.PruneSubscriptionItems(ctx, id, before, keep)
+}
+
+// QueueSyncNotices writes alert receipts against the latest revision of the run
+// data. An edit or a successful run can invalidate an earlier candidate.
+func (s *Service) QueueSyncNotices(ctx context.Context, id string, at time.Time, project func(Subscription) (connectorwire.SyncIncident, bool), build func(connectorwire.SyncNotice) assistantwire.Notification) error {
+	store, ok := s.o.Store.(*DBStore)
+	if !ok {
+		return nil
+	}
+	database, ok := store.db.(interface {
+		UpdateSubscriptionWithPushes(context.Context, string, time.Time, func(db.SubscriptionRow) ([]byte, []assistantwire.Notification, error)) error
+	})
+	if !ok {
+		return nil
+	}
+	return database.UpdateSubscriptionWithPushes(ctx, id, at, func(row db.SubscriptionRow) ([]byte, []assistantwire.Notification, error) {
+		sub, err := fromRow(row)
+		if err != nil {
+			return nil, nil, err
+		}
+		incident, enabled := project(sub)
+		if !enabled {
+			return nil, nil, nil
+		}
+		incidents := []connectorwire.SyncIncident{incident}
+		notices := connectorwire.SyncNotices(incidents, at, true)
+		if len(notices) == 0 {
+			return nil, nil, nil
+		}
+		sub.lastSyncP0At, sub.lastSyncP1At = incidents[0].Health.LastP0At, incidents[0].Health.LastP1At
+		next, err := encode(sub)
+		if err != nil {
+			return nil, nil, err
+		}
+		pushes := make([]assistantwire.Notification, 0, len(notices))
+		for _, n := range notices {
+			pushes = append(pushes, build(n))
+		}
+		return next, pushes, nil
+	})
 }

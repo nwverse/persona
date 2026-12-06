@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -288,19 +290,27 @@ func TestSecretScrubberKeepsTheNewest(t *testing.T) {
 	}
 }
 
-// The connection's writer hides values only once there are some, and reports the bytes it was given.
-func TestScrubWriter(t *testing.T) {
-	var out bytes.Buffer
+// The connection's line filter hides values only once there are some, framed or not.
+func TestScrubFilter(t *testing.T) {
 	s := &secretScrubber{}
-	w := scrubWriter{w: &out, s: s}
 	line := []byte(`{"result":{"text":"` + handoffTestValue + `"}}` + "\n")
-	if n, err := w.Write(line); err != nil || n != len(line) || out.String() != string(line) {
-		t.Fatalf("nothing staged: %d %v %s", n, err, out.String())
+	if got := s.filter(line); string(got) != string(line) {
+		t.Fatalf("nothing staged: %s", got)
 	}
 	s.add([]byte(handoffTestValue))
-	out.Reset()
-	if n, err := w.Write(line); err != nil || n != len(line) || strings.Contains(out.String(), handoffTestValue) {
-		t.Fatalf("staged: %d %v %s", n, err, out.String())
+	if got := s.filter(line); strings.Contains(string(got), handoffTestValue) || !strings.HasSuffix(string(got), "}}\n") {
+		t.Fatalf("staged: %s", got)
+	}
+	for _, framed := range []bool{false, true} {
+		var out syncBuffer
+		p := rpc.New("t", &out)
+		p.LineFilter = s.filter
+		_, end := servePeer(t, p, framed)
+		_ = p.Notify("session.items", map[string]any{"items": []any{map[string]any{"text": handoffTestValue}}})
+		end()
+		if !strings.Contains(out.String(), "session.items") || strings.Contains(out.String(), handoffTestValue) {
+			t.Fatalf("framed=%t sent: %q", framed, out.String())
+		}
 	}
 }
 
@@ -322,7 +332,8 @@ func TestStagedValuesAreHidden(t *testing.T) {
 		}
 	}
 	var out bytes.Buffer
-	p := rpc.New("t", scrubWriter{w: &out, s: n.handoffs().scrub})
+	p := rpc.New("t", &out)
+	p.LineFilter = n.handoffs().scrub.filter
 	_ = p.Notify("session.items", map[string]any{"items": []any{map[string]any{"text": handoffTestValue}}})
 	if strings.Contains(out.String(), handoffTestValue) {
 		t.Fatalf("sent: %s", out.String())
@@ -360,7 +371,7 @@ func TestSecretStartCommand(t *testing.T) {
 		"codex":                    n.secretStartProblem("codex", "codex", "", res.Ticket),
 		"a Codex managed launcher": n.secretStartProblem("claude", "cx", "", res.Ticket),
 		"a resume":                 n.secretStartProblem("claude", "gw", "11111111-2222-3333-4444-555555555555", res.Ticket),
-		"an rc function":           n.secretStartProblem("claude", "myclaude", "", res.Ticket),
+		"a launcher not listed":    n.secretStartProblem("claude", "myclaude", "", res.Ticket),
 		"not staged":               n.secretStartProblem("claude", "gw", "", "nope"),
 		"omp":                      n.secretStartProblem(ompAgent, ompAgent, "", res.Ticket),
 	} {
@@ -394,8 +405,98 @@ func TestSecretStartCommand(t *testing.T) {
 	if !strings.HasPrefix(line, `CLAUDE_CONFIG_DIR="$HOME"/.claude-work /opt/persona/personad launch --ticket `+res.Ticket+" -- claude --session-id x") {
 		t.Fatalf("plain claude with its directory: %s", line)
 	}
-	if err := LaunchWithSecrets(context.Background(), res.Ticket, []string{"sh", "-c", "env"}); err == nil || !strings.Contains(err.Error(), "only -- claude") {
+	if err := LaunchWithSecrets(context.Background(), res.Ticket, false, []string{"sh", "-c", "env"}); err == nil || !strings.Contains(err.Error(), "only -- claude") {
 		t.Fatalf("another command: %v", err)
+	}
+}
+
+// withListedLaunchers has the launcher list hold list, with scripts where they are, for one test.
+func withListedLaunchers(t *testing.T, list []proto.Launcher, scripts map[string]string) {
+	t.Helper()
+	launcherCache.Lock()
+	oldList, oldScripts := launcherCache.list, launcherCache.scripts
+	launcherCache.list, launcherCache.scripts = list, scripts
+	launcherCache.Unlock()
+	t.Cleanup(func() {
+		launcherCache.Lock()
+		launcherCache.list, launcherCache.scripts = oldList, oldScripts
+		launcherCache.Unlock()
+	})
+}
+
+// A launcher script on PATH and a function or alias of the login shell take a hand-off too (#20563, owner decision
+// 2026-12-02): the script is exec'd by its path, a function or alias through the login shell; another agent's
+// launcher, a runtime's and one the computer does not list still do not.
+func TestSecretStartThroughScriptsAndShellLaunchers(t *testing.T) {
+	launchKeyHome(t)
+	n := handoffTestNode()
+	n.bin = "/opt/persona/personad"
+	withListedLaunchers(t, []proto.Launcher{{Name: "claude-work", Source: "path", Path: "~/.local/bin/claude-work"},
+		{Name: "ca", ShellKind: proto.LauncherShellFunction}, {Name: "cb", Source: "zshrc", ShellKind: proto.LauncherShellAlias},
+		{Name: "cx-alias", Agent: "codex", Source: "zshrc"}, {Name: "rt", Source: "zshrc", External: &proto.ExternalLauncher{}},
+		{Name: "lost-script", Source: "path"}},
+		map[string]string{"claude-work": "/home/me/.local/bin/claude-work"})
+	for _, name := range []string{"claude-work", "ca", "cb"} {
+		res, err := stageForTest(t, n, envVar("GITHUB_TOKEN", handoffTestValue))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.secretStartProblem("claude", name, "", res.Ticket); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	res, err := stageForTest(t, n, envVar("GITHUB_TOKEN", handoffTestValue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"cx-alias", "rt", "lost-script", "not-listed", "ca;rm"} {
+		if err := n.secretStartProblem("claude", name, "", res.Ticket); err == nil {
+			t.Errorf("%s took a hand-off", name)
+		}
+	}
+	line := n.withSecretTicket(n.claudeCommandLine(claudeLaunch{Launcher: "claude-work"}, "--session-id x", shellQuote), "claude-work", "tk", shellQuote)
+	if !strings.HasPrefix(line, "/opt/persona/personad launch --ticket tk -- /home/me/.local/bin/claude-work --session-id x") {
+		t.Fatalf("script: %s", line)
+	}
+	line = n.withSecretTicket(n.claudeCommandLine(claudeLaunch{Launcher: "ca"}, "--session-id x", shellQuote), "ca", "tk", shellQuote)
+	if !strings.HasPrefix(line, "/opt/persona/personad launch --ticket tk --shell -- ca --session-id x") {
+		t.Fatalf("function: %s", line)
+	}
+}
+
+func TestSecretLaunchArgv(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "claude-work")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec claude \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(plain, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	login := func() string { return "sh" }
+	exe, argv, err := secretLaunchArgv(false, []string{script, "--session-id", "x y"}, login)
+	if err != nil || exe != script || !slices.Equal(argv, []string{script, "--session-id", "x y"}) {
+		t.Fatalf("script: %s %q %v", exe, argv, err)
+	}
+	exe, argv, err = secretLaunchArgv(true, []string{"ca", "--session-id", "x y; rm -rf ~"}, login)
+	if err != nil || filepath.Base(exe) != "sh" || !slices.Equal(argv, []string{"sh", shellFlag("sh"), `ca "$@"`, "ca", "--session-id", "x y; rm -rf ~"}) {
+		t.Fatalf("shell: %s %q %v", exe, argv, err)
+	}
+	for what, c := range map[string]struct {
+		shell bool
+		argv  []string
+	}{
+		"a relative command":       {false, []string{"sh", "-c", "env"}},
+		"a file that is not run":   {false, []string{plain}},
+		"a missing file":           {false, []string{filepath.Join(t.TempDir(), "gone")}},
+		"shell code as the name":   {true, []string{"ca; env"}},
+		"a path as a shell name":   {true, []string{script}},
+		"no command":               {false, nil},
+		"no command for the shell": {true, nil},
+	} {
+		if _, _, err := secretLaunchArgv(c.shell, c.argv, login); err == nil {
+			t.Errorf("%s: accepted", what)
+		}
 	}
 }
 

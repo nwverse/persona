@@ -1,9 +1,34 @@
 package persona.core.contracts.api
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import persona.core.contracts.GitReview
+import persona.core.contracts.GitReviewTargetSpec
+import java.io.File
+import java.io.OutputStream
 
-/** Access to the machine hosting a session: reads, and renaming or trashing files where the hub offers it. */
+class InlineFileTooLarge : Exception()
+
+class InlineFileBudget(val maxBytes: Int, metadataBytes: Int = 16 * 1024) {
+    init { require(maxBytes >= 0 && metadataBytes >= 0) }
+    val maxEncodedChars = (maxBytes + 2L) / 3 * 4
+    val maxResponseBytes = maxEncodedChars + metadataBytes
+
+    fun check(content: SessionFileContent): SessionFileContent {
+        if ((content.data?.length ?: 0) > maxEncodedChars) throw InlineFileTooLarge()
+        return content
+    }
+
+    companion object {
+        val MarkdownImage = InlineFileBudget(20 shl 20)
+    }
+}
+
+/** Access to the machine hosting a session: reads and file changes where the hub offers them. */
 interface SessionFiles {
     suspend fun directory(machineId: String, cwd: String, path: String): SessionDirectory
     suspend fun file(machineId: String, cwd: String, path: String): SessionFileContent
@@ -13,6 +38,8 @@ interface SessionFiles {
      * from [download]. An older hub ignores the flag and sends the base64 as before; transports without it read [file].
      */
     suspend fun filePreview(machineId: String, cwd: String, path: String): SessionFileContent = file(machineId, cwd, path)
+    suspend fun boundedFile(machineId: String, cwd: String, path: String, budget: InlineFileBudget, preview: Boolean): SessionFileContent =
+        budget.check(if (preview) filePreview(machineId, cwd, path) else file(machineId, cwd, path))
     suspend fun status(machineId: String, cwd: String): SessionGitStatus
     suspend fun diff(machineId: String, cwd: String, path: String, staged: Boolean): SessionGitDiff
     suspend fun log(machineId: String, cwd: String, skip: Int, limit: Int = 50): SessionGitLog
@@ -27,8 +54,58 @@ interface SessionFiles {
      * A file's whole bytes (file/download, not capped at the 2 MB of [file]) written to [into]; the byte count.
      * Transports that can't stream say so with [UnsupportedOperationException].
      */
-    suspend fun download(machineId: String, cwd: String, path: String, into: java.io.File): Long =
+    suspend fun download(machineId: String, cwd: String, path: String, into: File): Long =
         throw UnsupportedOperationException("download")
+
+    /**
+     * [download] with [onProgress] (`downloaded` bytes written so far, `total` bytes from `Content-Length` or `-1` when
+     * unknown). Transports that only implement the four-argument [download] fall back to it and report at the end.
+     */
+    suspend fun download(
+        machineId: String,
+        cwd: String,
+        path: String,
+        into: File,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ): Long = download(machineId, cwd, path, into).also { onProgress(it, it) }
+
+    /**
+     * Streams a file's whole bytes (`file/download`) directly into [into] without buffering the file in memory,
+     * reporting `(downloaded, total)` as chunks arrive (`total` is `-1` when the response carries no length).
+     */
+    suspend fun download(
+        machineId: String,
+        cwd: String,
+        path: String,
+        into: OutputStream,
+        onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
+    ): Long = withContext(Dispatchers.IO) {
+        val temp = File.createTempFile("persona-download-", ".part")
+        try {
+            val total = download(machineId, cwd, path, temp)
+            temp.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                var written = 0L
+                onProgress(0L, total)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    currentCoroutineContext().ensureActive()
+                    into.write(buffer, 0, read)
+                    written += read
+                    onProgress(written, total)
+                }
+                into.flush()
+                written
+            }
+        } finally {
+            val _ = temp.delete()
+        }
+    }
+    /** The authenticated file stream's bounded text suffix for a background command's live output. */
+    suspend fun readLogTail(machineId: String, cwd: String, path: String, manager: String?): SessionLogTail =
+        throw UnsupportedOperationException("log tail")
     /** Whether [blob] works for [machineId] (its hub's `git_blob` feature): the Git page compares documents and pictures. */
     fun comparesVersions(machineId: String): Boolean = false
     /**
@@ -56,7 +133,7 @@ interface SessionFiles {
      */
     suspend fun pull(machineId: String, cwd: String): SessionGitPull = throw UnsupportedOperationException("pull")
     /**
-     * Whether [rename], [trash] and [restore] work for [machineId] (its hub's `file_edit` feature). An unknown feature list
+     * Whether [rename], [move], [trash] and [restore] work for [machineId] (its hub's `file_edit` feature). An unknown feature list
      * (an older hub's reply) offers them and lets the answer tell, as iOS `FolderEdits.available`.
      */
     fun editsFiles(machineId: String): Boolean = false
@@ -66,15 +143,38 @@ interface SessionFiles {
      * already taken (409 `exists`).
      */
     suspend fun rename(machineId: String, cwd: String, path: String, name: String): String = throw UnsupportedOperationException("rename")
+    /**
+     * `POST …/files/move`: one [path] into [directory]. A null [conflict] leaves both items in place on 409 `exists`.
+     * The other policies are for a retry after the user chooses how to handle that conflict.
+     */
+    suspend fun move(machineId: String, cwd: String, path: String, directory: String, conflict: SessionMoveConflictPolicy? = null): SessionMovedFile =
+        throw UnsupportedOperationException("move")
     /** `POST …/files/trash`: [paths] to the machine's trash, each with the id [restore] takes to put it back. */
     suspend fun trash(machineId: String, cwd: String, paths: List<String>): List<SessionTrashedFile> =
         throw UnsupportedOperationException("trash")
     /** `POST …/files/restore` (Undo): what [trash] took put back where it was; the paths it is at again. */
     suspend fun restore(machineId: String, trashIds: List<String>): List<String> = throw UnsupportedOperationException("restore")
+    /** Whether [review] works for [machineId] (its hub's `git_review` feature): Compare Runs and Branch review. */
+    fun reviewsChanges(machineId: String): Boolean = false
+    /**
+     * `GET /api/v1/machines/{id}/git/review` (docs/web/review.md, #151): every file changed in [target]'s scope
+     * (`uncommitted`, `branch`, `commit`, `turn`), with its hunks.
+     */
+    suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec = GitReviewTargetSpec()): GitReview =
+        throw UnsupportedOperationException("review")
 }
 
 /** `POST …/files/rename` and each of `…/files/restore`'s answers: where the file is now. */
+data class SessionLogTail(val text: String, val suffix: Boolean)
+
 @Serializable data class SessionFilePath(val path: String)
+
+enum class SessionMoveConflictPolicy { KeepBoth, Replace }
+
+/** Where the item came from and where it landed, including any numbered name chosen by the node. */
+@Serializable data class SessionMovedFile(val from: String, val to: String)
+
+@Serializable data class SessionMovedFiles(val moved: List<SessionMovedFile> = emptyList())
 
 /** One path `POST …/files/trash` moved to the machine's trash, and the opaque id that puts it back. */
 @Serializable data class SessionTrashedFile(val path: String, @SerialName("trash_id") val trashId: String)

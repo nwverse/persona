@@ -1,11 +1,133 @@
 package node
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestClaudeCompactionResult(t *testing.T) {
+	const canceled = `{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Compaction canceled."}]},"parent_tool_use_id":null,"local_command_source":"<local-command-stdout>Compaction canceled.</local-command-stdout>"}`
+	const emptyResult = `{"type":"result","subtype":"success","is_error":false,"result":""}`
+	const providerError = `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["model unavailable"]}`
+	const fallback = "没有压缩：对话太短，或者 Claude Code 没有执行 /compact"
+	for _, tc := range []struct {
+		name   string
+		locale string
+		lines  []string
+		state  string
+		text   string
+	}{
+		{"canceled", "", []string{canceled, emptyResult}, proto.CompactionFailed, "压缩已取消。请稍后再试。"},
+		{"canceled in English", "en", []string{canceled, emptyResult}, proto.CompactionFailed, "Compaction was canceled. Try again in a moment."},
+		{"canceled in Japanese", "ja", []string{canceled, emptyResult}, proto.CompactionFailed, "圧縮がキャンセルされました。しばらくしてからもう一度お試しください。"},
+		{"unknown outcome", "", []string{emptyResult}, proto.CompactionFailed, fallback},
+		{"real error", "", []string{providerError}, proto.CompactionFailed, "model unavailable"},
+		{"real error after cancellation notice", "", []string{canceled, providerError}, proto.CompactionFailed, "model unavailable"},
+		{"nonempty result after cancellation notice", "", []string{canceled, `{"type":"result","subtype":"success","is_error":false,"result":"Not enough messages to compact"}`}, proto.CompactionFailed, "Not enough messages to compact"},
+		{"model text", "", []string{`{"type":"assistant","message":{"model":"example-model","content":[{"type":"text","text":"Compaction canceled."}]}}`, emptyResult}, proto.CompactionFailed, fallback},
+		{"success", "", []string{`{"type":"system","subtype":"compact_boundary","compact_metadata":{"post_tokens":1234}}`, emptyResult}, proto.CompactionDone, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := codexTestNode(t)
+			in := &stdinBuf{}
+			p := viewErrorsClaude(t, n, in)
+			start := func() {
+				t.Helper()
+				if _, err := nodeCall(t, n, "assistant.compact", map[string]any{"session_id": p.id, "lang": tc.locale}); err != nil {
+					t.Fatal(err)
+				}
+				if st, _ := n.state.get(p.id); st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
+					t.Fatalf("after starting: %+v", st.Compaction)
+				}
+			}
+			start()
+			if !strings.Contains(in.String(), `"/compact"`) {
+				t.Fatalf("no /compact written: %s", in.String())
+			}
+			idleCompactStream(n, p, tc.lines...)
+			if st, _ := n.state.get(p.id); st.Compaction == nil || st.Compaction.State != tc.state || st.Compaction.Error != tc.text || st.Compaction.FinishedAt == nil {
+				t.Fatalf("after result: %+v, want %s with %q", st.Compaction, tc.state, tc.text)
+			}
+			start()
+			idleCompactStream(n, p, emptyResult)
+			if st, _ := n.state.get(p.id); st.Compaction == nil || st.Compaction.State != proto.CompactionFailed || st.Compaction.Error != fallback {
+				t.Fatalf("next compaction inherited the previous result: %+v", st.Compaction)
+			}
+		})
+	}
+}
+
+func TestColdAssistantCompactionUsesCurrentManagedWindow(t *testing.T) {
+	f := cliTestBash(t)
+	f.fakeLaunch(t)
+	const launcher = "compact-gateway"
+	f.n.setManaged([]proto.ManagedLauncher{{Name: launcher, Model: "example-model"}})
+	for _, tc := range []struct {
+		name  string
+		reply map[string]any
+		want  int
+	}{
+		{"current window", map[string]any{"launcher": launcher, "main_compact_window": 400_000, "origin_known": true}, 400_000},
+		{"older hub omits window", map[string]any{"launcher": launcher, "origin_known": true}, 200_000},
+		{"hub decision unavailable", nil, 200_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.fh.mu.Lock()
+			f.fh.model = tc.reply
+			f.fh.mu.Unlock()
+			id, cwd := newUUID(), t.TempDir()
+			path := filepath.Join(cwd, id+".jsonl")
+			writeFile(t, path, `{"type":"user","message":{"role":"user","content":"previous turn"}}`+"\n")
+			f.n.setPath(id, path)
+			f.n.state.put(id, sessionState{Launcher: launcher, Cwd: cwd, ConfigDir: "default", IsMain: true, MainCompactWindow: 200_000, OriginKnown: true})
+
+			if err := f.n.assistantCompact(t.Context(), id, false); err != nil {
+				t.Fatal(err)
+			}
+			p := f.proc(id)
+			if p == nil {
+				t.Fatal("cold compaction did not start Claude")
+			}
+			if got := envValue(p.cmd.Env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"); got != strconv.Itoa(tc.want) {
+				t.Fatalf("cold compaction window = %q, want %d", got, tc.want)
+			}
+			if p.declaredWindow != tc.want {
+				t.Fatalf("declared window = %d, want %d", p.declaredWindow, tc.want)
+			}
+		})
+	}
+}
+
+func TestAssistantManualCompactionRejectsCanceledExternalRequest(t *testing.T) {
+	n := assistantNode(t)
+	const id = "11111111-2222-3333-4444-555555555555"
+	launcher := proto.ExternalLauncherName("example-adapter", "example-target")
+	in := &stdinBuf{}
+	p := &assistantProc{id: id, agent: "claude", launcher: launcher, stdin: in}
+	n.procs[id] = p
+	n.state.put(id, sessionState{Launcher: launcher})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if code := refusalCode(n.assistantCompact(ctx, id, false)); code != "adapter_unavailable" {
+		t.Fatalf("canceled external compaction: %q", code)
+	}
+	if in.Len() != 0 || p.compacting || p.compacted || p.manual {
+		t.Fatal("a canceled external compaction wrote input or changed the process")
+	}
+	if st, _ := n.state.get(id); st.Compaction != nil || n.externalStarts.has(id) {
+		t.Fatal("a canceled external compaction recorded a start or retained its startup token")
+	}
+}
 
 // The user's compaction: refused while the conversation answers or compacts, /compact sent otherwise; it is running
 // until the boundary comes (done), the turn ends without one (failed, with claude's words), or the process is gone.
@@ -25,11 +147,11 @@ func TestAssistantManualCompaction(t *testing.T) {
 		return *st.Compaction
 	}
 
-	if code := refusalCode(n.assistantCompact(t.Context(), id)); code != "busy" {
+	if code := refusalCode(n.assistantCompact(t.Context(), id, false)); code != "busy" {
 		t.Fatalf("while it answers: %q", code)
 	}
 	p.busy = false
-	if err := n.assistantCompact(t.Context(), id); err != nil {
+	if err := n.assistantCompact(t.Context(), id, true); err != nil { // only_running (the hub's, #8253): it runs
 		t.Fatal(err)
 	}
 	if got := strings.TrimSpace(in.String()); got != `{"message":{"content":"/compact","role":"user"},"type":"user"}` {
@@ -38,7 +160,7 @@ func TestAssistantManualCompaction(t *testing.T) {
 	if c := state(); c.State != proto.CompactionRunning || c.StartedAt.IsZero() || c.FinishedAt != nil {
 		t.Fatalf("started: %+v", c)
 	}
-	if code := refusalCode(n.assistantCompact(t.Context(), id)); code != "compacting" {
+	if code := refusalCode(n.assistantCompact(t.Context(), id, false)); code != "compacting" {
 		t.Fatalf("twice: %q", code)
 	}
 	stream(`{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":180902,"post_tokens":9500}}`,
@@ -52,7 +174,7 @@ func TestAssistantManualCompaction(t *testing.T) {
 		t.Fatalf("an automatic one: %+v", c)
 	}
 
-	if err := n.assistantCompact(t.Context(), id); err != nil {
+	if err := n.assistantCompact(t.Context(), id, false); err != nil {
 		t.Fatal(err)
 	}
 	stream(`{"type":"result","subtype":"success","is_error":false,"result":"Error: Not enough messages to compact."}`)
@@ -66,7 +188,7 @@ func TestAssistantManualCompaction(t *testing.T) {
 		t.Fatal("still compacting after the turn ended")
 	}
 
-	if err := n.assistantCompact(t.Context(), id); err != nil {
+	if err := n.assistantCompact(t.Context(), id, false); err != nil {
 		t.Fatal(err)
 	}
 	n.sweepCompactions()
@@ -82,6 +204,44 @@ func TestAssistantManualCompaction(t *testing.T) {
 	n.decorate(&s)
 	if s.Compaction == nil || s.Compaction.State != proto.CompactionFailed {
 		t.Fatalf("on the session list: %+v", s.Compaction)
+	}
+}
+
+// The node's manual path is independent of the main-only automatic policy: every Assistant process can compact.
+func TestAssistantManualCompactionDoesNotRequireMain(t *testing.T) {
+	for _, main := range []bool{true, false} {
+		name := "non-main"
+		if main {
+			name = "main"
+		}
+		t.Run(name, func(t *testing.T) {
+			n := assistantNode(t)
+			const id = "11111111-2222-3333-4444-555555555555"
+			n.state.put(id, sessionState{IsMain: main})
+			in := &stdinBuf{}
+			p := &assistantProc{id: id, agent: "claude", stdin: in, busy: true}
+			n.procs[id] = p
+			if code := refusalCode(n.assistantCompact(t.Context(), id, false)); code != "busy" {
+				t.Fatalf("answering: %q", code)
+			}
+			p.busy = false
+			if err := n.assistantCompact(t.Context(), id, false); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.TrimSpace(in.String()); got != `{"message":{"content":"/compact","role":"user"},"type":"user"}` {
+				t.Fatalf("not compacting the selected conversation: %s", got)
+			}
+			if code := refusalCode(n.assistantCompact(t.Context(), id, false)); code != "compacting" {
+				t.Fatalf("already compacting: %q", code)
+			}
+			n.readAssistant(p, strings.NewReader(
+				"{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"compact_metadata\":{\"trigger\":\"manual\",\"pre_tokens\":380000,\"post_tokens\":9500}}\n"+
+					"{\"type\":\"result\",\"subtype\":\"success\"}\n"))
+			st, _ := n.state.get(id)
+			if st.IsMain != main || st.Compaction == nil || st.Compaction.State != proto.CompactionDone || st.Compaction.FinishedAt == nil {
+				t.Fatalf("compaction did not finish or changed the main flag: %+v", st)
+			}
+		})
 	}
 }
 
@@ -114,7 +274,7 @@ func TestHandoffReadsTheLastSummaryAndWhatCameAfter(t *testing.T) {
 		{Seq: 8, Role: "system", Kind: proto.KindNotice, Text: "提示"},
 		{Seq: 9, Role: "user", Kind: proto.KindText, Text: "<persona-context kind=\"context\" title=\"接上旧主对话\" url=\"\">\n更早的\n</persona-context>\n<persona-context>\n快照\n</persona-context>\n"},
 	}
-	got := recentTurns(items, 4)
+	got := recentTurns(items, 4, false)
 	if len(got) != 2 || got[0] != (HandoffTurn{Role: "user", Text: "之后的问题"}) || got[1].Role != "assistant" ||
 		len([]rune(got[1].Text)) != handoffTurnMax+1 {
 		t.Fatalf("recent: %+v", got)
@@ -123,12 +283,180 @@ func TestHandoffReadsTheLastSummaryAndWhatCameAfter(t *testing.T) {
 	for i := range 40 {
 		many = append(many, proto.Item{Seq: i + 1, Role: "user", Kind: proto.KindText, Text: strings.Repeat("字", 700)})
 	}
-	got = recentTurns(many, 0)
+	got = recentTurns(many, 0, false)
 	total := 0
 	for _, t := range got {
 		total += len([]rune(t.Text))
 	}
 	if len(got) == 0 || len(got) > handoffTurns || total > handoffRecentMax || got[len(got)-1].Text != many[39].Text {
 		t.Fatalf("bounded, newest kept: %d messages, %d characters", len(got), total)
+	}
+}
+
+// With skip_background (assistant.main_handoff_skips_background) the recent messages a new main conversation carries
+// are the owner's own exchanges: a round the owner did not start (here supervision and a patrol) is left out with the
+// replies and tools it ran; without it, every round's text is carried as before.
+func TestHandoffCanLeaveTheBackgroundRoundsOut(t *testing.T) {
+	items := []proto.Item{
+		{Seq: 1, Role: "user", Kind: proto.KindText, Text: "plan the trip", ClientMsgID: "m1"},
+		{Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Here is a plan."},
+		{Seq: 3, Role: "user", Kind: proto.KindText, Text: "check the build task", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
+		{Seq: 4, Role: "assistant", Kind: proto.KindToolUse, Text: "tool"},
+		{Seq: 5, Role: "user", Kind: proto.KindToolResult, Text: "result"},
+		{Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "The build task is on track."},
+		{Seq: 7, Role: "user", Kind: proto.KindText, Text: "daily check", Source: &proto.MessageSource{Kind: proto.SourcePatrol}},
+		{Seq: 8, Role: "assistant", Kind: proto.KindText, Text: "Nothing new."},
+		{Seq: 9, Role: "user", Kind: proto.KindText, Text: "book the hotel", ClientMsgID: "m2"},
+		{Seq: 10, Role: "assistant", Kind: proto.KindText, Text: "Booked."},
+	}
+	text := func(turns []HandoffTurn) []string {
+		var out []string
+		for _, turn := range turns {
+			out = append(out, turn.Text)
+		}
+		return out
+	}
+	all := text(recentTurns(items, 0, false))
+	if want := []string{"plan the trip", "Here is a plan.", "check the build task", "The build task is on track.", "daily check", "Nothing new.", "book the hotel", "Booked."}; strings.Join(all, "|") != strings.Join(want, "|") {
+		t.Fatalf("every round: %q", all)
+	}
+	own := text(recentTurns(items, 0, true))
+	if want := []string{"plan the trip", "Here is a plan.", "book the hotel", "Booked."}; strings.Join(own, "|") != strings.Join(want, "|") {
+		t.Fatalf("the owner's own: %q", own)
+	}
+	// a round that started before the last summary is still followed past it: its reply is left out too
+	if own := text(recentTurns(items, 4, true)); strings.Join(own, "|") != "book the hotel|Booked." {
+		t.Fatalf("after the summary: %q", own)
+	}
+}
+
+// Compacting a meeting's room whose process is not running (#8253: the hub compacts long meetings' rooms) starts it as
+// any resume of the room does: no built-in tools, the strict MCP config with only its meeting tools, the project's
+// setting sources and its own settings, never the assistant's flags. The hub asks only_running, which refuses
+// not_running instead: its process exited since the hub saw it running, and it is not started only to be compacted.
+func TestCompactingAStoppedRoomKeepsItsRestrictions(t *testing.T) {
+	fakeClaudeHome(t, "for a in \"$@\"; do printf ' [%s]' \"$a\"; done > \"$HOME/args-$$\"\nread line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	n := codexTestNode(t)
+	n.dir = filepath.Join(os.Getenv("HOME"), ".persona")
+	if err := os.MkdirAll(n.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	withFakeHub(t, n)
+	rec, room := "0f8fad5b-d9cb-469f-a165-70867728950e", "7d4a3c1e-1111-4222-8333-444455556666"
+	out, err := n.assistantGuestPrepare(json.RawMessage(`{"dir":".persona/guest-meeting/` + rec + `","claude_md":"# room","kind":"meeting"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd, _ := out.(map[string]any)["cwd"].(string)
+	tools := []string{"meeting_lines", "meeting_earlier", "meeting_topics_set"}
+	if _, err := n.assistantSend(withNewID(withGuestKind(context.Background(), tools, guestMeeting), room), "", cwd, "claude", "the meeting's header", nil, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.stopAssistant(room) })
+	st, _ := n.state.get(room)
+	transcript := filepath.Join(n.assistantConfigPath(st.ConfigDir), "projects", claudeProjectName(cwd), room+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, []byte(`{"type":"user","message":{"role":"user","content":"the meeting's header"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n.setPath(room, transcript)
+	n.stopAssistant(room) // idle long enough: let go
+
+	// The hub compacting it asks only_running: refused, nothing starts, no compaction is recorded.
+	if code := refusalCode(n.assistantCompact(context.Background(), room, true)); code != "not_running" {
+		t.Fatalf("only_running on a room that is not running: %q", code)
+	}
+	n.mu.Lock()
+	p := n.procs[room]
+	n.mu.Unlock()
+	if st, _ := n.state.get(room); p != nil || st.Compaction != nil {
+		t.Fatalf("only_running started it: process %v, compaction %+v", p != nil, st.Compaction)
+	}
+	if err := n.assistantCompact(context.Background(), room, false); err != nil {
+		t.Fatal(err)
+	}
+	line := startedArgs(t, "[--resume] ["+room+"]")
+	for _, want := range []string{"[--tools] []", "[--strict-mcp-config]", "[--setting-sources] [project]",
+		"[--allowedTools] [" + strings.Join(compat.MCPToolNames(tools), ",") + "]"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("the room's process for its compaction has no %s: %s", want, line)
+		}
+	}
+	if strings.Contains(line, assistantBuiltinTools) {
+		t.Fatalf("the room's process got the assistant's tools: %s", line)
+	}
+	assertGuestSettings(t, line, "assistant-room-"+room+".json", cwd)
+	if st, _ := n.state.get(room); st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
+		t.Fatalf("compaction %+v", st.Compaction)
+	}
+}
+
+// A guest whose process is not running and whose launcher runs another agent by now (a meeting's room, an
+// extension's guest) is never compacted: its process would start on that agent, with its own tools and the owner's
+// setup. Refused before anything starts, and no compaction is recorded as running; spawnAssistant refuses it to any
+// other caller too.
+func TestCompactingAGuestOnAnotherAgentIsRefused(t *testing.T) {
+	n := codexTestNode(t)
+	n.dir = filepath.Join(n.home, ".persona")
+	withFakeHub(t, n)
+	probedLaunchers(t, map[string]string{"work": "codex"})
+	room, guest := "7d4a3c1e-1111-4222-8333-444455556666", "8e5b4d2f-2222-4333-8444-555566667777"
+	dir := n.assistantDirOf(".persona/guest-meeting/0f8fad5b-d9cb-469f-a165-70867728950e")
+	n.state.put(room, sessionState{Launcher: "work", Cwd: dir, Guest: []string{"meeting_lines"}, GuestKind: guestMeeting})
+	n.state.put(guest, sessionState{Launcher: "work", Cwd: filepath.Join(n.dir, "guest"), Guest: []string{"lark_send"}})
+	for _, id := range []string{room, guest} {
+		transcript := filepath.Join(n.home, ".claude", "projects", "x", id+".jsonl")
+		if err := os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(transcript, []byte(`{"type":"user","message":{"role":"user","content":"x"}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		n.setPath(id, transcript)
+		if err := n.assistantCompact(context.Background(), id, false); !errors.Is(err, errGuestAgent) {
+			t.Fatalf("%s on a Codex launcher compacted: %v", id, err)
+		}
+		if _, err := n.spawnAssistant(id, dir, "work", true, false); !errors.Is(err, errGuestAgent) {
+			t.Fatalf("%s started on a Codex launcher: %v", id, err)
+		}
+		n.mu.Lock()
+		p := n.procs[id]
+		n.mu.Unlock()
+		if st, _ := n.state.get(id); p != nil || st.Compaction != nil {
+			t.Fatalf("%s: process %v, compaction %+v", id, p != nil, st.Compaction)
+		}
+	}
+}
+
+// The hub compacting a meeting's room (#8253) asks only_running: the room's process exited since the hub saw it running
+// (let go in a quiet spell), so it is refused not_running, a refusal the hub tries again after, and nothing starts:
+// neither its process nor a compaction. Without only_running (the owner's compaction, an older hub) it starts as before.
+func TestCompactingOnlyRunningLeavesAStoppedOneAlone(t *testing.T) {
+	n := codexTestNode(t)
+	n.dir = filepath.Join(n.home, ".persona")
+	withFakeHub(t, n)
+	probedLaunchers(t, map[string]string{"room-cc": "claude"})
+	room := "7d4a3c1e-1111-4222-8333-444455556666"
+	dir := n.assistantDirOf(".persona/guest-meeting/0f8fad5b-d9cb-469f-a165-70867728950e")
+	n.state.put(room, sessionState{Launcher: "room-cc", Cwd: dir, Guest: []string{"meeting_lines"}, GuestKind: guestMeeting})
+	transcript := filepath.Join(n.home, ".claude", "projects", "x", room+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, []byte(`{"type":"user","message":{"role":"user","content":"x"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n.setPath(room, transcript)
+	err := n.assistantCompact(context.Background(), room, true)
+	if code := refusalCode(err); code != "not_running" {
+		t.Fatalf("only_running on a room that is not running: %v", err)
+	}
+	n.mu.Lock()
+	p := n.procs[room]
+	n.mu.Unlock()
+	if st, _ := n.state.get(room); p != nil || st.Compaction != nil {
+		t.Fatalf("only_running: process %v, compaction %+v", p != nil, st.Compaction)
 	}
 }

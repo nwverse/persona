@@ -2,8 +2,6 @@ package assistant
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,9 +10,12 @@ import (
 	"unicode"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // An agent's question goes to the assistant before the user (manager.json agents.delegate, off by default;
@@ -29,12 +30,30 @@ import (
 // assistant at once (claimDelegate), so the same question of the same agent coming while it decides goes to the user;
 // forget takes the note back when no answer goes. forget is nil when ix is not delegable.
 func (s *Service) delegable(ix proto.Interaction) (forget func()) {
-	if ix.Kind != proto.IxQuestion || len(ix.Questions) == 0 || len(ix.Fields) > 0 || ix.ToolName == "ask_user" || !asksForInput(ix) {
+	if orcaOwnerItemCard(ix) || delegateBlockedInteraction(ix) || !asksForInput(ix) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if !s.hello(ctx).Agents.Delegate.On() {
+	hello := s.hello(ctx)
+	if !hello.Agents.Delegate.On() {
+		return nil
+	}
+	if s.agentCardsToOwner(ctx) && s.ownerKeepsAgentCard(ctx, ix) {
+		return nil // the owner answers their Agents' questions themselves (ask_owner.go, #20354)
+	}
+	if ownerAuthLinkQuestion(ix) {
+		return nil // external login / OAuth / SSO authorization links go straight to the owner
+	}
+	c, hasSession := s.session(ctx, ix.MachineID, ix.SessionID)
+	var sessionPtr *proto.Session
+	if hasSession {
+		sessionPtr = &c
+	}
+	if s.delegatePolicyBlocked(ctx, ix, sessionPtr) {
+		return nil
+	}
+	if (ix.ToolName == "ask_user" || hasSession && c.Assistant) && !delegateRulesConfigured(hello) {
 		return nil
 	}
 	forget, ok := s.claimDelegate(ctx, ix)
@@ -238,12 +257,6 @@ func (s *Service) delegateSince(ix proto.Interaction, forget func(), since time.
 // it or tells the user. A call that comes too late is dropped. forget takes back delegable's note unless the answer
 // went.
 func (s *Service) delegateNow(ix proto.Interaction, forget func(), since time.Time) {
-	answered := false
-	defer func() {
-		if !answered {
-			forget()
-		}
-	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	timeout := s.hello(ctx).Agents.Delegate.Timeout()
 	cancel()
@@ -271,10 +284,11 @@ func (s *Service) delegateNow(ix proto.Interaction, forget func(), since time.Ti
 		// Noted since delegable: the agent has the answer at once and may ask the same again before this goes on.
 		ok, err := s.answerQuestion(ix.MachineID, ix.SessionID, ix.ID, d.res.Answers, d.res.Reason)
 		if ok {
-			answered = true
 			s.rememberDelegated(ix)
+		} else if err == nil {
+			forget() // no longer pending: no answer from the assistant
 		}
-		if ok || err == nil {
+		if ok || err == nil || errors.Is(err, errCodexAnswerQueued) {
 			s.delegateMark(ix, "delegate_end")
 			return // answered, or no longer pending (the user answered it meanwhile)
 		}
@@ -283,6 +297,7 @@ func (s *Service) delegateNow(ix proto.Interaction, forget func(), since time.Ti
 		ix.Delegate = d.res.Ask
 	}
 	s.delegateMark(ix, "delegate_end") // before the user is told: a restart after this does not tell them twice
+	forget()                           // a repeat may arrive as soon as the first card becomes the user's
 	s.escalate(ix)
 }
 
@@ -412,7 +427,12 @@ func (s *Service) serveReanswer(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	status, err := s.reanswer(r.Context(), r.PathValue("id"), body.Answers)
+	status, err := s.reanswerFor(r.Context(), r.PathValue("id"), body.Answers, r.Header.Get(RoleHeader) == roleExtension)
+	var refused *ownerOnlyReanswer
+	if errors.As(err, &refused) {
+		s.refuseOwnerOnly(w, r, refused.ix, refused.card, "reanswer")
+		return
+	}
 	if err != nil {
 		apierr.Write(w, status, err)
 		return
@@ -423,6 +443,12 @@ func (s *Service) serveReanswer(w http.ResponseWriter, r *http.Request) {
 // reanswer sends the user's answers to a question the assistant answered (id) to its agent, once; the HTTP status
 // goes with an error.
 func (s *Service) reanswer(ctx context.Context, id string, answers map[string]string) (int, error) {
+	return s.reanswerFor(ctx, id, answers, false)
+}
+
+type reanswerReservations = agentdelivery.Reservations
+
+func (s *Service) reanswerFor(ctx context.Context, id string, answers map[string]string, ext bool) (int, error) {
 	st, ok := s.store().(interactionRecorder)
 	if !ok {
 		return http.StatusServiceUnavailable, errors.New("no interaction history")
@@ -431,10 +457,16 @@ func (s *Service) reanswer(ctx context.Context, id string, answers map[string]st
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}
-	if rec == nil || rec.Status != "resolved" || rec.Resolution == nil || rec.Resolution.AnsweredBy != proto.AnsweredByAssistant {
+	if rec == nil || (ext && s.extensionHidesInteraction(ctx, *rec)) ||
+		rec.Status != "resolved" || rec.Resolution == nil || rec.Resolution.AnsweredBy != proto.AnsweredByAssistant {
 		return http.StatusConflict, errNotDelegated
 	}
 	ix := rec.Interaction
+	// A changed answer is the owner's word to the agent: an extension may not give it for a card the owner alone
+	// decides (owner_only_cards.go); it has no decline to fall back to.
+	if card := ownerOnlyCardOf(ix); ext && card.ownerOnly() {
+		return http.StatusForbidden, &ownerOnlyReanswer{ix: ix, card: card}
+	}
 	var items []prompts.AgentReanswerItem
 	kept := map[string]string{}
 	for _, q := range ix.Questions {
@@ -448,26 +480,38 @@ func (s *Service) reanswer(ctx context.Context, id string, answers map[string]st
 	if len(items) == 0 {
 		return http.StatusBadRequest, errNoAnswers
 	}
-	text := prompts.RenderAgentReanswer(prompts.AgentReanswer{Items: items})
-	sum := sha256.Sum256([]byte(text))
-	key := id + "_" + hex.EncodeToString(sum[:6])
-	s.fleet.mu.Lock()
-	sent := s.fleet.reanswered[key]
-	s.fleet.mu.Unlock()
-	if sent {
-		return 0, nil // the same answer again: it went already
+	text := prompts.RenderAgentReanswer(prompts.AgentReanswer{Language: answerLanguage(s.hello(ctx).Locale), Items: items})
+	// Delivery language is not the identity of the user's answer. Keep the legacy
+	// key so a locale change or upgrade cannot redeliver an already-sent override.
+	key := agentdelivery.ReanswerKey(id, prompts.RenderAgentReanswer(prompts.AgentReanswer{Items: items}))
+	status := http.StatusBadGateway
+	delivered, err := s.fleet.reanswered.Do(key, func() error {
+		parts := make([]string, 0, len(items))
+		for _, it := range items {
+			parts = append(parts, it.Answer)
+		}
+		if handedOff, broken := s.handoffBrokenModelAnswer(ctx, ix, strings.Join(parts, "; ")); broken {
+			if !handedOff {
+				status = http.StatusConflict
+				return errModelRouteUnavailable
+			}
+			if err := s.deferWorkCard(ctx, ix, workT(s.lang(ctx), "you_skipped")); err != nil {
+				status = http.StatusInternalServerError
+				return err
+			}
+		} else if err := s.sendWorkText(ctx, ix.MachineID, ix.SessionID, text, false, agentdelivery.ReanswerMessageID(key)); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return status, err
 	}
-	if err := s.sendToSession(ctx, ix.MachineID, ix.SessionID, text); err != nil {
-		return http.StatusBadGateway, err
+	if !delivered {
+		return 0, nil // the same answer is sent or went already
 	}
-	s.fleet.mu.Lock()
-	if s.fleet.reanswered == nil {
-		s.fleet.reanswered = map[string]bool{}
-	}
-	s.fleet.reanswered[key] = true
-	s.fleet.mu.Unlock()
 	res := proto.Resolution{Answers: kept}
-	s.event(ctx, map[string]any{"type": "interaction_reanswered", "id": id, "resolution": res})
-	go s.InteractionResolved(context.WithoutCancel(ctx), InteractionResolved{Interaction: ix, Resolution: res, Status: "resolved"})
+	s.broadcastEvent(ctx, assistantwire.InteractionReansweredEvent{ID: wireids.InteractionID(id), Resolution: res, Type: assistantwire.InteractionReanswered})
+	s.interactionResolvedSoon(context.WithoutCancel(ctx), InteractionResolved{Interaction: ix, Resolution: res, Status: "resolved"})
 	return 0, nil
 }

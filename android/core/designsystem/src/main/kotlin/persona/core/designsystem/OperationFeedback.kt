@@ -37,10 +37,16 @@ data class OperationFeedback(val text: UiText, val action: FailureAction, val of
 }
 
 fun operationFeedback(error: Throwable): OperationFeedback {
+    if (error is persona.core.contracts.api.CodexAnswerGoneException)
+        return OperationFeedback(UiText.Res(R.string.designsystem_core_codex_answer_gone), FailureAction.None)
+    if (error is persona.core.contracts.api.CodexAnswerUnconfirmedException)
+        return OperationFeedback(UiText.Res(R.string.designsystem_core_codex_answer_unconfirmed), FailureAction.None)
     if (error is persona.core.contracts.api.InteractionGoneException)
         return operationFeedback(mapOperationFailure("already_handled", "none", false))
     if (error is persona.core.contracts.api.InteractionPromptChangedException)
         return operationFeedback(mapOperationFailure("prompt_changed", "none", false))
+    if (error is persona.core.contracts.api.LauncherRetryUnsupportedException)
+        return OperationFeedback(UiText.Res(R.string.designsystem_retry_launcher_unsupported), FailureAction.None)
     val failure = HubFailure.from(error)
     // Cloudflare Access in front of the hub, not the hub: what to fix is the service token in Settings › hub.
     when (failure.kind) {
@@ -64,13 +70,39 @@ fun operationFeedback(error: Throwable): OperationFeedback {
     }
     val delivered = if ((error as? persona.core.contracts.api.AgentOperationFailure)?.uncertain == true && failure.delivered == null)
         "unknown" else failure.delivered
+    val hubUserMessage = formatHubUserMessage(failure)
+    if (code == "plan_overlap") {
+        hubUserMessage?.let { return OperationFeedback(UiText.Plain(it), FailureAction.None) }
+        val overlapMessage = failure.message.trim().takeIf { it.isNotEmpty() && !it.startsWith("HTTP ") }
+        if (overlapMessage != null) return OperationFeedback(UiText.Plain(overlapMessage), FailureAction.None)
+    }
     // The hub words these refusals in the request's language (docs/assistant/onboarding.md 4.6, apierr.codeActions); for the
     // other codes its `error` is raw detail (node_unreachable: "rpc: connection closed"), never shown.
     val words = failure.message.takeIf { (code in HubWordedCodes || code in ProviderScopeCodes) && failure.status != null && it.isNotBlank() && !it.startsWith("HTTP ") }
     val mapped = operationFeedback(mapOperationFailure(code, delivered, failure.retryable, category), words)
+    // Prefer the hub's localized, computer-named explanation above all other copy (keeping action/offline/hubWords).
+    hubUserMessage?.let { return mapped.copy(text = UiText.Plain(it)) }
     // A provider outside that computer's scope: the hub names the provider and the computer, which the app's words cannot.
     if (code in ProviderScopeCodes && words != null && mapped.action == FailureAction.EditProvider) return mapped.copy(text = UiText.Plain(words))
+    // Non-5xx coded refusals whose hub `error` is already localized user-facing copy (e.g. busy/handoff target unavailable).
+    val status = failure.status
+    if (category == FailureCategory.Other && code in ServerWordedRefusalCodes &&
+        status != null && status !in 500..599 &&
+        delivered != "unknown" && delivered != "yes"
+    ) {
+        failure.message.trim().takeIf { it.isNotEmpty() && !it.startsWith("HTTP ") }
+            ?.let { return mapped.copy(text = UiText.Plain(it)) }
+    }
     return mapped
+}
+
+internal fun formatHubUserMessage(failure: HubFailure): String? {
+    val msg = failure.userMessage?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val status = failure.status ?: return msg
+    if (status !in 500..599) return msg
+    val suffix = failure.requestId?.trim()?.takeIf { it.isNotEmpty() }
+        ?.let { "HTTP $status, $it" } ?: "HTTP $status"
+    return "$msg ($suffix)"
 }
 
 /**
@@ -110,12 +142,14 @@ private val HubWordedCodes = setOf("no_machine", "machine_pending", "claude_miss
 
 /** The words of the main conversation's coded refusals. */
 private fun codedFeedback(reason: FailureReason): Int? = when (reason) {
+    FailureReason.AgentStopped -> R.string.designsystem_agent_stopped
     FailureReason.KnowledgeDisabled -> R.string.designsystem_knowledge_disabled
     FailureReason.KnowledgeUnavailable -> R.string.designsystem_knowledge_unavailable
     FailureReason.KnowledgeReadOnly -> R.string.designsystem_knowledge_read_only
     FailureReason.NoMachine -> R.string.designsystem_feedback_no_machine
     FailureReason.MachinePending -> R.string.designsystem_feedback_machine_pending
     FailureReason.ComputerOffline -> R.string.designsystem_feedback_computer_offline
+    FailureReason.ComputerReconnecting -> R.string.designsystem_feedback_computer_reconnecting
     FailureReason.ClaudeMissing -> R.string.designsystem_feedback_claude_missing
     FailureReason.LauncherMissing -> R.string.designsystem_feedback_launcher_missing
     FailureReason.NotLoggedIn -> R.string.designsystem_feedback_not_logged_in

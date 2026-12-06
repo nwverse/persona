@@ -3,13 +3,13 @@ package assistant
 import (
 	"context"
 	"net/http"
-	"path"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/aisearch"
+	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -52,7 +52,8 @@ type searchResult struct {
 }
 
 type searchAnswer struct {
-	Results []searchResult `json:"results"`
+	candidates []proto.Session // Query scope retained only until the final deletion check; never serialized.
+	Results    []searchResult  `json:"results"`
 	// Partial: some conversations are not in the index yet (it is still reading them), or it could not be searched.
 	Partial bool `json:"partial"`
 	Indexed struct {
@@ -67,30 +68,21 @@ func (s *Service) searchRoutes() {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-search.forbidden"))
 			return
 		}
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		if limit <= 0 {
-			limit = searchLimit
-		}
-		apierr.WriteJSON(w, s.searchChats(r.Context(), r.URL.Query().Get("q"), min(limit, searchMaxLimit)))
+		limit := aisearch.ParseLimit(r.URL.Query().Get("limit"), searchLimit, searchMaxLimit)
+		s.writeSearchAnswer(r.Context(), w, s.searchChats(r.Context(), r.URL.Query().Get("q"), limit))
 	})
 }
 
-// searchTitleOf is the title a conversation is found by: none for the main one (shown as Persona) or one not named yet.
-func searchTitleOf(c proto.Session, main string) string {
-	t := strings.TrimSpace(c.Title)
-	if c.SessionID == main || t == "" || t == "Claude Code" || t == path.Base(c.Cwd) {
-		return ""
-	}
-	return t
-}
+func searchTitleOf(c proto.Session, main string) string { return aisearch.SessionTitle(c, main) }
 
 func (s *Service) searchChats(ctx context.Context, q string, limit int) searchAnswer {
 	ans := searchAnswer{Results: []searchResult{}}
 	list, main := s.searchConversations(ctx)
+	ans.candidates = list
 	ans.Indexed.Total = len(list)
 	ans.Indexed.Done = s.searchProgress(list)
 	ans.Partial = ans.Indexed.Done < ans.Indexed.Total
-	words := searchWords(q)
+	words := chatsearch.Words(q)
 	if len(words) == 0 {
 		return ans
 	}
@@ -98,15 +90,9 @@ func (s *Service) searchChats(ctx context.Context, q string, limit int) searchAn
 	byKey := map[searchKey]*searchResult{}
 	machines, sessions := make([]string, 0, len(list)), make([]string, 0, len(list))
 	for _, c := range list {
-		r := &searchResult{SessionID: c.SessionID, MachineID: c.MachineID, Title: c.Title, Main: c.SessionID == main,
-			Archived: c.Archived, Origin: c.Origin, UpdatedAt: c.UpdatedAt, Hits: []searchHit{}}
-		if t := searchFold(searchTitleOf(c, main)); t != "" && searchHolds(t, words) {
-			r.TitleMatch, r.titleRank = true, 1
-			if strings.HasPrefix(t, whole) {
-				r.titleRank = 2
-			}
-		}
-		byKey[searchKey{c.MachineID, c.SessionID}] = r
+		rank := aisearch.TitleRank(c, main, whole, words)
+		byKey[searchKey{c.MachineID, c.SessionID}] = &searchResult{SessionID: c.SessionID, MachineID: c.MachineID, Title: c.Title,
+			Main: c.SessionID == main, Archived: c.Archived, Origin: c.Origin, UpdatedAt: c.UpdatedAt, TitleMatch: rank > 0, titleRank: rank, Hits: []searchHit{}}
 		machines, sessions = append(machines, c.MachineID), append(sessions, c.SessionID)
 	}
 	if st := s.searchDB(); st != nil {
@@ -122,7 +108,10 @@ func (s *Service) searchChats(ctx context.Context, q string, limit int) searchAn
 			if r == nil {
 				continue
 			}
-			snippet, ranges := searchSnippet(row.Body, words)
+			snippet, ranges, ok := aisearch.MatchHitBody(row.Role, row.Body, words)
+			if !ok {
+				continue
+			}
 			r.Hits = append(r.Hits, searchHit{ItemID: row.ItemID, Seq: row.Seq, Role: row.Role, TS: row.TS, Snippet: snippet, Ranges: ranges})
 			r.MoreHits = max(0, row.Hits-searchPerChat)
 			if row.TS.After(r.newest) {
@@ -140,16 +129,7 @@ func (s *Service) searchChats(ctx context.Context, q string, limit int) searchAn
 	}
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
-		if a.titleRank != b.titleRank {
-			return a.titleRank > b.titleRank
-		}
-		if a.titleRank > 0 && !a.UpdatedAt.Equal(b.UpdatedAt) { // titles: the latest updated first
-			return a.UpdatedAt.After(b.UpdatedAt)
-		}
-		if a.titleRank == 0 && !a.newest.Equal(b.newest) {
-			return a.newest.After(b.newest)
-		}
-		return a.SessionID < b.SessionID
+		return aisearch.ResultBefore(a.titleRank, a.UpdatedAt, a.newest, a.SessionID, b.titleRank, b.UpdatedAt, b.newest, b.SessionID)
 	})
 	if len(out) > limit {
 		out = out[:limit]

@@ -1,36 +1,24 @@
 import Foundation
 import Observation
-#if os(macOS)
-import AppKit
-#else
 import UIKit
 import UserNotifications
-#endif
 
-/// The number on the app's icon: the iPhone's home screen, the Mac's Dock (#5824; Apple Vision Pro runs the same).
-/// It is the tab bar's badges added up: the questions waiting in Persona's conversations (`TabBadges.assistant`), the
-/// agents in Needs You (`TabBadges.agents`) and the Inbox's unread items (`InboxStore.unreadCount`). So the icon never
-/// says more or less than the tabs (docs/design/PRINCIPLES.md, "Consistency first"): what they leave out (muted agents,
-/// an agent's finished turn not yet opened, open to-dos, an extension's badge) it leaves out too.
+/// The number on the app's icon on the home screen (#5824; Apple Vision Pro runs the same).
+/// The combined Persona, Agents and Inbox unread count. The system clears the icon when that number is unavailable.
 nonisolated enum AppIconBadge {
     /// How long a change waits for the ones after it before the icon is set: pushes land in bursts, and a number on
     /// the icon is not watched tick by tick (docs/apple/performance.md P7).
     static let coalesce: TimeInterval = 0.25
 
-    /// Nothing while no hub is paired: a signed-out app keeps no number from the hub it left.
+    /// The whole legacy sum, used only for a hub that lacks counts.
     static func count(_ tabs: TabBadges, inboxUnread: Int, paired: Bool) -> Int {
-        guard paired else { return 0 }
-        return max(0, tabs.assistant) + max(0, tabs.agents) + max(0, inboxUnread)
+        guard paired, let assistant = tabs.assistant, let agents = tabs.agents else { return 0 }
+        return max(0, assistant) + max(0, agents) + max(0, inboxUnread)
     }
 
     /// The Dock's label: none at zero.
     static func label(_ n: Int) -> String? { n > 0 ? "\(n)" : nil }
 
-    #if os(macOS)
-    @MainActor static func show(_ n: Int) {
-        NSApp.dockTile.badgeLabel = label(n)
-    }
-    #else
     /// One serial queue: numbers set one after another reach the system in that order. Off the main actor, as
     /// `setBadgeCount` is a call to the notification daemon (docs/apple/performance.md P1). Without the user's
     /// permission for badges (asked with the notifications, `PushRegistrar`) the system shows nothing.
@@ -39,7 +27,6 @@ nonisolated enum AppIconBadge {
     @MainActor static func show(_ n: Int) {
         queue.async { UNUserNotificationCenter.current().setBadgeCount(n) }
     }
-    #endif
 }
 
 /// Keeps the icon's number in step with the tabs while the app runs, window open or not. The app sets it itself, so a
@@ -59,22 +46,27 @@ nonisolated enum AppIconBadge {
     }
 
     func start(_ model: AppModel) {
-        start { AppIconBadge.count(model.badges, inboxUnread: InboxStore.shared.unreadCount, paired: model.isPaired) }
+        start {
+            model.appIconCount {
+                #if os(iOS)
+                model.hiddenNavigationPages.contains(.inbox) ? 0 : InboxStore.shared.unreadCount
+                #else
+                InboxStore.shared.unreadCount
+                #endif
+            }
+        }
     }
 
-    /// Reads the number now and again `wait` after anything it read changes; the system hears only a number that moved.
-    /// `model.badges` is published only when one of its numbers changes, so a push that moves none costs nothing here.
+    /// Reads the total again after a burst of changes and tells the system only when the number moves.
     func start(reading read: @escaping () -> Int) {
         guard self.read == nil else { return }
         self.read = read
         observe()
-        #if !os(macOS)
         // A number set before the user allowed badges (the question comes after pairing, when the counts arrive) is
         // dropped; the answer, or the Badges switch turned on in Settings, brings the app back to the front.
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) {
             @Sendable [weak self] _ in MainActor.assumeIsolated { self?.resend() }
         }
-        #endif
     }
 
     /// Tells the system the current number again, moved or not.

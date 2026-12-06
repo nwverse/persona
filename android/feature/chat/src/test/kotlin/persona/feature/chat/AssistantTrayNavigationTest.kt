@@ -1,5 +1,6 @@
 package persona.feature.chat
 
+import persona.core.domain.tasks.TrayDraft
 import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
@@ -83,8 +84,8 @@ class AssistantTrayNavigationTest {
 
         @Composable fun Content(enabled: Boolean = true) {
             Column(Modifier.fillMaxSize().background(PersonaTheme.palette.background).testTag("tray-navigation-shot")) {
-                AssistantTrays(host, tray, requests, drafts, emptyList(), 600.dp, busy = false, enabled = enabled,
-                    onApprove = { approvals += it }, onReview = { reviews += it }, onSend = { sends += it }, onSchedule = {},
+                AssistantTrays(host, tray, requests, drafts, { 600.dp }, busy = false, enabled = enabled,
+                    onApprove = { approvals += it }, onReview = { reviews += it }, onSend = { sends += it },
                     onPlan = { openedPlans += it })
                 AssistantTaskSheets(host)
             }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -19,7 +21,7 @@ import (
 
 func noWaitDeadlineArgs(deadline string) string {
 	args := strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", deadline, 1), "%s", "true", 1)
-	return strings.Replace(args, `{"deadline"`, `{"wait":false,"deadline"`, 1)
+	return strings.Replace(args, `"deadline"`, `"wait":false,"deadline"`, 1)
 }
 
 const expiredAnswer = `{"dismiss":true,"reason":"` + proto.DismissedExpired + `"}`
@@ -131,9 +133,7 @@ func TestAskUserNoWaitAskedBeforeTheRecordsWereRestored(t *testing.T) {
 	e := newAskTodoEnv(t, st)
 	ix, _ := e.askLater(askLaterArgs)
 	failRead := func(err error) {
-		st.mu.Lock()
-		st.failKeys = map[string]error{askLaterKey: err}
-		st.mu.Unlock()
+		st.FailKey(askLaterKey, err)
 	}
 	failRead(errors.New("the store is away"))
 	again := newAskTodoEnv(t, st)
@@ -160,22 +160,31 @@ func TestAskUserNoWaitAskedBeforeTheRecordsWereRestored(t *testing.T) {
 // ---- channels ----
 
 // A channel run whose turn asked without waiting and ended is answered with the turn's closing words: the card is
-// not something the turn waits on. A waiting ask_user's card (and any other card of the conversation) still holds
-// the run.
+// not something the turn waits on. Nor is a detachable command card whose initial wait has released its tool call
+// (approval_detached.go). A waiting ask_user's card, any other card of the conversation, or a detachable command card
+// still in its initial wait (or without proven local coordinator state) still holds the run.
 func TestChannelRunIsNotHeldByANoWaitQuestion(t *testing.T) {
 	later := proto.Interaction{ID: "ix_later", MachineID: "server", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "ask_user", Resumable: true}
 	waiting := proto.Interaction{ID: "ix_wait", MachineID: "server", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "ask_user"}
 	hook := proto.Interaction{ID: "ix_hook", MachineID: "server", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash", Resumable: true}
+	detached := proto.Interaction{ID: "ix_detached", MachineID: "server", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash", Resumable: true,
+		Detachable: true, ExecutionCwd: "/home/u/.persona/assistant", ToolInput: json.RawMessage(`{"command":"lark-cli docs --help"}`)}
 	other := proto.Interaction{ID: "ix_other", MachineID: "server", SessionID: "s2", Kind: proto.IxQuestion, ToolName: "ask_user"}
 	for _, c := range []struct {
-		name  string
-		cards []proto.Interaction
-		held  bool
+		name     string
+		cards    []proto.Interaction
+		detached *pending
+		held     bool
 	}{
-		{"asked without waiting", []proto.Interaction{later, other}, false},
-		{"a waiting ask_user", []proto.Interaction{waiting}, true},
-		{"an agent's resumable card", []proto.Interaction{hook}, true},
-		{"both", []proto.Interaction{later, waiting}, true},
+		{"asked without waiting", []proto.Interaction{later, other}, nil, false},
+		{"a waiting ask_user", []proto.Interaction{waiting}, nil, true},
+		{"an agent's resumable card", []proto.Interaction{hook}, nil, true},
+		{"both", []proto.Interaction{later, waiting}, nil, true},
+		{"a released detachable command card", []proto.Interaction{detached, other}, &pending{ix: detached, prepared: &preparedApproval{waiting: true}}, false},
+		{"a terminal detachable command card", []proto.Interaction{detached, other}, &pending{ix: detached, prepared: &preparedApproval{terminal: true}}, false},
+		{"a detachable command card beside a waiting one", []proto.Interaction{detached, hook}, &pending{ix: detached, prepared: &preparedApproval{waiting: true}}, true},
+		{"a detachable command card absent from fleet state", []proto.Interaction{detached}, nil, true},
+		{"a detachable command card restored without prepared state", []proto.Interaction{detached}, &pending{ix: detached, prepared: nil}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, sent, r := queuedRunHub(t, "")
@@ -183,6 +192,11 @@ func TestChannelRunIsNotHeldByANoWaitQuestion(t *testing.T) {
 			f.mu.Lock()
 			f.hubCards = c.cards
 			f.mu.Unlock()
+			if c.detached != nil {
+				s.fleet.mu.Lock()
+				s.fleet.interactions = map[string]*pending{detached.ID: c.detached}
+				s.fleet.mu.Unlock()
+			}
 			if got := s.hasPending(context.Background(), "server", "s1"); got != c.held {
 				t.Fatalf("hasPending %v, want %v", got, c.held)
 			}
@@ -194,6 +208,45 @@ func TestChannelRunIsNotHeldByANoWaitQuestion(t *testing.T) {
 			}
 		})
 	}
+
+	// While a detachable command card is still in its initial hook wait (prepared.waiting == false && !terminal),
+	// hasPending must continue holding the run; once keepWaiting sets waiting=true (or terminal=true), it releases.
+	t.Run("detachable command card initial wait vs released and terminal", func(t *testing.T) {
+		s, _, _ := queuedRunHub(t, "")
+		f := s.hub.(*pagedHub).fakeHub
+		f.mu.Lock()
+		f.hubCards = []proto.Interaction{detached}
+		f.mu.Unlock()
+		if !s.hasPending(context.Background(), "server", "s1") {
+			t.Fatal("detachable card missing from fleet.interactions must hold the channel run (fail-closed)")
+		}
+		p := &pending{ix: detached, prepared: nil}
+		s.fleet.mu.Lock()
+		s.fleet.interactions = map[string]*pending{detached.ID: p}
+		s.fleet.mu.Unlock()
+		if !s.hasPending(context.Background(), "server", "s1") {
+			t.Fatal("detachable card with prepared == nil must hold the channel run (fail-closed)")
+		}
+		s.fleet.mu.Lock()
+		p.prepared = &preparedApproval{waiting: false, terminal: false}
+		s.fleet.mu.Unlock()
+		if !s.hasPending(context.Background(), "server", "s1") {
+			t.Fatal("detachable card in its initial hook wait should still hold the channel run")
+		}
+		s.fleet.mu.Lock()
+		p.prepared.waiting = true
+		s.fleet.mu.Unlock()
+		if s.hasPending(context.Background(), "server", "s1") {
+			t.Fatal("released detachable card should not hold the channel run")
+		}
+		s.fleet.mu.Lock()
+		p.prepared.waiting = false
+		p.prepared.terminal = true
+		s.fleet.mu.Unlock()
+		if s.hasPending(context.Background(), "server", "s1") {
+			t.Fatal("terminal detachable card should not hold the channel run")
+		}
+	})
 }
 
 func noWaitCard() proto.Interaction {
@@ -266,15 +319,13 @@ func TestChannelReplyPassesANoWaitQuestionToTheCardThatWaits(t *testing.T) {
 // On the queue, a no-wait card that runs out after the owner wrote in the conversation closes saying "Replied in the
 // chat", not "Moved to to-dos": it makes none.
 func TestAskUserNoWaitCardClosesAsRepliedInChatAfterTheUserWrote(t *testing.T) {
+	needsLarkLayer(t) // the chat is the lark module's
 	a := newAskRig(t)
 	old := askUserWait
 	askUserWait = 400 * time.Millisecond
 	t.Cleanup(func() { askUserWait = old })
 	ix := a.askLater(t, a.s)
-	b := &a.s.fbot
-	b.mu.Lock()
-	a.s.keepBotCardLocked(ix.ID, &botCard{MessageID: "om_" + ix.ID, Thread: "om_run", Ix: ix, At: a.now})
-	b.mu.Unlock()
+	keepChatCard(a.s, ix.ID, &botCard{MessageID: "om_" + ix.ID, Thread: "om_run", Ix: ix, At: a.now})
 	ctx := context.Background()
 	a.s.UserSpoke(ctx, SessionRef{MachineID: "mac", SessionID: "s1"})
 	waitFor(t, "the Lark card closed", func() bool { return a.closed() != "" })

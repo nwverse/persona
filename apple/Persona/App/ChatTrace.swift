@@ -1,5 +1,6 @@
 import Foundation
 import PersonaKit
+import PersonaWire
 
 /// What a chat last went through, in its structure only (#3783): the batches that came in (how many, which lines, what
 /// the store did with them), when the streamed text started and was cleared, and how the end of the chat was drawn
@@ -106,13 +107,14 @@ final class ChatTrace {
         case .placeMap: "map"
         case .day: "day"
         case .viewed(_, let images): "viewed\(images.count)"
-        }
-    }
-
-    private static func seqOf(_ row: ChatRow) -> String {
-        switch row {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): "\(i.seq)"
-        case .tools: "tools"
+        case .turnChanges(_, let changes): "changes\(changes.files.count)"
+        case .toolViews(_, let views): "toolViews\(views.count)"
+        case .modeChange(_, let c): "mode:\(c.kind)"
+        case .modelChange: "model"
+        #if canImport(PersonaAgentSwitch)
+        case .engineSwitch: "engine-switch"
+        case .engineHistoryNotice: "engine-history"
+        #endif
         }
     }
 

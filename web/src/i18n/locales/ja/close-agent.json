@@ -3,5 +3,22 @@
   "busy_working": "まだ作業中です。今閉じると中断されます。",
   "busy_loop": "ループを実行中です。今閉じるとループが止まります。",
   "busy_server": "サーバーを実行中です。今閉じるとサーバーが止まります。",
-  "close_anyway": "それでも閉じる"
+  "close_anyway": "それでも閉じる",
+  "terminal_anyway": "それでもこのターミナルを閉じる",
+  "terminal_anyway_note": "それでも閉じると、そのターミナルで今動いているものは終了します。",
+  "terminal_anyway_agent": "それでも閉じると、その会話を終了してターミナルを閉じます。会話の記録はコンピューターに残ります。",
+  "terminal_anyway_command": "それでも閉じると、{program} を止めてターミナルを閉じます。保存していない内容は失われます。",
+  "terminal_anyway_shell": "それでも閉じると、その空いたコマンドラインを閉じます。中で動いているものはありません。",
+  "closed": "閉じました",
+  "already_closed": "この Agent はすでに閉じています。",
+  "nothing_to_close": "コンピュータで実行されていないため、閉じるものはありません。一覧から外すには、メニューの「アーカイブ」を使ってください。",
+  "close_failed": "閉じられませんでした：{error}",
+  "close_agent_title": "このエージェントを閉じますか？",
+  "close_agent": "エージェントを閉じる",
+  "close_agent_detail": "{machine}の「{where}」で動いているClaudeを終了し、このタブを閉じます。会話はここに残り、あとでターミナルページから再開できます。",
+  "close_runtime_detail": "{machine}の「{title}」を終了します。会話履歴は引き続き参照できます。",
+  "archive_close_detail": "Personaは「{title}」をアーカイブし、{machine}のタブとプロセスを閉じます。会話は残ります。「アーカイブ済みセッション」から復元し、ターミナル画面から再開できます。",
+  "archive_close_agy_detail": "Personaは{machine}の「{title}」を閉じ、会話を「アーカイブ済みセッション」に移します。メッセージを送ると元に戻ります。",
+  "archive_close_agy_pane_detail": "Personaは{machine}で「{title}」を実行中のターミナルを閉じ、会話を「アーカイブ済みセッション」に移します。メッセージを送ると元に戻ります。",
+  "archive_close": "アーカイブして閉じる"
 }

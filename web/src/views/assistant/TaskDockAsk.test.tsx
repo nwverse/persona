@@ -5,7 +5,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { refresh } from "../../lib/store";
-import { TaskDock } from "./Tasks";
+import { TaskDock } from "./TaskRows";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -50,8 +50,8 @@ const pill = (title: string) => [...host.querySelectorAll<HTMLButtonElement>("bu
 describe("the dock's task pills", () => {
   it("says what a waiting task waits on", () => {
     const b = pill("Waiting task");
-    expect(b.getAttribute("title")).toBe("Waiting task：在等你批准：swift test");
-    expect(b.getAttribute("aria-label")).toBe("Waiting task：在等你批准：swift test");
+    expect(b.getAttribute("title")).toBe("Waiting task：等待你批准：swift test");
+    expect(b.getAttribute("aria-label")).toBe("Waiting task：等待你批准：swift test");
   });
 
   it("adds nothing to a task at work", () => {

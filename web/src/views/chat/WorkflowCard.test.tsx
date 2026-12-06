@@ -8,7 +8,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia = ((query: string) => ({
@@ -19,6 +19,7 @@ vi.hoisted(() => {
   })) as unknown as typeof window.matchMedia;
 });
 
+import { loadPages } from "../../lib/lazy-page";
 import { closePanel, getPanel } from "../../lib/panel";
 import { getState, reset, upsertSession, useStore } from "../../lib/store";
 import { emptyTaskIndex } from "../../lib/tasks";
@@ -30,7 +31,8 @@ import { TWEEN_MS } from "../../ui/motion";
 import { ChatContext, type ChatContextValue } from "./chat-context";
 import { RunningStatusView } from "./RunningStatusBar";
 import { SegmentView } from "./SegmentView";
-import { WorkflowCallCard, WorkflowCard } from "./WorkflowCard";
+import { WorkflowCallCard } from "./WorkflowCard";
+import { WorkflowCard } from "./WorkflowRun";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -87,6 +89,9 @@ let root: Root;
 let frames = new Map<number, FrameRequestCallback>();
 let nextFrame = 0;
 let clock = 0;
+
+// What opens below a card is its own chunk (WorkflowRun.tsx): in, so a test draws it as a reader does once it has come.
+beforeAll(() => loadPages());
 
 beforeEach(() => {
   frames = new Map();
@@ -166,15 +171,15 @@ describe("the card in the chat", () => {
     expect(card.textContent).toContain("parity-audit");
     expect(card.textContent).not.toContain("子 Agent"); // no kind label before a workflow's title
     expect(q("[data-task-status]")!.dataset.taskStatus).toBe("running");
-    expect(text("[data-task-status]")).toBe("运行中");
+    expect(text("[data-task-status]")).toBe("进行中");
     expect(q("[data-task-status] svg")).toBeNull(); // a spinner, not an outcome's icon
-    expect([...host.querySelectorAll("[data-task-meta] > *")].map((e) => e.textContent)).toEqual(["Workflow", "12.3k tokens", "37 次工具调用", "已运行 1m 55s"]);
+    expect([...host.querySelectorAll("[data-task-meta] > *")].map((e) => e.textContent)).toEqual(["Workflow", "12.3K tokens", "37 次工具调用", "已运行 1 分 55 秒"]);
     act(() => vi.advanceTimersByTime(2000));
-    expect(text("[data-task-elapsed]")).toBe("已运行 1m 57s"); // ticks each second
+    expect(text("[data-task-elapsed]")).toBe("已运行 1 分 57 秒"); // ticks each second
     expect(text("[data-workflow-progress-line]")).toBe("Verify · 4/5 Agent");
     expect([...host.querySelectorAll<HTMLElement>("[data-workflow-strip] [data-cell]")].map((c) => c.dataset.cell)).toEqual(["done", "done", "done", "done", "running"]);
     expect(q("[data-workflow-strip]")!.getAttribute("aria-hidden")).toBe("true");
-    expect(q('[data-workflow-strip] [data-cell="running"]')!.title).toBe("verify:5 · 运行中");
+    expect(q('[data-workflow-strip] [data-cell="running"]')!.title).toBe("verify:5 · 进行中");
     expect(q("[data-strip-more]")).toBeNull();
     // the old head's pieces are the panel detail's now
     expect(q("[data-workflow-status], [data-workflow-counts], [data-workflow-now]")).toBeNull();
@@ -182,7 +187,7 @@ describe("the card in the chat", () => {
 
   it("leaves out what the hub does not say, and says the time it took once the run has ended", () => {
     drawCard([ended()]);
-    expect([...host.querySelectorAll("[data-task-meta] > *")].map((e) => e.textContent)).toEqual(["Workflow", "1m 35s"]);
+    expect([...host.querySelectorAll("[data-task-meta] > *")].map((e) => e.textContent)).toEqual(["Workflow", "1 分 35 秒"]);
     expect(text("[data-workflow-progress-line]")).toBe("5/5 Agent"); // no phase once it ended
     expect(q("[data-task-elapsed]")).toBeNull();
   });
@@ -303,7 +308,7 @@ describe("the panel's detail card", () => {
     act(() => root.render(<WorkflowCard run={running()} scope="dlg:" onJump={jump} />));
     const card = q('[data-workflow-card="running"]')!;
     expect(card.dataset.workflowTask).toBe("w1");
-    expect(text("[data-workflow-status]")).toBe("在跑");
+    expect(text("[data-workflow-status]")).toBe("进行中");
     expect(text("[data-workflow-counts]")).toBe("4/5+");
     expect(text("[data-workflow-now]")).toBe("当前 Verify：verify:5");
     expect(host.querySelectorAll("[data-phase]")).toHaveLength(2);
@@ -375,11 +380,11 @@ describe("the panel's detail card", () => {
       });
     drawDetailCard([capped(1)]);
     expect(lines("Audit")).toEqual(["unlisted", "more", ...ids(9, 20)]);
-    expect(text("[data-phase-unlisted]")).toBe("更早的 4 个没有列出");
+    expect(text("[data-phase-unlisted]")).toBe("更早的 4 个未列出");
     expect(text("[data-phase-more]")).toBe("还有 8 个");
     push([capped(2)]); // an agent started elsewhere in the run: the hub drops a1
     expect(lines("Audit")).toEqual(["unlisted", "more", ...ids(9, 20)]);
-    expect(text("[data-phase-unlisted]")).toBe("更早的 5 个没有列出");
+    expect(text("[data-phase-unlisted]")).toBe("更早的 5 个未列出");
     expect(text("[data-phase-more]")).toBe("还有 7 个");
     expect([...host.querySelectorAll<HTMLElement>("[data-agent]")].every((r) => r.style.animation === "")).toBe(true); // nothing came in
     act(() => q("[data-phase-more]")!.click());
@@ -399,7 +404,7 @@ describe("the panel's detail card", () => {
     drawDetailCard([running({ running: false, status: "failed", ended_at: at(100), agents_running: 0, agents_failed: 1, phase_stats: [{ title: "Audit", started: 3, done: 2, running: 0, failed: 1 }, { title: "Verify", started: 2, done: 2, running: 0 }] })]);
     const audit = q('[data-phase="Audit"] [data-phase-mark]')!;
     expect(audit.dataset.phaseMark).toBe("done_failed");
-    expect(audit.getAttribute("aria-label")).toBe("完成，有失败");
+    expect(audit.getAttribute("aria-label")).toBe("已完成（部分失败）");
     expect(audit.querySelector(".text-red")).not.toBeNull();
     expect(audit.querySelector(".text-green")).toBeNull();
     expect(q('[data-phase="Verify"] [data-phase-mark]')!.dataset.phaseMark).toBe("done");
@@ -448,7 +453,7 @@ describe("what moves", () => {
     drawDetailCard([running()]);
     push([running({ running: false, status: "completed", ended_at: at(100) })]);
     expect(q("[data-workflow-status]")!.className).toContain("bg-green-tint");
-    expect(q("[data-workflow-status] [data-fading]")?.textContent).toBe("完成");
+    expect(q("[data-workflow-status] [data-fading]")?.textContent).toBe("已完成");
   });
 
   it("turns the card's status word and strip in place when the run ends", () => {
@@ -595,8 +600,8 @@ describe("the running bar while a workflow keeps the agent working", () => {
     act(() => root.render(<RunningStatusView live={null} working startedAt={at(0)} background={{ run, more: 0, since: run.started_at, guessed: false }} clock={false} />));
     expect(text("[data-running-verb]")).toBe("后台 workflow · Verify · 4/5+");
     expect(q("[data-running-background]")!.dataset.runningBackground).toBe("workflow");
-    expect(text("[data-running-elapsed]")).toBe("1m 55s"); // from the run's start (5 s in), not the turn's
-    expect(host.textContent).not.toContain("运行中");
+    expect(text("[data-running-elapsed]")).toBe("1 分 55 秒"); // from the run's start (5 s in), not the turn's
+    expect(host.textContent).not.toContain("进行中");
   });
 
   it("names the other runs in words, and keeps the count and them whole while the words before give way", () => {
@@ -609,7 +614,7 @@ describe("the running bar while a workflow keeps the agent working", () => {
 
   it("times a run that does not say when it started from the turn, not from when the bar appeared", () => {
     act(() => root.render(<RunningStatusView live={null} working startedAt={at(60)} background={{ run: running({ started_at: undefined }), more: 0, guessed: false }} />));
-    expect(text("[data-running-elapsed]")).toBe("1m 0s"); // the turn began a minute before now
+    expect(text("[data-running-elapsed]")).toBe("1 分 0 秒"); // the turn began a minute before now
   });
 
   it("an older hub's guess yields to a turn of the agent's own: its status line, a call it waits on, or its work line's clock", () => {
@@ -621,13 +626,14 @@ describe("the running bar while a workflow keeps the agent working", () => {
     act(() => root.render(<RunningStatusView live={null} working startedAt={at(0)} background={bg} step={{ kind: "tool", tool: "Agent" }} />));
     expect(text("[data-running-verb]")).toBe("Agent 运行中…");
     expect(q("[data-running-background]")).toBeNull();
-    // the chat's "Working…" ticks: the bar is the turn's, with its own time beside it (cindy, #5312)
+    // the chat's live work line ticks: the guessed workflow yields to the turn, and the dock yields its foreground clock (#22156)
     act(() => root.render(<RunningStatusView live={null} working startedAt={at(0)} background={bg} clock={false} />));
     expect(text("[data-running-verb]")).toBe("正在思考…");
-    expect(text("[data-running-elapsed]")).toBe("2m 0s");
+    expect(q("[data-running-background]")).toBeNull();
+    expect(q("[data-running-elapsed]")).toBeNull();
     // nothing of its own shows: the workflow, with its clock
     act(() => root.render(<RunningStatusView live={null} working startedAt={at(0)} background={bg} />));
     expect(text("[data-running-verb]")).toBe("后台 workflow · Verify · 4/5+");
-    expect(text("[data-running-elapsed]")).toBe("1m 55s");
+    expect(text("[data-running-elapsed]")).toBe("1 分 55 秒");
   });
 });

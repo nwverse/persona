@@ -45,18 +45,18 @@ func TestRegistryScopeAndSubscriberSnapshots(t *testing.T) {
 	if !r.HubScopeAllowed("read", ScopeKBRead) || r.HubScopeAllowed("read", ScopeKBWrite) || !r.HubScopeAllowed("legacy", ScopeKBWrite) {
 		t.Fatal("scope isolation or legacy full grant")
 	}
-	if ids := r.EventSubscribers("kb.changed", ScopeKBRead); !reflect.DeepEqual(ids, []string{"legacy", "read"}) {
+	if ids := r.EventSubscribers("kb.changed", []string{ScopeKBRead}); !reflect.DeepEqual(ids, []string{"legacy", "read"}) {
 		t.Fatalf("KB subscribers: %v", ids)
 	}
-	if ids := r.EventSubscribers("agent.finished", ""); !reflect.DeepEqual(ids, []string{"legacy", "none", "read", "write"}) {
+	if ids := r.EventSubscribers("agent.finished", nil); !reflect.DeepEqual(ids, []string{"legacy", "none", "read", "write"}) {
 		t.Fatalf("ordinary subscribers: %v", ids)
 	}
-	if ids := r.EventSubscribers("unknown", ""); len(ids) != 0 {
+	if ids := r.EventSubscribers("unknown", nil); len(ids) != 0 {
 		t.Fatalf("unknown topic subscribers: %v", ids)
 	}
-	ids := r.EventSubscribers("kb.changed", ScopeKBRead)
+	ids := r.EventSubscribers("kb.changed", []string{ScopeKBRead})
 	ids[0] = "changed snapshot"
-	if ids := r.EventSubscribers("kb.changed", ScopeKBRead); ids[0] != "legacy" {
+	if ids := r.EventSubscribers("kb.changed", []string{ScopeKBRead}); ids[0] != "legacy" {
 		t.Fatal("caller changed the registry's subscriber snapshot")
 	}
 
@@ -75,7 +75,7 @@ func TestRegistryScopeAndSubscriberSnapshots(t *testing.T) {
 		defer wg.Done()
 		for range 500 {
 			r.HubScopeAllowed("read", ScopeKBRead)
-			for _, id := range r.EventSubscribers("kb.changed", ScopeKBRead) {
+			for _, id := range r.EventSubscribers("kb.changed", []string{ScopeKBRead}) {
 				if id != "legacy" && id != "read" {
 					t.Errorf("unexpected subscriber: %s", id)
 				}
@@ -115,11 +115,17 @@ func TestRegistrySnapshotKeepsProcessState(t *testing.T) {
 	}
 }
 
-// A token of every scope has every scope but agents.permission_mode, which the install screen still lists.
+// A token of every scope leaves out scopes whose authority the owner must approve by name (agents.permission_mode,
+// push.grading, assistant.start_defaults, decisions.raise, dispatch.guard and market.refresh_own); the install screen still lists each.
 func TestEveryScopeLeavesOutThePermissionMode(t *testing.T) {
 	every := EveryScope()
-	if slices.Contains(every, ScopeAgentsPermissionMode) || !slices.Contains(HubScopes, ScopeAgentsPermissionMode) ||
-		len(every) != len(HubScopes)-1 || InEveryScope(ScopeAgentsPermissionMode) || !InEveryScope(ScopeAgentsControl) {
+	excluded := []string{ScopeKBImportStatus, ScopeAgentsArchiveIdle, ScopeAgentsPermissionMode, ScopePushGrading, ScopeAssistantStartDefaults, ScopeDecisionsRaise, ScopeDispatchGuard, ScopeMachinesPair, ScopeLaunchersRead, ScopeBrowserRun, ScopeMarketRefreshOwn, ScopeSpaces, ScopeTasksSchedule, ScopeLarkMessagesRead, ScopeBotsFeishuHandoff, ScopeHealthArchiveRead, ScopeAssistantEntriesWrite, ScopeConversationsQuietWrite}
+	for _, named := range excluded {
+		if slices.Contains(every, named) || !slices.Contains(HubScopes, named) || InEveryScope(named) {
+			t.Fatalf("every scope has %s: %v", named, every)
+		}
+	}
+	if len(every) != len(HubScopes)-len(excluded) || !InEveryScope(ScopeAgentsControl) || !InEveryScope(ScopeAssistantDispatchPolicy) || !InEveryScope(ScopeBotsFeishuIdentity) {
 		t.Fatalf("every scope: %v", every)
 	}
 	every[0] = "x"
@@ -132,8 +138,10 @@ func TestEveryScopeLeavesOutThePermissionMode(t *testing.T) {
 func TestFullHubGrantLeavesOutThePermissionMode(t *testing.T) {
 	r := NewRegistry(t.TempDir(), nil, nil, 1)
 	for id, grant := range map[string]Permissions{
-		"legacy": {HubAPI: true},
-		"named":  {Hub: []string{ScopeAgentsPermissionMode}},
+		"legacy":  {HubAPI: true},
+		"named":   {Hub: []string{ScopeAgentsPermissionMode}},
+		"grading": {Hub: []string{ScopePushGrading}},
+		"refresh": {Hub: []string{ScopeMarketRefreshOwn}},
 	} {
 		m := &Manifest{ID: id, Version: "1.0.0", Permissions: grant,
 			Contributes: map[string]json.RawMessage{"events": json.RawMessage(`[{"id":"example","subscribe":["agent.finished"]}]`)}}
@@ -148,10 +156,16 @@ func TestFullHubGrantLeavesOutThePermissionMode(t *testing.T) {
 		!r.HubScopeAllowed("named", ScopeAgentsPermissionMode) {
 		t.Fatal("the full-hub grant and the permission mode")
 	}
-	if ids := r.EventSubscribers("agent.finished", ScopeAgentsPermissionMode); !reflect.DeepEqual(ids, []string{"named"}) {
+	if r.HubScopeAllowed("legacy", ScopeMarketRefreshOwn) || !r.HubScopeAllowed("refresh", ScopeMarketRefreshOwn) {
+		t.Fatal("the full-hub grant and own-market refresh")
+	}
+	if r.HubScopeAllowed("legacy", ScopePushGrading) || !r.HubScopeAllowed("grading", ScopePushGrading) {
+		t.Fatal("the full-hub grant and push grading")
+	}
+	if ids := r.EventSubscribers("agent.finished", []string{ScopeAgentsPermissionMode}); !reflect.DeepEqual(ids, []string{"named"}) {
 		t.Fatalf("permission mode subscribers: %v", ids)
 	}
-	if ids := r.EventSubscribers("agent.finished", ScopeAgentsControl); !reflect.DeepEqual(ids, []string{"legacy"}) {
+	if ids := r.EventSubscribers("agent.finished", []string{ScopeAgentsControl}); !reflect.DeepEqual(ids, []string{"legacy"}) {
 		t.Fatalf("agents.control subscribers: %v", ids)
 	}
 }
@@ -187,5 +201,49 @@ func TestUpgradeAddingThePermissionModeNeedsConsent(t *testing.T) {
 		if listed != c.more {
 			t.Errorf("%s: the permission mode listed as added = %v: %+v", c.what, listed, Added(c.from, to))
 		}
+	}
+}
+
+// A legacy full-hub install does not silently gain the new market quota authority: its upgrade asks by name and the
+// owner sees the new permission. Once named, keeping it needs no further consent.
+func TestUpgradeAddingMarketRefreshOwnNeedsConsent(t *testing.T) {
+	legacy := &Manifest{ID: "example", Version: "1.0.0", Permissions: Permissions{HubAPI: true}}
+	installed := &Extension{Record: Record{Granted: legacy.Permissions, GrantedDigest: Digest(legacy)}, Manifest: legacy, Full: legacy}
+	upgrade := &Manifest{ID: "example", Version: "1.1.0", Permissions: Permissions{Hub: []string{ScopeMarketRefreshOwn}}}
+	if !MorePermissions(installed, upgrade) {
+		t.Fatal("adding own-market refresh to a legacy full-hub grant needs consent")
+	}
+	title, _ := ScopeTitleIn(i18n.Default, ScopeMarketRefreshOwn)
+	if !slices.ContainsFunc(Added(legacy, upgrade), func(l PermissionLine) bool {
+		return l.Key == "hub" && strings.Contains(l.Detail, title)
+	}) {
+		t.Fatalf("own-market refresh is not listed as added: %+v", Added(legacy, upgrade))
+	}
+	current := &Manifest{ID: "example", Version: "1.0.0", Permissions: upgrade.Permissions}
+	installed = &Extension{Record: Record{Granted: current.Permissions, GrantedDigest: Digest(current)}, Manifest: current, Full: current}
+	if MorePermissions(installed, upgrade) {
+		t.Fatal("keeping an explicitly granted own-market refresh needs no new consent")
+	}
+}
+
+// A legacy full-hub install does not silently gain push.grading authority: upgrading to a manifest that names
+// push.grading requires owner consent and lists the scope as added. Keeping an explicit grant needs no new consent.
+func TestUpgradeAddingPushGradingNeedsConsent(t *testing.T) {
+	legacy := &Manifest{ID: "example", Version: "1.0.0", Permissions: Permissions{HubAPI: true}}
+	installed := &Extension{Record: Record{Granted: legacy.Permissions, GrantedDigest: Digest(legacy)}, Manifest: legacy, Full: legacy}
+	upgrade := &Manifest{ID: "example", Version: "1.1.0", Permissions: Permissions{Hub: []string{ScopePushGrading}}}
+	if !MorePermissions(installed, upgrade) {
+		t.Fatal("adding push.grading to a legacy full-hub grant needs consent")
+	}
+	title, _ := ScopeTitleIn(i18n.Default, ScopePushGrading)
+	if !slices.ContainsFunc(Added(legacy, upgrade), func(l PermissionLine) bool {
+		return l.Key == "hub" && strings.Contains(l.Detail, title)
+	}) {
+		t.Fatalf("push.grading is not listed as added: %+v", Added(legacy, upgrade))
+	}
+	current := &Manifest{ID: "example", Version: "1.0.0", Permissions: upgrade.Permissions}
+	installed = &Extension{Record: Record{Granted: current.Permissions, GrantedDigest: Digest(current)}, Manifest: current, Full: current}
+	if MorePermissions(installed, upgrade) {
+		t.Fatal("keeping an explicitly granted push.grading scope needs no new consent")
 	}
 }

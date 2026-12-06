@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 // A task the main conversation supervises (#3124, docs/assistant/unified-entry.md ("Supervision")): what done means, where its review
 // stands, the reviews so far and what its agent last reported (#5112). Only such todos carry `supervision`; an older hub
@@ -76,15 +77,23 @@ nonisolated struct TaskSupervision: Codable, Hashable, Sendable {
     var round: Int
     var reviews: [Review]
     var updatedAt: Date?
+    /// When the task entered `pending_review`; nil in every other state, and from an older hub.
+    var pendingSince: Date?
     var progress: Progress?
+    /// Latest independent automatic code review run (#2173); nil when none ran or malformed.
+    var autoReview: AutoReview?
+    /// Wire-only projection derived from `autoReview.state == "running"`.
+    var autoReviewRunning: Bool?
 
     enum CodingKeys: String, CodingKey {
         case supervisor, state, round, reviews, progress
-        case doneWhen = "done_when", expectMinutes = "expect_minutes", updatedAt = "updated_at"
+        case doneWhen = "done_when", expectMinutes = "expect_minutes", updatedAt = "updated_at", pendingSince = "pending_since"
+        case autoReview = "auto_review", autoReviewRunning = "auto_review_running"
     }
 
     init(supervisor: String = "", doneWhen: [String] = [], expectMinutes: Int? = nil, state: String = "", round: Int = 0,
-         reviews: [Review] = [], updatedAt: Date? = nil, progress: Progress? = nil) {
+         reviews: [Review] = [], updatedAt: Date? = nil, pendingSince: Date? = nil, progress: Progress? = nil,
+         autoReview: AutoReview? = nil, autoReviewRunning: Bool? = nil) {
         self.supervisor = supervisor
         self.doneWhen = doneWhen
         self.expectMinutes = expectMinutes
@@ -92,7 +101,10 @@ nonisolated struct TaskSupervision: Codable, Hashable, Sendable {
         self.round = round
         self.reviews = reviews
         self.updatedAt = updatedAt
+        self.pendingSince = pendingSince
         self.progress = progress
+        self.autoReview = autoReview
+        self.autoReviewRunning = autoReviewRunning
     }
 
     init(from decoder: Decoder) throws {
@@ -104,7 +116,10 @@ nonisolated struct TaskSupervision: Codable, Hashable, Sendable {
         round = (try? c.decodeIfPresent(Int.self, forKey: .round)) ?? 0
         reviews = (try? c.decodeIfPresent([Review].self, forKey: .reviews)) ?? []
         updatedAt = try? c.decodeIfPresent(Date.self, forKey: .updatedAt)
+        pendingSince = try? c.decodeIfPresent(Date.self, forKey: .pendingSince)
         progress = try? c.decodeIfPresent(Progress.self, forKey: .progress)
+        autoReview = (try? c.decodeIfPresent(AutoReview.self, forKey: .autoReview)) ?? nil
+        autoReviewRunning = try? c.decodeIfPresent(Bool.self, forKey: .autoReviewRunning)
     }
 
     /// The latest review, if any.
@@ -163,7 +178,7 @@ nonisolated struct TaskSupervision: Codable, Hashable, Sendable {
 
 /// The review state that holds now (`TodoItem.reviewState`).
 nonisolated enum ReviewState: String, Sendable {
-    case ongoing = "", pendingReview = "pending_review", rework, needsUser = "needs_user", accepted, cancelled
+    case ongoing = "", pendingReview = "pending_review", userCheck = "user_check", rework, needsUser = "needs_user", accepted, cancelled
 }
 
 /// How a review state is colored: pending / rework caution, needs_user danger, accepted positive, the rest neutral.
@@ -179,6 +194,10 @@ nonisolated struct ReviewBadge: Hashable, Sendable {
 
     /// "Rework round 1 · 1/2", or the label alone without criteria.
     var text: String { count.isEmpty ? label : "\(label) · \(count)" }
+
+    /// What a task's row among the tasks in progress says while its supervisor's review is under way and not yet the
+    /// owner's (docs/assistant/unified-entry.md "Needs you and In progress"); "Awaiting review" is the owner's.
+    static var supervisorReview: String { String(localized: "Supervisor reviewing") }
 }
 
 /// One criterion's line in the checklist.
@@ -196,6 +215,7 @@ nonisolated extension TodoItem {
     var reviewState: ReviewState? {
         guard let supervision else { return nil }
         let st = ReviewState(rawValue: supervision.state) ?? .ongoing
+        if doneAt != nil, st == .userCheck { return .accepted }
         if doneAt == nil, st == .accepted, !supervision.acceptanceStands { return .ongoing }
         if doneAt == nil, st == .cancelled { return .ongoing }
         return st
@@ -209,6 +229,7 @@ nonisolated extension TodoItem {
         guard let supervision, let state = reviewState else { return nil }
         let (label, tone): (String, ReviewTone) = switch state {
         case .pendingReview: (String(localized: "Awaiting review"), .caution)
+        case .userCheck: (String(localized: "Awaiting your verification"), .caution)
         case .rework: (ReviewText.rework(round: supervision.round), .caution)
         case .needsUser: (String(localized: "Needs your call"), .danger)
         case .accepted: (String(localized: "Accepted"), .positive)
@@ -223,7 +244,9 @@ nonisolated extension TodoItem {
 
     /// Why the hub closed it (auto-complete or a review), when it did.
     var closedReason: String? {
-        guard autoDone || reviewDone, let r = doneReason?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty else { return nil }
+        guard isCancelled || autoDone || reviewDone else { return nil }
+        let text = isCancelled ? cancellationReason : doneReason
+        guard let r = text?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty else { return nil }
         return r
     }
 }

@@ -294,6 +294,42 @@ func TestGoFrames(t *testing.T) {
 
 func panicHere() { panic("boom") }
 
+func TestIsErrorLineClientDisconnects(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line string
+		want bool
+	}{
+		{"caller closed", "[abcdef] GET /api/v1/sample-error -> 499 (4ms) client=\"web/1\"", false},
+		{"caller canceled", "client request failed: context canceled", false},
+		{"socket write", "websocket write failed: write tcp peer: write: broken pipe", false},
+		{"socket reset", "websocket read error: read tcp peer: read: connection reset by peer", false},
+		{"closed socket", "websocket keepalive: set tcp peer: failed: use of closed network connection", false},
+		{"socket EOF", "websocket read failed: failed to read frame header: EOF", false},
+		{"normal close", "websocket read failed: received close frame: status = StatusNormalClosure and reason = \"error\"", false},
+		{"going away", "websocket read failed: websocket: close 1001 (going away)", false},
+		{"gzipped response", "[abcdef] GET /api/v1/sample-error: aborted a gzipped response: write tcp peer: write: broken pipe", false},
+		{"server 500", "[abcdef] GET /api/v1/sample -> 500 (4ms) error=\"context canceled\"", true},
+		{"server 502", "[abcdef] GET /api/v1/sample -> 502 (4ms) error=\"broken pipe\"", true},
+		{"server after disconnect", "[abcdef] GET /api/v1/sample -> 503 (4ms) error=\"use of closed network connection\"", true},
+		{"panic", "recovered panic: context canceled", true},
+		{"socket protocol error", "websocket read failed: websocket: close 1011 (internal error)", true},
+		{"socket close reason", "websocket read failed: received close frame: status = StatusInternalError and reason = \"broken pipe; status = StatusGoingAway\"", true},
+		{"socket error with normal text", "websocket read failed: websocket: close 1011 (internal error): status = StatusGoingAway and reason = \"closed\"", true},
+		{"socket timeout", "websocket write failed: context deadline exceeded", true},
+		{"hub", "hub: write failed: use of closed network connection", true},
+		{"bus", "bus: read failed: connection reset by peer", true},
+		{"relay", "relay dial failed: context canceled", true},
+		{"relay embeds status", "relay failed: backend replied -> 499 (4ms)", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsErrorLine("2026/11/06 09:00:00 " + tc.line); got != tc.want {
+				t.Errorf("IsErrorLine(%q) = %t, want %t", tc.line, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestTee(t *testing.T) {
 	var buf bytes.Buffer
 	var mu sync.Mutex
@@ -314,4 +350,191 @@ func TestTee(t *testing.T) {
 		got[0].Kind != "log" || got[0].Release != "v1" {
 		t.Fatalf("only error lines while on, whole, without the time; a reported write skipped: %+v", got)
 	}
+}
+
+// Seen counts every error line, a line written in parts once, and a reported write once, whether or not reports
+// are taken; it builds no report of its own.
+func TestTeeSeen(t *testing.T) {
+	var buf bytes.Buffer
+	seen, reports := 0, 0
+	on := false
+	tee := &Tee{W: &buf, On: func() bool { return on }, Sink: func(wire.ErrorReport) { reports++ }, Seen: func(string) { seen++ }}
+	_, _ = tee.Write([]byte("2026/11/06 09:00:00 inbox: round failed: x\n2026/11/06 09:00:00 all good\n"))
+	_, _ = tee.Write([]byte("2026/11/06 09:00:02 mail: sync error: "))
+	_, _ = tee.Write([]byte("refused\n"))
+	_, _ = tee.Write([]byte(Reported + " handler GET /x: panic\nstack error\n"))
+	if seen != 3 || reports != 0 {
+		t.Fatalf("off: seen %d, reports %d", seen, reports)
+	}
+	on = true
+	_, _ = tee.Write([]byte("2026/11/06 09:00:03 relay: dial failed\n"))
+	if seen != 4 || reports != 1 {
+		t.Fatalf("on: seen %d, reports %d", seen, reports)
+	}
+	// Neither taken nor counted: nothing is kept of a line in parts.
+	quiet := &Tee{W: &buf}
+	_, _ = quiet.Write([]byte("2026/11/06 09:00:04 x error"))
+	if len(quiet.part) != 0 {
+		t.Fatalf("kept %q", quiet.part)
+	}
+}
+
+//go:noinline
+func nilDerefHere(p *int) int {
+	return *p
+}
+
+func TestGatePruneTeePartialAndRuntimePanicFrames(t *testing.T) {
+	t.Run("gate_prune_preserves_pending_folded_counts", func(t *testing.T) {
+		now := time.Date(2026, 11, 6, 9, 0, 0, 0, time.UTC)
+		g := NewGate(func() time.Time { return now })
+		mk := func(id, fp string) *wire.ErrorReport {
+			return &wire.ErrorReport{ID: id, Fingerprint: fp, Count: 1}
+		}
+
+		// Problem 1: admitted after folding one occurrence, then returned via Unsent (folded = 2).
+		if !g.Admit(mk("u0", "F-unsent"), "d1") || g.Admit(mk("u1", "F-unsent"), "d1") {
+			t.Fatal("setup F-unsent")
+		}
+		now = now.Add(FoldWindow)
+		u2 := mk("u2", "F-unsent")
+		if !g.Admit(u2, "d1") || u2.Count != 2 {
+			t.Fatalf("u2 count = %d, want 2", u2.Count)
+		}
+		g.Unsent(u2)
+
+		// Problem 2: rate-limited after its FoldWindow elapsed (folded = 1, now.Sub(sent) >= FoldWindow).
+		if !g.Admit(mk("r0", "F-ratelimited"), "d2") {
+			t.Fatal("setup F-ratelimited")
+		}
+		now = now.Add(FoldWindow)
+		for i := range DeviceRate {
+			if !g.Admit(mk(fmt.Sprintf("fill-rate-%d", i), fmt.Sprintf("FR-%d", i)), "d2") {
+				t.Fatalf("fill device rate %d", i)
+			}
+		}
+		if g.Admit(mk("r1", "F-ratelimited"), "d2") {
+			t.Fatal("expected r1 to be rate-limited")
+		}
+
+		// Admit more than idsMost distinct fingerprints across minutes so g.folds exceeds idsMost
+		// and runs its prune pass after those filler folds expire.
+		seq := 0
+		for seq < idsMost+5 {
+			now = now.Add(time.Minute)
+			batch := min(TotalRate-10, idsMost+5-seq)
+			for j := range batch {
+				id := fmt.Sprintf("bulk-%d", seq)
+				fp := fmt.Sprintf("FP-bulk-%d", seq)
+				sender := fmt.Sprintf("dev-%d", j/10)
+				if !g.Admit(mk(id, fp), sender) {
+					t.Fatalf("bulk admit %d failed", seq)
+				}
+				seq++
+			}
+		}
+		now = now.Add(FoldWindow + time.Minute)
+		if !g.Admit(mk("trigger-prune", "FP-trigger"), "hub") {
+			t.Fatal("trigger prune admit failed")
+		}
+
+		u3 := mk("u3", "F-unsent")
+		if !g.Admit(u3, "d1") || u3.Count != 3 {
+			t.Fatalf("Unsent folded count lost during prune: Count=%d, want 3", u3.Count)
+		}
+		r2 := mk("r2", "F-ratelimited")
+		if !g.Admit(r2, "d2") || r2.Count != 2 {
+			t.Fatalf("rate-limited folded count lost during prune: Count=%d, want 2", r2.Count)
+		}
+	})
+
+	t.Run("tee_preserves_partial_line_and_skips_split_reported", func(t *testing.T) {
+		var buf bytes.Buffer
+		var got []wire.ErrorReport
+		seen := 0
+		tee := &Tee{
+			W:     &buf,
+			Build: Build{Source: "hub", Release: "v1"},
+			On:    func() bool { return true },
+			Sink:  func(r wire.ErrorReport) { got = append(got, r) },
+			Seen:  func(string) { seen++ },
+		}
+
+		// Start a partial error line, interleave a self-contained Reported write, then complete the partial line.
+		_, _ = tee.Write([]byte("2026/11/06 09:00:02 mail: sync error: "))
+		_, _ = tee.Write([]byte(Reported + " handler GET /x: panic\nstack error\n"))
+		_, _ = tee.Write([]byte("refused\n"))
+
+		if len(got) != 1 || got[0].Message != "mail: sync error: refused" {
+			t.Fatalf("partial error line lost across Reported write: got=%+v", got)
+		}
+		if seen != 2 {
+			t.Fatalf("seen = %d, want 2 (1 Reported write + 1 completed error line)", seen)
+		}
+
+		// A single Reported line split across two writes must count in Seen once and never emit a report.
+		_, _ = tee.Write([]byte("2026/11/06 09:00:03 [rep"))
+		_, _ = tee.Write([]byte("orted] handler GET /y: panic\n"))
+		if len(got) != 1 {
+			t.Fatalf("split Reported line emitted duplicate report: got=%+v", got)
+		}
+		if seen != 3 {
+			t.Fatalf("seen after split Reported line = %d, want 3", seen)
+		}
+	})
+
+	t.Run("goframes_strips_runtime_panic_dispatch_frames", func(t *testing.T) {
+		var frames []wire.ErrorFrame
+		func() {
+			defer func() {
+				_ = recover()
+				frames = GoFrames(debug.Stack())
+			}()
+			_ = nilDerefHere(nil)
+		}()
+		if len(frames) == 0 {
+			t.Fatal("no frames from nil deref panic")
+		}
+		if last := frames[len(frames)-1]; last.Function != "nilDerefHere" || !last.InApp {
+			t.Fatalf("innermost nil-deref panic frame = %+v, want nilDerefHere (all=%+v)", last, frames)
+		}
+
+		syntheticNilStack := []byte(strings.Join([]string{
+			"goroutine 19 [running]:",
+			"runtime/debug.Stack()",
+			"\t/usr/local/go/src/runtime/debug/stack.go:26 +0x5e",
+			"github.com/nwverse/persona/server/internal/hub.recoverHandler.func1()",
+			"\t/work/server/internal/hub/http.go:88 +0x44",
+			"panic({0x102a3b4c0?, 0x104001020?})",
+			"\t/usr/local/go/src/runtime/panic.go:785 +0x132",
+			"runtime.panicmem()",
+			"\t/usr/local/go/src/runtime/panic.go:262 +0x30",
+			"runtime.sigpanic()",
+			"\t/usr/local/go/src/runtime/signal_unix.go:917 +0x359",
+			"github.com/nwverse/persona/server/internal/errreport.nilCrash(0x0)",
+			"\t/work/server/internal/errreport/server.go:42 +0x1c",
+		}, "\n") + "\n")
+		nilFrames := GoFrames(syntheticNilStack)
+		if len(nilFrames) != 1 || nilFrames[0].Function != "nilCrash" || !nilFrames[0].InApp {
+			t.Fatalf("synthetic nil-panic frames = %+v, want [nilCrash]", nilFrames)
+		}
+
+		syntheticBoundsStack := []byte(strings.Join([]string{
+			"goroutine 19 [running]:",
+			"runtime/debug.Stack()",
+			"\t/usr/local/go/src/runtime/debug/stack.go:26 +0x5e",
+			"github.com/nwverse/persona/server/internal/hub.recoverHandler.func1()",
+			"\t/work/server/internal/hub/http.go:88 +0x44",
+			"panic({0x102a3b4c0?, 0x104001020?})",
+			"\t/usr/local/go/src/runtime/panic.go:785 +0x132",
+			"runtime.goPanicIndex(0x3, 0x1)",
+			"\t/usr/local/go/src/runtime/panic.go:115 +0x74",
+			"github.com/nwverse/persona/server/internal/errreport.indexCrash()",
+			"\t/work/server/internal/errreport/server.go:42 +0x1c",
+		}, "\n") + "\n")
+		idxFrames := GoFrames(syntheticBoundsStack)
+		if len(idxFrames) != 1 || idxFrames[0].Function != "indexCrash" || !idxFrames[0].InApp {
+			t.Fatalf("synthetic bounds-panic frames = %+v, want [indexCrash]", idxFrames)
+		}
+	})
 }

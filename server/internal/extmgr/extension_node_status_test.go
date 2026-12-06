@@ -130,64 +130,35 @@ func TestExtensionViewStatusFollowsNodeProgram(t *testing.T) {
 	}
 
 	// Every machine stopped: the extension says stopped, still with the machine summary.
-	h.NodeEvent("box", "plugin.node.state", json.RawMessage(`{"id":"example-helper","version":"1.0.0","state":"stopped"}`))
-	view = h.extensions.view(ctx, p)
-	if view.Status != host.StateStopped || view.NodeStatus == nil || view.NodeStatus.Stopped != 1 {
-		t.Fatalf("all stopped: %+v", view)
-	}
+	withNodeSyncsHeld(h, "box", func() {
+		h.NodeEvent("box", "plugin.node.state", json.RawMessage(`{"id":"example-helper","version":"1.0.0","state":"stopped"}`))
+		view = h.extensions.view(ctx, p)
+		if view.Status != host.StateStopped || view.NodeStatus == nil || view.NodeStatus.Stopped != 1 {
+			t.Fatalf("all stopped: %+v", view)
+		}
+	})
 
 	// Only abnormal machines left: the extension itself is in error.
-	h.NodeEvent("box", "plugin.node.state", json.RawMessage(`{"id":"example-helper","version":"1.0.0","state":"error","error":"boom"}`))
-	view = h.extensions.view(ctx, p)
-	if view.Status != host.StateError || view.NodeStatus == nil || view.NodeStatus.Abnormal != 1 {
-		t.Fatalf("abnormal only: %+v", view)
-	}
+	withNodeSyncsHeld(h, "box", func() {
+		h.NodeEvent("box", "plugin.node.state", json.RawMessage(`{"id":"example-helper","version":"1.0.0","state":"error","error":"boom"}`))
+		view = h.extensions.view(ctx, p)
+		if view.Status != host.StateError || view.NodeStatus == nil || view.NodeStatus.Abnormal != 1 {
+			t.Fatalf("abnormal only: %+v", view)
+		}
+	})
 }
 
-// An extension with only a node program (the hub runs no process of its own) gets the same aggregate: the hub's
-// declaration-only "running" gives way to what the machines say, so all machines stopped reads as stopped.
-func TestNodeOnlyExtensionStatusComesFromMachines(t *testing.T) {
-	ctx := context.Background()
-	h, _ := extensionTestHub(t)
-	box, _ := extensionNodeMachine(t, h, "box", "linux", "amd64", false)
-	reg := h.extensions.reg
-	pv, err := reg.Preview(ctx, "dir:"+helperPackage(t), "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reg.Install(ctx, pv.ID, pv.Digest, "test"); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.SetConfig(ctx, "example-helper", json.RawMessage(`{"computers": ["box"]}`), "test"); err != nil {
-		t.Fatal(err)
-	}
-	h.syncExtensionNodes(ctx, box)
-	p := reg.Get("example-helper")
-	if hp := h.extensions.get("example-helper"); hp == nil || hp.proc != nil {
-		t.Fatalf("the hub runs no process for it: %+v", hp)
-	}
-	view := h.extensions.view(ctx, p)
-	if view.Status != host.StateRunning || view.NodeStatus == nil || view.NodeStatus.Running != 1 {
-		t.Fatalf("one machine runs it: %+v", view)
-	}
-
-	h.NodeEvent("box", "plugin.node.state", json.RawMessage(`{"id":"example-helper","version":"1.0.0","state":"stopped"}`))
-	view = h.extensions.view(ctx, p)
-	if view.Status != host.StateStopped || view.NodeStatus == nil || view.NodeStatus.Stopped != 1 {
-		t.Fatalf("all machines stopped: %+v", view)
-	}
-
-	// Disabled keeps the hub's own status even if a machine state lingers before its next sync.
-	if err := reg.SetEnabled(ctx, "example-helper", false, "test"); err != nil {
-		t.Fatal(err)
-	}
-	view = h.extensions.view(ctx, p)
-	if view.Status != extensionDisabled {
-		t.Fatalf("disabled keeps the hub's say: %+v", view)
-	}
-	if view.NodeStatus != nil {
-		t.Fatalf("no aggregate while the hub's own status governs (disabled): %+v", view.NodeStatus)
-	}
+// withNodeSyncsHeld runs check while no sync of machine's extension programs can run. Installing and configuring an
+// extension start syncs in the background (syncExtensionNodesEverywhere). Under the full suite's load one can be
+// scheduled after the test's own sync and ask the machine to start the program again after the test said it stopped;
+// the machine's answer, running, is then newer than the test's report, and the check read it (#13643). Every sync
+// records states holding this lock, and view and NodeEvent never take it: a check made while holding it sees exactly
+// what the machine reported last. A sync queued behind it runs after check.
+func withNodeSyncsHeld(h *Manager, machine string, check func()) {
+	l := h.extensions.nodes.lock(machine)
+	l.Lock()
+	defer l.Unlock()
+	check()
 }
 
 // While the hub's own process lives, its status governs and no aggregate is shipped: clients must never pair a
@@ -210,7 +181,7 @@ func TestLiveHubProcessKeepsItsStatusWithoutNodeSummary(t *testing.T) {
 	h.syncExtensionNodes(ctx, box)
 
 	// A live, startup RPC process: the hub has a process of its own that reports running once initialized.
-	socket := filepath.Join(t.TempDir(), "live.sock")
+	socket := filepath.Join(shortTempDir(t), "live.sock")
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)

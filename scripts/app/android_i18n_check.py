@@ -2,8 +2,8 @@
 """Check the Android app's translations (docs/protocol/i18n.md).
 
 - Every language in android/i18n/*.properties has complete resources in each module, matching keys and placeholders,
-  and plurals
-  with the quantities their language needs; values/ is English, so its translatable text has no Chinese or Japanese.
+  plurals with the quantities their language needs, and string arrays that match the fallback's length and each item's
+  placeholders. values/ is English, so its translatable text has no Chinese or Japanese.
 - String keys start with the module's name (`settings_…`), since all modules' resources merge into one table.
 - Kotlin code and XML outside the translated values directories (and outside tests and the design system's debug catalog)
   only lose hardcoded Chinese / Japanese text: each file may hold
@@ -165,6 +165,17 @@ def resource_problems(module, root=ANDROID):
             if kind != other_kind:
                 problems.append(f'{name}: "{key}" is a {kind} in values/ but a {other_kind} in {locale}/')
                 continue
+            if kind == 'array':
+                if len(value) != len(other):
+                    problems.append(f'{name}: string-array "{key}" has {len(value)} items in values/ '
+                                    f'but {len(other)} in {locale}/')
+                    continue
+                for index, (original, translated) in enumerate(zip(value, other), 1):
+                    expected, found = placeholders(original), placeholders(translated)
+                    if found != expected:
+                        problems.append(f'{name}: string-array "{key}" item {index} has placeholders {expected} '
+                                        f'in values/ but {found} in {locale}/')
+                continue
             if placeholders(value) != placeholders(other):
                 problems.append(f'{name}: "{key}" has placeholders {placeholders(value)} in values/ but {placeholders(other)} in {locale}/')
             if kind == 'plurals' and not plural[locale] <= set(other):
@@ -172,11 +183,16 @@ def resource_problems(module, root=ANDROID):
     return problems
 
 
-def literals(source):
-    """The string literals of Kotlin [source] that are code (not comments), with their line numbers."""
-    found = []
-    i, line = 0, 1
+def _skip_char(source, i):
+    """End of a short Kotlin character literal at source[i] (`'x'`, `'\\''`), or i + 1 for a bare apostrophe."""
     n = len(source)
+    end = source.find("'", i + 3 if i + 1 < n and source[i + 1] == '\\' else i + 1)
+    return end + 1 if 0 < end - i <= 8 else i + 1
+
+
+def _scan_literals(source, i, line, found, stop_brace=False):
+    n = len(source)
+    depth = 1
     while i < n:
         c = source[i]
         if c == '\n':
@@ -186,33 +202,68 @@ def literals(source):
             end = source.find('\n', i)
             i = n if end < 0 else end
         elif source.startswith('/*', i):
-            depth, i = 1, i + 2
-            while i < n and depth:
+            block, i = 1, i + 2
+            while i < n and block:
                 if source.startswith('/*', i):
-                    depth, i = depth + 1, i + 2
+                    block, i = block + 1, i + 2
                 elif source.startswith('*/', i):
-                    depth, i = depth - 1, i + 2
+                    block, i = block - 1, i + 2
                 else:
                     line += source[i] == '\n'
                     i += 1
         elif source.startswith('"""', i):
-            end = source.find('"""', i + 3)
-            end = n if end < 0 else end + 3
-            found.append((line, source[i:end]))
-            line += source.count('\n', i, end)
-            i = end
+            start_line, out, i = line, ['"""'], i + 3
+            while i < n:
+                if source.startswith('"""', i):
+                    while i + 3 < n and source[i + 3] == '"':
+                        out.append('"')
+                        i += 1
+                    out.append('"""')
+                    i += 3
+                    break
+                if source.startswith('${', i):
+                    out.append('${}')
+                    i, line = _scan_literals(source, i + 2, line, found, stop_brace=True)
+                else:
+                    line += source[i] == '\n'
+                    out.append(source[i])
+                    i += 1
+            found.append((start_line, ''.join(out)))
         elif c == '"':
-            start, i = i, i + 1
+            start_line, out, i = line, ['"'], i + 1
             while i < n and source[i] not in '"\n':
-                i += 2 if source[i] == '\\' else 1
-            found.append((line, source[start:i + 1]))
-            i += 1
+                if source[i] == '\\':
+                    out.append(source[i:i + 2])
+                    i += 2
+                elif source.startswith('${', i):
+                    out.append('${}')
+                    i, line = _scan_literals(source, i + 2, line, found, stop_brace=True)
+                else:
+                    out.append(source[i])
+                    i += 1
+            if i < n and source[i] == '"':
+                out.append('"')
+                i += 1
+            found.append((start_line, ''.join(out)))
         elif c == "'":
-            # A character literal (a single CJK character in quotes), or an apostrophe of nothing in particular: skip a short one.
-            end = source.find("'", i + 1)
-            i = end + 1 if 0 < end - i <= 8 else i + 1
+            i = _skip_char(source, i)
+        elif stop_brace and c == '{':
+            depth += 1
+            i += 1
+        elif stop_brace and c == '}':
+            depth -= 1
+            i += 1
+            if depth == 0:
+                return i, line
         else:
             i += 1
+    return i, line
+
+
+def literals(source):
+    """The string literals of Kotlin [source] that are code (not comments), with their line numbers."""
+    found = []
+    _scan_literals(source, 0, 1, found)
     return found
 
 
@@ -246,11 +297,25 @@ def _template(source, i):
     depth, i, n = 1, i + 2, len(source)
     while i < n and depth:
         c = source[i]
-        if c == '"':
+        if source.startswith('//', i):
+            end = source.find('\n', i)
+            i = n if end < 0 else end
+        elif source.startswith('/*', i):
+            block, i = 1, i + 2
+            while i < n and block:
+                if source.startswith('/*', i):
+                    block, i = block + 1, i + 2
+                elif source.startswith('*/', i):
+                    block, i = block - 1, i + 2
+                else:
+                    i += 1
+        elif c == '"':
             i = _string(source, i)[0]
-            continue
-        depth += {'{': 1, '}': -1}.get(c, 0)
-        i += 1
+        elif c == "'":
+            i = _skip_char(source, i)
+        else:
+            depth += {'{': 1, '}': -1}.get(c, 0)
+            i += 1
     return i
 
 
@@ -502,10 +567,18 @@ def english_hits(path, known):
             if shown(call, argument, known) and english(literal) and IGNORE not in lines[line - 1]]
 
 
+NON_TRANSLATABLE_XML = re.compile(
+    r'<!--[\s\S]*?-->'
+    r'|<(string|plurals|string-array)\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*?\btranslatable\s*=\s*(?:"false"|\'false\')'
+    r'(?:[^>"\']|"[^"]*"|\'[^\']*\')*?(?:/>|>[\s\S]*?</\1\s*>)'
+)
+
+
 def xml_count(path):
+    raw = path.read_text(encoding='utf-8')
+    cleaned = NON_TRANSLATABLE_XML.sub(lambda m: '\n' * m.group(0).count('\n'), raw)
     count = 0
-    for line in path.read_text(encoding='utf-8').split('\n'):
-        stripped = re.sub(r'<!--.*?-->', '', line)
+    for line, stripped in zip(raw.split('\n'), cleaned.split('\n')):
         if CJK.search(stripped) and IGNORE not in line and 'translatable="false"' not in line:
             count += 1
     return count

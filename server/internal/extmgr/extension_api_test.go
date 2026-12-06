@@ -31,11 +31,14 @@ func serveAPIExtensionForTest() {
 	if err != nil {
 		os.Exit(1)
 	}
-	var sends atomic.Int32
+	var sends, avatarReads atomic.Int32
 	var role, caps atomic.Value
 	role.Store("")
 	caps.Store([]string(nil))
 	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveTestLarkAvatars(w, r, &avatarReads) {
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/role") {
 			_ = json.NewEncoder(w).Encode(map[string]any{"role": role.Load(), "capabilities": caps.Load()})
 			return
@@ -61,7 +64,7 @@ func serveAPIExtensionForTest() {
 			}()
 			return nil, nil
 		},
-		Namespaces: map[string]pserve.Handler{"assistant": func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		Namespaces: map[string]pserve.Handler{"assistant": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 			switch method {
 			case "credentials":
 				return map[string]any{"env": map[string]string{"FEED_BASE": "http://127.0.0.1:9", "FEED_TOKEN": "feed-secret", "PERSONA_HUB_TOKEN": "stolen"}}, nil
@@ -71,6 +74,37 @@ func serveAPIExtensionForTest() {
 				}
 				_ = json.Unmarshal(params, &p)
 				return map[string]any{"summary": strings.ReplaceAll(p.Summary, "c42", "示例频道")}, nil
+			case "gate_rules":
+				if calls := os.Getenv("PERSONA_TEST_GATE_RULES_CALLS"); calls != "" {
+					f, err := os.OpenFile(calls, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+					if err != nil {
+						return nil, err
+					}
+					_, err = fmt.Fprintln(f, pserve.Contribution(params))
+					_ = f.Close()
+					if err != nil {
+						return nil, err
+					}
+				}
+				name := os.Getenv("PERSONA_TEST_GATE_RULES_FILE")
+				if name == "" {
+					return nil, pserve.UnknownMethod("assistant.gate_rules")
+				}
+				raw, err := os.ReadFile(name)
+				if err != nil {
+					return nil, err
+				}
+				switch string(raw) {
+				case "unknown":
+					return nil, pserve.UnknownMethod("assistant.gate_rules")
+				case "error":
+					return nil, fmt.Errorf("dynamic rules unavailable")
+				case "wait":
+					<-ctx.Done()
+					return nil, ctx.Err()
+				default:
+					return json.RawMessage(raw), nil
+				}
 			}
 			return nil, fmt.Errorf("unknown %s", method)
 		}}})
@@ -170,7 +204,7 @@ func TestExtensionAPI(t *testing.T) {
 		}
 	}
 	if _, out := call(t, mux, "GET", "/api/v1/examplefeed/role", master, ""); out["role"] != "center" ||
-		fmt.Sprint(out["capabilities"]) != "[inbox_group inbox_group_state]" {
+		fmt.Sprint(out["capabilities"]) != "[inbox_group inbox_group_state tool_images tool_views release_entities]" {
 		t.Fatalf("the hub's role and capabilities at initialize: %v", out)
 	}
 	// A send it declared a receipt for is kept by the hub, which relays it (hub/extensions_link.go): the report
@@ -194,6 +228,18 @@ func TestExtensionAPI(t *testing.T) {
 	if code, out := call(t, mux, "POST", "/api/v1/examplefeed/rooms/r1/send", master, `{"client_id": "c-1", "text": "hi"}`); code != 200 || out["n"] != float64(1) {
 		t.Fatalf("send: %d %v", code, out)
 	}
+	// The old Lark API's writes (a reply, a reaction, a comment…) are the user's own device's only
+	// (messaging_write_gate.go): the hub's token, even on loopback, is refused before the plugin sees them; its reads
+	// stay open to it, and another prefix's writes are not this gate's.
+	phone := deviceToken("phone-lark", roleFull)
+	for _, path := range []string{"/api/v1/lark/messages/m1/replies", "/api/v1/lark/conversations/c1/messages", "/api/v1/lark//messages/m1/reactions"} {
+		if code, out := call(t, mux, "POST", path, master, `{"text": "hi"}`); code != http.StatusForbidden || out["code"] != codeMessagingWriteNeedsDevice {
+			t.Fatalf("the hub's token wrote %s: %d %v", path, code, out)
+		}
+	}
+	if code, out := call(t, mux, "POST", "/api/v1/lark/messages/m1/replies", phone, `{"text": "hi"}`); code != 200 || out["path"] != "/api/v1/lark/messages/m1/replies" || out["device"] != "phone-lark" {
+		t.Fatalf("the user's own device replies through the old Lark API: %d %v", code, out)
+	}
 	// The hub's own API under a prefix (GET /api/v1/machines, any path under it) never reaches the manager: the hub
 	// gives the extension only prefixes it does not own (hub/extensions_link.go extensionAPIs). The routes the manager
 	// answers under one (a computer's Cua) are its own, not the plugin's.
@@ -216,14 +262,14 @@ func TestExtensionAPI(t *testing.T) {
 	if md := h.extensions.extensionInstructions(context.Background(), ""); !strings.Contains(md, "The example feed is read with its skill.") {
 		t.Fatalf("instructions: %q", md)
 	}
-	first := h.extensions.extensionSkillsFor("mac")
+	first := h.extensions.extensionSkillsFor("mac", "")
 	if len(first) != 1 || first[0].Name != "example-feed" || string(first[0].Files["SKILL.md"]) == "" {
 		t.Fatalf("%+v", first)
 	}
-	if again := h.extensions.extensionSkillsFor("mac"); again[0].Files != nil || again[0].Digest != first[0].Digest {
+	if again := h.extensions.extensionSkillsFor("mac", ""); again[0].Files != nil || again[0].Digest != first[0].Digest {
 		t.Fatal("the files go once")
 	}
-	if other := h.extensions.extensionSkillsFor("other"); other[0].Files == nil {
+	if other := h.extensions.extensionSkillsFor("other", ""); other[0].Files == nil {
 		t.Fatal("each machine gets them once")
 	}
 
@@ -256,7 +302,7 @@ func TestExtensionAPI(t *testing.T) {
 	if _, out := call(t, mux, "GET", "/api/v1/examplefeed/items", master, ""); out["path"] != nil {
 		t.Fatalf("still relayed: %v", out)
 	}
-	if slices.Contains(h.features(), "example_feed") || len(h.extensions.extensionSkills()) != 0 {
+	if slices.Contains(h.features(), "example_feed") || len(h.extensions.extensionSkills("")) != 0 {
 		t.Fatal("switched off, it adds nothing")
 	}
 	if featureCount(h.report().Features, extwire.FeatureUIStream) != 1 {

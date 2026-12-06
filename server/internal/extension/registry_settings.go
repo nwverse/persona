@@ -1,12 +1,14 @@
 package extension
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -24,6 +26,56 @@ func (r *Registry) editable(id string) (*Extension, error) {
 		return nil, i18n.Err("extension-status.dev_read_only", i18n.Args{"id": id})
 	}
 	return p, nil
+}
+
+// editableSnapshot is editable's stable record/configuration snapshot for preparation outside the operation lock.
+func (r *Registry) editableSnapshot(id string) (*Extension, error) {
+	p := r.Snapshot(id)
+	if p == nil {
+		return nil, i18n.Err("extension-status.extension_missing", i18n.Args{"id": id})
+	}
+	if p.ReadOnly() {
+		return nil, i18n.Err("extension-status.read_only", i18n.Args{"id": id})
+	}
+	if p.Record.Source == SourceDev {
+		return nil, i18n.Err("extension-status.dev_read_only", i18n.Args{"id": id})
+	}
+	return p, nil
+}
+
+// CheckEnable reports whether extension id may be switched to on now, without modifying state.
+func (r *Registry) CheckEnable(ctx context.Context, id string, on bool) error {
+	p, err := r.editableSnapshot(id)
+	if err != nil {
+		return err
+	}
+	if !on {
+		return nil
+	}
+	r.mu.Lock()
+	held := r.keptOff[p.Record.ID]
+	r.mu.Unlock()
+	if held != nil {
+		return held.why
+	}
+	if !p.Record.Enabled {
+		_, err := r.prepareEnable(ctx, p)
+		return err
+	}
+	return nil
+}
+
+func (r *Registry) prepareEnable(ctx context.Context, p *Extension) (webBundleSnapshots, error) {
+	r.mu.Lock()
+	rec := snapshotExtension(p).Record
+	r.mu.Unlock()
+	if err := r.canEnable(ctx, rec, p.Manifest); err != nil {
+		return nil, err
+	}
+	if rec.Source == SourceInstalled && p.Dir != "" {
+		return verifyWebPackage(ctx, p.Full, p.Dir, r.platform)
+	}
+	return p.webBundles, nil
 }
 
 // SetEnabled switches a plugin on or off; on only when CanEnable lets it.
@@ -58,14 +110,18 @@ func (r *Registry) setEnabled(ctx context.Context, id string, on bool, packOff [
 	if on && held != nil {
 		return held.why
 	}
+	sealed := p.webBundles
 	if on && !p.Record.Enabled {
-		if err := r.canEnable(ctx, p.Record.Source, p.Manifest); err != nil {
+		if sealed, err = r.prepareEnable(ctx, p); err != nil {
 			return err
 		}
 	}
 	r.mu.Lock()
 	row := p.Record
 	row.Enabled = on
+	if on && !p.Record.Enabled {
+		row.WebBundleLineage = nextWebBundleLineage(p, row.MarketKey, sealed)
+	}
 	if packOff != nil {
 		row.PackOff = slices.Clone(packOff)
 		if len(row.PackOff) == 0 {
@@ -73,12 +129,18 @@ func (r *Registry) setEnabled(ctx context.Context, id string, on bool, packOff [
 		}
 	}
 	r.mu.Unlock()
-	if err := r.write(ctx, row); err != nil { // the owner's choice, held off or not
+	mutation := r.settingsWrite(id)
+	defer mutation.finish()
+	revision, err := r.write(ctx, row) // the owner's choice, held off or not
+	if err != nil {
 		return err
 	}
 	r.mu.Lock()
 	p.Record.Enabled = on
+	p.Record.WebBundleLineage = row.WebBundleLineage
+	p.webBundles = sealed
 	p.Record.PackOff = row.PackOff
+	p.Record.UpdatedAt = revision
 	if held != nil {
 		held.row = on
 	}
@@ -86,7 +148,7 @@ func (r *Registry) setEnabled(ctx context.Context, id string, on bool, packOff [
 	kind := map[bool]string{true: "enabled", false: "disabled"}[on]
 	unlock()
 	r.audit(ctx, id, kind, actor, nil)
-	r.changed(Change{ID: id, Kind: kind})
+	mutation.changed(Change{ID: id, Kind: kind})
 	return nil
 }
 
@@ -114,26 +176,30 @@ func (r *Registry) ForgetPackOff(ctx context.Context, member string) error {
 		}
 	}
 	r.mu.Unlock()
-	var changed []string
+	var changed []*settingsMutation
 	defer func() { // after the operation, as every write tells it
 		unlock()
-		for _, id := range changed {
-			r.changed(Change{ID: id, Kind: "pack_off"})
+		for _, mutation := range changed {
+			mutation.changed(Change{ID: mutation.id, Kind: "pack_off"})
 		}
 	}()
 	for i, row := range rows {
-		if err := r.put(ctx, row); err != nil {
+		mutation := r.settingsWrite(row.ID)
+		revision, err := r.put(ctx, row)
+		if err != nil {
+			mutation.finish()
 			return err
 		}
 		r.mu.Lock()
 		packs[i].Record.PackOff = row.PackOff
+		packs[i].Record.UpdatedAt = revision
 		r.mu.Unlock()
-		changed = append(changed, row.ID)
+		changed = append(changed, mutation)
 	}
 	return nil
 }
 
-// SetConfig replaces a plugin's configuration, held to its schema first.
+// SetConfig replaces a plugin's configuration defined by the host. An edit based on a prior read uses SaveConfig.
 func (r *Registry) SetConfig(ctx context.Context, id string, raw json.RawMessage, actor string) error {
 	_, err := r.SetConfigClearing(ctx, id, raw, actor)
 	return err
@@ -143,11 +209,31 @@ func (r *Registry) SetConfig(ctx context.Context, id string, raw json.RawMessage
 // configuration was not saved.
 var ErrSecretNotCleared = i18n.Err("extension-status.secret_not_cleared")
 
-// SetConfigClearing is SetConfig saying which secrets the change deleted (BoundSecrets): those that had a value, or
-// may have had (they could not be read). They go first, fail closed: one that cannot be deleted saves nothing
-// (ErrSecretNotCleared); a configuration that then cannot be saved answers its error with the ones already gone.
+// SetConfigClearing is SetConfig saying which secrets the change deleted. Entry-list removals and address changes
+// commit their secret deletions with the configuration. BoundSecrets retains its legacy fail-closed cleanup.
 func (r *Registry) SetConfigClearing(ctx context.Context, id string, raw json.RawMessage, actor string) (cleared []string, err error) {
-	checked, err := r.checkSettings(ctx, id, raw, "", "")
+	return r.saveConfig(ctx, id, raw, actor, false, nil)
+}
+
+// SaveConfig commits a draft at its expected revision and checks it under the operation lock. An empty revision
+// never matches a saved configuration.
+func (r *Registry) SaveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveLists bool, expected string) ([]string, error) {
+	return r.saveConfig(ctx, id, raw, actor, preserveLists, &expected)
+}
+
+func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveLists bool, expected *string) (cleared []string, err error) {
+	p, err := r.editableSnapshot(id)
+	if err != nil {
+		return nil, err
+	}
+	if expected != nil && *expected != configRevision(p) {
+		return nil, ErrSettingsMoved
+	}
+	prepared, err := prepareEntryConfig(p, raw, preserveLists)
+	if err != nil {
+		return nil, err
+	}
+	checked, err := r.checkConfigSettings(ctx, p, prepared)
 	if err != nil {
 		return nil, err
 	}
@@ -156,48 +242,77 @@ func (r *Registry) SetConfigClearing(ctx context.Context, id string, raw json.Ra
 		return nil, err
 	}
 	defer unlock()
-	p, err := r.editable(id)
+	p, err = r.editable(id)
 	if err != nil {
 		return nil, err
 	}
 	id = p.Record.ID
+	current, currentRevision := r.ConfigSnapshot(p)
+	if (expected != nil && *expected != currentRevision) || !sameJSON(compactConfig(current), prepared.base) {
+		return nil, ErrSettingsMoved
+	}
 	if err := r.stillChecked(p, checked); err != nil {
 		return nil, err
 	}
-	if err := p.Schema.Check(raw); err != nil {
-		return nil, err
+	if expected != nil && sameJSON(prepared.raw, prepared.base) {
+		return nil, nil
 	}
-	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return nil, err
-	}
-	compact, _ := json.Marshal(v)
-	cleared, err = r.clearBound(ctx, p, compact)
-	if err == nil {
-		r.mu.Lock()
-		row := p.Record
-		row.Config = compact
-		r.mu.Unlock()
-		err = r.put(ctx, row)
-	}
-	if err == nil {
-		r.mu.Lock()
-		p.Record.Config = compact
-		r.mu.Unlock()
-	}
-	unlock()
-	for _, name := range cleared {
-		r.audit(ctx, id, "secret_delete", actor, map[string]any{"name": name, "why": "config"})
-	}
-	if err != nil {
-		if len(cleared) > 0 { // the program runs again without them, on the configuration it had
-			r.changed(Change{ID: id, Kind: "secret"})
+	var had map[string]string
+	var readErr error
+	if len(prepared.deleted) > 0 && r.store != nil {
+		had, readErr = r.store.ExtensionSecrets(ctx, p.Record.StorageKey())
+		if _, ok := r.store.(PlanStore); !ok {
+			return nil, fmt.Errorf("%w: the store cannot delete entry secrets with the configuration", ErrSecretNotCleared)
 		}
-		return cleared, err
 	}
-	r.audit(ctx, id, "config", actor, nil) // not the values: they may be personal
-	r.changed(Change{ID: id, Kind: "config"})
-	return cleared, nil
+	mutation := r.settingsWrite(id)
+	defer mutation.finish()
+	finish := func(err error) ([]string, error) {
+		unlock()
+		for _, name := range cleared {
+			r.audit(ctx, id, "secret_delete", actor, map[string]any{"name": name, "why": "config"})
+		}
+		if err != nil {
+			if len(cleared) > 0 { // the program runs again without them, on the configuration it had
+				mutation.changed(Change{ID: id, Kind: "secret"})
+			}
+			return cleared, err
+		}
+		r.audit(ctx, id, "config", actor, nil) // not the values: they may be personal
+		mutation.changed(Change{ID: id, Kind: "config"})
+		return cleared, nil
+	}
+	boundCleared, clearErr := r.clearBound(ctx, p, prepared.raw)
+	cleared = slices.Clone(boundCleared)
+	if clearErr != nil {
+		return finish(clearErr)
+	}
+	r.mu.Lock()
+	row := p.Record
+	row.Config = prepared.raw
+	row.DeleteSecrets = slices.Clone(prepared.deleted)
+	if row.Source == SourceInstalled {
+		row.ExpectedConfig = slices.Clone(prepared.base)
+	}
+	r.mu.Unlock()
+	revision, err := r.put(ctx, row)
+	if err != nil {
+		var unknown *CommitUnknownError
+		if errors.As(err, &unknown) {
+			r.planProblem = err
+		}
+		return finish(err)
+	}
+	for _, name := range prepared.deleted {
+		if _, ok := had[name]; ok || readErr != nil {
+			cleared = append(cleared, name)
+		}
+	}
+	r.mu.Lock()
+	p.Record.Config = prepared.raw
+	p.Record.UpdatedAt = revision
+	r.mu.Unlock()
+	return finish(nil)
 }
 
 // clearBound deletes the secrets of p that configuration next unbinds (BoundSecrets), whether or not they are
@@ -242,9 +357,46 @@ func (r *Registry) SavedConfig(p *Extension) json.RawMessage {
 	return raw
 }
 
+// ConfigSnapshot returns the saved configuration and its opaque settings revision from the same registry record.
+func (r *Registry) ConfigSnapshot(p *Extension) (json.RawMessage, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	raw := slices.Clone(p.Record.Config)
+	if len(raw) == 0 {
+		raw = json.RawMessage(`{}`)
+	}
+	return raw, configRevision(p)
+}
+
+func configRevision(p *Extension) string {
+	return p.Record.UpdatedAt.UTC().Format(time.RFC3339Nano)
+}
+
 func (r *Registry) secretSpec(p *Extension, name string) error {
-	if !slices.ContainsFunc(p.Manifest.Secrets, func(s SecretSpec) bool { return s.Name == name }) {
+	fixed := slices.ContainsFunc(p.Manifest.Secrets, func(s SecretSpec) bool { return s.Name == name })
+	_, entry := activeEntrySecrets(p)[name]
+	if !fixed && !entry {
 		return i18n.Err("extension-status.secret_missing", i18n.Args{"id": p.Record.ID, "name": name})
+	}
+	return nil
+}
+
+// entrySecretAddressError refuses a credential before extension code can see it when a configured egress binding has
+// no valid target. The operation-locked write repeats this check against the then-current snapshot.
+func entrySecretAddressError(p *Extension, name string) error {
+	binding, ok := activeEntrySecrets(p)[name]
+	if !ok {
+		return nil
+	}
+	for _, network := range p.Manifest.Permissions.ConfiguredNetworks() {
+		if network.List != binding.List.Name {
+			continue
+		}
+		var address string
+		_ = json.Unmarshal(binding.Entry.Values[network.Field], &address)
+		if target, _ := configuredTargetValue(network, address); target.Host == "" {
+			return i18n.ErrEnglish("extension-status.entry_address_required")
+		}
 	}
 	return nil
 }
@@ -273,7 +425,14 @@ func (r *Registry) setSecret(ctx context.Context, id, name, value, actor string,
 		return err
 	}
 	id = p.Record.ID
-	if err := r.secretSpec(p, name); err != nil {
+	stable := r.Snapshot(id)
+	if stable == nil {
+		return i18n.Err("extension-status.extension_missing", i18n.Args{"id": id})
+	}
+	if err := r.secretSpec(stable, name); err != nil {
+		return err
+	}
+	if err := entrySecretAddressError(stable, name); err != nil {
 		return err
 	}
 	if err := r.stillChecked(p, checked); err != nil {
@@ -290,6 +449,8 @@ func (r *Registry) setSecret(ctx context.Context, id, name, value, actor string,
 	if r.store == nil || r.seal == nil {
 		return i18n.Err("extension-status.secret_no_database")
 	}
+	mutation := r.settingsWrite(id)
+	defer mutation.finish()
 	if err := r.ensureRow(ctx, p); err != nil {
 		return err
 	}
@@ -302,7 +463,7 @@ func (r *Registry) setSecret(ctx context.Context, id, name, value, actor string,
 	}
 	unlock()
 	r.audit(ctx, id, "secret_set", actor, detail)
-	r.changed(Change{ID: id, Kind: "secret"})
+	mutation.changed(Change{ID: id, Kind: "secret"})
 	return nil
 }
 
@@ -324,12 +485,14 @@ func (r *Registry) DeleteSecret(ctx context.Context, id, name, actor string) err
 	if r.store == nil {
 		return nil
 	}
+	mutation := r.settingsWrite(id)
+	defer mutation.finish()
 	if err := r.store.DeleteExtensionSecret(ctx, p.Record.StorageKey(), name); err != nil {
 		return err
 	}
 	unlock()
 	r.audit(ctx, id, "secret_delete", actor, map[string]any{"name": name})
-	r.changed(Change{ID: id, Kind: "secret"})
+	mutation.changed(Change{ID: id, Kind: "secret"})
 	return nil
 }
 
@@ -348,16 +511,34 @@ func (r *Registry) ensureRow(ctx context.Context, p *Extension) error {
 	r.mu.Lock()
 	row := p.Record
 	r.mu.Unlock()
-	return r.put(ctx, row)
+	revision, err := r.put(ctx, row)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	p.Record.UpdatedAt = revision
+	r.mu.Unlock()
+	return nil
 }
 
-// Secrets are a plugin's secrets in plain text, for handing to it only.
+// Secrets are a plugin's declared fixed and currently live entry secrets in plain text, for handing to it only.
 func (r *Registry) Secrets(ctx context.Context, id string) (map[string]string, error) {
+	p := r.Snapshot(id)
+	if p == nil {
+		return nil, nil
+	}
+	allowed := activeSecretNames(p, p.Record.Config)
 	r.mu.Lock()
 	dev, isDev := r.devSecrets[id]
 	r.mu.Unlock()
 	if isDev {
-		return maps.Clone(dev), nil
+		out := map[string]string{}
+		for name, value := range dev {
+			if allowed[name] {
+				out[name] = value
+			}
+		}
+		return out, nil
 	}
 	if r.store == nil || r.seal == nil {
 		return nil, nil
@@ -368,6 +549,9 @@ func (r *Registry) Secrets(ctx context.Context, id string) (map[string]string, e
 	}
 	out := make(map[string]string, len(sealed))
 	for name, s := range sealed {
+		if !allowed[name] {
+			continue
+		}
 		plain, err := r.seal.Open(s)
 		if err != nil {
 			return nil, i18n.Err("extension-status.secret_decrypt", i18n.Args{"id": id, "name": name})
@@ -378,13 +562,21 @@ func (r *Registry) Secrets(ctx context.Context, id string) (map[string]string, e
 	return out, nil
 }
 
-// SecretsSet says which declared secrets have a value.
+// SecretsSet says which declared fixed and live entry secrets have a value.
 func (r *Registry) SecretsSet(ctx context.Context, p *Extension) map[string]bool {
 	out := map[string]bool{}
+	if p == nil {
+		return out
+	}
+	// Callers often hold Get's live pointer. Derive entry identities from one stable record/configuration snapshot.
+	r.mu.Lock()
+	p = snapshotExtension(p)
+	r.mu.Unlock()
+	names := activeSecretNames(p, p.Record.Config)
 	if p.Record.Source == SourceDev {
 		r.mu.Lock()
-		for _, s := range p.Manifest.Secrets {
-			_, out[s.Name] = r.devSecrets[p.Record.ID][s.Name]
+		for name := range names {
+			_, out[name] = r.devSecrets[p.Record.ID][name]
 		}
 		r.mu.Unlock()
 		return out
@@ -396,8 +588,8 @@ func (r *Registry) SecretsSet(ctx context.Context, p *Extension) map[string]bool
 	if err != nil {
 		return out
 	}
-	for _, s := range p.Manifest.Secrets {
-		_, out[s.Name] = sealed[s.Name]
+	for name := range names {
+		_, out[name] = sealed[name]
 	}
 	return out
 }
@@ -405,31 +597,85 @@ func (r *Registry) SecretsSet(ctx context.Context, p *Extension) map[string]bool
 // Missing are what a plugin needs before it can run: required secrets without a value, a configuration its schema
 // does not take (after an upgrade changed it). Empty: ready.
 func (r *Registry) Missing(ctx context.Context, p *Extension) []string {
+	missing, _ := r.MissingWithReadError(ctx, p)
+	return missing
+}
+
+// MissingWithReadError is Missing together with the first infrastructure error encountered while reading the secrets
+// the readiness answer depends on. A non-nil err means the returned problems are NOT a definitive ready/not-ready
+// answer: the secret store or database failed, whereas a registry-owned "a secret does not open" diagnosis is an
+// i18n.Message and stays a definitive missing answer (the dependency graph records only the former as its read
+// error, the same distinction LeaseReadiness uses). Callers that gate scheduled runs must treat a non-nil err as
+// readiness unknown: a transient store outage must neither pause a healthy job nor drop a durable occurrence's
+// retry (#13402 round blocking finding 2).
+func (r *Registry) MissingWithReadError(ctx context.Context, p *Extension) ([]string, error) {
 	if p == nil {
-		return nil
+		return nil, nil
 	}
 	g := r.dependencyGraph(ctx)
 	if g.nodes[p.Record.ID] == nil {
 		g.nodes[p.Record.ID] = snapshotExtension(p)
 	}
-	return slices.Clone(g.problems(p.Record.ID))
+	return slices.Clone(g.problems(p.Record.ID)), g.err
 }
 
 // ErrSettingsMoved: the settings changed while a change of them was being checked (settings_check); nothing saved.
 var ErrSettingsMoved = i18n.Err("extension-status.settings_moved")
 
-// settingsChecked is what a change was checked against: the configuration the extension had then (nil: not checked).
-type settingsChecked struct{ config json.RawMessage }
+// checkConfigSettings checks exactly the post-cleanup state: no removed entry secret and no credential whose bound
+// address is changing is given to the extension together with the proposed configuration.
+func (r *Registry) checkConfigSettings(ctx context.Context, p *Extension, prepared preparedConfig) (*settingsChecked, error) {
+	checked := &settingsChecked{config: r.Config(p), manifest: slices.Clone(p.Record.Manifest)}
+	if !p.Manifest.SettingsCheck || r.SettingsCheck == nil {
+		return checked, nil
+	}
+	secrets, err := r.Secrets(ctx, p.Record.ID)
+	if err != nil {
+		return nil, err
+	}
+	if secrets == nil {
+		secrets = map[string]string{}
+	}
+	for _, name := range prepared.deleted {
+		delete(secrets, name)
+	}
+	if r.BoundSecrets != nil {
+		for _, name := range r.BoundSecrets(p, r.Config(p), p.Schema.Effective(prepared.raw)) {
+			delete(secrets, name)
+		}
+	}
+	allowed := activeSecretNames(p, prepared.raw)
+	for name := range secrets {
+		if !allowed[name] {
+			delete(secrets, name)
+		}
+	}
+	if err := r.SettingsCheck(ctx, p, p.Schema.Effective(prepared.raw), secrets); err != nil {
+		return nil, err
+	}
+	return checked, nil
+}
+
+// settingsChecked is what a change was checked against: the configuration and complete manifest the extension had
+// then (nil: not checked). A replacement manifest invalidates preparation as well as the extension's own check.
+type settingsChecked struct {
+	config   json.RawMessage
+	manifest json.RawMessage
+}
 
 // checkSettings has extension id check its settings as a change would leave them (SettingsCheck): config replaced
 // by next (nil: kept), or secret name set to value (name ""). Only for one that declares settings_check, and only with
 // values that pass the schema and the secret's rules first (those errors are the registry's own, later).
 func (r *Registry) checkSettings(ctx context.Context, id string, next json.RawMessage, name, value string) (*settingsChecked, error) {
-	p := r.Get(id)
-	if p == nil || !p.Manifest.SettingsCheck || r.SettingsCheck == nil {
+	p := r.Snapshot(id)
+	if p == nil {
 		return nil, nil
 	}
 	now := r.Config(p)
+	checked := &settingsChecked{config: now, manifest: slices.Clone(p.Record.Manifest)}
+	if !p.Manifest.SettingsCheck || r.SettingsCheck == nil {
+		return checked, nil
+	}
 	config := now
 	if next != nil {
 		if p.Schema.Check(next) != nil {
@@ -439,6 +685,11 @@ func (r *Registry) checkSettings(ctx context.Context, id string, next json.RawMe
 	}
 	if name != "" && (r.secretSpec(p, name) != nil || value == "" || len(value) > SecretMost) {
 		return nil, nil
+	}
+	if name != "" {
+		if err := entrySecretAddressError(p, name); err != nil {
+			return nil, err
+		}
 	}
 	secrets, err := r.Secrets(ctx, id)
 	if err != nil {
@@ -453,13 +704,20 @@ func (r *Registry) checkSettings(ctx context.Context, id string, next json.RawMe
 	if err := r.SettingsCheck(ctx, p, config, secrets); err != nil {
 		return nil, err
 	}
-	return &settingsChecked{config: now}, nil
+	return checked, nil
 }
 
 // stillChecked refuses a change whose check (checkSettings) saw other settings than p has now: one saved meanwhile
 // was not checked with this one. Called in the operation.
 func (r *Registry) stillChecked(p *Extension, c *settingsChecked) error {
-	if c == nil || string(r.Config(p)) == string(c.config) {
+	if c == nil {
+		return nil
+	}
+	r.mu.Lock()
+	raw := slices.Clone(p.Record.Config)
+	manifest := slices.Clone(p.Record.Manifest)
+	r.mu.Unlock()
+	if bytes.Equal(manifest, c.manifest) && string(p.Schema.Effective(raw)) == string(c.config) {
 		return nil
 	}
 	return ErrSettingsMoved

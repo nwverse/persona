@@ -26,11 +26,18 @@ var (
 	wfNameRe   = lazyre.New("\\bname:\\s*['\"`]([^'\"`\\n]+)['\"`]")
 	expiresRe  = lazyre.New(`expires in (\d+)(ms|s|m|h)\b`)
 	wakeInRe   = lazyre.New(`Next wakeup scheduled for [^(]*\(in (\d+)s\)`)
-	bgMovedRe  = lazyre.New(`moved to the background \(ID: ([A-Za-z0-9_-]+)\)`) // a foreground command that timed out
-	// a foreground command backgrounded by hand: "Command was manually backgrounded by user with ID: bmk9rnfdz. Output is being written to: …"
-	bgManualRe = lazyre.New(`manually backgrounded by user with ID:?\s*([A-Za-z0-9_-]+)`)
+	// A foreground command moved to the background, timed out ("Command did not complete within its 120s timeout and
+	// was moved to the background (ID: b1). …") or by hand ("Command was manually backgrounded by user with ID:
+	// bmk9rnfdz. Output is being written to: …"). Claude Code starts a line with the notice, alone or after the output
+	// so far; the same words inside a line are the output quoting them (grep hits, a numbered Read, a test table), and
+	// taking those for a launch kept a finished session Working for a day (#9091).
+	bgMovedRe  = lazyre.New(`(?m)^Command\b[^\n]*?moved to the background \(ID: ([A-Za-z0-9_-]+)\)`)
+	bgManualRe = lazyre.New(`(?m)^Command\b[^\n]*?manually backgrounded by user with ID:?[ \t]*([A-Za-z0-9_-]+)`)
 	bgOutputRe = lazyre.New(`Output is being written to:\s*(\S+?)\.?(?:\s|$)`)
 )
+
+// bgPendingStopKind is an internal sentinel in bgPending for TaskStop/KillShell/KillBash calls; it never reaches the wire.
+const bgPendingStopKind proto.BackgroundTaskKind = "stop"
 
 func (m *Meta) trackBackground(toolUseID, name string, raw json.RawMessage, ts time.Time) {
 	var in struct {
@@ -45,6 +52,7 @@ func (m *Meta) trackBackground(toolUseID, name string, raw json.RawMessage, ts t
 		Reason    string  `json:"reason"`
 		Stop      bool    `json:"stop"`
 		Cron      string  `json:"cron"`
+		ID        string  `json:"id"`
 		Recurring *bool   `json:"recurring"`
 		// Workflow
 		WorkflowName string `json:"name"`
@@ -55,38 +63,44 @@ func (m *Meta) trackBackground(toolUseID, name string, raw json.RawMessage, ts t
 	switch name {
 	case "ScheduleWakeup":
 		if in.Stop {
-			m.Loop = nil
+			m.setLoop(nil, "")
 			return
 		}
-		if m.loopPending == nil {
-			m.loopPending = map[string]proto.LoopInfo{}
-		}
-		m.loopPending[toolUseID] = proto.LoopInfo{Kind: "wakeup", Prompt: in.Prompt, Reason: in.Reason,
-			IntervalSeconds: int(in.Delay), NextAt: ts.Add(time.Duration(in.Delay) * time.Second)}
+		delay := min(time.Duration(in.Delay)*time.Second, time.Hour)
+		m.pendLoop(toolUseID, proto.LoopInfo{Kind: "wakeup", Prompt: in.Prompt, Reason: in.Reason,
+			IntervalSeconds: int(in.Delay), NextAt: ts.Add(delay)})
 	case "CronCreate":
 		if (in.Recurring != nil && !*in.Recurring) || onceCron(in.Cron) {
-			return // a one-off reminder, not a loop
+			// A one-shot cron is a finite wake, not a recurring loop. Its exact time arrives with the formal result.
+			m.pendLoop(toolUseID, proto.LoopInfo{Kind: "wakeup", Prompt: in.Prompt, Cron: in.Cron})
+			return
 		}
-		m.Loop = &proto.LoopInfo{Kind: "cron", Prompt: in.Prompt, Cron: in.Cron}
+		m.setLoop(&proto.LoopInfo{Kind: "cron", Prompt: in.Prompt, Cron: in.Cron}, "")
+		m.loopCronCall = toolUseID
+		m.pendLoop(toolUseID, *m.Loop)
 	case "CronDelete":
-		if m.Loop != nil && m.Loop.Kind == "cron" {
-			m.Loop = nil
+		if m.Loop == nil || m.Loop.Kind != "cron" && (m.Loop.Kind != "wakeup" || m.Loop.Cron == "") {
+			return // a regular ScheduleWakeup is not a cron job
 		}
+		if m.loopCronID != "" && in.ID != "" && m.loopCronID != in.ID {
+			return // an older job's deletion must not clear the schedule that replaced it
+		}
+		m.setLoop(nil, "")
 	case "Bash":
 		if !in.Background {
 			if m.fgBash == nil {
 				m.fgBash = map[string]proto.BackgroundTask{}
 			}
-			m.fgBash[toolUseID] = proto.BackgroundTask{Kind: "shell", Command: in.Command, Description: in.Description, StartedAt: ts}
+			m.fgBash[toolUseID] = proto.BackgroundTask{Kind: proto.BackgroundTaskKindShell, Command: in.Command, Description: in.Description, StartedAt: ts}
 			return
 		}
-		m.pend(toolUseID, proto.BackgroundTask{Kind: "shell", Command: in.Command, Description: in.Description, StartedAt: ts})
+		m.pend(toolUseID, proto.BackgroundTask{Kind: proto.BackgroundTaskKindShell, Command: in.Command, Description: in.Description, StartedAt: ts})
 	case "Agent", "Task":
 		m.rememberAgentCall(toolUseID, in.Description)
 		// Whether it went to the background shows in the result ("Async agent launched").
-		m.pend(toolUseID, proto.BackgroundTask{Kind: "agent", Description: in.Description, StartedAt: ts})
+		m.pend(toolUseID, proto.BackgroundTask{Kind: proto.BackgroundTaskKindAgent, Description: in.Description, StartedAt: ts})
 	case "Monitor":
-		m.pend(toolUseID, proto.BackgroundTask{Kind: "monitor", Command: in.Command, Description: in.Description, StartedAt: ts})
+		m.pend(toolUseID, proto.BackgroundTask{Kind: proto.BackgroundTaskKindMonitor, Command: in.Command, Description: in.Description, StartedAt: ts})
 	case "Workflow":
 		name := in.WorkflowName
 		if mm := wfNameRe.FindStringSubmatch(in.Script); name == "" && mm != nil {
@@ -95,10 +109,10 @@ func (m *Meta) trackBackground(toolUseID, name string, raw json.RawMessage, ts t
 		if name == "" {
 			name = scriptName(in.ScriptPath)
 		}
-		m.pend(toolUseID, proto.BackgroundTask{Kind: "workflow", Description: name, StartedAt: ts})
+		m.pend(toolUseID, proto.BackgroundTask{Kind: proto.BackgroundTaskKindWorkflow, Description: name, StartedAt: ts})
 	case "TaskStop", "KillShell", "KillBash":
-		m.removeBackground(in.TaskID + in.ShellID)
-		m.workflowEnded(in.TaskID+in.ShellID, proto.WorkflowKilled, ts)
+		// The call is only a request. Its result decides whether the task actually stopped.
+		m.pend(toolUseID, proto.BackgroundTask{ID: proto.BackgroundTaskID(in.TaskID + in.ShellID), Kind: bgPendingStopKind})
 	}
 }
 
@@ -138,29 +152,104 @@ func onceCron(expr string) bool {
 	return errDay == nil && errMonth == nil
 }
 
+// setLoop replaces the single reported schedule and clears the identities of calls that could restore an older one.
+func (m *Meta) setLoop(l *proto.LoopInfo, cronID string) {
+	m.Loop, m.loopCronID, m.loopCronCall, m.loopCall = l, cronID, "", ""
+}
+
+func (m *Meta) pendLoop(toolUseID string, l proto.LoopInfo) {
+	if m.loopPending == nil {
+		m.loopPending = map[string]proto.LoopInfo{}
+	}
+	m.loopPending[toolUseID], m.loopCall = l, toolUseID
+	m.noteBackgroundPending()
+}
+
+// cronFired clears only the one-shot cron that actually fired. Recurring crons and ordinary wakeups stay reported.
+func (m *Meta) cronFired(id, cron string) {
+	l := m.Loop
+	if l == nil || l.Kind != "wakeup" || l.Cron == "" {
+		return
+	}
+	if m.loopCronID != "" && id != "" {
+		if m.loopCronID != id {
+			return
+		}
+	} else if l.Cron != cron {
+		return
+	}
+	m.setLoop(nil, "")
+}
+
 func (m *Meta) pend(toolUseID string, t proto.BackgroundTask) {
 	if m.bgPending == nil {
 		m.bgPending = map[string]proto.BackgroundTask{}
 	}
 	m.bgPending[toolUseID] = t
+	m.noteBackgroundPending()
 }
 
-func (m *Meta) backgroundStarted(toolUseID, result string, isError bool, ts time.Time) {
+// BackgroundPending is the ids of background or scheduled-wake tool calls still waiting for their result, for readers
+// that skip lines. Callers must not change it.
+func (m *Meta) BackgroundPending() [][]byte { return m.bgPendingIDs }
+
+func (m *Meta) noteBackgroundPending() {
+	m.bgPendingIDs = nil // a new slice: a copy of the Meta may hold the old one
+	for id := range m.bgPending {
+		m.bgPendingIDs = append(m.bgPendingIDs, []byte(id))
+	}
+	for id := range m.loopPending {
+		m.bgPendingIDs = append(m.bgPendingIDs, []byte(id))
+	}
+}
+
+func (m *Meta) backgroundStarted(toolUseID, result string, isError bool, ts time.Time, record *claudeToolResult) {
 	if l, ok := m.loopPending[toolUseID]; ok {
 		delete(m.loopPending, toolUseID)
-		if !isError {
-			if mm := wakeInRe.FindStringSubmatch(result); mm != nil { // "Next wakeup scheduled for 11:57:00 (in 1859s)"
-				if n, err := strconv.Atoi(mm[1]); err == nil {
-					l.NextAt = ts.Add(time.Duration(n) * time.Second)
+		m.noteBackgroundPending()
+		latest := m.loopCall == toolUseID
+		if l.Kind == "cron" {
+			// Recurring creation keeps its historical tool_use behavior; only its native id waits for the result.
+			if m.loopCronCall == toolUseID {
+				m.loopCronCall = ""
+				if !isError && m.Loop != nil && m.Loop.Kind == "cron" && record != nil {
+					m.loopCronID = record.ID
 				}
 			}
-			if m.Loop != nil && m.Loop.Kind == "wakeup" {
-				l.Ticks = m.Loop.Ticks
+			if latest {
+				m.loopCall = ""
 			}
-			l.Ticks++
-			loop := l
-			m.Loop = &loop
+			return
 		}
+		if !latest {
+			return // a newer create owns the single Loop slot; this old result must not restore its schedule
+		}
+		m.loopCall = ""
+		if isError {
+			return
+		}
+		cronID := ""
+		if l.Cron != "" {
+			// A one-shot has no reliable text or timezone fallback: only its formal structured result proves a future fire.
+			if record == nil || record.NextFireAt <= 0 {
+				return
+			}
+			next := time.UnixMilli(record.NextFireAt)
+			if !next.After(ts) {
+				return
+			}
+			l.NextAt, cronID = next, record.ID
+		} else if mm := wakeInRe.FindStringSubmatch(result); mm != nil { // "Next wakeup scheduled for 11:57:00 (in 1859s)"
+			if n, err := strconv.Atoi(mm[1]); err == nil {
+				l.NextAt = ts.Add(time.Duration(n) * time.Second)
+			}
+		}
+		if m.Loop != nil && m.Loop.Kind == "wakeup" {
+			l.Ticks = m.Loop.Ticks
+		}
+		l.Ticks++
+		loop := l
+		m.setLoop(&loop, cronID)
 		return
 	}
 	if mm := manualBackground(result); mm != nil && !isError {
@@ -168,7 +257,7 @@ func (m *Meta) backgroundStarted(toolUseID, result string, isError bool, ts time
 		// name it (node/bgscan.go), so there it is the id alone.
 		f := m.fgBash[toolUseID]
 		delete(m.fgBash, toolUseID)
-		f.Kind, f.ID, f.OutputFile = "shell", mm[1], outputFile(result)
+		f.Kind, f.ID, f.OutputFile = proto.BackgroundTaskKindShell, proto.BackgroundTaskID(mm[1]), outputFile(result)
 		if f.StartedAt.IsZero() {
 			f.StartedAt = ts
 		}
@@ -182,35 +271,45 @@ func (m *Meta) backgroundStarted(toolUseID, result string, isError bool, ts time
 		// A workflow's launch whose call was not read: the node's background scan skips lines over 64 KiB
 		// (node/bgscan.go), and a call with its script inline is as long as the script (#6003). The result names the
 		// task, the run and the script file, whose meta block has the name and phases.
-		t, ok = proto.BackgroundTask{Kind: "workflow"}, true
+		t, ok = proto.BackgroundTask{Kind: proto.BackgroundTaskKindWorkflow}, true
 	}
 	if !ok {
 		if mv := bgMovedRe.FindStringSubmatch(result); mv != nil && !isError {
-			m.removeBackground(mv[1])
-			m.Background = append(m.Background, proto.BackgroundTask{ID: mv[1], Kind: "shell", Description: "超时转到后台的命令",
-				OutputFile: outputFile(result), StartedAt: ts})
+			id := proto.BackgroundTaskID(mv[1])
+			m.removeBackground(id)
+			// Only the timeout's move: a command the turn waited for and could not is the likeliest to hang (#16418).
+			m.Background = append(m.Background, proto.BackgroundTask{ID: id, Kind: proto.BackgroundTaskKindShell, Description: "超时转到后台的命令",
+				OutputFile: outputFile(result), StartedAt: ts, MovedFromForeground: true})
 		}
 		return
 	}
 	delete(m.bgPending, toolUseID)
+	m.noteBackgroundPending()
+	if t.Kind == bgPendingStopKind {
+		if !isError {
+			m.finishBackground(t.ID, proto.BackgroundTaskStatusStopped, nil, "", ts)
+			m.workflowEnded(t.ID, proto.WorkflowKilled, ts)
+		}
+		return
+	}
 	match := bgIDRe.FindStringSubmatch(result)
 	if isError || match == nil {
 		return // ran in the foreground after all, or failed to start
 	}
-	t.ID = match[1]
+	t.ID = proto.BackgroundTaskID(match[1])
 	t.OutputFile = outputFile(result)
 	if t.StartedAt.IsZero() {
 		t.StartedAt = ts
 	}
 	switch t.Kind {
-	case "monitor":
+	case proto.BackgroundTaskKindMonitor:
 		if e := expiresRe.FindStringSubmatch(result); e != nil {
 			n, _ := strconv.Atoi(e[1])
 			unit := map[string]time.Duration{"ms": time.Millisecond, "s": time.Second, "m": time.Minute, "h": time.Hour}[e[2]]
 			at := ts.Add(time.Duration(n) * unit)
 			t.ExpiresAt = &at
 		}
-	case "workflow":
+	case proto.BackgroundTaskKindWorkflow:
 		m.workflowStarted(&t, toolUseID, result)
 	}
 	m.removeBackground(t.ID)
@@ -229,13 +328,16 @@ func workflowLaunch(result string) bool {
 // workflowsKept: how many workflow runs a session's Meta remembers.
 const workflowsKept = 8
 
+// backgroundEndedKept bounds retained shell / Monitor outcomes independently of running tasks.
+const backgroundEndedKept = 8
+
 func (m *Meta) workflowStarted(t *proto.BackgroundTask, toolUseID, result string) {
 	w := proto.Workflow{TaskID: t.ID, Name: t.Description, Status: proto.WorkflowRunning, Running: true, StartedAt: t.StartedAt,
-		ToolUseID: toolUseID}
+		ToolUseID: proto.WorkflowToolUseID(toolUseID)}
 	if r := wfRunRe.FindStringSubmatch(result); r != nil {
-		w.RunID = r[1]
+		w.RunID = proto.WorkflowRunID(r[1])
 	} else if r := wfDirRe.FindStringSubmatch(result); r != nil {
-		w.RunID = r[1]
+		w.RunID = proto.WorkflowRunID(r[1])
 	}
 	if r := wfSumRe.FindStringSubmatch(result); r != nil {
 		w.Summary = strings.TrimSpace(r[1])
@@ -244,12 +346,12 @@ func (m *Meta) workflowStarted(t *proto.BackgroundTask, toolUseID, result string
 		if m.WorkflowScripts == nil {
 			m.WorkflowScripts = map[string]string{}
 		}
-		m.WorkflowScripts[w.RunID] = r[1]
+		m.WorkflowScripts[string(w.RunID)] = r[1]
 		if w.Name == "" {
 			w.Name = scriptName(r[1])
 		}
 	}
-	t.RunID = w.RunID
+	t.RunID = proto.WorkflowRunID(w.RunID)
 	if t.Description == "" {
 		t.Description = cmp.Or(w.Name, w.Summary)
 	}
@@ -262,14 +364,14 @@ func (m *Meta) workflowStarted(t *proto.BackgroundTask, toolUseID, result string
 	m.Workflows = append(m.Workflows, w)
 	if n := len(m.Workflows) - workflowsKept; n > 0 {
 		for _, o := range m.Workflows[:n] {
-			delete(m.WorkflowScripts, o.RunID)
+			delete(m.WorkflowScripts, string(o.RunID))
 		}
 		m.Workflows = append([]proto.Workflow(nil), m.Workflows[n:]...)
 	}
 }
 
 // workflowEnded records that the workflow with task id ended with status (its notification, a TaskStop).
-func (m *Meta) workflowEnded(id, status string, ts time.Time) {
+func (m *Meta) workflowEnded(id proto.BackgroundTaskID, status proto.WorkflowStatus, ts time.Time) {
 	for i := range m.Workflows {
 		w := &m.Workflows[i]
 		if w.TaskID != id || !w.Running {
@@ -277,13 +379,13 @@ func (m *Meta) workflowEnded(id, status string, ts time.Time) {
 		}
 		switch status {
 		case proto.WorkflowFailed, proto.WorkflowKilled:
-			status = strings.Clone(status) // a piece of the notification, which it would keep whole
+			status = proto.WorkflowStatus(strings.Clone(string(status))) // a piece of the notification, which it would keep whole
 		case "stopped":
 			status = proto.WorkflowKilled
 		default:
 			status = proto.WorkflowCompleted
 		}
-		w.Status, w.Running, w.EndedAt = status, false, &ts
+		w.Status, w.Running, w.EndedAt = status, false, ts
 	}
 }
 
@@ -304,22 +406,79 @@ func outputFile(result string) string {
 }
 
 func (m *Meta) taskFinished(notification string, ts time.Time) {
-	if n, _ := taskNote(notification); n.Kind == "agent" && !agentTerminal(n.Status) {
+	n, _ := taskNote(notification)
+	if n.Kind == "agent" && !agentTerminal(n.Status) {
+		return
+	}
+	if n.Status == "event" {
+		for i := range m.Background {
+			if m.Background[i].ID == proto.BackgroundTaskID(n.TaskID) && n.OutputFile != "" {
+				m.Background[i].OutputFile = n.OutputFile
+			}
+		}
 		return
 	}
 	if id := firstTag(notification, "task-id"); id != "" {
-		m.removeBackground(id)
-		m.workflowEnded(id, firstTag(notification, "status"), ts)
+		m.finishBackground(proto.BackgroundTaskID(id), proto.BackgroundTaskStatus(n.Status), n.ExitCode, n.OutputFile, ts)
+		m.workflowEnded(proto.BackgroundTaskID(id), proto.WorkflowStatus(n.Status), ts)
 	}
 }
 
-func (m *Meta) removeBackground(id string) {
+// finishBackground moves a shell / Monitor to bounded outcome history. Agents and workflows keep their own histories.
+func (m *Meta) finishBackground(id proto.BackgroundTaskID, status proto.BackgroundTaskStatus, exitCode *int, output string, ts time.Time) {
+	for i, t := range m.Background {
+		if t.ID != id {
+			continue
+		}
+		m.Background = append(m.Background[:i:i], m.Background[i+1:]...)
+		m.removeBackgroundEnded(id)
+		if t.Kind != proto.BackgroundTaskKindShell && t.Kind != proto.BackgroundTaskKindMonitor {
+			return
+		}
+		t.Status, t.EndedAt, t.ExitCode = proto.BackgroundTaskStatus(strings.Clone(string(status))), &ts, exitCode
+		if output != "" {
+			t.OutputFile = output
+		}
+		m.BackgroundEnded = append(m.BackgroundEnded, t)
+		if n := len(m.BackgroundEnded) - backgroundEndedKept; n > 0 {
+			m.BackgroundEnded = append([]proto.BackgroundTask(nil), m.BackgroundEnded[n:]...)
+		}
+		return
+	}
+	// A stop result can precede the terminal notification. Add its details without moving the first end time.
+	for i := range m.BackgroundEnded {
+		t := &m.BackgroundEnded[i]
+		if t.ID != id {
+			continue
+		}
+		if output != "" {
+			t.OutputFile = output
+		}
+		if exitCode != nil {
+			t.ExitCode = exitCode
+		}
+		return
+	}
+}
+
+// A reused task id supersedes both its running entry and any retained outcome.
+func (m *Meta) removeBackground(id proto.BackgroundTaskID) {
 	if id == "" {
 		return
 	}
 	for i, t := range m.Background {
 		if t.ID == id {
 			m.Background = append(m.Background[:i:i], m.Background[i+1:]...)
+			break
+		}
+	}
+	m.removeBackgroundEnded(id)
+}
+
+func (m *Meta) removeBackgroundEnded(id proto.BackgroundTaskID) {
+	for i, t := range m.BackgroundEnded {
+		if t.ID == id {
+			m.BackgroundEnded = append(m.BackgroundEnded[:i:i], m.BackgroundEnded[i+1:]...)
 			return
 		}
 	}

@@ -6,7 +6,8 @@
 // none it can rely on, so this looks at the scripts the text is written in and, for Latin script, at common words.
 
 import { useEffect, useSyncExternalStore } from "react";
-import { api, enc } from "./api";
+import { api, credentialOwner, enc, onCredentialChange } from "./api";
+import { browserStorage } from "./compatibility";
 import { itemHeaders } from "./manager-choice";
 
 // ── settings ─────────────────────────────────────────────
@@ -56,13 +57,19 @@ export function parseChats(raw: string | null): TranslateChat[] {
 }
 
 function readPrefs(): TranslatePrefs {
-  const target = localStorage.getItem(KEYS.target);
-  return {
-    enabled: localStorage.getItem(KEYS.enabled) === "1",
-    target: target && LANGUAGES.some((l) => l.code === target) ? target : DEFAULT_TARGET,
-    mail: localStorage.getItem(KEYS.mail) !== "0",
-    chats: parseChats(localStorage.getItem(KEYS.chats)),
-  };
+  const s = browserStorage();
+  if (!s) return { enabled: false, target: DEFAULT_TARGET, mail: true, chats: [] };
+  try {
+    const target = s.getItem(KEYS.target);
+    return {
+      enabled: s.getItem(KEYS.enabled) === "1",
+      target: target && LANGUAGES.some((l) => l.code === target) ? target : DEFAULT_TARGET,
+      mail: s.getItem(KEYS.mail) !== "0",
+      chats: parseChats(s.getItem(KEYS.chats)),
+    };
+  } catch {
+    return { enabled: false, target: DEFAULT_TARGET, mail: true, chats: [] };
+  }
 }
 
 let prefs: TranslatePrefs | null = null;
@@ -75,11 +82,18 @@ export function getTranslatePrefs(): TranslatePrefs {
 export function setTranslatePrefs(patch: Partial<TranslatePrefs>) {
   const next = { ...getTranslatePrefs(), ...patch };
   prefs = next;
-  localStorage.setItem(KEYS.enabled, next.enabled ? "1" : "0");
-  localStorage.setItem(KEYS.target, next.target);
-  localStorage.setItem(KEYS.mail, next.mail ? "1" : "0");
-  if (next.chats.length) localStorage.setItem(KEYS.chats, JSON.stringify(next.chats));
-  else localStorage.removeItem(KEYS.chats);
+  const s = browserStorage();
+  if (s) {
+    try {
+      s.setItem(KEYS.enabled, next.enabled ? "1" : "0");
+      s.setItem(KEYS.target, next.target);
+      s.setItem(KEYS.mail, next.mail ? "1" : "0");
+      if (next.chats.length) s.setItem(KEYS.chats, JSON.stringify(next.chats));
+      else s.removeItem(KEYS.chats);
+    } catch {
+      // storage blocked or full: keep preference for this page only
+    }
+  }
   prefListeners.forEach((l) => l());
 }
 
@@ -238,9 +252,45 @@ const texts = new Map<string, string>();
 const failed = new Set<string>();
 const pinned = new Map<string, number>();
 const queued = new Map<string, { text: string; target: string }>();
+const inFlight = new Set<string>();
 let flushing: ReturnType<typeof setTimeout> | null = null;
 const textListeners = new Set<() => void>();
 let version = 0;
+let cacheEpoch = 0;
+let watchingOwner = false;
+
+const currentOwner = () => {
+  try {
+    return typeof credentialOwner === "function" ? credentialOwner() : "";
+  } catch {
+    return "";
+  }
+};
+function clearCaches() {
+  cacheEpoch++;
+  texts.clear();
+  failed.clear();
+  queued.clear();
+  inFlight.clear();
+  mails.clear();
+  if (flushing) {
+    clearTimeout(flushing);
+    flushing = null;
+  }
+  version++;
+  textListeners.forEach((l) => l());
+}
+function watchOwner() {
+  if (watchingOwner) return;
+  try {
+    if (typeof onCredentialChange !== "function") return;
+    currentOwner();
+    watchingOwner = true;
+    onCredentialChange(clearCaches);
+  } catch {
+    // partial ./api mocks in unit tests omit credential hooks
+  }
+}
 
 const textKey = (text: string, target: string) => target + "\u0000" + text;
 const BATCH = 30;
@@ -281,32 +331,59 @@ function trimTexts() {
 
 /** Asks for a short text's translation; texts asked for within a moment go in one request (30 at a time). */
 export function requestTranslation(text: string, target: string) {
+  watchOwner();
   const k = textKey(text, target);
-  if (texts.has(k) || queued.has(k) || failed.has(k)) return;
+  if (texts.has(k) || queued.has(k) || inFlight.has(k) || failed.has(k)) return;
   queued.set(k, { text, target });
-  flushing ??= setTimeout(() => void flush(), 300);
+  if (!flushing) {
+    const epoch = cacheEpoch;
+    const timer = setTimeout(() => void flush(timer, epoch), 300);
+    flushing = timer;
+  }
 }
 
-async function flush() {
-  while (queued.size) {
-    const target = queued.values().next().value!.target;
-    const picked = [...queued.entries()].filter(([, v]) => v.target === target).slice(0, BATCH);
-    for (const [k] of picked) queued.delete(k);
-    try {
-      const r = await api<{ texts?: string[] }>("/translate", { method: "POST", json: { texts: picked.map(([, v]) => v.text), target } });
-      const out = r.texts ?? [];
-      picked.forEach(([k], i) => {
-        if (out[i]) texts.set(k, out[i]);
-        else failed.add(k);
-      });
-    } catch {
-      picked.forEach(([k]) => failed.add(k)); // not again this visit; the original stays readable
+async function flush(timer: ReturnType<typeof setTimeout>, epoch: number) {
+  try {
+    while (epoch === cacheEpoch && queued.size) {
+      const owner = currentOwner();
+      if (epoch !== cacheEpoch) return;
+      const target = queued.values().next().value!.target;
+      const picked = [...queued.entries()].filter(([, v]) => v.target === target).slice(0, BATCH);
+      for (const [k] of picked) {
+        queued.delete(k);
+        inFlight.add(k);
+      }
+      try {
+        const r = await api<{ texts?: string[] }>("/translate", { method: "POST", json: { texts: picked.map(([, v]) => v.text), target } });
+        if (epoch !== cacheEpoch) return;
+        if (owner !== currentOwner()) {
+          clearCaches();
+          return;
+        }
+        const out = r.texts ?? [];
+        picked.forEach(([k], i) => {
+          inFlight.delete(k);
+          if (out[i]) texts.set(k, out[i]);
+          else failed.add(k);
+        });
+      } catch {
+        if (epoch !== cacheEpoch) return;
+        if (owner !== currentOwner()) {
+          clearCaches();
+          return;
+        }
+        picked.forEach(([k]) => {
+          inFlight.delete(k);
+          failed.add(k);
+        }); // not again this visit; the original stays readable
+      }
+      trimTexts();
+      version++;
+      textListeners.forEach((l) => l());
     }
-    trimTexts();
-    version++;
-    textListeners.forEach((l) => l());
+  } finally {
+    if (flushing === timer && epoch === cacheEpoch) flushing = null;
   }
-  flushing = null;
 }
 
 const subscribeTexts = (l: () => void) => {
@@ -344,13 +421,22 @@ export const MAILS_KEPT = 50;
 
 /** One mail's subject and body, translated by the hub from the message it reads itself; asked once per mail and target. */
 export function translateMail(account: string, uid: number, mailbox: string, target: string, manager?: string): Promise<MailTranslation> {
-  const k = [manager ?? "", account, mailbox, uid, target].join("\u0000");
+  watchOwner();
+  const owner = currentOwner();
+  const epoch = cacheEpoch;
+  const k = [owner, manager ?? "", account, mailbox, uid, target].join("\u0000");
   let p = mails.get(k);
   if (p) {
     mails.delete(k); // asked now: the last to go
   } else {
     // the mail is the manager's that reads it (an inbox item's, docs/assistant/managers.md "Clients")
-    const asked = api<MailTranslation>("/translate/mail", { method: "POST", json: { account_id: account, uid, mailbox, target }, headers: itemHeaders(manager) });
+    const asked = api<MailTranslation>("/translate/mail", { method: "POST", json: { account_id: account, uid, mailbox, target }, headers: itemHeaders(manager) })
+      .then((res) => {
+        if (epoch !== cacheEpoch || owner !== currentOwner()) {
+          if (mails.get(k) === asked) mails.delete(k);
+        }
+        return res;
+      });
     // a failure can be asked again next time (unless it was dropped and asked again already)
     asked.catch(() => mails.get(k) === asked && mails.delete(k));
     p = asked;
@@ -364,15 +450,15 @@ export function translateMail(account: string, uid: number, mailbox: string, tar
 }
 
 /** The Feishu chats to pick from: the pinned ones, then the recent ones. */
-export async function larkChatChoices(token: string): Promise<{ id: string; name: string; avatar?: string; is_group?: boolean }[]> {
-  type Conv = { id: string; name?: string; avatar?: string; is_group?: boolean };
+export async function larkChatChoices(token: string): Promise<{ id: string; name: string; avatar?: string; avatar_url?: string; is_group?: boolean }[]> {
+  type Conv = { id: string; name?: string; avatar?: string; avatar_url?: string; is_group?: boolean };
   const [pinned, recent] = await Promise.all([
     api<{ conversations?: Conv[] }>("/lark/pinned", { token }).catch(() => ({ conversations: [] as Conv[] })),
     api<{ conversations?: Conv[] }>(`/lark/conversations?scope=${enc("chats")}&limit=60`, { token }),
   ]);
   const out: Conv[] = [];
   for (const c of [...(pinned.conversations ?? []), ...(recent.conversations ?? [])]) if (!out.some((x) => x.id === c.id)) out.push(c);
-  return out.map((c) => ({ id: c.id, name: c.name || c.id, avatar: c.avatar, is_group: c.is_group }));
+  return out.map((c) => ({ id: c.id, name: c.name || c.id, avatar: c.avatar, avatar_url: c.avatar_url, is_group: c.is_group }));
 }
 
 /** Tests only. */
@@ -382,13 +468,18 @@ export function translateCacheSizesForTests() {
 
 /** Tests only. */
 export function resetTranslateForTests() {
+  cacheEpoch++;
   prefs = null;
   texts.clear();
   failed.clear();
   pinned.clear();
   queued.clear();
+  inFlight.clear();
   mails.clear();
   foreignMemo.clear();
   if (flushing) clearTimeout(flushing);
   flushing = null;
 }
+
+// Completed replies are translated only on a click, separately from automatic Inbox translation: block by block, as
+// the model writes them (lib/reply-translation-stream.ts, loaded on intent).

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // callDoctor runs node.doctor / node.doctor.fix through handle, as the hub's call would, and decodes the report.
@@ -150,7 +152,7 @@ func TestDoctorRPCCheckNamesAreWhatTheWebGroups(t *testing.T) {
 	// On a Mac, and wherever the preflight runs, two more (#5944): the web shows them under "Other checks" when they
 	// are not fine, and offers no Fix for them (their state is "").
 	e.opts.LaunchAgent, e.opts.LaunchdTarget = filepath.Join(e.n.home, "none.plist"), "gui/501/"+NodeLaunchdLabel
-	e.opts.Preflight = func(context.Context) DoctorCheck {
+	e.opts.Preflight = func(context.Context, i18n.Lang) DoctorCheck {
 		return DoctorCheck{Name: pathAccessCheck, Status: DoctorWarn, Detail: "x"}
 	}
 	rep = callDoctor(t, e, "node.doctor", `{}`)
@@ -172,7 +174,7 @@ func TestDoctorRPCWithoutThePreflight(t *testing.T) {
 	e := newDoctorEnv(t)
 	e.healthy(t)
 	runs := 0
-	e.opts.Preflight = func(context.Context) DoctorCheck {
+	e.opts.Preflight = func(context.Context, i18n.Lang) DoctorCheck {
 		runs++
 		return DoctorCheck{Name: pathAccessCheck, Status: DoctorOK, Detail: "x"}
 	}
@@ -189,5 +191,34 @@ func TestDoctorRPCWithoutThePreflight(t *testing.T) {
 	}
 	if runs != 2 {
 		t.Errorf("runs %d", runs)
+	}
+}
+
+// n.doctorOptions wires AgyHooksFile for read-only reporting when Antigravity is installed, and node.doctor.fix
+// (InsideNode) never rewrites agy-hooks.
+func TestDoctorRPCReportsAgyHooksReadOnly(t *testing.T) {
+	e := newDoctorEnv(t)
+	e.healthy(t)
+	agyDir := filepath.Join(e.n.home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", e.n.home)
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", agyDir)
+
+	opts := e.n.doctorOptions()
+	if opts.AgyHooksFile != e.n.agyHooksFile() {
+		t.Fatalf("doctorOptions().AgyHooksFile = %q, want %q", opts.AgyHooksFile, e.n.agyHooksFile())
+	}
+	e.opts.AgyHooksFile = opts.AgyHooksFile
+	e.opts.InsideNode = true
+
+	rep := callDoctor(t, e, "node.doctor.fix", `{}`)
+	wantStatus(t, rep, agyHooksCheck, DoctorWarn, "")
+	if slices.Contains(rep.Fixed, agyHooksCheck) {
+		t.Fatalf("node.doctor.fix modified agy-hooks: %v", rep.Fixed)
+	}
+	if _, err := os.Stat(agyPluginFile(opts.AgyHooksFile, "hooks.json")); !os.IsNotExist(err) {
+		t.Fatalf("node.doctor.fix wrote agy plugin hooks: %v", err)
 	}
 }

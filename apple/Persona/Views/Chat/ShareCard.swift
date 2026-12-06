@@ -2,6 +2,7 @@ import MarkdownUI
 import PersonaKit
 import Photos
 import SwiftUI
+import PersonaWire
 
 /// A message to share as a picture (Share in the long-press bar).
 struct ShareMessage: Identifiable {
@@ -9,7 +10,13 @@ struct ShareMessage: Identifiable {
     var isUser: Bool
     var source: String
     var date: Date?
+    /// Who answers, as the chat names its agent (`Session.agentLabel`): its mark is the one that name has
+    /// (`AgentKind.brand(named:)`), else its first letter.
     var agent = "Claude"
+    /// The built-in TRAE CLI terminal keeps the share-card mark it already uses.
+    var showsTerminalMark = false
+    /// Keeps the session's letter mark when its display name would pick a different logo.
+    var prefersLetterMark = false
     var id: String { text }
 }
 
@@ -75,20 +82,26 @@ struct MessageShareCard: View {
         .environment(AppModel.shared)
     }
 
-    /// Who wrote it: the user, or the agent's own mark (Claude's, OpenAI's for Codex). TRAEX has no public mark and
-    /// keeps a terminal on green.
+    /// Who wrote it: the user, or the agent's own mark (Claude's, OpenAI's for Codex, TRAE's), else the first letter of
+    /// its name on the same disc, as its row's mark draws it (`AgentKind`): a Paseo provider such as Grok is never drawn
+    /// as Claude (#8144). The built-in TRAE CLI terminal keeps its green terminal mark.
     @ViewBuilder private var avatar: some View {
         if message.isUser {
             ThemedIcon(Theme.Icon.user).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
                 .frame(width: 32, height: 32).background(Color.gray, in: .circle)
-        } else if message.agent == "TRAEX" {
+        } else if message.showsTerminalMark {
             ThemedIcon(Theme.Icon.terminalFilled).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
                 .frame(width: 32, height: 32)
                 .background(LinearGradient(colors: [Color(hex: 0x2FD38F), Color(hex: 0x12935E)], startPoint: .top, endPoint: .bottom), in: .circle)
-        } else {
-            Image(message.agent == "Codex" ? Theme.Brand.openAI : Theme.Brand.claude)
+        } else if !message.prefersLetterMark, let mark = AgentKind.brand(named: message.agent) {
+            Image(mark)
                 .resizable().scaledToFit().foregroundStyle(.primary)
                 .padding(7)
+                .frame(width: 32, height: 32)
+                .background(Color(.secondarySystemBackground), in: .circle)
+        } else {
+            Text(AgentKind(brand: nil, name: message.agent, surface: nil).letter)
+                .font(.system(size: 15, weight: .semibold)).foregroundStyle(.secondary)
                 .frame(width: 32, height: 32)
                 .background(Color(.secondarySystemBackground), in: .circle)
         }
@@ -145,6 +158,61 @@ extension MarkdownUI.Theme {
                 .markdownTableBackgroundStyle(.alternatingRows(Color.clear, Color.primary.opacity(0.03)))
                 .markdownMargin(top: 4, bottom: 12)
         }
+
+    /// Several messages exported as a picture (#9468, `ChatExportRenderer`): the card's theme, with ```math and
+    /// ```mermaid drawn from the pictures the export had drawn first (an offscreen picture never waits for them).
+    @MainActor static let export = MarkdownUI.Theme.card
+        .codeBlock { config in
+            if let kind = RenderedFence.kind(config.language) {
+                ExportRenderedFence(kind: kind, source: config.content)
+                    .markdownMargin(top: 4, bottom: 12)
+            } else if AssistantCardBlock.handles(config.language) {
+                ShareCardPartView(part: ShareCardParts.picture(language: config.language, config.content))
+                    .markdownMargin(top: 4, bottom: 12)
+            } else {
+                config.label
+                    .relativeLineSpacing(.em(0.2))
+                    .markdownTextStyle { FontFamilyVariant(.monospaced); FontSize(.em(0.8)) }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.codeBackground, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
+                    .markdownMargin(top: 4, bottom: 12)
+            }
+        }
+}
+
+/// A formula or a diagram in an exported picture (#9468): the picture `ChatExportRenderer` drew first, as large as it
+/// was drawn or the column, whichever is smaller; its source as code when it could not be drawn.
+struct ExportRenderedFence: View {
+    let kind: MarkdownRenderer.Kind
+    let source: String
+    @Environment(\.colorScheme) private var scheme
+
+    /// The picture's text size, the card theme's, which formulas are drawn at; diagrams a step smaller, as the chat's.
+    static let textPoints: CGFloat = 15
+    static func points(_ kind: MarkdownRenderer.Kind) -> CGFloat { kind == .mermaid ? 13 : textPoints }
+    /// Formulas are drawn black and tinted; diagrams in their own light or dark theme.
+    static func dark(_ kind: MarkdownRenderer.Kind, _ scheme: ColorScheme) -> Bool { kind == .mermaid && scheme == .dark }
+
+    var body: some View {
+        if let image = MarkdownRenderer.shared.cached(kind, source, dark: Self.dark(kind, scheme), points: Self.points(kind)) {
+            if kind == .mermaid {
+                Image(uiImage: image).resizable().scaledToFit().frame(maxWidth: image.size.width)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Image(uiImage: image).renderingMode(.template).resizable().scaledToFit().frame(maxWidth: image.size.width)
+                    .foregroundStyle(Color.primary)
+                    .frame(maxWidth: .infinity)
+            }
+        } else {
+            Text(verbatim: source)
+                .font(.system(size: 12, design: .monospaced))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.codeBackground, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
+        }
+    }
 }
 
 /// One piece of the picture (`ShareCardParts`): words in the picture's Markdown theme, a card as the chat draws it, a
@@ -155,7 +223,7 @@ struct ShareCardPartView: View {
     var body: some View {
         switch part {
         case .markdown(let words):
-            Markdown(Links.markdown(words))
+            Markdown(SingleTildeEscape.apply(Links.markdown(words)))
                 .markdownTheme(.card)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -178,18 +246,49 @@ struct ShareCardPartView: View {
 /// nothing to use, tables wrapped instead of scrolling.
 struct ShareCardViewCard: View {
     var view: ExtensionView
+    var liveModel: ExtensionDataModel? = nil
+
+    private var hasV14Editorial: Bool {
+        if view.model != nil || liveModel != nil { return true }
+        return view.sections.flatMap(\.items).contains { item in
+            switch item {
+            case .cellStrip, .matrixGrid, .diagram, .formula, .controlBar: return true
+            default: return false
+            }
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            if let title = view.title, !title.isEmpty {
-                Text(title).font(Theme.Font.heading).fixedSize(horizontal: false, vertical: true)
+        let resolved = ShareCardParts.snapshot(view: view, liveModel: liveModel)
+        let runtime = ExtensionV14Runtime(view: resolved, readOnly: true)
+        let editorial = hasV14Editorial
+        VStack(alignment: .leading, spacing: editorial ? EditorialV35.sectionGap : Theme.Space.m) {
+            if let title = resolved.title, !title.isEmpty {
+                Text(title)
+                    .font(editorial ? EditorialV35.cardTitleFont : Theme.Font.heading)
+                    .foregroundStyle(editorial ? EditorialV35.ink : Color.primary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            ExtensionViewStack(view: view, model: nil, cards: false, titles: true, link: .constant(nil))
+            ExtensionViewStack(view: resolved, model: nil, cards: false, titles: true, link: .constant(nil))
+                .environment(\.pluginUICompact, true)
+                .environment(\.extensionV14Runtime, editorial ? runtime : nil)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .card(padding: Theme.Space.m)
+        .modifier(ShareCardSurface(editorial: editorial))
         .environment(\.extensionPicture, true)
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct ShareCardSurface: ViewModifier {
+    var editorial: Bool
+
+    func body(content: Content) -> some View {
+        if editorial {
+            content.editorialCard()
+        } else {
+            content.card(padding: Theme.Space.m)
+        }
     }
 }
 
@@ -228,7 +327,7 @@ nonisolated enum ShareCardWidth {
     /// The widest of the text's tables and code blocks drawn at their own width, as the card draws them.
     @MainActor static func natural(_ text: String) -> CGFloat {
         ShareCardBlocks.wide(text).map { block in
-            let r = ImageRenderer(content: Markdown(block).markdownTheme(.card).fixedSize())
+            let r = ImageRenderer(content: Markdown(SingleTildeEscape.apply(block)).markdownTheme(.card).fixedSize())
             r.proposedSize = .unspecified
             r.scale = 1
             return r.uiImage?.size.width ?? 0
@@ -384,7 +483,7 @@ struct MessageShareSheet: View {
             return
         }
         do {
-            // `@Sendable`: Photos runs the block on its own queue, where main-actor code is a crash (BackgroundCallbackTests).
+            // `@Sendable`: Photos runs the block on its own queue, where main-actor code is a crash (test_apple_background_callbacks.py).
             try await PHPhotoLibrary.shared().performChanges { @Sendable in PHAssetChangeRequest.creationRequestForAsset(from: image) }
             Haptics.success()
             AppModel.shared.toast = Toast(String(localized: "Saved to Photos"), style: .success)

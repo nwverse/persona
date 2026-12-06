@@ -1,4 +1,5 @@
 import SwiftUI
+import PersonaWire
 
 // Drawing the code page's blocks (ExtensionCodePage.swift): one lazy stack, each block a row; the tabs over the page,
 // a single file's lines, the phone's directory pages.
@@ -24,7 +25,7 @@ struct CodeBlockStack: View {
 
     var body: some View {
         content
-            .confirmationDialog(pendingConfirm?.0.action.confirm ?? "", isPresented: confirming, titleVisibility: .visible) {
+            .accessibleConfirmationDialog(pendingConfirm?.0.action.confirm ?? "", isPresented: confirming, titleVisibility: .visible, hasCancel: true) {
                 if let (b, go) = pendingConfirm {
                     Button(role: b.tone == "danger" ? .destructive : nil) { go() } label: { Text(b.title).lineLimit(1) }
                         .accessibilityIdentifier("plugin-ui-confirm")
@@ -125,6 +126,7 @@ struct CodeBlockStack: View {
                     }
                     if let more { ExtensionMoreRow(more: more, model: model, link: $link) }
                 }
+                .environment(\.extensionCardInset, CardStyle.padding)
                 .card()
                 if let footer, !footer.isEmpty {
                     Text(footer).font(Theme.Font.label).foregroundStyle(.secondary).padding(.horizontal, Theme.Space.xs)
@@ -677,7 +679,7 @@ struct CodeBreadcrumbView: View {
             line
             ScrollView(.horizontal) { line }
                 .scrollIndicators(.hidden)
-                .scrollEdgeEffectHidden(true, for: .all)
+                .scrollEdgeEffectHiddenWhenSupported(true, for: .all)
                 .contentMargins(.vertical, Theme.Space.flush, for: .scrollContent)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -714,14 +716,15 @@ struct CodeTabsBar: View {
 
     var body: some View {
         // One row when it fits (no scroll view: the first one on a page under the navigation bar gets the bar's height
-        // as its inset and drew its row out of sight); a row that scrolls sideways when it does not.
+        // as its inset and drew its row out of sight); a row that scrolls sideways when it does not. That row stays
+        // clipped to its slot, as the breadcrumb's and `CapsuleFilterBar`'s do: unclipped, it was drawn a bar's height
+        // lower, under the page's list (#13010).
         ViewThatFits(in: .horizontal) {
             row
             ScrollView(.horizontal) { row }
                 .scrollIndicators(.hidden)
-                .scrollEdgeEffectHidden(true, for: .all)
+                .scrollEdgeEffectHiddenWhenSupported(true, for: .all)
                 .contentMargins(.vertical, Theme.Space.flush, for: .scrollContent)
-                .scrollClipDisabled()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
@@ -733,18 +736,8 @@ struct CodeTabsBar: View {
             ForEach(tabs.items, id: \.value) { t in
                 let picked = t.value == current
                 Button {
-                    if let displayed {
-                        let before = model.values[tabs.name]
-                        model.values[tabs.name] = t.value
-                        var chosen = [tabs.name: t.value]
-                        if model.view?.search != nil { chosen["q"] = model.query }
-                        let execute = model.prepared(tabs.action, with: chosen, displayed: displayed)
-                        Task {
-                            let outcome = await execute()
-                            if outcome.error != nil || outcome.cancelled { model.values[tabs.name] = before }
-                            ExtensionOutcome.show(outcome, app: app, link: $link)
-                        }
-                    } else { Task { ExtensionOutcome.show(await model.pickTab(t.value), app: app, link: $link) } }
+                    let execute = model.preparedTab(t.value, displayed: displayed)
+                    Task { ExtensionOutcome.show(await execute(), app: app, link: $link) }
                 } label: {
                     HStack(spacing: Theme.Space.xs) {
                         Text(t.title?.isEmpty == false ? t.title! : t.value).lineLimit(1)
@@ -876,11 +869,7 @@ struct CodeFileBlock: View {
     /// One line's height in the lines view (its own rule: the font's line height and a quarter).
     var lineHeight: CGFloat {
         let f = CodeMetrics.font
-        #if os(macOS)
-        return ceil((f.ascender - f.descender + f.leading) * 1.25) // NSFont has no lineHeight
-        #else
         return ceil(f.lineHeight * 1.25)
-        #endif
     }
 
     func line(_ i: Int) -> NSAttributedString {

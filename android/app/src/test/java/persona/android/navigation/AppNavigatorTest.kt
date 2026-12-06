@@ -6,6 +6,7 @@ import persona.core.navigation.*
 import persona.feature.inbox.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -14,6 +15,80 @@ class AppNavigatorTest {
     private val stacks = AppTab.entries.associateWith { mutableListOf<NavKey>(tabRoot(it)) }
     private var selected = AppTab.Agents
     private val navigator = AppNavigator(stacks, { selected }, { selected = it })
+
+    @Test fun toDecideSourceOpensOverTheAssistantAndLeavesTheAgentsStackInPlace() {
+        selected = AppTab.Persona
+        val assistant = ChatRoute("machine", "assistant", ConversationKind.Assistant)
+        val agent = ChatRoute("machine", "task", ConversationKind.Agent)
+        val source = agent.copy(subagentDetail = true, decisionSource = DecisionSource("asking-call"))
+        stacks.getValue(AppTab.Persona).add(assistant)
+        stacks.getValue(AppTab.Agents).add(agent)
+
+        navigator.navigate(source)
+        navigator.navigate(source)
+        assertEquals(AppTab.Persona, selected)
+        assertEquals(listOf(AssistantRoute, assistant, source), stacks.getValue(AppTab.Persona))
+        assertEquals(listOf(AgentsRoute, agent), stacks.getValue(AppTab.Agents))
+
+        navigator.back()
+        assertEquals(AppTab.Persona, selected)
+        assertEquals(listOf(AssistantRoute, assistant), stacks.getValue(AppTab.Persona))
+    }
+
+    @Test fun decisionSourceDoesNotStackOverAnUnrelatedInboxPage() {
+        selected = AppTab.Agents
+        stacks.getValue(AppTab.Agents).add(InboxRoute)
+        val source = ChatRoute("machine", "task", ConversationKind.Agent, subagentDetail = true,
+            decisionSource = DecisionSource("asking-call"))
+
+        navigator.navigate(source)
+
+        // Even while an unrelated inbox page is selected, the source belongs to the Assistant host: it opens above
+        // Persona's root and switches tab, instead of being appended over the inbox where Back would be wrong.
+        assertEquals(AppTab.Persona, selected)
+        assertEquals(listOf(AssistantRoute, source), stacks.getValue(AppTab.Persona))
+        assertEquals(listOf(AgentsRoute, InboxRoute), stacks.getValue(AppTab.Agents))
+    }
+
+    @Test fun reopeningTheVisibleAssistantChatKeepsItsNewDecisionSource() {
+        selected = AppTab.Persona
+        val agent = ChatRoute("machine", "task", ConversationKind.Agent)
+        stacks.getValue(AppTab.Persona).add(agent)
+
+        navigator.navigate(agent.copy(decisionSource = DecisionSource("asking-call")))
+
+        // The existing page is reused, but the new source must reach ChatScreen so it can jump to the request.
+        assertEquals(listOf(AssistantRoute, agent.copy(decisionSource = DecisionSource("asking-call"))),
+            stacks.getValue(AppTab.Persona))
+    }
+
+    @Test fun aKindlessReopenKeepsTheKnownKindAndTheNewDecisionSource() {
+        selected = AppTab.Persona
+        val agent = ChatRoute("machine", "task", ConversationKind.Agent)
+        stacks.getValue(AppTab.Persona).add(agent)
+
+        navigator.navigate(agent.copy(kind = null, decisionSource = DecisionSource("asking-call")))
+
+        assertEquals(listOf(AssistantRoute, agent.copy(decisionSource = DecisionSource("asking-call"))),
+            stacks.getValue(AppTab.Persona))
+    }
+
+    @Test fun aSideDecisionSourceOpensOverTheAssistantHostAndBackReturnsToIt() {
+        selected = AppTab.Persona
+        val assistant = ChatRoute("machine", "assistant", ConversationKind.Assistant)
+        val task = ChatRoute("machine", "task", ConversationKind.Agent)
+        val side = ChatRoute("machine", "side", ConversationKind.Agent, side = true,
+            decisionSource = DecisionSource("asking-call"))
+        stacks.getValue(AppTab.Persona).add(assistant)
+        stacks.getValue(AppTab.Persona).add(task)
+
+        navigator.navigate(side)
+
+        // The side lands over the Assistant host, not over the source task chat: Back returns to the pager host.
+        assertEquals(listOf(AssistantRoute, assistant, side), stacks.getValue(AppTab.Persona))
+        navigator.back()
+        assertEquals(listOf(AssistantRoute, assistant), stacks.getValue(AppTab.Persona))
+    }
 
     @Test fun secondarySettingsPagesReturnToTheOriginalTabAndPage() {
         val origin = ChatRoute("machine", "session")
@@ -128,6 +203,17 @@ class AppNavigatorTest {
         navigator.back()
         navigator.back()
         assertEquals(listOf(AgentsRoute), stacks.getValue(AppTab.Agents))
+    }
+
+    @Test fun agentFromPersonaKeepsItsSourceUntilADirectRootOpen() {
+        selected = AppTab.Persona
+        val chat = ChatRoute("machine", "agent", ConversationKind.Agent)
+        navigator.navigate(chat)
+        assertEquals(AppTab.Agents, selected)
+        assertEquals(AppTab.Persona, navigator.sourceTab(chat))
+
+        navigator.noteDirectOpen(chat)
+        assertNull(navigator.sourceTab(chat))
     }
 
     @Test fun knownAgentChatFromSettingsReturnsToThatSettingsPage() {
@@ -622,7 +708,7 @@ class AppNavigatorTest {
             InboxEventRoute("second"),
             InboxItemRoute("second"),
             InboxItemUiRoute("second", "extension", "item"),
-            MailRoute("second"),
+            MailRoute("second", 3),
             InboxItemDetailRoute("second"),
             ConnectorThreadRoute("second"),
             LarkRoute("feed", "second"),
@@ -995,6 +1081,55 @@ class AppNavigatorTest {
     )
 
     private fun agentsOwnAgentChats() = AppNavigator(stacks, { selected }, { selected = it }, chatTab = { AppTab.Agents })
+
+    @Test fun mailChainEntriesKeepDistinctTargetsWithoutPilingUpPages() {
+        selected = AppTab.Persona
+        val event = InboxEventRoute("item")
+        stacks.getValue(AppTab.Persona).addAll(listOf(InboxRoute, event))
+        val older = MailRoute("item", 3)
+        val newer = MailRoute("item", 5)
+        assertFalse("A UID is a destination position, like LarkRoute.startPosition", older == newer)
+
+        navigator.navigate(older)
+        val firstOpen = stacks.getValue(AppTab.Persona).toList()
+        assertEquals(listOf(AssistantRoute, InboxRoute, event, older), firstOpen)
+        navigator.navigate(older)
+        assertEquals("Repeating the same visible target is idempotent", firstOpen, stacks.getValue(AppTab.Persona))
+
+        // Chain entries live on the event page, so the next chain tap follows Back; it does not push over the old mail.
+        navigator.back()
+        navigator.navigate(newer)
+        assertEquals(listOf(AssistantRoute, InboxRoute, event, newer), stacks.getValue(AppTab.Persona))
+    }
+
+    @Test fun aDifferentUidReplacesTheVisibleMailPage() {
+        selected = AppTab.Persona
+        val event = InboxEventRoute("item")
+        stacks.getValue(AppTab.Persona).addAll(listOf(InboxRoute, event))
+
+        navigator.navigate(MailRoute("item", 3))
+        navigator.navigate(MailRoute("item", 5))
+
+        assertEquals(listOf(AssistantRoute, InboxRoute, event, MailRoute("item", 5)),
+            stacks.getValue(AppTab.Persona))
+        navigator.back()
+        assertEquals(event, stacks.getValue(AppTab.Persona).last())
+    }
+
+    @Test fun reopeningAnItemEventDoesNotBuryItsMailPage() {
+        selected = AppTab.Persona
+        val event = InboxEventRoute("item")
+        val stack = stacks.getValue(AppTab.Persona)
+        stack.addAll(listOf(InboxRoute, event))
+        navigator.navigate(MailRoute("item", 3))
+
+        // On a wide Inbox the list stays visible and can reopen the event above the mail.
+        navigator.navigate(event)
+        assertEquals(listOf(AssistantRoute, InboxRoute, event), stack)
+
+        navigator.navigate(MailRoute("item", 5))
+        assertEquals(listOf(AssistantRoute, InboxRoute, event, MailRoute("item", 5)), stack)
+    }
 
     @Test fun backFromAnAgentChatOpenedInThePersonaHomeReturnsToTheHome() {
         val router = agentsOwnAgentChats()

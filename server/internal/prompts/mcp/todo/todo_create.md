@@ -1,39 +1,181 @@
-Add a to-do to the user's Persona to-dos, when the user asks you to note something to do or to remind them of it (or agrees to your suggestion): it shows on the To-dos page of the app, sorted by its due date, and with remind set the phone is pushed about it at that time. It is the user's own to-do, with no agent on it: work for an agent is task_plan. Done at once, nothing to confirm. An open to-do with the same title and due date is not made twice: you get that one back. Write the title as the thing to do (short, the user's language); put links, amounts and details in notes. Read due dates and times in the user's time zone; when only the day is known, give the day. When it clearly belongs to one of the user's areas of work, give project: the To-dos page groups to-dos by it. With kind concern it records a concern of the user's instead: open until you report its outcome with concern_report. In a leader conversation it records a piece of your direction's work instead: it shows under your direction as not started, you supervise it, and to have an agent do it you use task_plan with its todo_id (no second to-do); finish one done without an agent with todo_complete.
+Record agreed work/reminders; run via task_plan. Open title/due duplicates reuse existing to-do; edit bindings via todo_repositories_get/set. Leaders record work in their direction and close unassigned work via todo_complete. Bindings are atomic (repositories_list IDs+revision). No file/progress changes. Active related Agent result means reuse it.{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
-  "required": ["title"],
+  "required": [
+    "title"
+  ],
   "properties": {
     "title": {
       "type": "string",
-      "description": "what is to be done, in a line"
+      "description": "One-line task in user's language."
     },
     "notes": {
       "type": "string",
-      "description": "details: where it came from, links, amounts, what to bring"
+      "description": "Details."
+    },
+    "topic_message_id": {
+      "type": "string",
+      "description": "Lark message ID."
     },
     "due": {
       "type": "string",
-      "description": "when it is due: a day (2026-11-15) when only the day is known, else a moment (2026-11-15 18:00 in the user's time zone, or RFC 3339 with its offset); 2h / 3d from now also work"
+      "description": "YYYY-MM-DD, YYYY-MM-DD HH:MM, RFC3339, or 2h/3d."
     },
     "remind": {
       "type": "string",
-      "description": "when to push the phone about it: a moment (2026-11-14 09:00 in the user's time zone, or RFC 3339), or 30m / 2h / 1d from now; not in the past. Leave it out unless the user asked for a reminder or the deadline is close and matters"
+      "description": "Future time/30m/2h/1d; only if asked/urgent."
     },
     "priority": {
       "type": "string",
-      "enum": ["high", "normal", "low"],
-      "description": "normal when left out"
+      "enum": [
+        "high",
+        "normal",
+        "low"
+      ],
+      "description": "Default normal."
     },
     "kind": {
       "type": "string",
-      "enum": ["todo", "concern"],
-      "description": "concern (main conversation only): something the user raised and wants an answer to, recorded so it is followed until you report its outcome to them with concern_report; nothing else closes it. todo (the default): one of the user's own to-dos"
+      "enum": [
+        "todo",
+        "concern"
+      ],
+      "description": "todo (default); concern (main only, closes via concern_report)."
+    },
+    "audience": {
+      "type": "string",
+      "enum": [
+        "human",
+        "autonomous"
+      ],
+      "description": "human/autonomous."
+    },
+    "direction_id": {
+      "type": "string",
+      "description": "Direction ID."
+    },
+    "conversation_id": {
+      "type": "string",
+      "description": "Conversation ID or self."
+    },
+    "waiting_kind": {
+      "type": "string",
+      "enum": [
+        "owner_decision",
+        "owner_action",
+        "external"
+      ],
+      "description": "Wait kind."
+    },
+    "waiting_on": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Waited-on target (needs waiting_kind)."
     },
     "project": {
       "type": "string",
-      "description": "the knowledge-base project it belongs to: the slug or name of an existing project, usually a long-term one for an area of the user's work (kb_list projects). Set it when the area is clear; never make up a near-duplicate of an existing project"
+      "description": "KB slug/name."
+    },
+    "part_of": {
+      "type": "string",
+      "description": "Parent request ID."
+    },
+    "after": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Sibling IDs to wait for."
+    },
+    "repository_bindings": {
+      "type": "object",
+      "required": [
+        "catalog_revision",
+        "repositories"
+      ],
+      "properties": {
+        "catalog_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "repositories": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "required": [
+              "repo_id"
+            ],
+            "properties": {
+              "repo_id": {
+                "type": "string"
+              },
+              "directory_alias": {
+                "type": "string"
+              },
+              "requested_ref": {
+                "type": "object",
+                "description": "default: no value; branch/tag/commit/ref: a value.",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "default",
+                      "branch",
+                      "tag",
+                      "commit",
+                      "ref"
+                    ]
+                  },
+                  "value": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "kind"
+                ]
+              },
+              "links": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "description": "url alone, or kind+number.",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "issue",
+                        "pull_request"
+                      ]
+                    },
+                    "number": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{0,19}$"
+                    },
+                    "title": {
+                      "type": "string",
+                      "description": "Plain title; ≤1024 bytes.",
+                      "maxLength": 1024
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "maxItems": 50
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

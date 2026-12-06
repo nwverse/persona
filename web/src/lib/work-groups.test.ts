@@ -1,7 +1,7 @@
 // Ported from cindy's workGroupDeliveryProse / workGroupDurationAnchor / workGroupRunningSubagent / workGroupHistoryGap
 // tests (apps/desktop/src/renderer/__tests__), on transcript items instead of cindy's chat messages.
 import { describe, expect, it } from "vitest";
-import { exchangeSteps, segments } from "./turns";
+import { chatLines, exchangeSteps, segments } from "./turns";
 import type { Item } from "./types";
 import {
   nestedLineDefault,
@@ -12,6 +12,7 @@ import {
   explorationSummary,
   groupOpens,
   groupTitle,
+  isThinkingOnlyGroup,
   isRowStep,
   isWorkflowStep,
   planCardStep,
@@ -19,6 +20,8 @@ import {
   planTodos,
   workBlocks,
   workDuration,
+  toolDurationMs,
+  toolDurationLabel,
   TICKING_DURATION,
   type AgentStatus,
   type ToolStep,
@@ -116,8 +119,8 @@ describe("a finished exchange", () => {
     expect([first.durationMs, second.durationMs]).toEqual([6062, 29000 - 6062]);
     expect([first.startedAt, second.startedAt]).toEqual([T0, T0 + 6062]);
     expect([first.live, second.live]).toEqual([false, false]);
-    expect(groupTitle(first)).toBe("已工作 6s");
-    expect(groupTitle(outer)).toBe("已工作 29s");
+    expect(groupTitle(first)).toBe("已工作 6 秒");
+    expect(groupTitle(outer)).toBe("已工作 29 秒");
   });
 
   it("without your message the first run counts from its own step", () => {
@@ -151,13 +154,44 @@ describe("Codex commentary as assistant text (#5853)", () => {
   });
 });
 
+describe("Codex visualization fragments stand alone (#10321)", () => {
+  const viz = (id: string, at?: number) =>
+    mk("assistant", "visualization", at, { id, visualization: { path: `/home/me/.codex/visualizations/2026/10/28/thread/${id}.html`, mode: "wide" } });
+
+  it("keeps a fragment after the answer outside the collapsed summary", () => {
+    const b = blocks([user("u1", 0), ...tool("b1", "Bash", 1000, 1500), say("a1", "Done.", 2000), viz("v1", 2000)]);
+    expect(topSteps(b)).toEqual(["v1", "a1"]);
+    expect(folded(b, "v1")).toBe(false);
+    expect(folded(b, "b1")).toBe(true);
+  });
+
+  it("treats the fragment as response content, not work after the answer: the words stay out of the summary", () => {
+    const b = blocks([user("u1", 0), ...tool("b1", "Bash", 1000, 1500), say("a1", "Done.", 2000), viz("v1", 2000)]);
+    expect(folded(b, "a1")).toBe(false);
+  });
+
+  it("a marker-only turn leaves the fragment standalone beside one summary", () => {
+    const b = blocks([user("u1", 0), ...tool("b1", "Bash", 1000, 1500), viz("v1", 2000)]);
+    expect(groups(b)).toHaveLength(1);
+    expect(topSteps(b)).toEqual(["v1"]);
+    expect(folded(b, "v1")).toBe(false);
+  });
+
+  it("keeps several fragments standalone in order, none inside the summary", () => {
+    const b = blocks([user("u1", 0), ...tool("b1", "Bash", 1000, 1500), viz("v1", 2000), viz("v2", 2001)]);
+    expect(topSteps(b)).toEqual(["v1", "v2"]);
+    expect(folded(b, "v1")).toBe(false);
+    expect(folded(b, "v2")).toBe(false);
+  });
+});
+
 describe("while the agent works", () => {
   it("the tail run is live; its clock starts at your message", () => {
     const b = blocks([user("u1", 0), think("th1", 5951)], true);
     const [g] = groups(b);
     expect(g.live).toBe(true);
     expect(g.startedAt).toBe(T0);
-    expect(groupTitle(g)).toBe("正在工作…");
+    expect(groupTitle(g)).toBe("进行中");
   });
 
   it("new text replaces earlier text while subsequent tools remain in the same summary", () => {
@@ -169,9 +203,8 @@ describe("while the agent works", () => {
     expect(groups(newer)).toHaveLength(1);
     expect(groups(newer)[0].id).toBe(groups(first)[0].id);
     expect(folded(newer, "a1")).toBe(true);
-    // the latest text is in the slot, not in the summary: the work on both sides of it is one run, the live one
-    expect(groups(newer)[0].children.map(shape)).toEqual([["t1"], "a1", ["t2", "t3"]]);
-    expect(groups(groups(newer)[0].children).map((g) => g.live)).toEqual([false, true]);
+    expect(groups(newer)[0].children.map(shape)).toEqual([["t1"], "a1", ["t2"], ["t3"]]);
+    expect(groups(groups(newer)[0].children).map((g) => g.live)).toEqual([false, false, true]);
   });
 
   it("the first running tool can be opened without a preview threshold", () => {
@@ -185,8 +218,17 @@ describe("while the agent works", () => {
     const fold = mk("assistant", "fold", 500, { id: "fold:note", fold: { items: 13, tools: 6, thoughts: 1, through_seq: 99, latest_thinking: thought } });
     const b = blocks([user("u1", 0), fold, say("a1", "Latest text.", 2000), think("new", 3000)], true);
     expect(topSteps(b)).toEqual(["a1"]);
-    expect(groups(b)[0].children.map(idOf)).toEqual(["fold:note", "new"]);
-    expect(groups(b)[0].children[0]).toMatchObject({ step: { item: fold } });
+    expect(groups(b)[0].children.map(shape)).toEqual([["fold:note"], ["new"]]);
+    expect(groups(groups(b)[0].children)[0].children[0]).toMatchObject({ step: { item: fold } });
+  });
+
+  it("keeps the same work rows when a stream supersedes trailing words, and lets the reader open the older words", () => {
+    const seg = segments([user("u", 0), ...tool("check", "Read", 1000), say("a1", "Progress.", 2000)])[0];
+    const draw = (streaming: boolean) => groups(workBlocks(exchangeSteps(seg), { live: true, streaming, turnStart: seg.user?.ts, identity: seg.id }))[0];
+    const initial = draw(false), next = draw(true);
+    expect(next.id).toBe(initial.id);
+    expect(initial.children.map(shape)).toEqual(["check"]);
+    expect(next.children.map(shape)).toEqual(["check", "a1"]);
   });
 
   it("streaming supersedes the persisted text without losing it from inspection", () => {
@@ -220,22 +262,39 @@ describe("the timeline inside a summary", () => {
     expect(outer.children.map(shape)).toEqual([["th1", "t1"], "n1", ["t2", "th2", "t3"]]);
     expect(inner(b).map((g) => [g.durationMs, g.live])).toEqual([[3000, false], [7000, false]]);
     // the inner groups read like any finished group: the one that only read says so; the outer line only how long
-    expect(inner(b).map(groupTitle)).toEqual(["已工作 3s · 读取 1 个文件", "已工作 7s"]);
-    expect(groupTitle(outer)).toBe("已工作 10s");
+    expect(inner(b).map(groupTitle)).toEqual(["已工作 3 秒 · 读取 1 个文件", "已工作 7 秒"]);
+    expect(groupTitle(outer)).toBe("已工作 10 秒");
   });
 
   it("live: the last run is the live one with its own clock from the narration before it; earlier runs are done", () => {
     const b = blocks(turn(), true);
-    // the latest words are in the slot: no narration is left in the summary, so it holds the steps directly
     expect(topSteps(b)).toEqual(["n1"]);
-    expect(groups(b)[0].children.map(shape)).toEqual(["th1", "t1", "t2", "th2", "t3"]);
+    expect(groups(b)[0].children.map(shape)).toEqual([["th1", "t1"], ["t2", "th2", "t3"]]);
     const more = blocks([...turn(), say("n2", "Tests pass; one more check.", 9500), ...tool("t4", "Bash", 10_000)], true);
     expect(topSteps(more)).toEqual(["n2"]);
     expect(groups(more)[0].live).toBe(true);
-    expect(groups(more)[0].children.map(shape)).toEqual([["th1", "t1"], "n1", ["t2", "th2", "t3", "t4"]]);
-    expect(inner(more).map((g) => g.live)).toEqual([false, true]);
-    expect(inner(more)[1].startedAt).toBe(T0 + 3000);
-    expect(groupTitle(inner(more)[1])).toBe("正在工作…");
+    expect(groups(more)[0].children.map(shape)).toEqual([["th1", "t1"], "n1", ["t2", "th2", "t3"], ["t4"]]);
+    expect(inner(more).map((g) => g.live)).toEqual([false, false, true]);
+    expect(inner(more)[2].startedAt).toBe(T0 + 9500);
+    expect(groupTitle(inner(more)[2])).toBe("进行中");
+  });
+
+  it("keeps the same chronological boundaries live and after reload, even before a newer reply arrives (#7606)", () => {
+    const prefix = [...turn(), say("n2", "Tests pass.", 9500), ...tool("t4", "Bash", 10_000, 11_000)];
+    for (const live of [true, false]) {
+      const b = blocks(prefix, live);
+      expect(topSteps(b)).toEqual(["n2"]);
+      expect(groups(b)[0].children.map(shape)).toEqual([
+        ["th1", "t1"], "n1", ["t2", "th2", "t3"], ["t4"],
+      ]);
+      expect(inner(b).map((g) => [g.startedAt, g.durationMs, g.live])).toEqual([
+        [T0, 3000, false], [T0 + 3000, 6500, false], [T0 + 9500, 1500, live],
+      ]);
+      expect(groups(b)[0].durationMs).toBe(11_000);
+    }
+    const completed = blocks([...prefix, say("final", "Done.", 12_000)]);
+    expect(groups(completed)[0].children.map(shape)).toEqual([["th1", "t1"], "n1", ["t2", "th2", "t3"], "n2", ["t4"]]);
+    expect(folded(completed, "n2")).toBe(true);
   });
 
   it("live, with the latest words after the last run: that run is over, the outer line still works", () => {
@@ -254,9 +313,59 @@ describe("the timeline inside a summary", () => {
     expect(inner(b).map((g) => g.live)).toEqual([false, false, true]);
   });
 
+  it.each([true, false])("places interleaved narration once inside open work (live: %s)", (live) => {
+    const s = segments(turn())[0];
+    const draw = (open: boolean, streaming = false) =>
+      workBlocks(exchangeSteps(s), { live, interrupted: !live, streaming, turnStart: s.user?.ts, isOpen: () => open });
+    const collapsed = draw(false);
+    expect(topSteps(collapsed)).toEqual(["n1"]);
+    expect(folded(collapsed, "n1")).toBe(false);
+    const expanded = draw(true);
+    expect(topSteps(expanded)).toEqual([]);
+    expect(groups(expanded)[0].children.map(shape)).toEqual([["th1", "t1"], "n1", ["t2", "th2", "t3"]]);
+    expect(draw(true, true)).toEqual(expanded);
+    expect(workBlocks(exchangeSteps(s), { live: false, isOpen: () => true })).toEqual(
+      workBlocks(exchangeSteps(s), { live: false }),
+    );
+  });
+
+  it.each([true, false])("uses the interrupted turn's own boundary when a result arrives late (next turn: %s)", (nextTurn) => {
+    const items = [
+      user("u1", 0), ...tool("t1", "Read", 1000), say("n1", "Found it.", 2000),
+      mk("assistant", "tool_use", 3000, { id: "check", tool_name: "Bash", tool_use_id: "check" }),
+      mk("assistant", "notice", 4000, { text: "Interrupted" }),
+      ...(nextTurn ? [user("u2", 5000, "Next question.")] : []),
+      mk("user", "tool_result", 6000, { tool_use_id: "check", text: "Stopped." }),
+    ];
+    const s = chatLines(items).find((line) => line.kind === "segment")!.seg;
+    const nodes = workBlocks(exchangeSteps(s), { live: false, interrupted: s.cut, isOpen: () => true });
+    expect(topSteps(nodes)).toEqual(nextTurn ? [] : ["n1"]);
+    expect(folded(nodes, "n1")).toBe(nextTurn);
+  });
+
   it("without intermediate narration the summary keeps its steps directly (cindy's single level)", () => {
     const b = blocks([user("u1", 0), think("th1", 1000), ...tool("t1", "Bash", 2000), ...tool("t2", "Read", 3000), say("final", "Done.", 4000)]);
     expect(groups(b)[0].children.map(shape)).toEqual(["th1", "t1", "t2"]);
+  });
+
+  it.each([false, true])("summarizes work after the only visible reply with earlier work present: %s", (earlierWork) => {
+    const seg = segments([user("u1", 0), ...(earlierWork ? tool("t1", "Bash", 1000) : []),
+      say("reply", "Checked.", 2000), ...tool("t2", "Read", 3000, 5000, { file_path: "/example.txt" })])[0];
+    const draw = (live: boolean, streaming = false) => workBlocks(exchangeSteps(seg), { live, streaming, turnStart: seg.user?.ts, identity: seg.id });
+    const running = draw(true);
+    const [outer] = groups(running);
+    expect(topSteps(running)).toEqual(["reply"]);
+    expect(outer.children.map(shape)).toEqual(earlierWork ? [["t1"], ["t2"]] : ["t2"]);
+    expect(outer).toMatchObject({ live: true, startedAt: T0, durationMs: 5000 });
+    const [done] = groups(draw(false));
+    expect(done).toMatchObject({ id: outer.id, live: false, startedAt: outer.startedAt, durationMs: outer.durationMs });
+    expect(done.children.map(shape)).toEqual(outer.children.map(shape));
+    const streamed = draw(true, true);
+    const [streamGroup] = groups(streamed);
+    expect(topSteps(streamed)).toEqual([]);
+    expect(streamGroup).toMatchObject({ id: outer.id, startedAt: T0, durationMs: 5000 });
+    expect(streamGroup.children.map(shape)).toEqual(earlierWork ? [["t1"], "reply", ["t2"]] : ["reply", ["t2"]]);
+    expect(groups(streamGroup.children).at(-1)).toMatchObject({ live: true, startedAt: T0 + 2000, durationMs: 3000 });
   });
 
   it("narration only: the words, no inner group", () => {
@@ -296,13 +405,12 @@ describe("the timeline inside a summary", () => {
     const before = turn();
     const more = [say("n2", "More.", 9500), ...tool("t4", "Bash", 10_000)];
     const final = say("final", "Done.", 11_000);
-    // no narration in the summary yet (n1 is in the slot): one level
     const first = draw(before, true);
     const running = draw([...before, ...more], true);
     const done = draw([...before, ...more, final], false);
     for (const b of [first, running, done]) expect(groups(b)[0].id).toBe(`work-turn-${identity}`);
-    expect(inner(first)).toEqual([]);
-    expect(inner(running).map((g) => g.id)).toEqual(inner(done).slice(0, 2).map((g) => g.id));
+    expect(inner(first).map((g) => g.id)).toEqual(inner(running).slice(0, 2).map((g) => g.id));
+    expect(inner(running).map((g) => g.id)).toEqual(inner(done).map((g) => g.id));
     // an inner group is known by its first step, as a group always was
     expect(inner(done)[0].id).toBe(groups(blocks(before.slice(0, 4)))[0].id);
     expect(new Set(inner(done).map((g) => g.id)).size).toBe(inner(done).length);
@@ -437,7 +545,7 @@ describe("titles and plans", () => {
     const b = blocks([user("u1", 0), ...tool("r1", "Read", 1000, undefined, { file_path: "/a.ts" }), ...tool("r2", "Read", 2000, undefined, { file_path: "/b.ts" }), ...tool("r3", "Read", 2500, undefined, { file_path: "/a.ts" }), ...tool("g", "Grep", 3000, undefined, { pattern: "x" }), say("a", "看完了。", 65_000)]);
     const [g] = groups(b);
     expect(explorationSummary(g)).toBe("读取 2 个文件 · 搜索 1 次");
-    expect(groupTitle(g)).toBe("已工作 1m 5s · 读取 2 个文件 · 搜索 1 次");
+    expect(groupTitle(g)).toBe("已工作 1 分 5 秒 · 读取 2 个文件 · 搜索 1 次");
   });
 
   it("one that updated its plan does not, the update drawn as a row or as the card (#5156)", () => {
@@ -445,40 +553,64 @@ describe("titles and plans", () => {
     const read = (id: string, at: number) => tool(id, "Read", at, undefined, { file_path: `/${id}.ts` });
     const g = groups(blocks([user("u1", 0), ...read("r1", 1000), ...tool("p", "TodoWrite", 1500, undefined, todos), ...read("r2", 2000), say("a", "好。", 6000)]))[0];
     expect(explorationSummary(g)).toBe("");
-    expect(groupTitle(g)).toBe("已工作 6s");
+    expect(groupTitle(g)).toBe("已工作 6 秒");
     const one = groups(blocks([user("u1", 0), ...read("r1", 1000), ...tool("p", "TodoWrite", 1500, undefined, { todos: todos.todos.slice(0, 1) }), say("a", "好。", 6000)]))[0];
-    expect(groupTitle(one)).toBe("已工作 6s");
+    expect(groupTitle(one)).toBe("已工作 6 秒");
   });
 
   it("one that ran a command does not", () => {
     const g = groups(blocks([user("u1", 0), ...tool("r1", "Read", 1000, undefined, { file_path: "/a.ts" }), ...tool("b", "Bash", 2000), say("a", "好。", 6000)]))[0];
-    expect(groupTitle(g)).toBe("已工作 6s");
+    expect(groupTitle(g)).toBe("已工作 6 秒");
   });
 
-  it("formats durations like cindy's formatSessionDuration: short units under an hour, the language's from one", () => {
-    expect(workDuration(0)).toBe("1s");
-    expect(workDuration(Number.NaN)).toBe("1s");
-    expect(workDuration(6062)).toBe("6s");
-    expect(workDuration(59_499)).toBe("59s");
-    expect(workDuration(65_000)).toBe("1m 5s");
-    expect(workDuration(120_000)).toBe("2m");
-    expect(workDuration(3_599_000)).toBe("59m 59s");
+  it("formats durations like cindy's formatSessionDuration, in the language's own units: seconds, then minutes, then hours and days", () => {
+    expect(workDuration(0)).toBe("1 秒");
+    expect(workDuration(Number.NaN)).toBe("1 秒");
+    expect(workDuration(6062)).toBe("6 秒");
+    expect(workDuration(59_499)).toBe("59 秒");
+    expect(workDuration(65_000)).toBe("1 分 5 秒");
+    expect(workDuration(120_000)).toBe("2 分钟");
+    expect(workDuration(3_599_000)).toBe("59 分 59 秒");
     expect(workDuration(3_600_000)).toBe("1 小时 0 分");
     expect(workDuration(3_900_000)).toBe("1 小时 5 分");
     expect(workDuration(93_900_000)).toBe("1 天 2 小时 5 分");
     expect(workDuration(86_400_000)).toBe("1 天 0 小时 0 分");
   });
 
-  it("reads as cindy's running status bar with its options: from 0s, the seconds always kept under an hour (#5312)", () => {
-    expect(workDuration(0, TICKING_DURATION)).toBe("0s");
-    expect(workDuration(59_000, TICKING_DURATION)).toBe("59s");
-    expect(workDuration(60_000, TICKING_DURATION)).toBe("1m 0s");
-    expect(workDuration(65_000, TICKING_DURATION)).toBe("1m 5s");
+  it("reads as cindy's running status bar with its options: from zero seconds, the seconds always kept under an hour (#5312)", () => {
+    expect(workDuration(0, TICKING_DURATION)).toBe("0 秒");
+    expect(workDuration(59_000, TICKING_DURATION)).toBe("59 秒");
+    expect(workDuration(60_000, TICKING_DURATION)).toBe("1 分 0 秒");
+    expect(workDuration(65_000, TICKING_DURATION)).toBe("1 分 5 秒");
     expect(workDuration(3_600_000, TICKING_DURATION)).toBe("1 小时 0 分");
   });
 
   it("a group without its times is Work details", () => {
     expect(groupTitle({ kind: "group", id: "g", children: [], live: false })).toBe("工作过程");
+  });
+
+  it("identifies a nested run that contains only thinking steps (#20097)", () => {
+    const thinkingOnly: WorkGroupNode = {
+      kind: "group", id: "think-run", live: false, clock: "run", durationMs: 1000,
+      children: [{ kind: "step", step: { kind: "thinking", id: "th#0", item: think("th") } }],
+    };
+    const withTool: WorkGroupNode = {
+      kind: "group", id: "tool-run", live: false, clock: "run", durationMs: 1000,
+      children: [
+        { kind: "step", step: { kind: "thinking", id: "th#0", item: think("th") } },
+        { kind: "step", step: { kind: "tool", id: "t1", use: { id: "t1", seq: 1, role: "assistant", kind: "tool_use", tool_name: "Bash", tool_use_id: "t1", tool_input: {} }, images: [] } },
+      ],
+    };
+    const withText: WorkGroupNode = {
+      kind: "group", id: "text-run", live: false, clock: "run", durationMs: 1000,
+      children: [{ kind: "step", step: { kind: "text", id: "tx#0", item: say("tx", "narration") } }],
+    };
+    const liveThinking: WorkGroupNode = { ...thinkingOnly, live: true };
+    expect(isThinkingOnlyGroup(thinkingOnly)).toBe(true);
+    expect(isThinkingOnlyGroup(withTool)).toBe(false);
+    expect(isThinkingOnlyGroup(withText)).toBe(false);
+    // A live thinking run keeps the live "Working…" capsule label, not the static thinking title.
+    expect(isThinkingOnlyGroup(liveThinking)).toBe(false);
   });
 
   it("keeps every plan update in the manual trace, while planCardStep picks the latest list of two or more for the card", () => {
@@ -604,5 +736,38 @@ describe("workLineStyle (#1614)", () => {
     expect(workLineStyle(undefined, true)).toBe("assistant");
     expect(workLineStyle(false, false)).toBe("agents");
     expect(workLineStyle(undefined, undefined)).toBe("agents");
+  });
+});
+
+describe("a tool call's own elapsed time (#8163)", () => {
+  const stepOf = (startAt?: number, endAt?: number): ToolStep => {
+    const use = mk("assistant", "tool_use", startAt, { id: "c1", tool_name: "Bash", tool_use_id: "tu-c1", tool_input: { command: "npm test" } });
+    const result = endAt !== undefined ? mk("user", "tool_result", endAt, { id: "c1-r", tool_use_id: "tu-c1", text: "ok" }) : undefined;
+    return { kind: "tool", id: use.id, use, ...(result ? { result } : {}), images: [] };
+  };
+
+  it("measures the span purely from the call and result timestamps", () => {
+    expect(toolDurationMs(stepOf(1000, 5000))).toBe(4000);
+    expect(toolDurationLabel(stepOf(1000, 5000))).toBeNull();
+    expect(toolDurationLabel(stepOf(0, 29_999))).toBeNull();
+    expect(toolDurationLabel(stepOf(0, 30_000))).toBe("30 秒");
+    expect(toolDurationLabel(stepOf(0, 252_000))).toBe("4 分 12 秒");
+    // the same formatter as the group total, including its rounding to whole seconds
+    expect(toolDurationLabel(stepOf(0, 65_400))).toBe("1 分 5 秒");
+  });
+
+  it("omits a sub-second span and a call without a reliable end", () => {
+    expect(toolDurationMs(stepOf(1000, 1400))).toBe(400);
+    expect(toolDurationLabel(stepOf(1000, 1400))).toBeNull();
+    expect(toolDurationMs(stepOf(1000))).toBeNull();
+    expect(toolDurationLabel(stepOf(1000))).toBeNull();
+  });
+
+  it("treats an inverted or unparseable pair as no duration, never as a guessed span", () => {
+    expect(toolDurationMs(stepOf(5000, 1000))).toBeNull();
+    expect(toolDurationLabel(stepOf(5000, 1000))).toBeNull();
+    const noStart = stepOf(undefined, 5000);
+    expect(toolDurationMs(noStart)).toBeNull();
+    expect(toolDurationLabel(noStart)).toBeNull();
   });
 });

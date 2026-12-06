@@ -8,8 +8,11 @@ package extwire
 
 import (
 	"encoding/json"
+	"fmt"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Routes are the routes the manager answers (net/http patterns): the hub relays each request on them to the manager
@@ -18,6 +21,16 @@ import (
 var Routes = []string{
 	"/api/v1/extensions",
 	"/api/v1/extensions/",
+	"GET " + webBundlePath,
+	"POST " + webBundlePath + "/review",
+	"POST " + webBundlePath + "/authorize",
+	"POST " + webBundlePath + "/revoke",
+	"GET " + webBundleRuntimePath + "/payload",
+	"POST " + webBundleRuntimePath + "/actions/{action}",
+	"/api/v1/extensions/-/web-shells",
+	RouteThemeTokens,
+	RouteWebSurfaces,
+	RouteWebSurfacePayload,
 	"/api/v1/admin/extensions",
 	"/api/v1/admin/extensions/",
 	"/api/v1/plugins",
@@ -27,10 +40,21 @@ var Routes = []string{
 	"/api/v1/bots/",
 	"/api/v1/channels/{id}/bind",
 	"/api/v1/mail/",
+	"GET /api/v1/settings/inbox-twin",
+	"PUT /api/v1/settings/inbox-twin",
 	"/api/v1/imessage",
 	"/api/v1/imessage/",
 	"/api/v1/agents",
 	"/api/v1/agents/",
+	// The concrete Agents patterns also let scoped devices authorize against the hub's real relay mux.
+	"GET /api/v1/agents",
+	"GET /api/v1/agents/accounts/{source}/{accountId}/avatar",
+	"GET /api/v1/agents/sessions",
+	"GET /api/v1/agents/sessions/{id}",
+	"GET /api/v1/agents/sessions/{id}/messages",
+	"GET /api/v1/agents/sessions/{id}/avatar",
+	"POST /api/v1/agents/sessions/{id}/messages",
+	"POST /api/v1/agents/sessions/{id}/read",
 	"/api/v1/messaging",
 	"/api/v1/messaging/",
 	"/api/v1/devices/{id}/widgets",
@@ -40,11 +64,24 @@ var Routes = []string{
 	"/api/v1/machines/{mid}/browser/",
 	"/api/v1/machines/{mid}/iphone",
 	"/api/v1/machines/{mid}/iphone/",
+	"/api/v1/machines/{mid}/cloud",
+	"/api/v1/machines/{mid}/cloud/",
+	"/api/v1/machines/{mid}/code-intel",
+	"/api/v1/machines/{mid}/code-intel/",
+	"/api/v1/machines/{mid}/desktop", // a Linux desktop's VNC (#18142)
 	"/api/v1/iphone",
 	"/api/v1/iphone/",
 	"/api/v1/error-reports",
 	"/api/v1/subscriptions",
 	"/api/v1/subscriptions/",
+	"/api/v1/text-lookup",
+	"/api/v1/text-lookup/",
+	"/api/v1/avatars/",   // AvatarsRoute
+	"/api/v1/map-tiles",  // MapTilesRoute
+	"/api/v1/map-tiles/", // MapTileRoute
+	// A Feishu document for the native reader, read through the manager's lark-cli (feature lark_docs, #22873). A Lark
+	// gateway extension that takes the lark prefix answers it instead (migratablePrefixes).
+	"GET /api/v1/lark/raw/documents/read",
 }
 
 // KeptRoutes are GET routes whose last answer the hub keeps and gives while the manager is away, so the apps keep
@@ -57,21 +94,26 @@ var KeptRoutes = []string{
 	"/api/v1/extensions/-/widgets",
 	"/api/v1/extensions/-/shortcuts",
 	"/api/v1/extensions/-/triage-templates",
+	"/api/v1/extensions/-/web-shells",
+	"/api/v1/extensions/-/notification-categories",
 }
 
 // Headers the hub sets on a relayed request: who asked, as its auth found it. Any the client sent are dropped.
 const (
-	HeaderHub        = "X-Persona-Hub"
-	HeaderDevice     = "X-Persona-Device"      // the device token's id ("" for the master token)
-	HeaderDeviceName = "X-Persona-Device-Name" // its name
-	HeaderRole       = "X-Persona-Role"        // full | answer | extension | …
-	HeaderPaired     = "X-Persona-Paired"      // "1": a pairing token, not one of the user's own signed-in apps
-	HeaderExtension  = "X-Persona-Extension"   // an extension token's extension
-	HeaderScopes     = "X-Persona-Scopes"      // its scopes, comma-separated
-	HeaderOwner      = "X-Persona-Owner"       // "1": the master token over loopback (installing runs code here)
-	HeaderAdmin      = "X-Persona-Admin"       // "1": a signed-in admin session (the admin UI's routes)
-	HeaderRemote     = "X-Persona-Remote"      // the caller's address
-	HeaderLang       = "X-Persona-Lang"        // the language the hub would answer it in
+	HeaderHub            = "X-Persona-Hub"
+	HeaderClient         = "X-Persona-Client"          // sanitized client platform/version ("web/1", "ios-app/3.0+400", …)
+	HeaderUIPlatform     = "X-Persona-UI-Platform"     // the platform in the hub's kept UI list key
+	HeaderDevice         = "X-Persona-Device"          // the device token's id ("" for the master token)
+	HeaderDeviceName     = "X-Persona-Device-Name"     // its name
+	HeaderRole           = wire.HeaderRole             // full | answer | extension | … (the Go SDK has it too)
+	HeaderPaired         = "X-Persona-Paired"          // "1": a pairing token, not one of the user's own signed-in apps
+	HeaderExtension      = "X-Persona-Extension"       // an extension token's extension
+	HeaderScopes         = "X-Persona-Scopes"          // its scopes, comma-separated
+	HeaderOwner          = "X-Persona-Owner"           // "1": the master token over loopback (installing runs code here)
+	HeaderAdmin          = "X-Persona-Admin"           // "1": a signed-in admin session (the admin UI's routes)
+	HeaderRemote         = "X-Persona-Remote"          // the caller's address
+	HeaderLoopbackOrigin = "X-Persona-Loopback-Origin" // loopback http://<host>:<port> origin, set only by the hub for local plaintext requests
+	HeaderLang           = wire.HeaderLang             // the language the hub would answer it in
 )
 
 // Hub → manager.
@@ -79,7 +121,8 @@ const (
 	// MethodAuthorize: Authorize → Authorized. An extension's token on one of the hub's own routes: the manager made
 	// the token and says whose it is and whether its scopes open the route.
 	MethodAuthorize = "extensions.authorize"
-	// EventEmit: Emit, one-way: something the hub saw that the extensions subscribe to (agent.finished, agent.needs_you).
+	// EventEmit: Emit, one-way: something the hub saw that the extensions subscribe to (agent.finished, agent.needs_you,
+	// agent.changed).
 	EventEmit = "extensions.emit"
 	// EventErrorReports: ErrorReports, one-way: the hub's own errors (its log's error lines, panics it recovered),
 	// sent only while the report's features have error_reports; the manager scrubs them like the apps' and gives
@@ -89,10 +132,17 @@ const (
 	MethodHubCall = "extensions.hub_call"
 )
 
+var (
+	AuthorizeMethod = buswire.Method[Authorize, Authorized]{Name: MethodAuthorize}
+	HubCallMethod   = buswire.Method[HubCall, HubCallResult]{Name: MethodHubCall}
+)
+
 // What the hub's own features ask of the manager (HubCall.Method).
 const (
 	// HubGitHubLogin: {} → {login}: the GitHub connector's signed-in login (the persona tiers).
 	HubGitHubLogin = "github_login"
+	// HubExtensionAuthLoopbackCallback: LoopbackAuthCallbackParams → LoopbackAuthCallbackResult.
+	HubExtensionAuthLoopbackCallback = "extension_auth_loopback_callback"
 )
 
 // Manager → hub.
@@ -131,6 +181,44 @@ type Authorized struct {
 	Name      string   `json:"name,omitempty"`
 	Scopes    []string `json:"scopes,omitempty"`
 	Scope     string   `json:"scope,omitempty"`
+	// Owner is the token's Assistant's current trust verdict, if reported.
+	Owner OwnerVerdict `json:"owner,omitzero"`
+}
+
+// OwnerVerdict retains all three states of the optional JSON owner boolean.
+type OwnerVerdict uint8
+
+const (
+	OwnerUnreported OwnerVerdict = iota // a legacy reply or an unknown token
+	OwnerThirdParty                     // owner: false
+	OwnerConfirmed                      // owner: true
+)
+
+func (v OwnerVerdict) MarshalJSON() ([]byte, error) {
+	switch v {
+	case OwnerUnreported:
+		return []byte("null"), nil
+	case OwnerThirdParty:
+		return []byte("false"), nil
+	case OwnerConfirmed:
+		return []byte("true"), nil
+	default:
+		return nil, fmt.Errorf("invalid extension owner verdict %d", v)
+	}
+}
+
+func (v *OwnerVerdict) UnmarshalJSON(data []byte) error {
+	switch string(data) {
+	case "null":
+		*v = OwnerUnreported
+	case "false":
+		*v = OwnerThirdParty
+	case "true":
+		*v = OwnerConfirmed
+	default:
+		return fmt.Errorf("extension owner verdict must be a boolean")
+	}
+	return nil
 }
 
 // Emit is EventEmit's params.
@@ -150,6 +238,18 @@ type HubCall struct {
 	Params json.RawMessage `json:"params,omitempty"`
 }
 
+// HubCallResult is the JSON reply selected by HubCall.Method. Each nested method
+// keeps its own result shape and the bus carries it without an extra envelope.
+type HubCallResult json.RawMessage
+
+func (r HubCallResult) MarshalJSON() ([]byte, error) {
+	return json.RawMessage(r).MarshalJSON()
+}
+
+func (r *HubCallResult) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(r).UnmarshalJSON(data)
+}
+
 // Report is EventReport's params.
 type Report struct {
 	// Features are the extensions' features the apps see beside the hub's (hello, health).
@@ -163,12 +263,51 @@ type Report struct {
 	// Looks are the looks of the extensions that are on (docs/extensions/extensions.md "Avatars"), with their files: the hub serves
 	// them as persona packages beside its own.
 	Looks []LookPackage `json:"looks,omitempty"`
+	// WebShells are lightweight descriptors of enabled extensions' static Web/Desktop shells (docs/extensions/extensions.md "Web shells", #15396).
+	// File bytes stay out of Report to remain well below bus.MaxMessage; the hub fetches a bundle on demand via HubWebShellBundle.
+	WebShells []WebShellRef `json:"web_shells,omitempty"`
 	// BotIdentities identify enabled bots for cross-manager conflict warnings. Never include credentials.
 	BotIdentities []BotIdentity `json:"bot_identities,omitempty"`
 	// EventsDeclared: APIs carry the types each extension declares for api.broadcast (APIPrefix.Events), and the hub
 	// passes the manager's messages of those types only. An older manager's report has none: the hub cannot tell its
 	// extensions' types, and passes any type but its own from it.
 	EventsDeclared bool `json:"events_declared,omitempty"`
+	// PushGradingDeclared: PushGradingExtensions lists every enabled, compatible extension on this manager currently
+	// granted the push.grading scope. The hub prunes any stored push grading layer of this manager whose extension is
+	// absent, so disabling, uninstalling or dropping the scope restores the owner's settings. Older managers omit this
+	// flag and their layers are left untouched across rolling upgrades.
+	PushGradingDeclared   bool     `json:"push_grading_declared,omitempty"`
+	PushGradingExtensions []string `json:"push_grading_extensions,omitempty"`
+	// Modules are the approved installed extensions that supply a module (modapi.ExtensionModules, #16254), each
+	// with whether it supplies module.<id> now. The hub reads them from the default manager only, while it is connected
+	// and its hello carries the modules marker: On adds module.<id> to the features, !On removes the built-in module's
+	// flag of the same id (the installed provider decides). An older manager sends none, and an older hub ignores them.
+	Modules []ModuleProvider `json:"modules,omitempty"`
+	// InboxAgentPrefixesDeclared: InboxAgentPrefixes lists the active trigger prefixes configured on this manager's
+	// Lark extension (empty falls back to "/agent"). InboxAgentPrefixesUnreadable means extension settings could not
+	// be loaded or parsed, so restricted inbox replies targeting this manager fail closed. Older managers omit
+	// InboxAgentPrefixesDeclared and fall back to "/agent" at the hub.
+	InboxAgentPrefixesDeclared   bool     `json:"inbox_agent_prefixes_declared,omitempty"`
+	InboxAgentPrefixes           []string `json:"inbox_agent_prefixes,omitempty"`
+	InboxAgentPrefixesUnreadable bool     `json:"inbox_agent_prefixes_unreadable,omitempty"`
+	// NotifyCategoriesDeclared: NotifyCategories lists every enabled extension's declared notification categories
+	// (contributes.notification_categories, #13402) with the owner's current contribution switch and the category's
+	// priority, titles in the manager's default language. The hub resolves POST /api/v1/notify's `category` against
+	// the report of the caller's manager: a switched-off category is muted, and the priority is the alert's default
+	// push level. An older manager omits both fields, so the hub checks categories neither and accepts them as today.
+	NotifyCategoriesDeclared bool                     `json:"notify_categories_declared,omitempty"`
+	NotifyCategories         []ExtensionAlertCategory `json:"notify_categories,omitempty"`
+}
+
+// ModuleID is a module's id (module.<id> is its flag).
+type ModuleID string
+
+// ModuleProvider is one approved installed extension's module in Report.Modules.
+type ModuleProvider struct {
+	// ID is the module's id (and the extension's).
+	ID ModuleID `json:"id"`
+	// On: the extension is enabled, every contribution the module needs is on, and the modules setting leaves it on.
+	On bool `json:"on"`
 }
 
 // BotIdentity is a platform's stable identifier, not a display name or an authentication token.
@@ -186,6 +325,42 @@ type LookPackage struct {
 	Files         map[string][]byte `json:"files"`
 }
 
+// WebShellRef is one extension's validated static Web/Desktop shell descriptor (metadata + content digest only).
+type WebShellRef struct {
+	Extension     string            `json:"extension"`
+	ExtensionName string            `json:"extension_name"`
+	Version       string            `json:"version"`
+	Item          wire.WebShellItem `json:"item"`
+	Digest        string            `json:"digest"`
+}
+
+// WebShellBundle is HubWebShellBundle's answer: the validated static files of one web shell.
+type WebShellBundle struct {
+	Extension     string            `json:"extension"`
+	ExtensionName string            `json:"extension_name"`
+	Version       string            `json:"version"`
+	Item          wire.WebShellItem `json:"item"`
+	Digest        string            `json:"digest"`
+	Files         map[string][]byte `json:"files"`
+}
+
+// WebShellView is an installed Web/Desktop shell entry as Web Settings lists it.
+type WebShellView struct {
+	Extension     string          `json:"extension"`
+	ExtensionName string          `json:"extension_name"`
+	Version       string          `json:"version"`
+	ID            wire.WebShellID `json:"id"`
+	Key           string          `json:"key"`
+	Name          string          `json:"name"`
+	Description   string          `json:"description,omitempty"`
+	Manager       string          `json:"manager,omitempty"`
+}
+
+// WebShellsResponse is the JSON answer of GET /api/v1/extensions/-/web-shells.
+type WebShellsResponse struct {
+	WebShells []WebShellView `json:"web_shells"`
+}
+
 // APIPrefix is one extension's part of the API. Receipts: the sends under it the hub keeps a receipt for, as for its
 // own (GET /api/v1/ops/{id}).
 type APIPrefix struct {
@@ -196,12 +371,16 @@ type APIPrefix struct {
 	Events []string `json:"events,omitempty"`
 }
 
-// MachineExtras is one machine's computer (Cua), browser (ego) and paired iPhones' (iphone) state, nil when not on.
+// MachineExtras is one machine's computer (Cua), browser (ego), paired iPhones' (iphone) and Linux desktop state, nil
+// when not on.
 type MachineExtras struct {
 	Computer json.RawMessage `json:"computer,omitempty"`
 	Browser  json.RawMessage `json:"browser,omitempty"`
 	IPhone   json.RawMessage `json:"iphone,omitempty"`
-	// ScreenPort: the computer's screen may be opened (the plugin cua or ego is on for it).
+	// Desktop: a Linux computer's VNC (#18142), while the screen-share module is on.
+	Desktop *proto.Desktop `json:"desktop,omitempty"`
+	// ScreenPort: the computer's screen may be opened (the plugin cua or ego is on for it, or it is a Linux computer
+	// whose loopback VNC answered while the screen-share module is on).
 	ScreenPort bool `json:"screen_port,omitempty"`
 }
 
@@ -221,10 +400,15 @@ const (
 	// HubSettingsTool: {machine_id, session_id, arguments} → {text}: persona_settings on one of them (the card is the
 	// hub's: the manager asks HubWaitInteraction).
 	HubSettingsTool = "settings.tool"
+	// HubClarificationTake: {proof} → ClarificationProof: consume a one-time,
+	// card/text/conversation-bound channel clarification proof before session.send_once.
+	HubClarificationTake = "approval_clarification.take"
 	// HubKBArchives, … see the routes.
 	// HubAudit: Audit → {}: a request of an extension's token the hub refused, for that extension's audit in its manager
 	// (plugin_audit). The manager takes the actions below only.
 	HubAudit = "audit"
+	// HubWebShellBundle: {extension, id} → WebShellBundle: read one validated web shell's static bundle on demand.
+	HubWebShellBundle = "web_shell.bundle"
 )
 
 // What the hub records with HubAudit (Audit.Action).
@@ -262,10 +446,29 @@ const (
 	// once what the token has open through it (the calls and WebSockets on the relay streams to the manager), as for a
 	// revoked device.
 	HubTokenRevoked = "extensions.token_revoked"
+	// HubMachinesPairLink: {extension, request} → wire.MachinesPairLinkResult: creates a pending link computer (or
+	// re-issues a pairing code for an existing pending one) and returns a one-time persona://link?... URL.
+	HubMachinesPairLink = "machines.pair_link"
+	// HubMachinesStatus: {extension, request} → wire.MachinesStatusResult: returns the current connection and
+	// confirmation status of a computer.
+	HubMachinesStatus = "machines.status"
+	// HubViewLinkMint: {ttl_seconds?} → {token, expires_at}: mints a short-lived read-only view link token
+	// (jv_...) for owner-only private channel links; cannot be exchanged for a permanent credential.
+	HubViewLinkMint = "auth.view_link"
 )
 
 // MethodAccept: {id} → {}: the hub holds a request for the manager (a relayed route): it dials the relay with the id.
 const MethodAccept = "extensions.accept"
+
+var AcceptMethod = buswire.Method[Accept, buswire.None]{Name: MethodAccept}
+
+// RelayID identifies the pending extension relay.
+type RelayID string
+
+// Accept is the request to take a pending extension relay.
+type Accept struct {
+	ID RelayID `json:"id"`
+}
 
 // LooksGone is EventLooksGone's params: the removed extension's looks' ids.
 type LooksGone struct {

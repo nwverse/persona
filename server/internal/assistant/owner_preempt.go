@@ -5,7 +5,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -13,8 +12,10 @@ import (
 // #4926). A round the owner did not start (a supervision message, a scheduled task or follow-up, another
 // conversation's message, a task's notice) can sit behind a long foreground command for minutes. When the owner's own
 // message reaches a conversation on such a round, it carries interject_background whatever the setting says, so the
-// node moves the running command to the background and the model reads the owner at once. For a round the owner
-// started, the setting decides as before.
+// node moves the running command to the background and the model reads the owner at once. On a round of the
+// background supervisor the node first waits for the round's turn to end, up to 30 s, so the owner's message goes into
+// a process with every tool (node/assistant_round.go awaitRoundTurn); only past that does it preempt the round. For a
+// round the owner started, the setting decides as before.
 //
 // A mark per conversation says which message started the round it is on. It is set when the manager sends a
 // background message into a conversation not seen working (call), and it lasts as long as that round: every message
@@ -39,8 +40,8 @@ const backgroundRoundKeep = 24 * time.Hour
 // taken for a round that never ran, or ran and ended between two lists.
 const backgroundRoundStartWait = time.Minute
 
-// roundNotice is the mark's kind for a task's notice, which carries no message source of its own.
-const roundNotice = "notice"
+// roundNotice is the mark's kind for a task's notice.
+const roundNotice = proto.SourceNotice
 
 // backgroundRound is one conversation's mark.
 type backgroundRound struct {
@@ -54,28 +55,6 @@ type backgroundRound struct {
 type preemptBook struct {
 	mu     sync.Mutex
 	rounds map[string]backgroundRound // by conversation id
-}
-
-// backgroundRoundKind is the kind of round text with source starts when it is one the owner did not start, else "".
-// Persona continuing the owner's own work (a usage limit that reset, a wake for what it waits on) is not one, as it
-// is no background round in the apps ("Background rounds").
-func backgroundRoundKind(text string, source *proto.MessageSource) string {
-	if source == nil {
-		if in := prompts.ParseInjected(text); in != nil && in.Kind == proto.InjectedTaskNotice {
-			return roundNotice
-		}
-		return ""
-	}
-	switch source.Kind {
-	case proto.SourceSupervision, proto.SourceConversation, proto.SourcePatrol:
-		return source.Kind
-	case proto.SourceFollowup:
-		if in := prompts.ParseInjected(text); in != nil && (in.State == "limit_continue" || in.State == "wake") {
-			return ""
-		}
-		return source.Kind
-	}
-	return ""
 }
 
 // roundStart is an assistant.send read before it is sent: of kind ("" when it is no background message) to
@@ -168,9 +147,14 @@ func (s *Service) roundsSeen(list []proto.Session) {
 	}
 }
 
-// ownerPreempts: the owner's message is about to go to conversation id; whether the round there is one the owner did
-// not start, so the message carries interject_background. Read only: the mark stands for the owner's later messages
-// in the same round, and for this one sent again.
+func (s *Service) isBackgroundRound(id string) bool {
+	b := &s.preempt
+	b.mu.Lock()
+	m, ok := b.rounds[id]
+	b.mu.Unlock()
+	return ok && m.kind != "" && (m.running || time.Since(m.at) <= backgroundRoundStartWait)
+}
+
 func (s *Service) ownerPreempts(id string) bool {
 	b := &s.preempt
 	b.mu.Lock()

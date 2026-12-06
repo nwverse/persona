@@ -41,6 +41,11 @@ type testAssistant struct {
 // the hub has no database), and waits until the hub has its tools and its snapshot.
 func connectAssistant(t *testing.T, h *Hub, stores ...assistant.Store) *testAssistant {
 	t.Helper()
+	return connectAssistantWithModulesOff(t, h, nil, stores...)
+}
+
+func connectAssistantWithModulesOff(t *testing.T, h *Hub, modulesOff []string, stores ...assistant.Store) *testAssistant {
+	t.Helper()
 	if h.busStore() == nil {
 		h.bus.idents = &memIdents{}
 	}
@@ -52,7 +57,7 @@ func connectAssistant(t *testing.T, h *Hub, stores ...assistant.Store) *testAssi
 	if len(stores) > 0 {
 		store = stores[0]
 	}
-	return dialAssistantWithStore(t, h, srv.URL, false, store)
+	return dialAssistantWithModulesOff(t, h, srv.URL, false, store, modulesOff)
 }
 
 // dialAssistant runs the assistant against the hub at url with a new token, and waits as connectAssistant does.
@@ -63,6 +68,11 @@ func dialAssistant(t *testing.T, h *Hub, url string, schedule bool, opts ...func
 }
 
 func dialAssistantWithStore(t *testing.T, h *Hub, url string, schedule bool, store assistant.Store, opts ...func(*assistant.BusOptions)) *testAssistant {
+	t.Helper()
+	return dialAssistantWithModulesOff(t, h, url, schedule, store, nil, opts...)
+}
+
+func dialAssistantWithModulesOff(t *testing.T, h *Hub, url string, schedule bool, store assistant.Store, modulesOff []string, opts ...func(*assistant.BusOptions)) *testAssistant {
 	t.Helper()
 	tok, err := h.createBusToken(context.Background(), assistantwire.AssistantID, "助手")
 	if err != nil {
@@ -86,7 +96,7 @@ func dialAssistantWithStore(t *testing.T, h *Hub, url string, schedule bool, sto
 	}
 	bh := assistant.NewBusHub(o)
 	mgr, _ := managerDBOf(t, h) // taken now: a call of the assistant's that outlives the test never falls back to h.store
-	svc := assistant.New(assistant.Options{Hub: bh, Logf: logf, Devices: o.Devices, Store: func() assistant.Store {
+	svc := assistant.New(assistant.Options{Hub: bh, Logf: o.Logf, Devices: o.Devices, Store: func() assistant.Store {
 		switch {
 		case store != nil:
 			return store
@@ -95,7 +105,13 @@ func dialAssistantWithStore(t *testing.T, h *Hub, url string, schedule bool, sto
 		}
 		s, _ := h.store.(assistant.Store)
 		return s
-	}, KB: testKBOf(h)}) // the knowledge base a test gave it (kb_test.go)
+	}, KB: testKBOf(h), AgentDirs: testAgentDirsOf(h), ModulesOff: modulesOff}) // the knowledge base and hidden folders a test gave it
+	if d, ok := testAgentDirs.Load(h); ok {
+		d := d.(*hubAgentDirs)
+		d.mu.Lock()
+		d.changed = svc.HiddenAgentDirsChanged
+		d.mu.Unlock()
+	}
 	svc.SetExtensions(fakeExtOf(h)) // the extensions' tools, the manager's (faked)
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &testAssistant{svc: svc, bh: bh, stop: cancel, done: make(chan struct{}), token: tok}
@@ -228,6 +244,21 @@ func managerDB(t *testing.T, h *Hub) *db.DB {
 		t.Fatal("managerDB: not a hub from newBusHub")
 	}
 	return m
+}
+
+// clearAssistantSettings deletes every assistant setting (including assistant.task_owner_input,
+// assistant.task_turns, etc.) left behind by earlier tests sharing this process's dbtest database.
+// Using TakeSetting deletes the rows instead of storing JSON "null" tombstones, so readers that
+// distinguish absent keys from null values (such as default routines in loadSchedule) stay clean.
+func clearAssistantSettings(store *db.DB) {
+	ctx := context.Background()
+	var raw json.RawMessage
+	_, _ = store.TakeSetting(ctx, "assistant", &raw)
+	if vals, err := store.SettingsPrefix(ctx, "assistant."); err == nil {
+		for k := range vals {
+			_, _ = store.TakeSetting(ctx, k, &raw)
+		}
+	}
 }
 
 // testAssistants are the connected ones, by hub.

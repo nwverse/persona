@@ -31,19 +31,25 @@ type env struct {
 	// command runs a program and returns its combined output; passthrough runs one on this terminal.
 	command     func(name string, args ...string) (string, error)
 	passthrough func(name string, args ...string) error
-	now         func() time.Time
-	sleep       func(time.Duration)
+	// output runs a program and returns its stdout and stderr apart (the node's JSON commands).
+	output func(name string, args ...string) (stdout, stderr string, err error)
+	now    func() time.Time
+	sleep  func(time.Duration)
 	// wait is how long install waits for the link to come up (a setting).
 	wait time.Duration
 	// sshBin overrides the system ssh executable in tests; "" uses "ssh" from PATH.
 	sshBin string
+	// tray is the Windows tray's registry entries and process (tray.go).
+	tray trayControl
+	// smAppService optionally overrides launchctl detection of bundle-managed SMAppService agents in tests.
+	smAppService func(label string) bool
 }
 
 func newEnv() *env {
 	home, _ := os.UserHomeDir()
 	e := &env{home: home, goos: runtime.GOOS, uid: os.Getuid(), stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr,
 		getenv: identity.Getenv, exe: os.Executable, lookPath: exec.LookPath, now: time.Now, sleep: time.Sleep,
-		exists: func(p string) bool { _, err := os.Stat(p); return err == nil }, wait: 20 * time.Second}
+		exists: func(p string) bool { _, err := os.Stat(p); return err == nil }, wait: 20 * time.Second, tray: systemTray()}
 	if u, err := user.Current(); err == nil {
 		e.user = u.Username
 	}
@@ -55,6 +61,16 @@ func newEnv() *env {
 		cmd.Env = e.commandEnv()
 		out, err := cmd.CombinedOutput()
 		return strings.TrimSpace(string(out)), err
+	}
+	e.output = func(name string, args ...string) (string, string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, name, args...)
+		cmd.Env = e.commandEnv()
+		var stdout, stderr strings.Builder
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
 	}
 	e.passthrough = func(name string, args ...string) error {
 		cmd := exec.Command(name, args...)
@@ -97,8 +113,72 @@ func fileExists(p string) bool {
 	return err == nil
 }
 
+func (e *env) smAppServiceLoaded(label string) bool {
+	if e.goos != "darwin" {
+		return false
+	}
+	if e.smAppService != nil {
+		return e.smAppService(label)
+	}
+	out, err := e.command("launchctl", "print", e.linkLaunchdDomain()+"/"+label)
+	return err == nil && strings.Contains(out, "=")
+}
+
+func inAppBundle(path string) bool {
+	if path == "" {
+		return false
+	}
+	for dir := filepath.Dir(filepath.Clean(path)); ; {
+		base := filepath.Base(dir)
+		if len(base) > len(".app") && strings.HasSuffix(strings.ToLower(base), ".app") {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+}
+
+func symlinkExecutable(src, dst string) (changed bool, err error) {
+	if target, err := os.Readlink(dst); err == nil {
+		resolved := target
+		if !filepath.IsAbs(resolved) {
+			resolved = filepath.Join(filepath.Dir(dst), resolved)
+		}
+		if filepath.Clean(resolved) == filepath.Clean(src) {
+			return false, nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return false, err
+	}
+	tmp := dst + ".tmp." + strconv.Itoa(os.Getpid())
+	_ = os.Remove(tmp)
+	if err := os.Symlink(src, tmp); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	return true, nil
+}
+
+func placeExecutable(goos, src, dst string) (bool, error) {
+	if goos == "darwin" && inAppBundle(src) {
+		return symlinkExecutable(src, dst)
+	}
+	if err := copyExecutable(src, dst); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // installBinary puts this persona-link at ~/.persona/bin/persona-link, where the service runs it from, unless it is
-// that file already. copied says whether it had to.
+// that file already. When running from inside a macOS .app bundle, it maintains a thin symlink into the bundle instead
+// of copying the Mach-O binary out. copied says whether it had to update the destination.
 func (e *env) installBinary() (path string, copied bool, err error) {
 	self, err := e.exe()
 	if err != nil {
@@ -115,6 +195,13 @@ func (e *env) installBinary() (path string, copied bool, err error) {
 	}
 	if _, err := identity.PrepareHome(e.home); err != nil {
 		return "", false, err
+	}
+	if e.goos == "darwin" && inAppBundle(self) {
+		changed, err := symlinkExecutable(self, dst)
+		if err != nil {
+			return "", false, err
+		}
+		return dst, changed, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return "", false, err

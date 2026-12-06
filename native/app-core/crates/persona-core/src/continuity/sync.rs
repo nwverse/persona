@@ -64,7 +64,8 @@ pub struct Session {
 /// One fold being opened: how far its range reaches, the pages so far and the work they carried.
 #[derive(Debug, Default)]
 struct Opening {
-    through: i64,
+    through_seq: i64,
+    through_id: String,
     pages: u32,
     work: Vec<Item>,
 }
@@ -106,7 +107,7 @@ impl Session {
     pub fn received(&mut self, batch: Batch) -> Step {
         let backlog = batch.backlog;
         let gap = self.reducer.apply(batch);
-        self.verified = gap == Gap::None && (backlog || self.verified);
+        self.verified = gap == Gap::None && !self.reducer.is_reloading_history() && (backlog || self.verified);
         Step {
             gap: Some(gap),
             requests: self.settle(gap),
@@ -168,7 +169,7 @@ impl Session {
         // Android's catch-up rule (`HubChatRepository.catchUp`): a complete answer with nothing past the covered
         // point verifies the chat again, so a recovered fill restores what a gap cleared. An item beyond `covered`
         // means a live push overtook the page, which is not yet whole.
-        self.verified = gap == Gap::None && !self.overtaken();
+        self.verified = gap == Gap::None && !self.reducer.is_reloading_history() && !self.overtaken();
         self.fill_pages += 1;
         let progressed = self.reducer.covered() > covered_before || to_seq.is_some_and(|to| to > covered_before);
         // A late capped page whose range is already covered must not request the same position again.
@@ -196,6 +197,7 @@ impl Session {
     pub fn finish_fill(&mut self) {
         self.filling = false;
         self.fill_pages = 0;
+        self.reducer.clear_pending_reload();
     }
 
     /// The latest page fetched instead of filling.
@@ -267,11 +269,12 @@ impl Session {
         let Some(range) = &item.fold else {
             return Step::default();
         };
-        let (seq, through) = (item.seq, range.through_seq);
+        let (seq, through_seq, through_id) = (item.seq, range.through_seq, range.through_id.clone());
         self.openings.insert(
             id.to_owned(),
             Opening {
-                through,
+                through_seq,
+                through_id,
                 pages: 0,
                 work: Vec::new(),
             },
@@ -281,7 +284,7 @@ impl Session {
             requests: vec![Request::FetchRange {
                 fold_id: Some(id.to_owned()),
                 from_seq: seq,
-                through_seq: through,
+                through_seq,
             }],
         }
     }
@@ -298,13 +301,43 @@ impl Session {
         } else {
             fold_id.to_owned()
         };
+        // A response for the old range must not unfold over a fold that changed while the request was in flight.
+        // Drop its unpublished pages and restart from the fold's current bounds, leaving chat coverage untouched.
+        let restart = self.openings.get(&id).and_then(|opening| {
+            let item = self.reducer.find(&id).filter(|item| item.kind == "fold")?;
+            let range = item.fold.as_ref()?;
+            (range.through_seq != opening.through_seq || range.through_id != opening.through_id).then_some((
+                item.seq,
+                range.through_seq,
+                range.through_id.clone(),
+            ))
+        });
+        if let Some((from_seq, through_seq, through_id)) = restart {
+            self.openings.insert(
+                id.clone(),
+                Opening {
+                    through_seq,
+                    through_id,
+                    pages: 0,
+                    work: Vec::new(),
+                },
+            );
+            return Step {
+                gap: None,
+                requests: vec![Request::FetchRange {
+                    fold_id: Some(id),
+                    from_seq,
+                    through_seq,
+                }],
+            };
+        }
         let Some(opening) = self.openings.get_mut(&id) else {
             return Step::default();
         };
         let last = items.last().map(|i| i.seq);
         opening.work.extend(items);
         opening.pages += 1;
-        let through = opening.through;
+        let through_seq = opening.through_seq;
         if more
             && let Some(last) = last
             && opening.pages < MAX_RANGE_PAGES
@@ -314,7 +347,7 @@ impl Session {
                 requests: vec![Request::FetchRange {
                     fold_id: Some(id.clone()),
                     from_seq: last + 1,
-                    through_seq: through,
+                    through_seq,
                 }],
             };
         }
@@ -332,5 +365,84 @@ impl Session {
             }
             None => self.openings.clear(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lightweight_tip_reset_requests_latest_once_and_recovers_after_failed_reload() {
+        let mut session = Session::new();
+        let initial = Item::list_from_json(
+            r#"[{"id":"10#0","seq":10,"role":"user","kind":"text","text":"Hi"},{"id":"11#0","seq":11,"role":"assistant","kind":"text","text":"Hello"}]"#,
+        )
+        .unwrap();
+        let step = session.received(Batch {
+            items: initial,
+            history: Some("v1".into()),
+            from_seq: None,
+            to_seq: Some(11),
+            backlog: true,
+            has_more: Some(true),
+            more_after: false,
+        });
+        assert_eq!(step.gap, Some(Gap::None));
+        assert!(session.verified());
+
+        // Tip-reset requests FetchLatest once without clearing items or has_more, and marks session unverified.
+        let reset = session.received(Batch {
+            items: Vec::new(),
+            history: Some("v2".into()),
+            from_seq: Some(11),
+            to_seq: Some(11),
+            backlog: false,
+            has_more: None,
+            more_after: false,
+        });
+        assert_eq!(reset.gap, Some(Gap::Reload));
+        assert_eq!(reset.requests, vec![Request::FetchLatest { fold_work: true }]);
+        assert!(!session.verified());
+        assert_eq!(session.reducer().items().len(), 2);
+        assert_eq!(session.reducer().has_more(), Some(true));
+
+        // Duplicate tip-reset (even with backlog=true) while reload is in flight does not re-verify or re-request.
+        let dup = session.received(Batch {
+            items: Vec::new(),
+            history: Some("v2".into()),
+            from_seq: Some(11),
+            to_seq: Some(11),
+            backlog: true,
+            has_more: None,
+            more_after: false,
+        });
+        assert_eq!(dup.gap, Some(Gap::None));
+        assert!(dup.requests.is_empty());
+        assert!(!session.verified());
+
+        // Failed reload clears pending reload state so a subsequent tip-reset retries FetchLatest.
+        session.finish_fill();
+        let retry = session.received(Batch {
+            items: Vec::new(),
+            history: Some("v2".into()),
+            from_seq: Some(11),
+            to_seq: Some(11),
+            backlog: false,
+            has_more: None,
+            more_after: false,
+        });
+        assert_eq!(retry.gap, Some(Gap::Reload));
+        assert_eq!(retry.requests, vec![Request::FetchLatest { fold_work: true }]);
+
+        // Successful reload commits the new history and restores verified state.
+        let reloaded =
+            Item::list_from_json(r#"[{"id":"11#0","seq":11,"role":"assistant","kind":"text","text":"Updated"}]"#)
+                .unwrap();
+        session.reload(reloaded, Some("v2".into()), Some(11), true);
+        assert!(session.verified());
+        assert_eq!(session.reducer().history(), Some("v2"));
+        assert_eq!(session.reducer().has_more(), Some(true));
+        assert_eq!(session.reducer().items().len(), 1);
     }
 }

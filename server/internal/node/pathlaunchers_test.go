@@ -193,6 +193,8 @@ alias cc_alias="ls"
 cc_fn() { echo not claude; }
 `
 	list, _, settings, scripts := mergeLaunchers(asNodeIn(t, home, defs, launcherScript))
+	// pi, cursor-agent or agy installed on this machine are reported too; this test is about the script on PATH.
+	list = withoutInstalledWorkAgents(list)
 	if got := launcherNames(list); !slices.Equal(got, []string{"claude-demo:path"}) {
 		t.Fatalf("launchers %v", got)
 	}
@@ -286,12 +288,12 @@ func TestLauncherDetailMasksKeys(t *testing.T) {
 		Args: []string{"--settings", `{"env":{"ANTHROPIC_AUTH_TOKEN":"` + scriptKey + `"}}`, "--settings={\"apiKeyHelper\":\"x\"}", "--model", "claude-sonnet-4-5-20250929-long-model-id"},
 		Env:  map[string]string{"ANTHROPIC_CUSTOM_HEADERS": "x-api-key: abc123short\nx-source: dogfood", "HTTPS_PROXY": "http://me:pw-secret@proxy.example:3128"}})
 	out, _ := json.Marshal(d)
-	for _, secret := range []string{scriptKey, "abc123short", "pw-secret", "me:"} {
+	for _, secret := range []string{scriptKey, "abc123short", "pw-secret", "me:", "dogfood"} {
 		if strings.Contains(string(out), secret) {
 			t.Errorf("%s in %s", secret, out)
 		}
 	}
-	for _, kept := range []string{"x-source: dogfood", "claude-sonnet-4-5-20250929-long-model-id", "proxy.example:3128"} {
+	for _, kept := range []string{"x-source: •••", "claude-sonnet-4-5-20250929-long-model-id", "proxy.example:3128"} {
 		if !strings.Contains(string(out), kept) {
 			t.Errorf("%s gone from %s", kept, out)
 		}
@@ -386,5 +388,33 @@ func TestMaskingKeepsPaths(t *testing.T) {
 	}
 	if got := redactSecrets(`--settings "{\"env\":{\"ANTHROPIC_AUTH_TOKEN\":\"abc123short\"}}"`); strings.Contains(got, "abc123short") {
 		t.Errorf("escaped JSON: %q", got)
+	}
+}
+
+// The list says where a launcher script is (from ~) and what a shell launcher is, function or alias, for the hand-off
+// card that names what starts (#20563).
+func TestLauncherListSaysWhereAndWhatEachLauncherIs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeScript(t, filepath.Join(home, "bin", "claude-demo"), demoScript, 0o755)
+	defs := `export PATH="$HOME/bin:$PATH"
+_claude_launchers() { printf '%-26s%-40s%s\n' cfn https://gw.example.com glm-5; printf '%-26s%-40s%s\n' cboth https://gw.example.com glm-5; }
+cfn() { claude "$@"; }
+alias cal="ANTHROPIC_BASE_URL=https://gw.example.com claude --model m-1"
+alias cboth="ANTHROPIC_BASE_URL=https://gw.example.com claude --model m-1"
+`
+	list, _, _, _ := mergeLaunchers(asNodeIn(t, home, defs, launcherScript))
+	got := map[string]proto.Launcher{}
+	for _, l := range withoutInstalledWorkAgents(list) {
+		got[l.Name] = l
+	}
+	if l := got["claude-demo"]; l.Source != "path" || l.Path != "~/bin/claude-demo" || l.ShellKind != "" {
+		t.Errorf("script: %+v", l)
+	}
+	for name, want := range map[string]proto.LauncherShellKind{"cfn": proto.LauncherShellFunction, "cal": proto.LauncherShellAlias,
+		"cboth": proto.LauncherShellAlias} {
+		if l := got[name]; l.ShellKind != want || l.Path != "" {
+			t.Errorf("%s: %+v, want %s", name, l, want)
+		}
 	}
 }

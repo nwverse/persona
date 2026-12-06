@@ -2,11 +2,15 @@
 // blocked record does (the decision in #1643: gray out with the reason, never hide): failing and repairing ones are still
 // the hub's to retry. Choosing a grayed-out launcher shows how to fix it; "Try anyway" there picks it after all, as a
 // start with it that works clears the record. Pure: the dialog and the menus draw it.
+import { stripAnsi } from "./ansi";
 import { t } from "../i18n";
 import type { Launcher } from "./types";
 
 /** `LauncherHealth.kind` of a launcher a new terminal tab's shell can't run, though the login shell can (#1642). */
 export const NOT_IN_TERMINAL = "not_in_terminal";
+
+/** Neutral state/kind for a native sign-in channel that is not logged in on a computer. */
+export const NOT_LOGGED_IN = "not_logged_in";
 
 export interface LauncherBlock {
   /** The failure's class ("" when the record has none). */
@@ -25,6 +29,8 @@ export function blockReason(kind: string): string {
   switch (kind) {
     case NOT_IN_TERMINAL:
       return t("lib-launcher-health.not_in_terminal");
+    case NOT_LOGGED_IN:
+      return t("lib-launcher-health.not_logged_in");
     case "auth":
       return t("lib-launcher-health.auth");
     case "model_route":
@@ -38,13 +44,18 @@ export function blockReason(kind: string): string {
   }
 }
 
+/** True when a native launcher's health record is the neutral not_logged_in state (not a fault or block). */
+export function isLauncherNotLoggedIn(l: Pick<Launcher, "health"> | undefined): boolean {
+  return l?.health?.state === NOT_LOGGED_IN;
+}
+
 /** Why "New agent" grays the launcher out on the computer its list is for; null when it can be picked (never checked,
  *  working, or still retried / repaired by the hub; an older hub sends no health at all). */
 export function launcherBlock(l: Pick<Launcher, "health"> | undefined): LauncherBlock | null {
   const h = l?.health;
   if (!h || h.state !== "blocked") return null;
   const kind = h.kind ?? "";
-  const detail = h.error?.trim();
+  const detail = stripAnsi(h.error ?? "").trim(); // an older hub still sends the terminal's escapes
   const notInTerminal = kind === NOT_IN_TERMINAL;
   return {
     kind,

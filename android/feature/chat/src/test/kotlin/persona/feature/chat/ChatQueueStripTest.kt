@@ -1,17 +1,20 @@
 package persona.feature.chat
 
+import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
-import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -25,10 +28,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Test
 import persona.core.contracts.ImagePayload
+import persona.core.contracts.ProtocolCompatibility
 import persona.core.contracts.QueueEdit
 import persona.core.contracts.Session
+import persona.core.contracts.SessionCapabilities
 import persona.core.contracts.api.ChatAction
 import persona.core.contracts.api.ChatActionResult
 import persona.core.contracts.api.ChatActions
@@ -36,7 +42,11 @@ import persona.core.contracts.api.DraftUploadState
 import persona.core.contracts.api.HubCodedFailure
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.Tokens
 import persona.core.designsystem.R as DesignSystemR
+import persona.core.designsystem.resolve
+import persona.core.domain.contextSummary
+import persona.core.domain.hasContextTag
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35])
@@ -54,8 +64,19 @@ class ChatQueueStripTest {
         override suspend fun verify(session: Session, action: ChatAction): ChatActionResult = ChatActionResult.Done
         /** The photos the hub returns beside the queue (a Persona conversation's), by message. */
         var photos: List<List<ImagePayload>?> = emptyList()
-        override suspend fun editQueue(session: Session, keep: List<Int>): QueueEdit { kept += keep; return QueueEdit(session.queued.orEmpty(), photos) }
-        override suspend fun sendQueuedNow(session: Session) { refusal?.let { throw it }; sentNow++ }
+        var editFailure: Exception? = null
+        var gate: CompletableDeferred<Unit>? = null
+        override suspend fun editQueue(session: Session, keep: List<Int>): QueueEdit {
+            gate?.await()
+            editFailure?.let { throw it }
+            kept += keep
+            return QueueEdit(session.queued.orEmpty(), photos)
+        }
+        override suspend fun sendQueuedNow(session: Session) {
+            gate?.await()
+            refusal?.let { throw it }
+            sentNow++
+        }
     }
 
     private class Refusal(override val status: Int?, override val code: String?, message: String) : Exception(message), HubCodedFailure
@@ -92,7 +113,14 @@ class ChatQueueStripTest {
         assertTrue(sendNowFailure(Refusal(502, "node_unreachable", "rpc: connection closed"), res) != "rpc: connection closed")
     }
 
-    @Test fun sendNowAsksFirstThenGivesTheAgentItsQueue() {
+    /** The button keeps its name, speaks [words], and draws neither those words nor a dialog. */
+    private fun assertSendNowSpeaks(words: String) {
+        rule.onNodeWithText("立即发送").assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, words))
+        rule.onNodeWithText(words).assertDoesNotExist()
+        rule.onAllNodes(isDialog()).assertCountEquals(0)
+    }
+
+    @Test fun sendNowSendsAtOnePressWithNoDialog() {
         val queue = Queue()
         val notices = mutableListOf<String>()
         rule.setContent {
@@ -100,20 +128,22 @@ class ChatQueueStripTest {
                 ChatQueueStrip(claude, queue, ChatComposerState(), { notices += it }, {})
             }
         }
-        // Folded: the line and its Send Now, no rows.
+        // Folded: the line and its Send Now, no rows. One press sends; TalkBack still hears what the dialog said.
         rule.onNodeWithContentDescription("第 1 条：先跑测试").assertDoesNotExist()
+        assertSendNowSpeaks(res.getString(R.string.chat_queue_send_now_message))
         rule.onNodeWithText("立即发送").performClick()
-        rule.onNodeWithText("现在就发送排队的消息？").assertExists()
-        assertEquals(0, queue.sentNow)
-        rule.onNode(hasText("立即发送") and hasAnyAncestor(isDialog())).performClick()
         rule.waitForIdle()
         assertEquals(1, queue.sentNow)
         assertEquals(listOf("已立即发给 Agent"), notices)
+        rule.onAllNodes(isDialog()).assertCountEquals(0)
+        // Optimistic hide clears after the settle window when the hub snapshot did not change.
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+        rule.waitForIdle()
         queue.refusal = Refusal(409, "nothing_queued", "排队里已经没有消息了")
         rule.onNodeWithText("立即发送").performClick()
-        rule.onNode(hasText("立即发送") and hasAnyAncestor(isDialog())).performClick()
         rule.waitForIdle()
         assertEquals("排队里已经没有消息了", notices.last())
+        rule.onAllNodes(isDialog()).assertCountEquals(0)
     }
 
     @Test fun aMessageMovesUpOrDownFromItsSheet() {
@@ -127,6 +157,8 @@ class ChatQueueStripTest {
         rule.onNodeWithContentDescription("第 1 条：先跑测试").performClick()
         rule.onNodeWithText("上移").assertIsNotEnabled()
         rule.onNodeWithText("下移").assertIsEnabled().performClick()
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
         rule.waitForIdle()
         rule.onNodeWithContentDescription("第 2 条：再改 README").performClick()
         rule.onNodeWithText("上移").performClick()
@@ -161,6 +193,22 @@ class ChatQueueStripTest {
     // Persona's conversation (#4339 C6, iOS QueueStrip with `own`): the user's two messages, then one relayed from another conversation.
     private val persona = Session(machineId = "box", sessionId = "main", title = "Persona", assistant = true, status = "working",
         queued = listOf("顺便把下周三的会也挪到下午", "再查一下航班", "来自「早报」：会议纪要整理好了，要不要发给参会的人？"), queuedRelayed = 1)
+
+    @Test fun aQuietRelayInAnIdleChatShowsWhenItArrives() {
+        val idle = persona.copy(status = "idle", queued = listOf("来自「早报」（不唤醒）：备忘"), queuedRelayed = 1)
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(idle, Queue(), ChatComposerState(), {}, {}, initiallyExpanded = true)
+            }
+        }
+
+        rule.onNodeWithContentDescription("排队中 1 条，已展开").assertExists()
+        rule.onNodeWithContentDescription("还有 1 条别的对话在排队").performClick()
+        rule.onNodeWithText("来自「早报」：备忘").assertExists()
+        rule.onNodeWithText("随下一轮消息送达").assertExists()
+        rule.onNodeWithContentDescription("第 1 条：来自「早报」：备忘。随下一轮消息送达").assertExists()
+        rule.onNodeWithText("不唤醒", substring = true).assertDoesNotExist()
+    }
 
     @Test fun aRelayedMessageIsOnlyCopiedAndTheMovesStopAtTheUsersOwn() {
         assertEquals(listOf(QueueAction.Copy to true), queueActions(2, 2, steers = true))
@@ -206,21 +254,25 @@ class ChatQueueStripTest {
         rule.onNodeWithText("下移").assertIsNotEnabled()
         rule.onNodeWithText("上移").assertIsEnabled().performClick()
         rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+        rule.waitForIdle()
         rule.onNodeWithContentDescription("第 1 条：顺便把下周三的会也挪到下午").performClick()
         rule.onNodeWithText("删除").performClick()
         rule.waitForIdle()
         assertEquals(listOf(listOf(1, 0), listOf(1)), queue.kept)
         assertEquals("已从队列删除", notices.last())
-        // Send Now asks in Persona's words, then hands over the queue.
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+        rule.waitForIdle()
+        // Send Now hands over the queue at one press, speaking Persona's words and not the agent's (#7170).
+        assertSendNowSpeaks(res.getString(R.string.chat_queue_send_now_message_persona, "Persona"))
+        rule.onNodeWithText(res.getString(R.string.chat_queue_send_now_message)).assertDoesNotExist()
         rule.onNodeWithText("立即发送").performClick()
-        rule.onNodeWithText("Persona 会马上收到，不用等到下一步。它手头的这一步会停下，能转到后台的会在后台继续，然后带上你的消息重新开始。").assertExists()
-        rule.onNodeWithText("现在就把排队的消息发给 Agent。", substring = true).assertDoesNotExist()
-        rule.onNode(hasText("立即发送") and hasAnyAncestor(isDialog())).performClick()
         rule.waitForIdle()
         assertEquals(1, queue.sentNow)
+        rule.onAllNodes(isDialog()).assertCountEquals(0)
     }
 
-    // Seeing one's own queue is behaviour: Brief and Board show Persona's too, as their always-open strip without Send now.
+    // Seeing one's own queue is behaviour: Brief and Board show Persona's too, always open, with Send now on the title line (#20048).
     @Test fun briefAndBoardFoldTheRelayedOneBehindTheSummaryLine() {
         var style by mutableStateOf(AppStyle.Brief)
         val queue = Queue()
@@ -243,7 +295,7 @@ class ChatQueueStripTest {
                 rule.waitForIdle()
             }
             rule.onNodeWithContentDescription("第 3 条：来自「早报」：会议纪要整理好了，要不要发给参会的人？").assertDoesNotExist()
-            rule.onNodeWithText("立即发送").assertDoesNotExist()
+            rule.onNodeWithText("立即发送").assertExists()
             rule.onNodeWithContentDescription(summary).performClick()
             rule.waitForIdle()
             rule.onNodeWithContentDescription("第 3 条：来自「早报」：会议纪要整理好了，要不要发给参会的人？").assertExists()
@@ -255,6 +307,8 @@ class ChatQueueStripTest {
             rule.onNodeWithContentDescription("第 2 条：再查一下航班").performClick()
             rule.onNodeWithText("下移").assertIsNotEnabled()
             rule.onNodeWithText("上移").performClick()
+            rule.waitForIdle()
+            rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
             rule.waitForIdle()
         }
         assertEquals(listOf(listOf(1, 0), listOf(1, 0)), queue.kept)
@@ -304,17 +358,22 @@ class ChatQueueStripTest {
         val video = "<persona-file kind=\"video\" path=\"/tmp/take 1.mov\"/>"
         val context = "<persona-context kind=\"context\" title=\"Notes\">Keep [Image #9] literally</persona-context>"
         val words = "Check these screens $video\n$context"
-        state.restoreQueued("[Image #1] [Image #2]\n\n\n$words\n<attached_images>\npath: /tmp/first.jpg\n/tmp/first.jpg\npath: /tmp/second screen.jpg\nnot a path\n</attached_images>")
-        // Its video comes back as a video already on the machine (iOS `VideoAttachments.restore`), not as its tag.
-        assertEquals("Keep this draft\nCheck these screens\n$context", state.value.text)
+        val restoredContexts = state.restoreQueued("[Image #1] [Image #2]\n\n\n$words\n<attached_images>\npath: /tmp/first.jpg\n/tmp/first.jpg\npath: /tmp/second screen.jpg\nnot a path\n</attached_images>")
+        // Its video comes back as a video already on the machine (iOS `VideoAttachments.restore`), and its context goes to
+        // the context bar rather than dumping raw XML into the text field.
+        assertEquals("Keep this draft\nCheck these screens", state.value.text)
         assertEquals(state.value.text.length, state.value.selection.end)
+        assertEquals(1, restoredContexts.size)
+        assertEquals(listOf("context", "Notes", "Keep [Image #9] literally"),
+            listOf(restoredContexts.single().kind, restoredContexts.single().title, restoredContexts.single().text))
         assertEquals(existing, state.attachments.first())
         assertEquals(listOf("/tmp/original.jpg", "/tmp/first.jpg", "/tmp/second screen.jpg", "/tmp/take 1.mov"), state.attachments.map { it.path })
         assertTrue(state.attachments.last().video)
         assertTrue(state.attachments.all { it.uploadState == DraftUploadState.Uploaded })
         assertTrue(state.ready)
-        assertEquals("Keep this draft\nCheck these screens\n$context\n\n<persona-file kind=\"video\" path=\"/tmp/take 1.mov\" name=\"take 1.mov\" size=\"0\"/>" +
-            "\n\n<attached_images>\n/tmp/original.jpg\n/tmp/first.jpg\n/tmp/second screen.jpg\n</attached_images>", state.message())
+        assertEquals("${restoredContexts.single().xml()}\n\nKeep this draft\nCheck these screens\n\n<persona-file kind=\"video\" path=\"/tmp/take 1.mov\" name=\"take 1.mov\" size=\"0\"/>" +
+            "\n\n<attached_images>\n/tmp/original.jpg\n/tmp/first.jpg\n/tmp/second screen.jpg\n</attached_images>",
+            linkMessage(state.message(), restoredContexts, res))
     }
 
     @Test fun photoOnlyQueueStandInsAreNotRestoredAsUserWords() {
@@ -366,6 +425,8 @@ class ChatQueueStripTest {
         assertEquals(listOf(listOf(1)), queue.kept)
         // One with no photos brings none.
         notices.clear()
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+        rule.waitForIdle()
         rule.onNodeWithContentDescription("第 2 条", substring = true).performClick()
         rule.onNodeWithText("撤回编辑").performClick()
         rule.waitUntil(10_000) { notices.isNotEmpty() }
@@ -451,5 +512,479 @@ class ChatQueueStripTest {
             rule.onNodeWithText("看看这两张\n\n[图片]").assertExists()
             rule.onAllNodesWithText(two).assertCountEquals(0)
         }
+    }
+
+    private fun canonicalAndLegacy(canonical: String): List<String> {
+        val legacy = ProtocolCompatibility.messageForHub(canonical)
+        assertTrue(hasContextTag(legacy))
+        assertFalse(legacy.contains("<persona-context"))
+        return listOf(canonical, legacy)
+    }
+
+    @Test fun queuedPreviewAndCopyStripCanonicalAndLegacyContextBlocks() {
+        val quote1 = ChatLinkContext.quote("First quoted snippet", "Antigravity", "3599@0")
+        val quote2 = ChatLinkContext.quote("Second quoted snippet", "Claude", "3600@0")
+        val emptyQuote = ChatLinkContext("quote", "", "", "")
+        val editCtx = ChatLinkContext("edit", "Release Notes", "https://example.com/notes", "Draft line")
+        val wholeDoc = ChatLinkContext("context", "Plan Doc", "https://example.com/doc", ChatLinkContext.WHOLE)
+        val forward = ChatLinkContext(ChatLinkContext.FORWARD, "转发自 Claude · Build", "persona://session/m/s?at=1",
+            "Build passed on main", msg = "1", extra = mapOf("role" to "agent", "author" to "Claude", "chat" to "Build"))
+        val file = "<persona-file kind=\"file\" path=\"/tmp/spec.pdf\" name=\"spec.pdf\" size=\"120\"/>"
+        val video = "<persona-file kind=\"video\" path=\"/tmp/clip.mov\" name=\"clip.mov\" size=\"4096\"/>"
+
+        // Single quote + user body (both canonical and legacy wire spelling).
+        for (raw in canonicalAndLegacy("${quote1.xml()}\n\n帮我看下这个问题")) {
+            val preview = composerMessagePreview(raw, "[图片]", "[视频]", res)
+            assertEquals("帮我看下这个问题", preview)
+            assertEquals("上下文 · Antigravity", composerContextNote(raw, preview) { contextSummary(it).resolve(res) })
+            assertEquals("帮我看下这个问题", composerMessageCopyText(raw, "[图片]", "[视频]", res))
+        }
+
+        // Multiple quotes (including mixed canonical + legacy) + user body.
+        val mixedQuotes = "${ProtocolCompatibility.messageForHub(quote1.xml())}\n${quote2.xml()}\n\n对比这两段"
+        val mixedPreview = composerMessagePreview(mixedQuotes, "[图片]", "[视频]", res)
+        assertEquals("对比这两段", mixedPreview)
+        assertEquals("上下文 · 2 项", composerContextNote(mixedQuotes, mixedPreview) { contextSummary(it).resolve(res) })
+        assertEquals("对比这两段", composerMessageCopyText(mixedQuotes, "[图片]", "[视频]", res))
+
+        // Single quote ONLY (with cross-client stand-ins and with empty body).
+        for (standIn in listOf("", "参考上面的内容。", "See the content above.", "See the context above.",
+            "Refer to the content above.", "上の内容を参考にしてください。", "上の内容を参照してください。")) {
+            val base = if (standIn.isEmpty()) quote1.xml() else "${quote1.xml()}\n\n$standIn"
+            for (raw in canonicalAndLegacy(base)) {
+                val preview = composerMessagePreview(raw, "[图片]", "[视频]", res)
+                assertEquals("上下文 · Antigravity", preview)
+                assertNull(composerContextNote(raw, preview) { contextSummary(it).resolve(res) })
+                assertEquals("First quoted snippet", composerMessageCopyText(raw, "[图片]", "[视频]", res))
+            }
+        }
+
+        // Multiple quotes ONLY, untitled quote, edit context, whole-page context, and forward-only stand-ins.
+        for (raw in canonicalAndLegacy("${quote1.xml()}\n${quote2.xml()}\n\n参考上面的内容。")) {
+            assertEquals("上下文 · 2 项", composerMessagePreview(raw, "[图片]", "[视频]", res))
+            assertEquals("First quoted snippet\n\nSecond quoted snippet", composerMessageCopyText(raw, "[图片]", "[视频]", res))
+        }
+        for (raw in canonicalAndLegacy(emptyQuote.xml())) {
+            assertEquals("上下文 · 引用", composerMessagePreview(raw, "[图片]", "[视频]", res))
+            assertEquals("上下文 · 引用", composerMessageCopyText(raw, "[图片]", "[视频]", res))
+        }
+        for (raw in canonicalAndLegacy(editCtx.xml())) {
+            assertEquals("要改的内容 · Release Notes", composerMessagePreview(raw, "[图片]", "[视频]", res))
+            assertEquals("Draft line", composerMessageCopyText(raw, "[图片]", "[视频]", res))
+        }
+        for (raw in canonicalAndLegacy("${wholeDoc.xml()}\n\n参考上面的内容。")) {
+            assertEquals("上下文 · Plan Doc", composerMessagePreview(raw, "[图片]", "[视频]", res))
+            assertEquals("上下文 · Plan Doc", composerMessageCopyText(raw, "[图片]", "[视频]", res))
+        }
+        for (standIn in listOf("请看上面转发的消息。", "Please look at the forwarded message above.", "请看上面转发的这些消息。")) {
+            for (raw in canonicalAndLegacy("${forward.xml()}\n\n$standIn")) {
+                assertEquals("上下文 · 转发自 Claude · Build", composerMessagePreview(raw, "[图片]", "[视频]", res))
+                assertEquals("Build passed on main", composerMessageCopyText(raw, "[图片]", "[视频]", res))
+            }
+        }
+
+        // Plain stand-in text without any context or attachment stays verbatim.
+        assertEquals("参考上面的内容。", composerMessagePreview("参考上面的内容。", "[图片]", "[视频]", res))
+        assertEquals("参考上面的内容。", composerMessageCopyText("参考上面的内容。", "[图片]", "[视频]", res))
+
+        // Mixed quote + file + video + photos, with body and with stand-in only.
+        for (raw in canonicalAndLegacy("[Image #1]\n\n${quote1.xml()}\n\n看下附件\n\n$video\n$file\n\n<attached_images>\npath: /tmp/shot.jpg\n</attached_images>")) {
+            assertEquals(1, composerPhotoCount(raw))
+            assertEquals("看下附件\n\n[图片]\n[视频]\nspec.pdf", composerMessagePreview(raw, "[图片]", "[视频]", res))
+            assertEquals("看下附件\n[视频]\nspec.pdf", composerMessagePreview(raw, "", "[视频]", res))
+            assertEquals("看下附件", composerMessageCopyText(raw, "[图片]", "[视频]", res))
+        }
+        for (raw in canonicalAndLegacy("${quote1.xml()}\n\n请看图片\n\n<attached_images>\n/tmp/shot.jpg\n</attached_images>")) {
+            assertEquals("[图片]", composerMessagePreview(raw, "[图片]", "[视频]", res))
+            assertEquals("上下文 · Antigravity", composerMessagePreview(raw, "", "[视频]", res))
+            assertEquals("First quoted snippet", composerMessageCopyText(raw, "[图片]", "[视频]", res))
+        }
+        for (raw in canonicalAndLegacy("${quote1.xml()}\n\n请看附件\n\n$file")) {
+            assertEquals("spec.pdf", composerMessagePreview(raw, "[图片]", "[视频]", res))
+            assertEquals("上下文 · Antigravity", composerContextNote(raw, "spec.pdf") { contextSummary(it).resolve(res) })
+            assertEquals("First quoted snippet", composerMessageCopyText(raw, "[图片]", "[视频]", res))
+        }
+
+        // Internal hub metadata blocks (message-source, skill-instructions, interject) are stripped without adding context notes.
+        val meta = "<persona-context kind=\"message-source\" title=\"\">{\"author\":\"user\"}</persona-context>\n" +
+            "<persona-context kind=\"skill-instructions\" title=\"skill\">steps</persona-context>\n" +
+            "<persona-context kind=\"context\" title=\"插话\" url=\"\">mid-turn</persona-context>\n\n先停一下"
+        for (raw in canonicalAndLegacy(meta)) {
+            assertEquals("先停一下", composerMessagePreview(raw, "[图片]", "[视频]", res))
+            assertNull(composerContextNote(raw, "先停一下") { contextSummary(it).resolve(res) })
+            assertEquals("先停一下", composerMessageCopyText(raw, "[图片]", "[视频]", res))
+        }
+
+        // Nested <attached_images> inside a quoted context block is not counted as this message's own photo.
+        val nestedPhotoQuote = ChatLinkContext.quote("Look:\n<attached_images>\n/tmp/quoted.jpg\n</attached_images>", "Antigravity", "m9")
+        for (raw in canonicalAndLegacy("${nestedPhotoQuote.xml()}\n\n问个问题")) {
+            assertEquals(0, composerPhotoCount(raw))
+            assertEquals("问个问题", composerMessagePreview(raw, "[图片]", "[视频]", res))
+        }
+    }
+
+    @Test fun queuedRestoreKeepsDraftCleanAndReturnsCanonicalAndLegacyContexts() {
+        val quote1 = ChatLinkContext.quote("First quoted snippet", "Antigravity", "3599@0", ChatLinkContext.PART_SELECTION)
+        val quote2 = ChatLinkContext("context", "Photo sync", "persona://session/m/s1", "Another session: Photo sync")
+        val file = "<persona-file kind=\"file\" path=\"/tmp/spec.pdf\" name=\"spec.pdf\" size=\"86\"/>"
+
+        // Single and multiple quotes + body (canonical & legacy) restore into contexts without XML in the text input.
+        for (raw in canonicalAndLegacy("[Image #1]\n\n${quote1.xml()}\n${quote2.xml()}\n\n帮我看下\n\n$file\n\n<attached_images>\npath: /tmp/a.jpg\n</attached_images>")) {
+            val state = ChatComposerState(ChatComposerDraft("已有草稿"))
+            val restored = state.restoreQueued(raw)
+            assertEquals("已有草稿\n帮我看下", state.value.text)
+            assertFalse(state.value.text.contains("-context"))
+            assertEquals(2, restored.size)
+            assertEquals(listOf("quote", "Antigravity", "3599@0", ChatLinkContext.PART_SELECTION, "First quoted snippet"),
+                listOf(restored[0].kind, restored[0].title, restored[0].msg, restored[0].part, restored[0].text))
+            assertEquals("Photo sync", restored[1].title)
+            assertTrue(isSessionContextUrl(restored[1].url))
+            assertEquals(listOf("/tmp/a.jpg", "/tmp/spec.pdf"), state.attachments.map { it.path })
+        }
+
+        // Quote-only message with stand-in leaves empty draft empty and preserves existing draft unchanged.
+        for (raw in canonicalAndLegacy("${quote1.xml()}\n\n参考上面的内容。")) {
+            val empty = ChatComposerState()
+            val contexts = empty.restoreQueued(raw)
+            assertEquals("", empty.value.text)
+            assertEquals(1, contexts.size)
+            assertEquals("3599@0", contexts.single().msg)
+
+            val existing = ChatComposerState(ChatComposerDraft("继续补充"))
+            val existingContexts = existing.restoreQueued(raw)
+            assertEquals("继续补充", existing.value.text)
+            assertEquals(1, existingContexts.size)
+        }
+
+        // Plain stand-in text without any context or attachment is preserved verbatim.
+        val plain = ChatComposerState()
+        assertTrue(plain.restoreQueued("参考上面的内容。").isEmpty())
+        assertEquals("参考上面的内容。", plain.value.text)
+
+        // Persona photo-only + quote message where the photo arrives beside the queue drops the photo stand-in.
+        for (raw in canonicalAndLegacy("${quote1.xml()}\n\n请看图片")) {
+            val state = ChatComposerState()
+            val contexts = state.restoreQueued(raw, photosBeside = 1)
+            assertEquals("", state.value.text)
+            assertEquals(1, contexts.size)
+        }
+
+        // Internal hub metadata blocks do not restore as user context chips.
+        val interject = "<persona-context kind=\"context\" title=\"插话\" url=\"\">note</persona-context>\n\n先停一下"
+        for (raw in canonicalAndLegacy(interject)) {
+            val state = ChatComposerState()
+            assertTrue(state.restoreQueued(raw).isEmpty())
+            assertEquals("先停一下", state.value.text)
+        }
+    }
+
+    @Test fun queueStripRendersCopiesAndRestoresLegacyAndCanonicalQuotedMessages() {
+        val legacyQuoted = ProtocolCompatibility.messageForHub(
+            "${ChatLinkContext.quote("Legacy quoted body", "Antigravity", "3599@0").xml()}\n\n帮我看下这个问题")
+        val canonicalQuoteOnly = "${ChatLinkContext.quote("Canonical quoted body", "设计文档", "3600@0").xml()}\n\n参考上面的内容。"
+        val relayedLegacy = ProtocolCompatibility.messageForHub(
+            "${ChatLinkContext("context", "早报", "", "Summary body").xml()}\n\n来自「早报」：会议纪要已整理")
+        val session = persona.copy(queued = listOf(legacyQuoted, canonicalQuoteOnly, relayedLegacy), queuedRelayed = 1)
+        val queue = Queue()
+        val composer = ChatComposerState()
+        val restoredContexts = mutableListOf<ChatLinkContext>()
+        val clipboard = ApplicationProvider.getApplicationContext<Context>().getSystemService(ClipboardManager::class.java)
+        var style by mutableStateOf(AppStyle.Glass)
+
+        rule.setContent {
+            PersonaTheme(style = style, reduceMotion = true) {
+                ChatQueueStrip(session, queue, composer, {}, {}, initiallyExpanded = true,
+                    onRestoreContexts = { restored ->
+                        val next = restored.fold(restoredContexts.toList(), ::withQuote)
+                        restoredContexts.clear()
+                        restoredContexts.addAll(next)
+                    })
+            }
+        }
+
+        // Neither canonical nor legacy raw XML appears anywhere in Glass, Brief, or Board.
+        for (s in listOf(AppStyle.Brief, AppStyle.Board, AppStyle.Glass)) {
+            style = s
+            rule.waitForIdle()
+            rule.onAllNodesWithText("-context", substring = true).assertCountEquals(0)
+            rule.onNodeWithText("帮我看下这个问题").assertExists()
+            rule.onNodeWithText("上下文 · Antigravity").assertExists()
+            rule.onNodeWithText("上下文 · 设计文档").assertExists()
+            rule.onAllNodesWithText("上下文 · 设计文档").assertCountEquals(1)
+        }
+
+        // Tapping row 1 opens the sheet with clean title, and Copy puts clean user body on the clipboard.
+        rule.onNodeWithContentDescription("第 1 条：帮我看下这个问题。上下文 · Antigravity").performClick()
+        rule.waitForIdle()
+        rule.onAllNodesWithText("-context", substring = true).assertCountEquals(0)
+        rule.onNodeWithText("拷贝").performClick()
+        rule.waitForIdle()
+        assertEquals("帮我看下这个问题", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+
+        // Taking row 1 back to edit restores clean body into composer text and restores the quote into linkContexts.
+        rule.onNodeWithContentDescription("第 1 条：帮我看下这个问题。上下文 · Antigravity").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("撤回编辑").performClick()
+        rule.waitUntil(10_000) { restoredContexts.size == 1 }
+        assertEquals("帮我看下这个问题", composer.value.text)
+        assertEquals("Antigravity", restoredContexts.single().title)
+        assertEquals("3599@0", restoredContexts.single().msg)
+        assertEquals("Legacy quoted body", restoredContexts.single().text)
+
+        // Row 2 (quote-only): Copy puts clean quoted content on the clipboard, Edit restores context without stand-in text.
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("第 2 条：上下文 · 设计文档").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("拷贝").performClick()
+        rule.waitForIdle()
+        assertEquals("Canonical quoted body", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+
+        rule.onNodeWithContentDescription("第 2 条：上下文 · 设计文档").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("撤回编辑").performClick()
+        rule.waitUntil(10_000) { restoredContexts.size == 2 }
+        assertEquals("帮我看下这个问题", composer.value.text)
+        assertEquals("设计文档", restoredContexts[1].title)
+        assertEquals("3600@0", restoredContexts[1].msg)
+
+        // Relayed row with legacy context renders and copies clean text with no raw XML.
+        rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("还有 1 条别的对话在排队").performClick()
+        rule.waitForIdle()
+        rule.onAllNodesWithText("-context", substring = true).assertCountEquals(0)
+        rule.onNodeWithContentDescription("第 3 条：来自「早报」：会议纪要已整理").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("拷贝").performClick()
+        rule.waitForIdle()
+        assertEquals("来自「早报」：会议纪要已整理", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+    }
+
+    @Test fun deleteHidesRowAtZeroMsHidesLastRowAndRollsBackOnFailure() {
+        val gate = CompletableDeferred<Unit>()
+        val queue = Queue().apply {
+            this.gate = gate
+            editFailure = java.io.IOException("network down")
+        }
+        val notices = mutableListOf<String>()
+        val single = claude.copy(queued = listOf("唯一一条"))
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(single, queue, ChatComposerState(), { notices += it }, {}, initiallyExpanded = true)
+            }
+        }
+        rule.onNodeWithContentDescription("第 1 条：唯一一条").performClick()
+        rule.onNodeWithText("删除").performClick()
+        rule.waitForIdle()
+        // Hidden immediately at 0ms before editQueue completes.
+        rule.onNodeWithContentDescription("第 1 条：唯一一条").assertDoesNotExist()
+        rule.onNodeWithText("立即发送").assertDoesNotExist()
+
+        // Failure rolls back the row immediately and reports the error notice.
+        gate.complete(Unit)
+        rule.waitUntil(10_000) { notices.isNotEmpty() }
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("第 1 条：唯一一条").assertExists()
+        assertTrue(notices.last().startsWith(res.getString(R.string.chat_queue_failed, "")))
+    }
+
+    @Test fun editHidesRowAtZeroMsAndRollsBackOnFailure() {
+        val gate = CompletableDeferred<Unit>()
+        val queue = Queue().apply {
+            this.gate = gate
+            editFailure = java.io.IOException("timeout")
+        }
+        val notices = mutableListOf<String>()
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(claude, queue, ChatComposerState(), { notices += it }, {}, initiallyExpanded = true)
+            }
+        }
+        rule.onNodeWithContentDescription("第 1 条：先跑测试").performClick()
+        rule.onNodeWithText("撤回编辑").performClick()
+        rule.waitForIdle()
+        // Target row is hidden at 0ms while editQueue is still in flight; remaining rows shift up.
+        rule.onNodeWithContentDescription("第 1 条：再改 README").assertExists()
+        rule.onNodeWithContentDescription("第 2 条：最后提交").assertExists()
+        rule.onAllNodesWithText("先跑测试").assertCountEquals(0)
+
+        // Failure restores the row and surfaces the error notice.
+        gate.complete(Unit)
+        rule.waitUntil(10_000) { notices.isNotEmpty() }
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("第 1 条：先跑测试").assertExists()
+        assertTrue(notices.last().startsWith(res.getString(R.string.chat_queue_failed, "")))
+    }
+
+    @Test fun sendNowHidesOwnRowsAtZeroMsAndRollsBackOnRefusal() {
+        val gate = CompletableDeferred<Unit>()
+        val queue = Queue().apply {
+            this.gate = gate
+            refusal = Refusal(409, "nothing_queued", "排队里已经没有消息了")
+        }
+        val notices = mutableListOf<String>()
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(claude, queue, ChatComposerState(), { notices += it }, {}, initiallyExpanded = true)
+            }
+        }
+        rule.onNodeWithText("立即发送").performClick()
+        rule.waitForIdle()
+        // All own rows are hidden immediately while sendQueuedNow is suspended.
+        rule.onNodeWithContentDescription("第 1 条：先跑测试").assertDoesNotExist()
+        rule.onNodeWithText("立即发送").assertDoesNotExist()
+
+        // 409 refusal rolls back the rows and shows the hub's words.
+        gate.complete(Unit)
+        rule.waitUntil(10_000) { notices.isNotEmpty() }
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("第 1 条：先跑测试").assertExists()
+        assertEquals("排队里已经没有消息了", notices.last())
+    }
+
+    @Test fun ownCountShrinkReleasesOptimisticHoldWithoutIndexOutOfBounds() {
+        val queue = Queue()
+        var session by mutableStateOf(persona.copy(queued = listOf("第一条", "第二条"), queuedRelayed = 0))
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(session, queue, ChatComposerState(), {}, {}, initiallyExpanded = true)
+            }
+        }
+        // Delete index 0 -> optimistic hold keeps index [1] ("第二条").
+        rule.onNodeWithContentDescription("第 1 条：第一条").performClick()
+        rule.onNodeWithText("删除").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("第 1 条：第二条").assertExists()
+        rule.onAllNodesWithText("第一条").assertCountEquals(0)
+
+        // Hub raises queuedRelayed to 1 while queued strings stay identical (own shrinks from 2 to 1).
+        // Index 1 is now out-of-bounds for own; hold must release cleanly without crashing and unlock row 0.
+        session = session.copy(queuedRelayed = 1)
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("第 1 条：第一条").assertExists()
+        rule.onNodeWithContentDescription("第 1 条：第一条").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("删除").assertIsEnabled()
+    }
+
+    @Test fun sendNowSendsAtOnePressAndRollsBackOnRefusalInBriefAndBoard() {
+        var style by mutableStateOf(AppStyle.Brief)
+        var session by mutableStateOf(claude)
+        var queue by mutableStateOf(Queue())
+        val notices = mutableListOf<String>()
+        rule.setContent {
+            PersonaTheme(style = style, reduceMotion = true) {
+                ChatQueueStrip(session, queue, ChatComposerState(), { notices += it }, {})
+            }
+        }
+        val minTouchPx = with(rule.density) { Tokens.MinTouch.android.toPx() }
+        for (s in listOf(AppStyle.Brief, AppStyle.Board)) {
+            // Terminal Claude session: one press sends once, no confirmation dialog, matching Glass semantics & touch target.
+            style = s; session = claude; queue = Queue(); notices.clear()
+            rule.waitForIdle()
+            assertSendNowSpeaks(res.getString(R.string.chat_queue_send_now_message))
+            val touchBounds = rule.onNodeWithText("立即发送").fetchSemanticsNode().touchBoundsInRoot
+            assertTrue("$s touch width >= 48dp", touchBounds.width >= minTouchPx - 0.5f)
+            assertTrue("$s touch height >= 48dp", touchBounds.height >= minTouchPx - 0.5f)
+            rule.onNodeWithText("立即发送").performClick()
+            rule.waitForIdle()
+            assertEquals("$s sentNow once", 1, queue.sentNow)
+            assertEquals(listOf("已立即发给 Agent"), notices)
+            rule.onAllNodes(isDialog()).assertCountEquals(0)
+            rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+            rule.waitForIdle()
+
+            // Persona session: speaks Persona's description, hides own rows at 0ms while busy, and rolls back on 409 refusal.
+            val gate = CompletableDeferred<Unit>()
+            val refusingQueue = Queue().apply {
+                this.gate = gate
+                refusal = Refusal(409, "assistant_control_failed", "Claude Code 没有接受这次中断")
+            }
+            session = persona; queue = refusingQueue; notices.clear()
+            rule.waitForIdle()
+            assertSendNowSpeaks(res.getString(R.string.chat_queue_send_now_message_persona, "Persona"))
+            rule.onNodeWithText("立即发送").performClick()
+            rule.waitForIdle()
+            rule.onNodeWithContentDescription("第 1 条：顺便把下周三的会也挪到下午").assertDoesNotExist()
+            rule.onNodeWithText("立即发送").assertDoesNotExist()
+            gate.complete(Unit)
+            rule.waitUntil(10_000) { notices.isNotEmpty() }
+            rule.waitForIdle()
+            rule.onNodeWithContentDescription("第 1 条：顺便把下周三的会也挪到下午").assertExists()
+            rule.onNodeWithText("立即发送").assertExists()
+            assertEquals("Claude Code 没有接受这次中断", notices.last())
+            rule.onAllNodes(isDialog()).assertCountEquals(0)
+
+            // Runtime session with >1 own rows keeps the tail row visible while busy, locked and without Send now.
+            val runtimeGate = CompletableDeferred<Unit>()
+            val runtimeQueue = Queue().apply { this.gate = runtimeGate }
+            session = persona.copy(sourceKind = "runtime", capabilities = SessionCapabilities(send = true), queued = listOf("第一条", "第二条"), queuedRelayed = 0)
+            queue = runtimeQueue; notices.clear()
+            rule.waitForIdle()
+            rule.onNodeWithText("立即发送").performClick()
+            rule.waitForIdle()
+            rule.onNodeWithText("立即发送").assertDoesNotExist()
+            rule.onNodeWithContentDescription("第 1 条：第二条").assertIsNotEnabled()
+            runtimeGate.complete(Unit)
+            rule.waitUntil(10_000) { notices.isNotEmpty() }
+            rule.mainClock.advanceTimeBy(QUEUE_HOLD_MS + 100L)
+            rule.waitForIdle()
+        }
+    }
+
+    @Test fun briefAndBoardHideSendNowWhenIneligibleReadOnlyOrRelayedOnly() {
+        var style by mutableStateOf(AppStyle.Brief)
+        var session by mutableStateOf(claude.copy(agent = "codex"))
+        var actions by mutableStateOf<ChatActions?>(Queue())
+        rule.setContent {
+            PersonaTheme(style = style, reduceMotion = true) {
+                ChatQueueStrip(session, actions, ChatComposerState(), {}, {})
+            }
+        }
+        val ineligible = listOf(
+            "non-steering agent" to (claude.copy(agent = "codex") to Queue()),
+            "claude without pane" to (claude.copy(paneId = null) to Queue()),
+            "read-only history session" to (persona.copy(sourceKind = "codex_history") to Queue()),
+            "null actions" to (claude to null),
+            "relayed-only queue" to (persona.copy(status = "idle", queued = persona.queued!!.takeLast(1), queuedRelayed = 1) to Queue()),
+        )
+        for (s in listOf(AppStyle.Brief, AppStyle.Board)) {
+            style = s
+            for ((label, pair) in ineligible) {
+                session = pair.first
+                actions = pair.second
+                rule.waitForIdle()
+                rule.onAllNodesWithText("立即发送").assertCountEquals(0)
+                // Sanity check: the strip itself still renders for each case.
+                rule.onNodeWithText("排队中", substring = true).assertExists()
+                assertTrue("$s / $label checked", true)
+            }
+        }
+    }
+
+    @Test fun summaryMergedRelayedBacklogNeverShowsSendNowAndClearsAfterCompleteRow() {
+        val relays = (1..4).map { "来自「早报」（不唤醒）：备忘 $it" }
+        val held = persona.copy(status = "idle", queued = relays, queuedRelayed = 4)
+        val summary = persona.copy(status = "working", state = "working", waiting = false, queued = null, queuedRelayed = null)
+        var session by mutableStateOf(sessionWithDetail(summary, held, null))
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(session, Queue(), ChatComposerState(), {}, {}, initiallyExpanded = true)
+            }
+        }
+
+        // Before completeRow arrives: all 4 stay collapsed as relayed items, with zero own items and no Send Now button.
+        rule.onNodeWithContentDescription("排队中 4 条，已展开").assertExists()
+        rule.onNodeWithContentDescription("还有 4 条别的对话在排队").assertExists()
+        rule.onAllNodesWithText("立即发送").assertCountEquals(0)
+        rule.onAllNodesWithContentDescription("第 1 条", substring = true).assertCountEquals(0)
+
+        // Once completeRow clears the queue, the strip disappears completely with no ghost rows left behind.
+        val clearedComplete = persona.copy(status = "working", state = "working", queued = null, queuedRelayed = null)
+        rule.runOnIdle { session = sessionWithDetail(summary, session, null, clearedComplete) }
+        rule.waitForIdle()
+        rule.onAllNodesWithText("排队中", substring = true).assertCountEquals(0)
+        rule.onAllNodesWithText("立即发送").assertCountEquals(0)
     }
 }

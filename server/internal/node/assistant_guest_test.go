@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -43,8 +44,8 @@ func TestGuestProcessFlags(t *testing.T) {
 		return flags[i+1], true
 	}
 
-	mcpJSON, flags := n.claudeAssistantMCPAndTools("guest-1", t.TempDir(), true)
-	got := servers(mcpJSON)
+	flags := n.claudeAssistantMCPAndTools("guest-1", t.TempDir(), true)
+	got := servers(mcpFlag(t, flags, "--mcp-config"))
 	if len(got) != 2 || got["persona"] == nil || got[compat.MCPServer] == nil {
 		t.Fatalf("servers = %v, want Persona's alone", got)
 	}
@@ -62,7 +63,8 @@ func TestGuestProcessFlags(t *testing.T) {
 		t.Fatalf("flags = %q", flags)
 	}
 
-	mcpJSON, flags = n.claudeAssistantMCPAndTools("ordinary-1", t.TempDir(), true)
+	flags = n.claudeAssistantMCPAndTools("ordinary-1", t.TempDir(), true)
+	mcpJSON := mcpFlag(t, flags, "--mcp-config")
 	builtin, hasBuiltin := flagValue(flags, "--tools")
 	if servers(mcpJSON)["example"] == nil || !hasBuiltin || builtin != assistantBuiltinTools || slices.Contains(flags, "--strict-mcp-config") {
 		t.Fatalf("an ordinary conversation changed: %s %q", mcpJSON, flags)
@@ -75,7 +77,7 @@ func TestGuestProcessFlags(t *testing.T) {
 // Started as a guest: a new conversation with its tools kept in its state, never the warm spare, its process started
 // with the guest's flags; a later message keeps it on what it started on whatever launcher or runtime it names.
 func TestGuestConversationStarts(t *testing.T) {
-	fakeClaudeHome(t, "for a in \"$@\"; do printf ' [%s]' \"$a\"; done > \"$HOME/args-$$\"\nread line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"for a in \"$@\"; do printf ' [%s]' \"$a\"; done > \"$HOME/args-$$\"\nread line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	cwd := t.TempDir()
@@ -120,11 +122,11 @@ func TestGuestConversationStarts(t *testing.T) {
 		}
 	}
 
-	// A later message naming another launcher and the Agent SDK still goes to it as it is.
-	if _, err := n.assistantSend(context.Background(), id, "", "codex", "more", nil, "", "", modelExecution{Runtime: proto.AssistantRuntimeAgentSDK}); err != nil {
+	// A later message naming another launcher still goes to it as it is.
+	if _, err := n.assistantSend(context.Background(), id, "", "codex", "more", nil, "", "", modelExecution{Fingerprint: "fp"}); err != nil {
 		t.Fatalf("a later message: %v", err)
 	}
-	if st, _ := n.state.get(id); st.Launcher != "claude" || st.Runtime != "" || st.Guest == nil {
+	if st, _ := n.state.get(id); st.Launcher != "claude" || st.Guest == nil {
 		t.Fatalf("state after a later message = %+v", st)
 	}
 }
@@ -146,38 +148,33 @@ func TestGuestRefusesOtherRuntimes(t *testing.T) {
 	}
 }
 
-// A guest on the Agent SDK registers its declared tools through an in-process
-// MCP server. No built-in tools or user settings are loaded.
-func TestGuestAgentSDKStart(t *testing.T) {
-	f := sdkTest(t)
-	f.n.hubPersonaContracts.Store(true)
-	id, err := f.n.assistantSend(withGuest(context.Background(), []string{"larkbridge_docs"}), "", t.TempDir(), "claude", "search", nil, "", "",
-		sdkExec(proto.AssistantRuntimeAgentSDK))
-	if err != nil {
+// A fresh isolated guest never loads the owner's source settings, so malformed JSON there cannot block its start.
+func TestAssistantGuestStartDoesNotReadUnusedSourceSettings(t *testing.T) {
+	f := cliProfileTest(t)
+	f.n.home = os.Getenv("HOME")
+	settings := filepath.Join(os.Getenv("HOME"), ".claude", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settings), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	o := f.start(t)
-	if o["sessionId"] != id || o["strictMcpConfig"] != true || o["tools"] != nil || o["plugins"] != nil {
-		t.Fatalf("start: %v", o)
+	if err := os.WriteFile(settings, []byte("not valid JSON"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	servers, _ := o["guestMcpServers"].(map[string]any)
-	server, _ := servers["persona"].(map[string]any)
-	env, _ := server["env"].(map[string]any)
-	if server["command"] == nil || env["PERSONA_GUEST"] != "1" || env["PERSONA_SESSION_ID"] != id {
-		t.Fatalf("guest MCP: %v", o["guestMcpServers"])
+	if dirs := f.n.claudeConfigDirs(); !slices.Contains(dirs, filepath.Dir(settings)) {
+		t.Fatalf("the fixture's source settings are not in scope: %v", dirs)
 	}
-	if _, plain := o["mcpServers"].(map[string]any)["persona"]; plain {
-		t.Fatalf("guest config must go through the SDK proxy: %v", o)
+	profile := filepath.Join(f.n.dir, "profiles", "claude")
+	if _, err := os.Stat(profile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the guest's profile is not fresh: %v", err)
 	}
-	if got, _ := o["allowedTools"].([]any); len(got) != 1 || got[0] != "mcp__persona__larkbridge_docs" {
-		t.Fatalf("allowed tools: %#v", o["allowedTools"])
+	id, err := f.n.assistantSend(withGuest(context.Background(), []string{"larkbridge_docs"}), "", t.TempDir(), "claude", "search", nil, "", "", cliExec())
+	if err != nil {
+		t.Fatalf("an isolated guest was blocked by a settings file it never loads: %v", err)
 	}
-	// Its settings are the guest's own on the SDK too (#5786): the owner's instructions excluded, no auto memory.
-	settings, _ := o["settings"].(map[string]any)
-	excludes, _ := settings["claudeMdExcludes"].([]any)
-	settingsEnv, _ := settings["env"].(map[string]any)
-	if !slices.Contains(excludes, any(filepath.Join(f.n.home, ".claude", "rules", "**"))) || settingsEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" {
-		t.Fatalf("the guest's settings: %v", o["settings"])
+	if f.proc(id) == nil {
+		t.Fatal("the guest did not start on the CLI")
+	}
+	if args := f.file("cli-argv"); !strings.Contains(args, "--session-id "+id) {
+		t.Fatalf("started session args = %s, want %q", args, id)
 	}
 }
 
@@ -228,21 +225,56 @@ func TestGuestRelayTellsTheHub(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	n.state.put("guest-1", sessionState{Launcher: "claude", Guest: []string{"lark_agent_reply"}})
+	n.mu.Lock()
+	n.procs["guest-1"] = &assistantProc{id: "guest-1", cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}, exited: make(chan struct{})}
+	n.mu.Unlock()
+	sockDir, err := os.MkdirTemp("/tmp", "pgrelay-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "n.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvDone := make(chan struct{})
+	defer func() {
+		_ = ln.Close()
+		<-srvDone
+	}()
+	go func() {
+		defer close(srvDone)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go n.serveSock(context.Background(), conn)
+		}
+	}()
 	relay := func(req map[string]any) {
 		t.Helper()
-		a, b := net.Pipe()
-		go n.serveSock(context.Background(), a)
+		b, err := net.Dial("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
 		line, _ := json.Marshal(req)
 		if _, err := b.Write(append(line, '\n')); err != nil {
+			_ = b.Close()
 			t.Fatal(err)
 		}
 		if _, err := bufio.NewReader(b).ReadBytes('\n'); err != nil {
+			_ = b.Close()
 			t.Fatal(err)
 		}
 		_ = b.Close()
 	}
 	relay(map[string]any{"kind": "mcp.tools", "assistant": true, "session_id": "guest-1"})
 	relay(map[string]any{"kind": "mcp.call", "assistant": true, "session_id": "guest-1", "name": "lark_agent_reply"})
+	n.mu.Lock()
+	delete(n.procs, "guest-1")
+	n.mu.Unlock()
 	relay(map[string]any{"kind": "mcp.tools", "assistant": true, "session_id": "other", "guest": true})
 	relay(map[string]any{"kind": "mcp.call", "assistant": true, "session_id": "ordinary", "name": "kb_search"})
 	fh.mu.Lock()
@@ -383,7 +415,7 @@ func assertGuestSettings(t *testing.T, line, file, cwd string) {
 // model switch, a restart) load only the project's setting sources, on its own settings, which keep the user's and the
 // home's CLAUDE.md files out and turn auto memory off. An ordinary conversation keeps the user's setup.
 func TestExtensionGuestCarriesNoneOfTheOwnersSetup(t *testing.T) {
-	fakeClaudeHome(t, "for a in \"$@\"; do printf ' [%s]' \"$a\"; done > \"$HOME/args-$$\"\nread line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"for a in \"$@\"; do printf ' [%s]' \"$a\"; done > \"$HOME/args-$$\"\nread line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	n := codexTestNode(t)
 	n.dir = filepath.Join(os.Getenv("HOME"), ".persona")
 	if err := os.MkdirAll(n.dir, 0o700); err != nil {
@@ -520,13 +552,16 @@ func TestGuestDeleteRemovesOnlyARoom(t *testing.T) {
 // spelling of the state directory, and its state.
 func TestMeetingRoomIsAnAssistantConversation(t *testing.T) {
 	rec := "0f8fad5b-d9cb-469f-a165-70867728950e"
+	own := ownPersonaFor("/home/me")
 	for _, base := range []string{"-home-me--persona-guest-meeting-" + rec, "-home-me-" + nonAlnum.ReplaceAllString(compat.StateDir, "-") + "-guest-meeting-" + rec} {
-		if !isAssistantProject(base, "-home-me--persona-assistant") {
+		if !own.assistantProject(base) {
 			t.Errorf("%s is not an assistant's", base)
 		}
 	}
-	for _, base := range []string{"-home-me--persona-guest", "-home-me-code-guest-meeting-notes", "-home-me--persona-guest-meeting-x"} {
-		if isAssistantProject(base, "-home-me--persona-assistant") {
+	// Another home's room is another Persona's (#22961).
+	for _, base := range []string{"-home-me--persona-guest", "-home-me-code-guest-meeting-notes", "-home-me--persona-guest-meeting-x",
+		"-home-other--persona-guest-meeting-" + rec} {
+		if own.assistantProject(base) {
 			t.Errorf("%s is an assistant's", base)
 		}
 	}
@@ -686,7 +721,7 @@ func TestMeetingRoomByItsDirectory(t *testing.T) {
 // manager's humanStart): once it started, the node expects that message under the conversation's id, as sent before it
 // was typed and after nothing, ties it to the conversation's first user line and tags that line's items with it.
 func TestANewConversationsFirstMessageIDIsTiedOnceItStarted(t *testing.T) {
-	fakeClaudeHome(t, "read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	const text = "Fix the release CI with my token."
@@ -707,10 +742,10 @@ func TestANewConversationsFirstMessageIDIsTiedOnceItStarted(t *testing.T) {
 	}
 	line := []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: text, TS: time.Now()},
 		{ID: "u1#1", Seq: 1, Role: "user", Kind: proto.KindImage, TS: time.Now()}}
-	if found := n.echoes.match(id, line); len(found) != 1 || found[0].Line != "u1" {
+	if found := n.echoes.match(id, echoInTranscript, line); len(found) != 1 || found[0].Line != "u1" {
 		t.Fatalf("its first line was not found: %+v", found)
 	}
-	for _, it := range n.echoes.tag(id, line) {
+	for _, it := range n.echoes.tag(id, echoInTranscript, line) {
 		if it.ClientMsgID != "start-x" {
 			t.Fatalf("an item of its first line carries %q", it.ClientMsgID)
 		}
@@ -721,7 +756,7 @@ func TestANewConversationsFirstMessageIDIsTiedOnceItStarted(t *testing.T) {
 // chat): the node expects that message in the transcript under the id, as a session.send's, and a start asked again
 // is that conversation.
 func TestNewSessionIDFirstMessageID(t *testing.T) {
-	fakeClaudeHome(t, "read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	id := "7d4a3c1e-1111-4222-8333-444455556666"

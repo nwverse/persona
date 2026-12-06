@@ -7,6 +7,12 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
+	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -25,6 +31,8 @@ func (s *Service) acceptLoop(ctx context.Context) {
 	deploys := time.NewTicker(time.Minute)
 	defer deploys.Stop()
 	s.verifySupervisedAsks(ctx) // the asks its supervisor passed while this hub was older (#3240)
+	go lifecycle.RunRootLoop(ctx, s.store(), func(ctx context.Context) bool { return s.hello(ctx).Assistant.Standby }, s.askTodoDecided, s.logf,
+		lifecycle.WithReconciler(s.reconciler().Reconcile))
 	for {
 		select {
 		case <-ctx.Done():
@@ -38,15 +46,90 @@ func (s *Service) acceptLoop(ctx context.Context) {
 			s.verifySupervisedAsks(ctx)
 			s.retryAcceptance(now)
 			s.remindAcceptance(now)
+			s.reportCardLedger(ctx, now) // yesterday's pushes to the owner, told to the main conversation once (card_layers.go)
 		}
 	}
 }
 
-// retryAcceptance posts the card of each ask still waiting for one (acceptCardDue), under the round's key, so a try that
-// landed unseen is not posted twice. The round guards are a reminder's: an ask whose todo is gone or ended without the
-// hub's auto-judge, or that is from before its latest reopen, is dropped, never posted. With the bot off or its reports
-// off no card is due, and past acceptPostWindow none is tried: either way the ask stays card-less (NoCard), still
-// listed. A status that cannot be read, or a send that fails, waits for the next tick.
+func (s *Service) reconciler() *reconcile.Reconciler {
+	return reconcile.NewRoot(s.store(), s.reconcileSnapshot, func(ctx context.Context, id, reason string, work time.Time) (bool, error) {
+		return s.autoDoneTodo(ctx, id, reason, work)
+	})
+}
+
+// reconcileSnapshot only copies existing state. Merge/dedup and every close/protection decision live in reconcile.
+func (s *Service) reconcileSnapshot(ctx context.Context, row db.TodoRow) (reconcile.Snapshot, error) {
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return reconcile.Snapshot{}, err
+	}
+	t, ok := s.todoNow(row.ID)
+	if !ok {
+		return reconcile.Snapshot{}, db.ErrTodoNotFound
+	}
+	out := reconcile.Snapshot{LifecycleProtected: row.LifecycleProtected}
+	if v := t.Supervision; v != nil {
+		out.ReviewState = assistantwire.ReconcileReviewState(v.State)
+		out.UnverifiedCriteria = len(v.Criteria) != len(v.DoneWhen) || slices.ContainsFunc(v.Criteria, func(c db.TodoCriterion) bool {
+			return c.State != "met" || slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale })
+		})
+	}
+	ask, readable, ok := s.askCopyReadable(row.ID)
+	if !readable {
+		return reconcile.Snapshot{}, errAcceptStore
+	}
+	out.WhyOwner = ask.WhyOwner
+	out.PendingAccept = ok && ask.AcceptedAt.IsZero()
+	out.OutsidePending = ok && ask.OutsideID != "" && ask.AcceptedAt.IsZero() && ask.WithdrawnAt.IsZero()
+	s.todos.mu.RLock()
+	for id := range s.todos.childrenByTodo[row.ID] {
+		if child := s.todos.todos[id]; child != nil && child.DoneAt == nil {
+			out.OpenChildren = true
+			break
+		}
+	}
+	s.todos.mu.RUnlock()
+	statuses := slices.Clone(t.OtherPRs)
+	if t.PRStatus != nil {
+		statuses = append(statuses, *t.PRStatus)
+	}
+	for _, status := range statuses {
+		out.PR = append(out.PR, reconcile.PRFact{URL: status.URL, State: assistantwire.ReconcilePRState(status.State), Merged: status.State == "merged", ObservedAt: status.CheckedAt})
+	}
+	for _, ref := range append(slices.Clone(t.PRs), t.PRURL) {
+		fact := reconcile.PRFact{URL: ref}
+		if cached, found := s.blockerReconcile.prs.lookup(normalizeTodoBlockerPRRef(ref), time.Now()); found {
+			fact.State, fact.Merged, fact.ObservedAt = assistantwire.ReconcilePRState(cached.State), cached.merged(), cached.CheckedAt
+		}
+		out.PR = append(out.PR, fact)
+	}
+	return out, nil
+}
+
+// ReconcileExternalAttestation is the generic internal adapter seam; the server reads the policy, not the caller.
+func (s *Service) ReconcileExternalAttestation(ctx context.Context, in reconcile.ExternalAttestation) (*reconcile.Proposal, error) {
+	mode, auto, err := lifecycle.ReadReconcilePolicy(ctx, s.store())
+	if err != nil {
+		return nil, err
+	}
+	return s.reconciler().ExternalAttestation(ctx, mode, auto, in)
+}
+
+func (s *Service) reportTodoRecipientInvalid(ctx context.Context, todoID string, code int) {
+	mode, _, err := lifecycle.ReadReconcilePolicy(ctx, s.store())
+	if err == nil {
+		err = s.reconciler().RecipientInvalid(ctx, todoID, mode, code)
+	}
+	if err != nil {
+		s.logf("todo %s: recipient_invalid report: %v", todoID, err)
+	}
+}
+
+// retryAcceptance posts the card of each ask still waiting for one (acceptCardDue, one its supervisor passed included,
+// #9253), under the round's key, so a try that landed unseen is not posted twice. The round guards are a reminder's: an
+// ask whose todo is gone or ended without the hub's auto-judge, that is from before its latest reopen, or whose
+// supervisor's pass no longer stands, is dropped, never posted. With the bot off or its reports off no card is due, and
+// past acceptPostWindow none is tried: either way the ask stays card-less (NoCard), still listed while it waits for the
+// owner. A status that cannot be read, or a send that fails, waits for the next tick.
 func (s *Service) retryAcceptance(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -69,7 +152,9 @@ func (s *Service) retryAcceptance(now time.Time) {
 		return // nothing waits: the bot's status is not even asked for
 	}
 	slices.Sort(due)
-	st, stErr := s.feishuStatus(ctx)
+	st, stErr := s.chat().Status(ctx)
+	quiet := s.quietModeOn(ctx)
+	quietHolds := func(a *acceptAsk) bool { return quiet && !decideAsk(a) } // as quietHoldsAsk, read once for the sweep
 	for _, id := range due {
 		t, ok := s.todoNow(id)
 		if f := s.acceptSweepHook; f != nil {
@@ -79,6 +164,11 @@ func (s *Service) retryAcceptance(now time.Time) {
 		a := b.asks[id]
 		if !acceptCardDue(a) || !a.AskedAt.Equal(seen[id]) {
 			// Gone, passed, or a new round asked while the book was unlocked (the todo read is from before it).
+			b.mu.Unlock()
+			continue
+		}
+		if ok && ownerDecisionReturned(t.Supervision) {
+			// The stored round stays as facts for the supervisor, but no new card goes out until it is re-issued.
 			b.mu.Unlock()
 			continue
 		}
@@ -92,7 +182,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 			continue
 		}
 		late := now.Sub(maxTime(a.AskedAt, a.PushedAt)) > acceptPostWindow // PushedAt: held for a briefing first (decision_wait.go)
-		if late || stErr == nil && !(st.Ready && st.Features.Reports) {
+		if late || stErr == nil && !(st.Ready && st.Features.Reports) || quietHolds(a) {
 			if late {
 				s.logf("task %s: acceptance: its card did not go out within %v: kept without one", id, acceptPostWindow)
 			}
@@ -105,19 +195,39 @@ func (s *Service) retryAcceptance(now time.Time) {
 			b.mu.Unlock()
 			continue
 		}
-		cp := *a
+		if err := s.saveAcceptErrLocked(ctx); err != nil {
+			// An initial conclusion save may have failed: never send its key from memory alone.
+			b.mu.Unlock()
+			s.logf("task %s: acceptance: save before retry: %v", id, err)
+			continue
+		}
+		cp := copyAcceptAsk(a)
 		b.mu.Unlock()
-		mid, err := s.botPostKeyed(ctx, "", s.acceptCard(ctx, t, cp, false), askSummary(s.botLang(ctx), &cp), acceptCardKey(id, cp.AskedAt))
+		visualUpdated := s.prepareVisualEvidence(ctx, t, &cp)
+		mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, false), askSummary(s.botLang(ctx), &cp), acceptCardKey(id, cp.AskedAt))
 		if err != nil {
+			if visualUpdated {
+				// Persist newly uploaded img_keys even when card post fails transiently so the
+				// next retry tick reuses them instead of re-uploading to Feishu.
+				b.mu.Lock()
+				if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(cp.AskedAt) {
+					cur.VisualEvidence = cp.VisualEvidence.Clone()
+					s.saveAcceptLocked(ctx)
+				}
+				b.mu.Unlock()
+			}
 			s.logf("task %s: acceptance: %v (tried again on the next tick)", id, err)
 			continue
 		}
 		b.mu.Lock()
 		var done *acceptAsk
 		if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
+			if visualUpdated {
+				a.VisualEvidence = cp.VisualEvidence.Clone()
+			}
 			a.MessageID, a.Messages = mid, append(a.Messages, mid)
-			if !a.AcceptedAt.IsZero() {
-				c := *a // passed while the card went out: it says so too
+			if cp.AcceptedAt.IsZero() && !a.AcceptedAt.IsZero() {
+				c := copyAcceptAsk(a) // passed while the card went out: it says so too (one passed before says so already)
 				done = &c
 			}
 		} else if a != nil {
@@ -127,7 +237,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 		s.saveAcceptLocked(ctx)
 		b.mu.Unlock()
 		if done != nil {
-			if err := s.botUpdateCard(ctx, mid, s.acceptCard(ctx, t, *done, false)); err != nil {
+			if err := s.chat().UpdateCard(ctx, mid, s.acceptCard(ctx, t, *done, false)); err != nil {
 				s.logf("task %s: acceptance card: %v", id, err)
 			}
 		}
@@ -164,7 +274,12 @@ func (s *Service) remindAcceptance(now time.Time) {
 	if len(due) == 0 {
 		return
 	}
-	if f, ready := s.feishuFeatures(ctx); !ready || !f.Reports {
+	if f, ready := s.chat().Features(ctx); !ready || !f.Reports {
+		return
+	}
+	if s.quietModeOn(ctx) {
+		// low-distraction mode: no morning card again; the briefing lists what still waits to be verified (snapshotUnaccepted).
+		s.logf("acceptance reminders: low-distraction mode, %d left to the briefing without a card", len(due))
 		return
 	}
 	slices.Sort(due)
@@ -191,7 +306,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 		}
 		cp := *a
 		b.mu.Unlock()
-		mid, err := s.botPost(ctx, "", s.acceptCard(ctx, t, cp, true), cp.Changed)
+		mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, true), cp.Changed, "")
 		if err != nil {
 			s.logf("task %s: acceptance reminder: %v", id, err)
 			return
@@ -209,7 +324,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 		s.saveAcceptLocked(ctx)
 		b.mu.Unlock()
 		if done != nil {
-			if err := s.botUpdateCard(ctx, mid, s.acceptCard(ctx, t, *done, false)); err != nil {
+			if err := s.chat().UpdateCard(ctx, mid, s.acceptCard(ctx, t, *done, false)); err != nil {
 				s.logf("task %s: acceptance card: %v", id, err)
 			}
 		}
@@ -219,16 +334,16 @@ func (s *Service) remindAcceptance(now time.Time) {
 // briefingClock is when the morning briefing goes out (the enabled "Morning briefing" routine's time), else acceptMorningHour: the
 // reminders come with it, and the briefing lists what waits (snapshotUnaccepted).
 func (s *Service) briefingClock(ctx context.Context) (int, int) {
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return acceptMorningHour, 0
 	}
-	defer sc.mu.Unlock()
-	for _, t := range sc.tasks {
-		if t.ID != "morning" || !t.Enabled || t.Repeat != repeatDaily {
+	defer sc.Mu.Unlock()
+	for _, t := range sc.Tasks {
+		if t.ID != "morning" || !t.Enabled || t.Repeat != schedule.RepeatDaily {
 			continue
 		}
-		if m := hhmm.FindStringSubmatch(t.Time); m != nil {
+		if m := schedule.Hhmm.FindStringSubmatch(t.Time); m != nil {
 			hh, _ := strconv.Atoi(m[1])
 			mm, _ := strconv.Atoi(m[2])
 			return hh, mm
@@ -237,8 +352,9 @@ func (s *Service) briefingClock(ctx context.Context) (int, int) {
 	return acceptMorningHour, 0
 }
 
-// snapshotUnaccepted are the deployed tasks still waiting for the user to check them, the oldest eight, and how many
-// there are (the snapshot's "waiting for the user to verify", which the morning briefing brings up).
+// snapshotUnaccepted are the deployed tasks still waiting for the user to check them, oldest first, and how many there
+// are (the snapshot's "waiting for the user to verify", which the morning briefing brings up; scopeSnapshot shows a
+// conversation the oldest snapshotAcceptLimit of its own).
 func (s *Service) snapshotUnaccepted(ctx context.Context, loc *time.Location) ([]prompts.SnapshotAccept, int) {
 	b := &s.accept
 	b.mu.Lock()
@@ -269,15 +385,16 @@ func (s *Service) snapshotUnaccepted(ctx context.Context, loc *time.Location) ([
 		if !ok {
 			continue
 		}
+		if !x.a.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision) {
+			continue // back with the supervisor: keep the stored facts, but do not present them to the owner again
+		}
 		if acceptAskEnded(&x.a, t) || acceptAskStale(&x.a, t) {
 			ended = append(ended, x) // closed by the owner or a review, or asked before the todo's latest reopen
 			continue
 		}
 		total++
-		if len(out) < 8 { // the oldest eight; the total says how many more
-			out = append(out, prompts.SnapshotAccept{Title: clip(oneLine(t.Title), 40), Verdict: clip(oneLine(verdictText(s.botLang(ctx), &x.a)), 120),
-				Changed: x.a.Changed, Link: x.a.Link, Since: x.a.AskedAt.In(loc)})
-		}
+		out = append(out, prompts.SnapshotAccept{Title: clip(oneLine(t.Title), 40), Verdict: clip(oneLine(verdictText(s.botLang(ctx), &x.a, currentDelivery(t))), 120),
+			Changed: x.a.Changed, Link: x.a.Link, Since: x.a.AskedAt.In(loc), Owner: todoOwner(t)})
 	}
 	if len(ended) > 0 {
 		b.mu.Lock()

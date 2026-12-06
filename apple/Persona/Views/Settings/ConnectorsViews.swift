@@ -1,18 +1,15 @@
 import PersonaKit
 import SwiftUI
+import PersonaWire
 
 // Settings › Connectors (2026-11-01): where Persona' data comes from and acts — this device's data (phone_* tools), the mail
 // accounts, Lark (the hub's Lark gateway), and the Lark Bot the user talks to Persona through (FeishuBotView). Mail used to be managed from the inbox's ⋯ menu, this device's data was Phone Data.
 
 /// What a connector is called and says in the settings list.
 enum ConnectorText {
-    /// This device as a connector: This iPhone / iPad / Mac.
+    /// This device as a connector: This iPhone / iPad.
     static var device: String {
-        #if os(macOS)
-        String(localized: "This Mac")
-        #else
         UIDevice.current.userInterfaceIdiom == .pad ? String(localized: "This iPad") : String(localized: "This iPhone")
-        #endif
     }
 
     static func deviceSummary() -> String {
@@ -38,6 +35,7 @@ enum ConnectorText {
     static func state(_ c: HubConnector) -> String {
         switch c.status {
         case "ok": String(localized: "Connected [V N C Page 5be032]")
+        case "starting": String(localized: "Starting [Session Modes 087739]")
         case "not_configured": String(localized: "Not set up")
         case "not_signed_in": String(localized: "Not signed in")
         case "no_permission": String(localized: "No permission")
@@ -56,6 +54,10 @@ enum ConnectorText {
         case "error", "no_permission": Theme.danger
         default: .secondary
         }
+    }
+
+    static func isCalmNotice(_ c: HubConnector?) -> Bool {
+        c?.status == "starting" || c?.status == "rate_limited"
     }
 
     static func summary(_ c: HubConnector) -> String {
@@ -282,10 +284,11 @@ nonisolated enum ConnectorRow: Hashable, Identifiable {
     /// A hub that lists Feishu says whether it has mail; one that does not (from before M6, or no list yet) gets both
     /// rows, as before. Feishu's row (its page reads `/api/v1/lark/…`) is there only while the hub has Feishu chats
     /// (`LarkFeatures`, the Lark extension).
-    static func rows(_ list: [HubConnector], lark: Bool = true) -> [ConnectorRow] {
+    /// Mail's row (its page reads `/api/v1/mail/…`) is there only while the hub's mail module is on (`MailAccess`, #15995).
+    static func rows(_ list: [HubConnector], lark: Bool = true, mail: Bool = true) -> [ConnectorRow] {
         let listed = list.contains { $0.id == "lark" }
         let legacy: [ConnectorRow] = listed ? (list.contains { $0.id == "mail" } ? [.mail, .lark] : [.lark]) : [.mail, .lark]
-        return legacy.filter { lark || $0 != .lark } + list.filter { $0.id != "mail" && $0.id != "lark" }.map(ConnectorRow.hub)
+        return legacy.filter { (lark || $0 != .lark) && (mail || $0 != .mail) } + list.filter { $0.id != "mail" && $0.id != "lark" }.map(ConnectorRow.hub)
     }
 }
 
@@ -364,7 +367,7 @@ nonisolated enum ConnectorRow: Hashable, Identifiable {
     init(deps: Deps = .live) { self.deps = deps }
 
     var groups: [ManagerGroup<HubConnector>]? { nil }
-    func rows(lark: Bool) -> [ConnectorRow] { ConnectorRow.rows(connectors, lark: lark) }
+    func rows(lark: Bool, mail: Bool = true) -> [ConnectorRow] { ConnectorRow.rows(connectors, lark: lark, mail: mail) }
     func manager(of c: HubConnector) -> String? { manager }
 
     func load(listed: Bool) async {
@@ -430,7 +433,7 @@ struct ConnectorsSection: View {
                 }
                 .settingsListRow(SettingsPage.phoneData)
                 #endif
-                ForEach(hub.rows(lark: model.larkFeatures.chats)) { row in
+                ForEach(hub.rows(lark: model.larkFeatures.chats, mail: MailModule.access.offersMail)) { row in
                     switch row {
                     case .mail:
                         NavigationLink(value: SettingsPage.mail) {
@@ -446,10 +449,13 @@ struct ConnectorsSection: View {
                         hubRow(c)
                     }
                 }
-                NavigationLink(value: SettingsPage.feishuBot) {
-                    ConnectorRowLabel(title: String(localized: "Lark Bot"), symbol: Theme.Icon.chatBot, value: FeishuBotModel.summary(bot))
+                // The bot is the hub's Lark module's: no row while that module is off (#15995).
+                if LarkModule.botEntry.isOffered {
+                    NavigationLink(value: SettingsPage.feishuBot) {
+                        ConnectorRowLabel(title: String(localized: "Lark Bot"), symbol: Theme.Icon.chatBot, value: FeishuBotModel.summary(bot))
+                    }
+                    .settingsListRow(SettingsPage.feishuBot)
                 }
-                .settingsListRow(SettingsPage.feishuBot)
             }
             .bareListRow()
         } header: {
@@ -457,7 +463,7 @@ struct ConnectorsSection: View {
         } footer: {
             footer
         }
-        .task(id: "\(model.assistantManagerID ?? "")|\(model.settingsPath.count)|\(model.config?.url.absoluteString ?? "")") { await load() }
+        .task(id: "\(model.assistantManagerID ?? "")|\(model.settingsPath.count)|\(model.config?.url.absoluteString ?? "")|\(LarkModule.botEntry.isOffered)|\(MailModule.access.offersMail)") { await load() }
     }
 
     /// A hub connector's row, opening its manager's copy.
@@ -481,10 +487,12 @@ struct ConnectorsSection: View {
         // An older hub has no connectors (feature "connectors"): its list stays as it was.
         let listed = model.hubFeatures.contains("connectors")
         let chats = model.larkFeatures.chats
-        async let a = try? api.mailAccounts()
+        let offersMail = MailModule.access.offersMail // off: no row, and its accounts are not read (#15995)
+        async let a = offersMail ? try? api.mailAccounts() : nil
         // An assistant without the chat connector says not set up (`LarkStatus.absent`), not a blank row.
         async let l = chats ? api.chatConnectorStatus().status : nil
-        async let b = try? api.feishuBot()
+        let offersBot = LarkModule.botEntry.isOffered
+        async let b = offersBot ? try? api.feishuBot() : nil
         await hub.load(listed: listed)
         let (accs, st, bs) = await (a, l, b)
         guard !Task.isCancelled, api.sameSettingsScope(as: model.api) else { return }
@@ -529,7 +537,6 @@ struct FeishuConnectorView: View {
     /// the current assistant's.
     var manager: String? = nil
     @Environment(AppModel.self) private var model
-    @Bindable private var larkHome = LarkHomePreference.shared
     @State private var status: LarkStatus?
     @State private var accounts: APIClient.LarkAccounts?
     @State private var loading = true
@@ -583,14 +590,16 @@ struct FeishuConnectorView: View {
             }
 
             Section {
-                Toggle("Show Messages on Home", isOn: $larkHome.enabled)
-                .accessibilityIdentifier("feishu-home-enabled")
+                NavigationLink(value: SettingsPage.messages) {
+                    SettingsRow(title: String(localized: "messages.settings.shortcut", defaultValue: "Messages Settings",
+                                              comment: "Shortcut row from connector settings to independent Settings › Messages"),
+                                symbol: Theme.Icon.conversation, tint: Theme.accent)
+                }
+                .accessibilityIdentifier("feishu-messages-settings-link")
             } footer: {
-                #if os(macOS)
-                Text("Adds Messages to the sidebar to browse all direct and group chats. It shares accounts and chat history with the Inbox.")
-                #else
-                Text("Adds a Messages entry on Home to browse all direct and group chats. It shares accounts and chat history with the Inbox.")
-                #endif
+                Text(String(localized: "messages.settings.movedFooter",
+                            defaultValue: "Manage the Messages tab on Home, messaging sources, AI assistants, and coding Agents in Settings › Messages.",
+                            comment: "Note explaining Messages tab switches moved to Settings › Messages"))
             }
 
             if !absent {
@@ -610,11 +619,7 @@ struct FeishuConnectorView: View {
             Section("What Persona Does with Lark") {
                 use(Theme.Icon.inbox, String(localized: "Inbox"), String(localized: "Direct messages, @mentions, group messages and mentions in docs; AI sorts them and drafts replies"))
                 use(Theme.Icon.knowledge, String(localized: "Knowledge"), String(localized: "Chats, people, groups and projects are archived as context for the assistant and AI twin"))
-                #if os(macOS)
-                use(Theme.Icon.ai, String(localized: "Assistant"), String(localized: "Persona can search messages and read docs; sending messages and other changes ask you in the app first"))
-                #else
                 use(Theme.Icon.ai, String(localized: "Assistant"), String(localized: "Persona can search messages and read docs; sending messages and other changes ask you on your phone first"))
-                #endif
                 use(Theme.Icon.agents, "/agent", String(localized: "Start a message with /agent anywhere in Lark to have an agent handle it and reply for you"))
                 ModelConfigurationLink(title: String(localized: "/agent Model"), purposeID: "lark.agent", owner: modelOwner)
             }
@@ -657,7 +662,7 @@ struct FeishuConnectorView: View {
 
     private func accountRow(_ account: LarkAccount, isDefault: Bool) -> some View {
         HStack(spacing: Theme.Space.m) {
-            LarkAvatarImage(name: account.title, url: account.avatar, size: Theme.Size.wellM)
+            LarkAvatarImage(name: account.title, url: account.picture, account: account.id, size: Theme.Size.wellM, origin: capturedAPI)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 Text(account.title).font(Theme.Font.body).lineLimit(1)
                 Text(accountDetail(account)).font(Theme.Font.label).lineLimit(1)
@@ -724,6 +729,7 @@ struct HubConnectorView: View {
     @Environment(AppModel.self) private var model
     @State private var connector: HubConnector?
     @State private var loading = true
+    @State private var loadGeneration = 0
     @State private var failure: String?
     /// The manager's name on another manager's copy, for the page to say whose it is.
     @State private var managerName: String?
@@ -765,10 +771,15 @@ struct HubConnectorView: View {
                         }
                     }
                 }
-                if let e = connector?.error ?? failure, !e.isEmpty {
-                    // Waiting out a rate limit is not something broken: said in gray beside the yellow dot.
+                if let e = connector?.error, !e.isEmpty {
+                    // Waiting out startup preparation or a rate limit is not something broken: said in gray.
                     Text(e).font(Theme.Font.label)
-                        .foregroundStyle(connector?.status == "rate_limited" ? Color.secondary : Theme.danger)
+                        .foregroundStyle(ConnectorText.isCalmNotice(connector) ? Color.secondary : Theme.danger)
+                        .textSelection(.enabled)
+                }
+                if let failure, !failure.isEmpty {
+                    Text(failure).font(Theme.Font.label)
+                        .foregroundStyle(Theme.danger)
                         .textSelection(.enabled)
                 }
             } footer: {
@@ -785,7 +796,7 @@ struct HubConnectorView: View {
             } else if let connector, connector.signsInHere || connector.undescribed {
                 ConnectorSignInSections(connector: connector, manager: manager, reload: { await load() })
             }
-            if connector?.status != "ok", let guide = connector?.guide, !guide.isEmpty {
+            if connector?.status != "ok", connector?.status != "starting", let guide = connector?.guide, !guide.isEmpty {
                 Section {
                     ForEach(Array(guide.enumerated()), id: \.offset) { i, step in
                         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.m) {
@@ -802,7 +813,10 @@ struct HubConnectorView: View {
                 }
             }
             if id == "github", let connector, let options = GitHubInboxOptions(connector.options) {
-                GitHubInboxSettings(options: options, manager: manager) { connector in self.connector = connector }
+                GitHubInboxSettings(options: options, manager: manager) { connector in
+                    loadGeneration += 1
+                    self.connector = connector
+                }
             }
         }
         .themedPage()
@@ -812,10 +826,13 @@ struct HubConnectorView: View {
         .task(id: model.config) { await load() }
         // Its own manager's subscriptions (the current assistant's in Settings), as everything else on the page.
         .subscriptionCounts($subscriptions, manager: manager) { [id] in $0.connector == id }
-        // Switched on, its program takes a moment to start and say it signs in: asked again until it has (15 s at most).
-        .task(id: starting) {
-            for _ in 0..<15 where starting {
-                try? await Task.sleep(for: .seconds(1))
+        // Switched on, its program takes a moment to start (1 s while undescribed, 3 s while reporting starting).
+        .tabActiveTask(id: startPoll) {
+            guard let mode = startPoll else { return }
+            let every: Duration = mode == .undescribed ? .seconds(1) : .seconds(3)
+            let maxTicks = mode == .undescribed ? 15 : 60
+            for _ in 0..<maxTicks where startPoll == mode {
+                try? await Task.sleep(for: every)
                 if Task.isCancelled { return }
                 await load(quietly: true)
             }
@@ -823,7 +840,14 @@ struct HubConnectorView: View {
         .refreshable { await load() }
     }
 
-    private var starting: Bool { connector?.enabled != false && connector?.undescribed == true }
+    nonisolated private enum StartPoll: Equatable, Hashable, Sendable { case undescribed, starting }
+
+    private var startPoll: StartPoll? {
+        guard connector?.enabled != false else { return nil }
+        if connector?.undescribed == true { return .undescribed }
+        if connector?.status == "starting" { return .starting }
+        return nil
+    }
 
     private var title: String { connector?.name ?? (id == "github" ? "GitHub" : id) }
 
@@ -848,16 +872,21 @@ struct HubConnectorView: View {
     private func load(quietly: Bool = false) async {
         // Not paired yet: still Checking…. Another manager's: its own list, where the id is its copy.
         guard let api = model.api?.manager(manager) else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         if !quietly { loading = true }
-        defer { loading = false }
+        defer { if generation == loadGeneration { loading = false } }
         let whose = managerName == nil ? manager : nil
         async let name = ManagerRoster.name(of: whose, api)
         do {
-            connector = try await api.connectors().first { $0.id == id }
-            failure = connector == nil ? String(localized: "The hub doesn't have this connector") : nil
+            let found = try await api.connectors().first { $0.id == id }
+            guard generation == loadGeneration else { return }
+            connector = found
+            failure = found == nil ? String(localized: "The hub doesn't have this connector") : nil
         } catch {
+            guard generation == loadGeneration else { return }
             failure = error.shown.map { String(localized: "Couldn't get the connector's status: \($0)") }
         }
-        if let name = await name { managerName = name }
+        if let name = await name, generation == loadGeneration { managerName = name }
     }
 }

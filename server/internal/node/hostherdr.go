@@ -2,25 +2,26 @@ package node
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
-// herdrHost is the herdr host: every method is one herdr client call (Close: the tab's pane count, then a close), on
-// the client of the session the id names (hostherdr_sessions.go). The hostherdr.go and hostherdr_*.go files and
-// engine.go are the only places in the node that know the herdr client.
+// herdrHost drives the client of the session the id names (hostherdr_sessions.go).
 type herdrHost struct {
 	c *herdr.Client // the node's own server: its ids are herdr's as they are
 	// named are the account's other running herdr sessions, driven too; nil: c alone (newHerdrSessions).
-	named *herdrSessions
+	named     *herdrSessions
+	listProcs func(context.Context) (map[int]proc, error) // nil uses listProcs; overridden in tests
 }
 
 // newHerdrHost is the herdr host on c, with the account's named sessions when c is the default server.
@@ -42,6 +43,8 @@ var (
 	_ host.Controller   = (*herdrHost)(nil)
 	_ host.FullClienter = (*herdrHost)(nil)
 	_ host.Worktreer    = (*herdrHost)(nil)
+	_ host.EnvLauncher  = (*herdrHost)(nil)
+	_ restingShell      = (*herdrHost)(nil)
 )
 
 // herdrPaneEnv is the variable herdr sets in every pane; herdrSessionEnv and herdrSocketEnv say which server's
@@ -62,10 +65,16 @@ const (
 // environment, it would be authoritative for everything run there later.
 const herdrAgentEnv = "HERDR_AGENT"
 
-// herdrAgentName is what herdr calls an agent of kind, "" for one it has no integration for (a compatible CLI, pi: left to its
-// own detection) and on Windows, where herdr does not read HERDR_AGENT.
+// herdrAgentName is what herdr calls an agent of kind, "" for one it has no integration for (a compatible CLI: left to its
+// own detection) and on Windows, where herdr does not read HERDR_AGENT. pi, the Cursor CLI and the Antigravity CLI
+// are integrations herdr ships (herdr 0.9.5: pi, cursor, antigravity_cli), so a wrapper that execs them under another
+// name is still recognised.
 func herdrAgentName(kind string) string {
-	if runtime.GOOS != "windows" && (kind == "claude" || kind == "codex") {
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	switch kind {
+	case "claude", "codex", piAgent, cursorAgent, agyAgent:
 		return kind
 	}
 	return ""
@@ -118,22 +127,60 @@ func (h *herdrHost) PaneEnv() string { return herdrPaneEnv }
 
 func (h *herdrHost) Version(ctx context.Context) string { return h.c.Version(ctx) }
 
-// Agent is agent.get; herdr answers *_not_found for a pane where it detects no agent (a claude it does not recognise,
-// #3454), marked ErrNoAgent.
+// Agent returns the agent in a usable pane. An undetected agent is marked ErrNoAgent.
 func (h *herdrHost) Agent(ctx context.Context, pane host.PaneRef) (*host.Agent, error) {
 	t, err := h.target(ctx, pane.ID)
 	if err != nil {
 		return nil, err
 	}
-	a, err := t.c.AgentGet(ctx, t.id)
-	if herdr.IsNotFound(err) {
-		return nil, host.Mark(err, host.ErrNoAgent)
-	}
+	a, err := agentInHerdrPane(ctx, t)
 	if err != nil {
 		return nil, err
 	}
 	out := fromHerdrAgent(t.session, *a)
 	return &out, nil
+}
+
+func agentInHerdrPane(ctx context.Context, t herdrRoute) (*herdr.Agent, error) {
+	a, err := t.c.AgentGet(ctx, t.id)
+	if err != nil {
+		return nil, herdrAgentError(err)
+	}
+	if a.RestoreError != "" {
+		return nil, errTerminalFinished
+	}
+	if a.Agent == "" && a.AgentSession == nil {
+		return a, nil
+	}
+	p, err := t.c.PaneGet(ctx, t.id)
+	if err != nil {
+		return nil, herdrPaneError(err)
+	}
+	if p.RestoreError != "" {
+		return nil, errTerminalFinished
+	}
+	return a, nil
+}
+
+func herdrPaneError(err error) error {
+	if herdr.IsErrorCode(err, "pane_not_found") {
+		return host.Mark(err, errTerminalFinished)
+	}
+	return err
+}
+
+func herdrAgentError(err error) error {
+	if herdr.IsErrorCode(err, "agent_not_found") {
+		return host.Mark(err, host.ErrNoAgent)
+	}
+	return herdrPaneError(err)
+}
+
+func herdrBeforeInput(err error) error {
+	if errors.Is(err, errTerminalFinished) {
+		return host.Mark(err, host.ErrNotDelivered)
+	}
+	return err
 }
 
 func (h *herdrHost) Read(ctx context.Context, pane host.PaneRef, o host.ReadOpts) (string, error) {
@@ -142,9 +189,11 @@ func (h *herdrHost) Read(ctx context.Context, pane host.PaneRef, o host.ReadOpts
 		return "", err
 	}
 	if o.ANSI {
-		return t.c.PaneReadANSI(ctx, t.id, o.Source, o.Lines)
+		text, err := t.c.PaneReadANSI(ctx, t.id, o.Source, o.Lines)
+		return text, herdrPaneError(err)
 	}
-	return t.c.PaneRead(ctx, t.id, o.Source, o.Lines)
+	text, err := t.c.PaneRead(ctx, t.id, o.Source, o.Lines)
+	return text, herdrPaneError(err)
 }
 
 func (h *herdrHost) SendText(ctx context.Context, pane host.PaneRef, text string) error {
@@ -152,7 +201,7 @@ func (h *herdrHost) SendText(ctx context.Context, pane host.PaneRef, text string
 	if err != nil {
 		return err
 	}
-	return t.c.PaneSendText(ctx, t.id, text)
+	return herdrBeforeInput(herdrPaneError(t.c.PaneSendText(ctx, t.id, text)))
 }
 
 // SendKeys presses the keys in order: by name, but home, end, page up and page down, which herdr 0.9 has no name for
@@ -168,7 +217,7 @@ func (h *herdrHost) SendKeys(ctx context.Context, pane host.PaneRef, keys ...str
 		if len(named) == 0 {
 			return nil
 		}
-		err := t.c.PaneSendKeys(ctx, t.id, named...)
+		err := herdrPaneError(t.c.PaneSendKeys(ctx, t.id, named...))
 		named = nil
 		return err
 	}
@@ -182,7 +231,7 @@ func (h *herdrHost) SendKeys(ctx context.Context, pane host.PaneRef, keys ...str
 			return err
 		}
 		if err := t.c.PaneSendText(ctx, t.id, b); err != nil {
-			return err
+			return herdrPaneError(err)
 		}
 	}
 	return flush()
@@ -199,20 +248,56 @@ func herdrUnnamedKey(k string) (string, bool) {
 	return "", false
 }
 
-// Prompt is agent.prompt; herdr answers *_not_found for a pane whose agent it does not detect (a compatible CLI).
+// Prompt submits through agent.prompt, or through separate paste and submit on Windows.
 func (h *herdrHost) Prompt(ctx context.Context, pane host.PaneRef, text string) error {
+	return h.prompt(ctx, pane, text, runtime.GOOS == "windows")
+}
+
+// On Windows, do not delegate multiline input to agent.prompt: the terminal's
+// input path may interpret each newline as Enter. Keep the paste and submit
+// separate, including for a fresh Claude or a compatible runtime.
+func (h *herdrHost) prompt(ctx context.Context, pane host.PaneRef, text string, windows bool) error {
 	t, err := h.target(ctx, pane.ID)
 	if err != nil {
 		return err
 	}
+	if windows {
+		before, err := agentInHerdrPane(ctx, t)
+		if err != nil {
+			return herdrBeforeInput(err)
+		}
+		if before == nil || before.Agent == "" {
+			return host.ErrNoAgent
+		}
+		if before.AgentStatus == "blocked" {
+			return host.Mark(host.Mark(host.ErrAgentBlocked, host.ErrNotDelivered), host.ErrDialogOpen)
+		}
+		if err := t.c.PaneSendText(ctx, t.id, pasteStart+inertControls(text)+pasteEnd); err != nil {
+			return herdrBeforeInput(herdrPaneError(err))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err() // pasted, but not submitted: delivery is unknown
+		case <-time.After(orcaPasteGap(text)):
+		}
+		after, err := agentInHerdrPane(ctx, t)
+		if err != nil {
+			unverified := errors.New(i18n.T(i18n.Default, "node-terminal-input.unverified_after_paste", i18n.Args{"reason": err.Error()}))
+			if errors.Is(err, errTerminalFinished) {
+				return host.Mark(unverified, errTerminalFinished)
+			}
+			return unverified
+		}
+		if after == nil || after.Agent != before.Agent || after.SessionID() != before.SessionID() || after.AgentStatus == "blocked" {
+			return errors.New(i18n.T(i18n.Default, "node-terminal-input.changed_after_paste"))
+		}
+		return herdrPaneError(t.c.PaneSendKeys(ctx, t.id, "enter"))
+	}
 	err = t.c.AgentPrompt(ctx, t.id, text)
-	if herdr.IsNotFound(err) {
-		return host.Mark(err, host.ErrNoAgent)
-	}
 	if herdr.IsBlocked(err) {
-		return host.Mark(err, host.ErrAgentBlocked)
+		return host.Mark(host.Mark(host.Mark(err, host.ErrAgentBlocked), host.ErrNotDelivered), host.ErrDialogOpen)
 	}
-	return err
+	return herdrBeforeInput(herdrAgentError(err))
 }
 
 func (h *herdrHost) PaneProcesses(ctx context.Context, pane host.PaneRef) ([]int, error) {
@@ -223,8 +308,37 @@ func (h *herdrHost) PaneProcesses(ctx context.Context, pane host.PaneRef) ([]int
 	return t.c.PaneProcesses(ctx, t.id)
 }
 
-// PaneForeground names each foreground program by what it was started as (argv0), else its process name.
+// herdrProcessName names a foreground process by argv0, else argv[0] (herdr 0.9.5+), else its process name.
+func herdrProcessName(p herdr.Process) string {
+	if p.Argv0 != "" {
+		return p.Argv0
+	}
+	if len(p.Argv) > 0 && p.Argv[0] != "" {
+		return p.Argv[0]
+	}
+	return p.Name
+}
+
+// PaneForeground names each foreground program by what it was started as (argv0 / argv[0]), else its process name.
 func (h *herdrHost) PaneForeground(ctx context.Context, pane host.PaneRef) ([]string, error) {
+	t, err := h.target(ctx, pane.ID)
+	if err != nil {
+		return nil, err
+	}
+	procs, err := t.c.PaneForeground(ctx, t.id)
+	if err != nil {
+		return nil, herdrPaneError(err)
+	}
+	names := make([]string, 0, len(procs))
+	for _, p := range procs {
+		names = append(names, herdrProcessName(p))
+	}
+	return names, nil
+}
+
+// PaneForegroundArgv reports each foreground process's full argument vector when herdr provides it (0.9.5+), else a
+// one-word vector built from argv0/name. Exit detection uses it to recognise Persona's own start wrapper (#21297).
+func (h *herdrHost) PaneForegroundArgv(ctx context.Context, pane host.PaneRef) ([][]string, error) {
 	t, err := h.target(ctx, pane.ID)
 	if err != nil {
 		return nil, err
@@ -233,16 +347,67 @@ func (h *herdrHost) PaneForeground(ctx context.Context, pane host.PaneRef) ([]st
 	if err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(procs))
+	argvs := make([][]string, 0, len(procs))
 	for _, p := range procs {
-		if p.Argv0 != "" {
-			names = append(names, p.Argv0)
-		} else {
-			names = append(names, p.Name)
+		if len(p.Argv) > 0 {
+			argvs = append(argvs, p.Argv)
+			continue
+		}
+		name := p.Argv0
+		if name == "" {
+			name = p.Name
+		}
+		argvs = append(argvs, []string{name})
+	}
+	return argvs, nil
+}
+
+// PaneShellAtRest reports whether pane holds only an interactive shell at rest: every foreground process is a shell
+// not running a script or -c command, and when herdr reports a live shell PID on this machine it has no background or
+// stopped child processes.
+func (h *herdrHost) PaneShellAtRest(ctx context.Context, pane host.PaneRef) (bool, error) {
+	t, err := h.target(ctx, pane.ID)
+	if err != nil {
+		return false, err
+	}
+	shellPID, foreground, err := t.c.PaneShellProcesses(ctx, t.id)
+	if err != nil {
+		return false, herdrPaneError(err)
+	}
+	if len(foreground) == 0 {
+		return false, nil
+	}
+	for _, p := range foreground {
+		if !shellProgram(herdrProcessName(p)) {
+			return false, nil
+		}
+		if len(p.Argv) > 1 && shellRunsCommand(&herdrcore.Foreground{Argv: p.Argv}) {
+			return false, nil
 		}
 	}
-	return names, nil
+	if shellPID > 1 {
+		readProcs := h.listProcs
+		if readProcs == nil {
+			readProcs = listProcs
+		}
+		procs, err := readProcs(ctx)
+		if err != nil {
+			return false, err
+		}
+		if _, shellAlive := procs[shellPID]; shellAlive {
+			for pid, pr := range procs {
+				if pid != shellPID && pr.ppid == shellPID && !shellPromptHelper(pr.cmd) {
+					return false, nil
+				}
+			}
+		}
+	}
+	return true, nil
 }
+
+// shellPromptHelper reports whether a shell's child is a long-lived helper its prompt theme starts (powerlevel10k's
+// gitstatusd, named gitstatusd-<os>-<arch>; Linux truncates the name to 15 bytes), not a job the user runs.
+func shellPromptHelper(cmd string) bool { return strings.HasPrefix(filepath.Base(cmd), "gitstatusd") }
 
 func (h *herdrHost) ReportMetadata(ctx context.Context, pane host.PaneRef, source string, tokens map[string]*string) error {
 	t, err := h.target(ctx, pane.ID)
@@ -270,15 +435,20 @@ func (h *herdrHost) serverID(ctx context.Context, pane host.PaneRef) string {
 	return t.c.ServerID()
 }
 
-// has runs `herdr <args> --help` once: whether this herdr knows the command.
-func (h *herdrHost) has(cache *struct {
-	once sync.Once
-	ok   bool
-}, args ...string) bool {
-	cache.once.Do(func() {
+// serverVersion is herdr.Client.ServerVersion of the server the pane is in; "" when it cannot tell.
+func (h *herdrHost) serverVersion(ctx context.Context, pane host.PaneRef) string {
+	t, err := h.target(ctx, pane.ID)
+	if err != nil || t.c == nil {
+		return ""
+	}
+	return t.c.ServerVersion(ctx)
+}
+
+// has runs `herdr <args> --help` once per herdr binary path: whether this herdr knows the command.
+func (h *herdrHost) has(cache *herdrSupportCache, args ...string) bool {
+	return cache.getOrProbe(h.c.Bin, func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cache.ok = exec.CommandContext(ctx, h.c.Bin, append(args, "--help")...).Run() == nil
+		return exec.CommandContext(ctx, h.c.Bin, append(args, "--help")...).Run() == nil
 	})
-	return cache.ok
 }

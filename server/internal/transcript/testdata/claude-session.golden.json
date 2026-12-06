@@ -136,7 +136,8 @@
         "lazy": true,
         "size": 72,
         "width": 1,
-        "height": 1
+        "height": 1,
+        "version": "EKciet4iuwB1GNuxTQZNLzsNWigiZNbZSoaC1ohmZQo"
       }
     },
     {
@@ -190,7 +191,8 @@
         "lazy": true,
         "size": 72,
         "width": 1,
-        "height": 1
+        "height": 1,
+        "version": "EKciet4iuwB1GNuxTQZNLzsNWigiZNbZSoaC1ohmZQo"
       }
     },
     {
@@ -370,6 +372,7 @@
       "role": "assistant",
       "kind": "text",
       "text": "`git xzksc` 丁辛庚戊（86 戊辛辛辛乙 32OD）。辛丙癸辛癸壬甲辛癸乙辛丁庚丁丁，丁辛癸丁癸 git 庚己，己甲己癸丁丙丁乙甲庚，己己己乙己庚：",
+      "narration": true,
       "model": "claude-opus-5-5",
       "usage": [
         {
@@ -496,7 +499,8 @@
         "lazy": true,
         "size": 72,
         "width": 1,
-        "height": 1
+        "height": 1,
+        "version": "EKciet4iuwB1GNuxTQZNLzsNWigiZNbZSoaC1ohmZQo"
       }
     }
   ],

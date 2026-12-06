@@ -79,8 +79,18 @@ class HubPreferencesRepository(
         lock.withLock { current.value = current.value.copy(read = read) }
         // Manual mark as read: a look is neither sent nor shown as read (the hub would ignore it anyway)
         if (read.manual) return false
-        change({ it.copy(seen = it.seen + (session.path to version)) }, { transport.seen(session) })
-        return true
+        var recorded = true
+        change({ it.copy(seen = it.seen + (session.path to version)) }, { recorded = transport.look(session) })
+        if (recorded) return true
+        // The switch was turned on elsewhere between the read above and this seen: the hub did not record it, so it is
+        // not shown read here either, and the switch is on as far as this phone knows.
+        lock.withLock {
+            val now = current.value
+            val seen = if (now.seen[session.path] == version) now.seen - session.path else now.seen
+            current.value = now.copy(seen = seen, read = now.read.copy(manual = true))
+            snapshots.save("preferences", current.value)
+        }
+        return false
     }
 
     override suspend fun setManualRead(on: Boolean) = lock.withLock {

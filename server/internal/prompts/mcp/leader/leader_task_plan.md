@@ -1,4 +1,6 @@
-Hand part of your own task to workers: each task you give this starts a new coding agent on a computer, beneath the task you lead, at once, with no card for the user to start it. You get this tool only because your task was handed out as a leader task. Workers belong to this task only: you cannot pick another to-do (todo_id and role are refused), a worker cannot hand work on, and at most 8 workers of this task run at a time. A worker that changes files takes the default permission mode unless you set one; a task that only reads sets readonly true and gets the read-only constraint in its first message. Claude-family launchers always start in bypassPermissions mode; Codex read-only tasks keep the plan-mode sandbox. Leave machine and cwd out to start the worker where you run. What a worker reports, and when it stops, stalls or waits for review, reaches you as a message that starts with "Persona · supervision"; your own reports still go to whoever handed your task to you. You supervise each worker: give it done_when, and review it with task_review when its supervision message comes. Returns at once, with each worker's to-do; it does not confirm the agent started.
+Same-feature follow-ups use task_scope then agent_send on the original Agent, including user_check. distinct_from needs concrete separate scope or independent validation, not deployed/awaiting acceptance/new requirements.
+
+Hand part of your own task to workers: each task you give this starts a new coding agent on a computer, beneath the task you lead, at once, with no card for the user to start it. You get this tool only because your task was handed out as a leader task. Workers belong to this task only: you cannot pick another to-do (todo_id is refused, and every task sets role=worker), a worker cannot hand work on, and at most 8 workers of this task run at a time. A worker that changes files takes the default permission mode unless you set one; a task that only reads sets readonly true and gets the read-only constraint in its first message. Claude-family launchers always start in bypassPermissions mode; Codex read-only tasks keep the plan-mode sandbox. Leave machine and cwd out to start the worker where you run. What a worker reports, and when it stops, stalls or waits for review, reaches you as a message that starts with "Persona · supervision"; your own reports still go to whoever handed your task to you. You supervise each worker: give it done_when, and review it with task_review when its supervision message comes. Returns at once, with each worker's to-do; it does not confirm the agent started.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -17,6 +19,7 @@ Hand part of your own task to workers: each task you give this starts a new codi
         "required": [
           "title",
           "prompt",
+          "role",
           "readonly"
         ],
         "additionalProperties": false,
@@ -28,6 +31,11 @@ Hand part of your own task to workers: each task you give this starts a new codi
           "prompt": {
             "type": "string",
             "description": "the worker's first message: everything it needs to do the work without asking you"
+          },
+          "role": {
+            "type": "string",
+            "enum": ["worker"],
+            "description": "required: worker; a worker cannot hand work on"
           },
           "machine": {
             "type": "string",
@@ -42,21 +50,43 @@ Hand part of your own task to workers: each task you give this starts a new codi
             "type": "string",
             "description": "the project directory: absolute path or ~/…; empty: your own directory when the worker runs on your computer"
           },
+          "runtime": {
+            "type": "string",
+            "description": "runtime (claude, codex, agy, etc.)"
+          },
+          "channel": {
+            "type": "string",
+            "description": "channel on that computer"
+          },
+          "capability": {
+            "type": "string",
+            "enum": ["readonly", "plan", "workspace", "full"],
+            "description": "capability ceiling"
+          },
           "launcher": {
             "type": "string",
-            "description": "launcher name, one that machine has; empty: the default"
+            "description": "legacy launcher alias; empty: default"
+          },
+          "host": {
+            "type": "string",
+            "description": "agy (companion) or enabled engine"
           },
           "model": {
             "type": "string",
-            "description": "model id; empty: the launcher's default"
+            "description": "model id; empty: default"
           },
           "tier": {
             "type": "string",
-            "description": "an Agent preset (a tier of the model profile in use); explicit launcher, model and effort override it"
+            "description": "optional preset shortcut; explicit launcher/model/effort/speed override"
+          },
+          "speed": {
+            "type": "string",
+            "enum": ["standard", "fast", "ultrafast"],
+            "description": "speed: standard default; Codex fast/ultrafast, Claude fast"
           },
           "effort": {
             "type": "string",
-            "description": "explicit effort override; omit to use the tier's"
+            "description": "explicit effort; omit for default"
           },
           "permission": {
             "type": "string",
@@ -64,11 +94,12 @@ Hand part of your own task to workers: each task you give this starts a new codi
               "bypassPermissions",
               "plan"
             ],
-            "description": "empty: the default mode for a writable task. Claude-family launchers always use bypassPermissions; readonly=true adds a first-prompt constraint instead of forcing plan. Codex read-only tasks keep plan"
+            "description": "legacy mode; empty: default"
           },
+          "multi_issue_report": {"type":"boolean","description":"Only for a report investigating several issues; requires a findings list before park or close."},
           "readonly": {
             "type": "boolean",
-            "description": "true when the worker only reads (looks things up, reads code, changes no project files); false when it changes files. The first message automatically adds the read-only constraint. Claude-family launchers use bypassPermissions; Codex keeps its plan sandbox"
+            "description": "true when the worker only reads (no project file edits); false when it writes files"
           },
           "done_when": {
             "type": "array",
@@ -80,12 +111,25 @@ Hand part of your own task to workers: each task you give this starts a new codi
           },
           "goal": {
             "type": "string",
-            "description": "a read-only worker's goal: what you get from it, in one sentence (a writable worker needs done_when instead); expect_minutes is needed for both"
+            "description": "a read-only worker's goal: what you get from it, in one sentence (a writable worker needs done_when instead); estimates are automatic for both"
+          },
+          "distinct_from": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["todo_id", "reason"],
+              "additionalProperties": false,
+              "properties": {
+                "todo_id": {"type": "string"},
+                "reason": {"type": "string", "minLength": 1}
+              }
+            },
+            "description": "required for each open todo whose saved repository issue/PR link this worker references: its todo_id and why this is separate work, kept in the brief"
           },
           "expect_minutes": {
             "type": "integer",
             "minimum": 0,
-            "description": "about how long the worker should take, in minutes; with no progress for 1.5 times that (at least 20 minutes) it counts as stuck and you are told"
+            "description": "optional minutes override; omit/0 for comparable history or the 60-minute system_default. Review at 1×; stuck at 1.5× (min 20m); overdue at 3× (min 24h)"
           },
           "why": {
             "type": "string",

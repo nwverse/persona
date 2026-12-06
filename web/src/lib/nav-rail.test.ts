@@ -1,7 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { chatLines } from "./turns";
 import type { Item } from "./types";
-import { NAV_RAIL_PREVIEW_MAX, activeNavRailOffset, navRailExcerpt, navRailMark, navRailPreview, navRailTicks, planNavRailTicks } from "./nav-rail";
+import {
+  NAV_RAIL_PREVIEW_MAX,
+  activeNavRailOffset,
+  indexedNavTicks,
+  navRailExcerpt,
+  navRailMark,
+  navRailPreview,
+  navRailTicks,
+  parseNavRailInput,
+  planNavRailTicks,
+  withInputPreview,
+} from "./nav-rail";
 import { NAV_RAIL_METRICS as M } from "../ui/nav-rail-metrics";
 
 const u = (seq: number, text: string, extra: Partial<Item> = {}): Item => ({ id: `u${seq}#0`, seq, role: "user", kind: "text", text, ...extra });
@@ -90,6 +101,114 @@ describe("navRailPreview", () => {
     expect(out).toHaveLength(NAV_RAIL_PREVIEW_MAX);
     expect(out.endsWith("…")).toBe(true);
   });
+
+  it("cuts on whole characters: an emoji at the cut goes entirely", () => {
+    // the emoji is two UTF-16 units, at NAV_RAIL_PREVIEW_MAX - 2 and NAV_RAIL_PREVIEW_MAX - 1
+    const line = "a".repeat(NAV_RAIL_PREVIEW_MAX - 2) + "😀" + "b".repeat(20);
+    expect(navRailPreview(line)).toBe("a".repeat(NAV_RAIL_PREVIEW_MAX - 2) + "…");
+    // one unit earlier it fits whole
+    expect(navRailPreview("a".repeat(NAV_RAIL_PREVIEW_MAX - 3) + "😀" + "b".repeat(20))).toBe("a".repeat(NAV_RAIL_PREVIEW_MAX - 3) + "😀…");
+  });
+
+  it("extracts concrete comment notes and accompanying queries instead of bare Comment 1", () => {
+    const commentOnly = [
+      "> Comment 1",
+      "> Selected text:",
+      "> > Retry three times",
+      ">",
+      "> Use exponential backoff instead",
+    ].join("\n");
+    expect(parseNavRailInput(commentOnly)).toEqual({
+      preview: "",
+      comments: ["Use exponential backoff instead"],
+    });
+    expect(navRailPreview(commentOnly)).toBe("Use exponential backoff instead");
+
+    const multiCommentAndQuery = [
+      "> Earlier quoted passage",
+      "",
+      "> Comment 1",
+      "> Selected text:",
+      "> > First line",
+      ">",
+      "> Tighten the intro",
+      "",
+      "> Code comment 2",
+      "> File: web/src/ui/nav-rail-metrics.ts:8-9",
+      "> ```ts",
+      "> tickPitch: 8,",
+      "> ```",
+      ">",
+      "> Widen pitch to 12px",
+      "",
+      "Please update the unit tests too.",
+    ].join("\n");
+    expect(parseNavRailInput(multiCommentAndQuery)).toEqual({
+      preview: "Please update the unit tests too.",
+      comments: ["Tighten the intro", "Widen pitch to 12px"],
+    });
+
+    const fallbackWithoutNote = [
+      "> Comment 1",
+      "> Selected text:",
+      "> > Selected fallback excerpt",
+      "",
+      "> Code comment 2",
+      "> File: web/src/lib/nav-rail.ts:84-89",
+      "> ```ts",
+      "> const preview = navRailPreview(text);",
+      "> ```",
+      "",
+      "> Element comment 3",
+      "> Page: http://localhost:5173/chat",
+      "> Element: nav.rail",
+      "> Component: NavRail (src/views/chat/NavRail.tsx:137)",
+      "> ```html",
+      "> <nav class=\"rail\"></nav>",
+      "> ```",
+    ].join("\n");
+    expect(parseNavRailInput(fallbackWithoutNote)).toEqual({
+      preview: "",
+      comments: [
+        "Selected fallback excerpt",
+        "web/src/lib/nav-rail.ts:84-89",
+        "NavRail",
+      ],
+    });
+
+    // Loaded comment-only ticks keep comments without duplicating the server preview into title.
+    const commentItem = u(1, commentOnly);
+    const replyItem = a(2, "Switched to exponential backoff.");
+    const index = {
+      history: "h1",
+      total: 2,
+      inputs: [
+        { id: "u1#0", seq: 1, preview: "Use exponential backoff instead", answer: "Switched to exponential backoff." },
+        { id: "u3#0", seq: 3, preview: "Please apply · Use 12px pitch", answer: "Applied." },
+      ],
+    };
+    const ticks = indexedNavTicks(index, chatLines([commentItem, replyItem]), [commentItem, replyItem]);
+    expect(ticks[0]).toMatchObject({
+      preview: "",
+      comments: ["Use exponential backoff instead"],
+      answerExcerpt: "Switched to exponential backoff.",
+    });
+    expect(ticks[1]).toMatchObject({
+      preview: "Please apply · Use 12px pitch",
+      answerExcerpt: "Applied.",
+    });
+
+    // Lazy preview fallback never regresses to bare "Comment 1" even if raw comment markdown arrives.
+    const unloaded = withInputPreview(
+      { id: "seg:u9#0", preview: "", ordinal: 9, loadPreview: true },
+      { id: "u9#0", seq: 9, preview: commentOnly, answer: "Done." },
+    );
+    expect(unloaded).toMatchObject({
+      preview: "",
+      comments: ["Use exponential backoff instead"],
+      answerExcerpt: "Done.",
+    });
+  });
 });
 
 describe("navRailExcerpt", () => {
@@ -102,17 +221,25 @@ describe("navRailExcerpt", () => {
   it("caps the excerpt at its limit", () => {
     expect(navRailExcerpt("答".repeat(500))).toHaveLength(200);
   });
+
+  it("cuts on whole characters: an emoji at the limit goes entirely", () => {
+    // the emoji is two UTF-16 units, at 199 and 200; a long answer is read from its head, a short one whole
+    for (const tail of ["b".repeat(20), "b".repeat(1100) + "\nmore"]) {
+      expect(navRailExcerpt("a".repeat(199) + "😀" + tail)).toBe("a".repeat(199));
+      expect(navRailExcerpt("a".repeat(198) + "😀" + tail)).toBe("a".repeat(198) + "😀");
+    }
+  });
 });
 
 describe("navRailMark", () => {
-  it("keeps every idle mark equally short, with only color emphasis for the current input", () => {
+  it("keeps idle marks short and gives the current input a distinct resting mark", () => {
     for (const count of [1, 2, 25, 240]) {
       for (const current of [null, 0, Math.floor(count / 2), count - 1]) {
         for (let index = 0; index < count; index++) {
           expect(navRailMark(index, count, current, null)).toEqual({
             state: index === current ? "current" : "idle",
-            width: M.tickWidth,
-            height: M.tickHeight,
+            width: index === current ? M.currentWidth : M.tickWidth,
+            height: index === current ? M.currentHeight : M.tickHeight,
             opacity: index === current ? 1 : M.tailOpacity,
           });
         }
@@ -133,7 +260,7 @@ describe("navRailMark", () => {
       previous = left;
     }
     expect(previous.width).toBeLessThan(7);
-    expect(previous.opacity).toBeLessThan(0.42);
+    expect(previous.opacity).toBeLessThan(M.tailOpacity + 0.02);
   });
 
   it("moves the bell with hover without independently widening the viewport owner's marker", () => {
@@ -158,20 +285,21 @@ describe("navRailMark", () => {
 });
 
 describe("planNavRailTicks", () => {
-  it("keeps the normal pitch while the ticks fit", () => {
-    expect(planNavRailTicks(10, 200)).toEqual({ start: 0, pitch: 10, hidden: 0, count: 10 });
-    expect(planNavRailTicks(0, 0)).toEqual({ start: 0, pitch: 10, hidden: 0, count: 0 });
+  it("uses one 12 px row per input while the ticks fit", () => {
+    expect(planNavRailTicks(10, 200)).toEqual({ start: 0, pitch: 12, count: 10, content: 120, viewport: 120 });
+    expect(planNavRailTicks(0, 0)).toEqual({ start: 0, pitch: 12, count: 0, content: 0, viewport: 0 });
   });
 
-  it("compresses the pitch before windowing ticks", () => {
-    expect(planNavRailTicks(20, 100)).toEqual({ start: 0, pitch: 5, hidden: 0, count: 20 });
+  it("compresses to a 10 px pitch in a short pane", () => {
+    expect(planNavRailTicks(20, 200)).toEqual({ start: 0, pitch: 10, count: 20, content: 200, viewport: 200 });
   });
 
-  it("keeps every selected input accessible in a bounded moving window", () => {
-    expect(planNavRailTicks(30, 40)).toEqual({ start: 22, pitch: 5, hidden: 22, count: 8 });
+  it("mounts only the viewport plus overscan while every input has a scroll position", () => {
     for (let focus = 0; focus < 1000; focus++) {
-      const plan = planNavRailTicks(1000, 200, focus);
-      expect(plan.count).toBe(40);
+      const plan = planNavRailTicks(1000, 200, focus * M.minTickPitch);
+      expect(plan.content).toBe(1000 * M.minTickPitch);
+      expect(plan.viewport).toBe(200);
+      expect(plan.count).toBeLessThanOrEqual(Math.ceil(plan.viewport / plan.pitch) + M.overscan * 2 + 1);
       expect(plan.start).toBeLessThanOrEqual(focus);
       expect(plan.start + plan.count).toBeGreaterThan(focus);
     }

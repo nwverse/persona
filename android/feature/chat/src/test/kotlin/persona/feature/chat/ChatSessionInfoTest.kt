@@ -25,19 +25,19 @@ class ChatSessionInfoTest {
         section.title to section.rows.associate { it.label to it.value }
     }
 
-    // Token counts use the language's compact unit, as the compaction divider does (#4137).
-    @Test fun tokensCountInTenThousandsInChinese() {
+    // Token counts use the same units in every language, as the compaction divider does.
+    @Test fun tokensUseSharedUnitsInChinese() {
         assertEquals("950", formatTokens(950, res))
-        assertEquals("9500", formatTokens(9_500, res))
-        assertEquals("1.2 万", formatTokens(12_345, res))
-        assertEquals("120 万", formatTokens(1_200_000, res))
+        assertEquals("9.5K", formatTokens(9_500, res))
+        assertEquals("12.3K", formatTokens(12_345, res))
+        assertEquals("1.2M", formatTokens(1_200_000, res))
     }
 
     @Config(qualifiers = "ja")
-    @Test fun tokensCountInTenThousandsInJapanese() {
+    @Test fun tokensUseSharedUnitsInJapanese() {
         assertEquals("950", formatTokens(950, res))
-        assertEquals("4.8万", formatTokens(48_200, res))
-        assertEquals("120万", formatTokens(1_200_000, res))
+        assertEquals("48.2K", formatTokens(48_200, res))
+        assertEquals("1.2M", formatTokens(1_200_000, res))
     }
 
     @Config(qualifiers = "en")
@@ -45,7 +45,7 @@ class ChatSessionInfoTest {
         assertEquals("950", formatTokens(950, res))
         assertEquals("12.3K", formatTokens(12_345, res))
         assertEquals("500K", formatTokens(500_000, res))
-        assertEquals("999.9K", formatTokens(999_949, res))
+        assertEquals("1M", formatTokens(999_949, res))
         assertEquals("1M", formatTokens(999_950, res))
         assertEquals("1.2M", formatTokens(1_200_000, res))
     }
@@ -59,9 +59,9 @@ class ChatSessionInfoTest {
         val all = rows(session, info)
         assertEquals("claude-opus-5", all.getValue("运行")["模型"])
         assertEquals("2.1.320", all.getValue("运行")["Claude Code"])
-        assertEquals("自动改文件", all.getValue("运行")["权限"])
+        assertEquals("允许编辑", all.getValue("运行")["权限"])
         assertEquals("很高", all.getValue("运行")["思考强度"])
-        assertEquals("4.8 万 tokens", all.getValue("用量")["上下文"])
+        assertEquals("48.2K tokens", all.getValue("用量")["上下文"])
         assertFalse("压缩" in all.getValue("用量"))
         assertEquals("6 轮", all.getValue("用量")["对话"])
         assertEquals("11月1日 10:00", all.getValue("用量")["开始"])
@@ -149,7 +149,7 @@ class ChatSessionInfoTest {
         assertNull(ContextUsage.of(48_000, null))
         assertNull(ContextUsage.of(0, 200_000))
         assertNull(ContextUsage.of(null, null))
-        assertEquals(listOf("172K", "1M", "1.3M", "800", "999", "999K", "1M", "1M", "2M"),
+        assertEquals(listOf("172K", "1M", "1.26M", "800", "999", "999K", "1M", "1M", "1.96M"),
             listOf<Long>(172_000, 1_000_000, 1_260_000, 800, 999, 999_499, 999_500, 999_600, 1_960_000).map(ContextUsage::short))
     }
 
@@ -165,5 +165,28 @@ class ChatSessionInfoTest {
         assertEquals("not a Persona conversation", null, row(claude.copy(assistant = true)))
         assertEquals("not Codex", null, row(claude.copy(agent = "codex")))
         assertEquals("not offline", null, row(claude.copy(state = "offline")))
+    }
+
+    /**
+     * A Paseo provider's session that lists its modes (#8261): its mode in its own words, no mode reported being its own
+     * approval, never Ask First; and no counts the node says nobody gives (`usage_unknown`), where zeros stood.
+     */
+    @Config(qualifiers = "en")
+    @Test fun aProvidersSessionSaysItsOwnModeAndLeavesOutCountsNobodyGives() {
+        val grok = Session(machineId = "m", sessionId = "paseo-agent-1", agent = "paseo", agentLabelHint = "Grok", launcher = "grok",
+            status = "idle", sourceKind = "runtime", capabilities = SessionCapabilities(read = true, send = true, modes = false,
+                permissionModes = listOf("default", "bypassPermissions")))
+        val info = SessionInfo(sessionId = "paseo-agent-1", model = "grok-5", usageUnknown = true, startedAt = "2026-11-01T02:00:00Z")
+        val all = rows(grok, info)
+        assertEquals("Follow launcher", all.getValue("Run")["Permissions"])
+        assertEquals("Full access", rows(grok.copy(permissionMode = "bypassPermissions"), info).getValue("Run")["Permissions"])
+        val usage = all.getValue("Usage")
+        for (label in listOf("Context", "Compactions", "Chat", "Generated")) assertFalse(label, label in usage)
+        assertTrue("Started" in usage)
+        // Counts it has are shown as before, zeros too; a session without the list keeps Claude Code's words.
+        val counted = rows(grok, info.copy(usageUnknown = false, turns = 0)).getValue("Usage")
+        assertTrue("Chat" in counted && "Context" in counted)
+        assertEquals("Default permissions", rows(grok.copy(capabilities = grok.capabilities?.copy(permissionModes = null), permissionMode = "default"), info)
+            .getValue("Run")["Permissions"])
     }
 }
