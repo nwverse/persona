@@ -1009,4 +1009,18 @@ describe("a decision in the Needs you tray", () => {
       else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
     }
   });
+
+  it("renders labeled visual evidence thumbnails and opens the shared full-size viewer", async () => {
+    ask = { ...decision, visual_evidence: { screenshots: [
+      { label: "Desktop light", caption: "Wide layout", preview_url: "https://example.com/desktop-light.png" },
+      { label: "Mobile dark", preview_url: "https://example.com/mobile-dark.png" },
+    ] } };
+    await mount();
+    const evidence = row().querySelector<HTMLElement>("[data-decision-visual-evidence]")!;
+    expect(evidence.textContent).toContain("Desktop light");
+    expect(evidence.querySelectorAll("img")).toHaveLength(2);
+    const opener = evidence.querySelector<HTMLButtonElement>('button[aria-label*="Desktop light"]')!;
+    act(() => opener.click());
+    expect(document.querySelector('[role="dialog"] img[src="https://example.com/desktop-light.png"]')).not.toBeNull();
+  });
 });
