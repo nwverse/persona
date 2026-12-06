@@ -13,6 +13,7 @@ registerHooks({
    if(specifier==='../core/NativeShortcuts')return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
    if(specifier==='../core/HomeShortcuts')return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
    if(specifier==='../core/ShareExtensionFlow')return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
+   if(specifier==='../core/MeetingGuard')return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
    if(specifier==='../models/Wire')return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
    return {url:'ability-test:'+specifier,shortCircuit:true};
   }
@@ -56,10 +57,13 @@ registerHooks({
    export const urgentCallCenter={hasActiveCall(){return false;},async hangUp(){s.urgentCallHangups=(s.urgentCallHangups||0)+1;}};
    export const nativeVoipCall={async cleanup(){s.voipCleanups=(s.voipCleanups||0)+1;}};
    export const NativeDictation={cancelActive(){s.dictationStops++;}};
-   export const KnowledgeRecording={onRecordingLiveEvent:undefined,onUploadLifecycle:undefined,hasActiveCapture(){return false;},async backgroundAll(){s.recordingStops++;}};
+   export const KnowledgeRecording={onRecordingLiveEvent:undefined,onUploadLifecycle:undefined,onEndedElsewhereNotice:undefined,hasActiveCapture(){return false;},async backgroundAll(){s.recordingStops++;},async stopActiveCaptureById(){return false;}};
+   export const activeRecordingsStore={findById(){return undefined;}};
+   export const toastCenter={error(){},info(){}};
    export const NativeRecording={onCaptureLifecycle:undefined,onPlaybackLifecycle:undefined};
    export const TranscriptModel={snapshotPacker:undefined};
    export const packTranscriptSnapshot=async()=>'{}';
+   export class HttpFailure extends Error { constructor(status = 0, code = '') { super(code || 'failed'); this.status = status; this.code = code; } }
    export const HubTransport={setSessionPathPreference(){}};
    export const nativeNetResilience={subscribe(){return()=>{};},start(){},stop(){}};
    export const nativeBackgroundContinuity={initialize(){},onTaskCancelled(){return()=>{};},hasActiveMode(){return false;},async acquireContinuousTask(){return false;},async releaseContinuousTask(){},async runWithSuspendDelay(_r,fn){s.suspendDelays=(s.suspendDelays||0)+1;await fn();},async stopAll(){}};

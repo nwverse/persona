@@ -31,8 +31,11 @@ import {
 import { registerNativeScreenVideoDecoder } from '../platform/NativeScreenVideoAdapter';
 import { nativeMemoryOptimizer } from '../platform/NativeMemoryOptimizer';
 import { KnowledgeRecording } from '../models/KnowledgeRecording';
+import { activeRecordingsStore } from '../models/ActiveRecordingsStore';
+import { toastCenter } from '../models/ToastCenter';
 import { NativeRecording } from '../platform/NativeRecording';
-import { HubTransport } from '../platform/HubTransport';
+import { HttpFailure, HubTransport } from '../platform/HubTransport';
+import { meetingGuardEndFailureKey, parseMeetingGuardEndRequest } from '../core/MeetingGuard';
 import { packTranscriptSnapshot } from '../platform/TranscriptSnapshotWorker';
 import { nativeNetResilience } from '../platform/NativeNetResilience';
 import type { NetResilienceEvent } from '../platform/NativeNetResilience';
@@ -85,12 +88,19 @@ function syncXiaoYiSuggestionsOnStatus(pendingCount: number, workingCount: numbe
   IntentSuggestionsService.scheduleStatusShare(context, pendingCount, workingCount);
 }
 
+interface PendingMeetingGuardEnd {
+  recordingId: string;
+  profile: string;
+  manager: string;
+}
+
 export default class EntryAbility extends UIAbility {
   private lifecycle: number = 0;
   private shareGeneration: number = 0;
   private destroyed: boolean = false;
   private visible: boolean = true;
   private pendingNotification: Record<string, Object> | undefined;
+  private pendingMeetingGuardEnd: PendingMeetingGuardEnd | undefined;
   private pendingXiaoYiRoute: string = '';
   private pendingShareHandoffToken: string = '';
   private consumingShareHandoff: boolean = false;
@@ -197,7 +207,9 @@ export default class EntryAbility extends UIAbility {
     deviceLook.initialize(this.context).catch(() => { deviceLook.error = 'device_look_storage_failed'; });
     this.receiveWant(want);
     this.receiveContinuation(want, launchParam);
-    if (want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) this.pendingNotification = Wire.record(want.parameters);
+    if ((want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) && !this.pendingMeetingGuardEnd) {
+      this.pendingNotification = Wire.record(want.parameters);
+    }
     client.initialize(this.context).then(() => {
       if (client.bootstrapMetrics) {
         this.lastColdStartMs = client.bootstrapMetrics.totalMs;
@@ -216,6 +228,7 @@ export default class EntryAbility extends UIAbility {
       this.context.getApplicationContext().setColorMode(client.appearance === 1 ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
         client.appearance === 2 ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
       this.dispatchNotification();
+      this.dispatchMeetingGuardEnd();
       this.dispatchXiaoYiRoute();
       this.consumeShareHandoffOnResume();
     }).catch(() => { client.error = 'failed'; client.ready = true; });
@@ -242,6 +255,16 @@ export default class EntryAbility extends UIAbility {
   }
   private receiveWant(want: Want): void {
     const params = Wire.record(want.parameters);
+    const guardRecordingId = parseMeetingGuardEndRequest(params);
+    if (guardRecordingId) {
+      this.pendingNotification = undefined;
+      this.pendingMeetingGuardEnd = {
+        recordingId: guardRecordingId,
+        profile: Wire.text(params, 'profile'),
+        manager: Wire.text(params, 'manager')
+      };
+      return;
+    }
     nativeMeetingServices.receive(params);
     const uri = want.uri || '';
     if (phonePasswordLogin.receive(uri)) return;
@@ -311,7 +334,11 @@ export default class EntryAbility extends UIAbility {
     nativeEnvironment.update(this.context.config);
     this.receiveWant(want);
     this.receiveContinuation(want, launchParam);
-    if (want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) { this.pendingNotification = Wire.record(want.parameters); this.dispatchNotification(); }
+    if ((want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) && !this.pendingMeetingGuardEnd) {
+      this.pendingNotification = Wire.record(want.parameters);
+      this.dispatchNotification();
+    }
+    this.dispatchMeetingGuardEnd();
     this.dispatchXiaoYiRoute();
     this.consumeShareHandoffOnResume();
   }
@@ -348,6 +375,38 @@ export default class EntryAbility extends UIAbility {
     if (!this.visible || !client.ready || !this.pendingNotification) return;
     const target = this.pendingNotification; this.pendingNotification = undefined;
     client.openNotification(target).catch(() => {});
+  }
+  private dispatchMeetingGuardEnd(): void {
+    if (this.destroyed || !client.ready || !this.pendingMeetingGuardEnd) return;
+    const req = this.pendingMeetingGuardEnd;
+    this.pendingMeetingGuardEnd = undefined;
+    void this.performMeetingGuardEnd(req);
+  }
+  private async performMeetingGuardEnd(req: PendingMeetingGuardEnd): Promise<void> {
+    try {
+      const localStopped = await KnowledgeRecording.stopActiveCaptureById(req.recordingId);
+      if (localStopped) return;
+    } catch (_) {}
+    if (!client.connected || client.demo) return;
+    if (req.profile && client.profile.id && req.profile !== client.profile.id) return;
+    try {
+      activeRecordingsStore.configure(client);
+      const result = await activeRecordingsStore.stopRecording(client, req.recordingId);
+      if (!result) {
+        const key = activeRecordingsStore.lastError || 'supervision_meeting_stop_failed';
+        const message = tr(key);
+        if (this.visible) toastCenter.error(message);
+        else await nativeNotifications.reportMeetingStopFailure(message);
+      }
+    } catch (err) {
+      let key = 'supervision_meeting_stop_failed';
+      if (err instanceof HttpFailure) {
+        key = meetingGuardEndFailureKey(err.status, err.code);
+      }
+      const message = tr(key);
+      if (this.visible) toastCenter.error(message);
+      else await nativeNotifications.reportMeetingStopFailure(message);
+    }
   }
   private dispatchXiaoYiRoute(): void {
     if (!this.visible || !client.ready || !this.pendingXiaoYiRoute) return;
@@ -454,6 +513,11 @@ export default class EntryAbility extends UIAbility {
     }
   }
   private bindContinuityHooks(): void {
+    KnowledgeRecording.onEndedElsewhereNotice = (): void => {
+      if (nativeEnvironment.foreground) {
+        toastCenter.info(tr('meeting_guard_ended_elsewhere'));
+      }
+    };
     NativeRecording.onCaptureLifecycle = (active: boolean, id: string, _participant: boolean): void => {
       const leaseKey = 'recording:' + (id || 'active');
       if (active) {
@@ -584,6 +648,7 @@ export default class EntryAbility extends UIAbility {
       await client.foregrounded();
       if (this.visible && epoch === this.lifecycle) {
         this.dispatchNotification();
+        this.dispatchMeetingGuardEnd();
         this.dispatchXiaoYiRoute();
         this.consumeShareHandoffOnResume();
         this.reconcileBackgroundWorkOnResume();
@@ -605,6 +670,7 @@ export default class EntryAbility extends UIAbility {
     NativeRecording.onPlaybackLifecycle = undefined;
     KnowledgeRecording.onRecordingLiveEvent = undefined;
     KnowledgeRecording.onUploadLifecycle = undefined;
+    KnowledgeRecording.onEndedElsewhereNotice = undefined;
     DeviceFeatures.onVoiceLifecycle = undefined;
     UrgentCallCenter.onUrgentCallLifecycle = undefined;
     try { this.callee.off('refreshWidget'); } catch (_) {}

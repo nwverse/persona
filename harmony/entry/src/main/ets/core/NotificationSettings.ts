@@ -473,3 +473,115 @@ export class NotifyPrefsMutationQueue {
     }
   }
 }
+
+/**
+ * Extension alert categories (`#13402`, `#23142`, `#23289`) matching
+ * `schema/wire/extension-notifications.schema.json` and `web/src/lib/extension-alerts.ts`.
+ */
+export const EXTENSION_NOTIFY_CATEGORIES_FEATURE = 'extension_notify_categories';
+
+export interface ExtensionNotificationCategory {
+  readonly extension: string;
+  readonly extensionName: string;
+  readonly id: string;
+  readonly title: string;
+  readonly priority: string;
+  readonly enabled: boolean;
+  readonly canDisable: boolean;
+}
+
+export function extensionNotificationCategoriesPath(): string {
+  return '/api/v1/extensions/-/notification-categories';
+}
+
+export function extensionNotificationCategoryTogglePath(extensionId: string, categoryId: string): string {
+  return '/api/v1/extensions/' +
+    encodeURIComponent(extensionId.trim()) +
+    '/-/contributions/notification_categories/' +
+    encodeURIComponent(categoryId.trim());
+}
+
+export function buildExtensionCategoryTogglePayload(enabled: boolean): Record<string, Object> {
+  const payload: Record<string, Object> = {};
+  payload['enabled'] = enabled;
+  return payload;
+}
+
+export function extensionCategoryKey(extensionId: string, categoryId: string): string {
+  return JSON.stringify([extensionId.trim(), categoryId.trim()]);
+}
+
+export function parseExtensionNotificationCategories(
+  raw: Record<string, Object> | undefined | null
+): ExtensionNotificationCategory[] {
+  const rec = isRecord(raw) ? raw : {};
+  const list = rec['categories'];
+  if (!Array.isArray(list)) return [];
+  const out: ExtensionNotificationCategory[] = [];
+  for (const item of list as Object[]) {
+    if (!isRecord(item)) continue;
+    const extension = typeof item['extension'] === 'string' ? item['extension'].trim() : '';
+    const id = typeof item['id'] === 'string' ? item['id'].trim() : '';
+    const title = typeof item['title'] === 'string' ? item['title'].trim() : '';
+    if (!extension || !id || !title) continue;
+    const extensionName = typeof item['extension_name'] === 'string' && item['extension_name'].trim()
+      ? item['extension_name'].trim()
+      : extension;
+    const rawPriority = typeof item['priority'] === 'string' ? item['priority'].trim() : '';
+    const priority = rawPriority === 'P0' || rawPriority === 'P2' ? rawPriority : 'P1';
+    const enabled = item['enabled'] !== false;
+    const canDisable = item['can_disable'] !== false;
+    out.push({
+      extension,
+      extensionName,
+      id,
+      title,
+      priority,
+      enabled,
+      canDisable
+    });
+  }
+  return out;
+}
+
+export function applyOptimisticExtensionCategoryEnabled(
+  categories: readonly ExtensionNotificationCategory[],
+  extensionId: string,
+  categoryId: string,
+  enabled: boolean
+): ExtensionNotificationCategory[] {
+  return categories.map((item: ExtensionNotificationCategory): ExtensionNotificationCategory => {
+    if (item.extension !== extensionId || item.id !== categoryId) return item;
+    return {
+      extension: item.extension,
+      extensionName: item.extensionName,
+      id: item.id,
+      title: item.title,
+      priority: item.priority,
+      enabled,
+      canDisable: item.canDisable
+    };
+  });
+}
+
+export function extensionCategorySubtitle(
+  category: ExtensionNotificationCategory,
+  saving: boolean,
+  readOnlySession: boolean,
+  trFn: (key: string) => string
+): string {
+  const reason = saving
+    ? trFn('extension_alerts_saving')
+    : !category.canDisable
+      ? trFn('extension_alerts_reason_config_readonly')
+      : readOnlySession
+        ? trFn('extension_alerts_reason_readonly')
+        : '';
+  return reason ? category.extensionName + ' · ' + reason : category.extensionName;
+}
+
+export function isExtensionCategoryNotFoundError(error: Object | undefined | null): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const rec = error as Record<string, Object>;
+  return rec['status'] === 404;
+}
