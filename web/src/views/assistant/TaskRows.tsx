@@ -4,7 +4,7 @@ import { TaskGoal, GoalReturn } from "./TaskGoal";
 // chat no longer draws (their tests still do). The chat reaches views/assistant/Tasks.tsx from the first screen, so
 // these live here and load with the trays, the side panel and the board instead (startup-preload's budget). Only lazy
 // modules and tests import this file: Tasks.tsx must not, or all of it comes back to the first screen.
-import { memo, Suspense, useId, useRef, useState, type ReactNode } from "react";
+import { memo, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { sanitizeOneLine, type RowSteps } from "../../lib/assistant-overview";
 import { taskMeter, taskSubtaskMeter, type TaskCardMetadata, type TaskMeter } from "../../lib/task-cards";
@@ -112,6 +112,23 @@ export function AssistantReviewRow({ item: { card, todo, countsOpen }, waitingFo
 export function ProgressTaskRow({ card, conversation, activity, countsOpen, subtasks, supervisorReview, inFinished, fresh = false, onOpen, steps }: { card: TaskCardMetadata; conversation: string; activity?: BackgroundWork; countsOpen: boolean; subtasks?: readonly Todo[]; supervisorReview?: boolean; inFinished?: boolean; fresh?: boolean; onOpen?: () => void; steps?: RowSteps }) {
   const [open, setOpen] = useState(false);
   const stepsId = useId();
+  const opened = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const box = opened.current;
+    if (!open || !box) return;
+    // as the tray's Needs you rows do: an opened row comes into the tray's view, its top first when it is taller than
+    // the list, and keeps aligning while its steps unfold
+    const reveal = () => {
+      const list = box.closest("[data-tray-list]");
+      box.scrollIntoView?.({ block: list && box.offsetHeight > list.clientHeight ? "start" : "nearest" });
+    };
+    reveal();
+    if (typeof ResizeObserver === "undefined") return;
+    const growing = new ResizeObserver(reveal);
+    growing.observe(box);
+    const stop = window.setTimeout(() => growing.disconnect(), 1000);
+    return () => { window.clearTimeout(stop); growing.disconnect(); };
+  }, [open]);
   const todo = useTodo(card.todo_id);
   const task = useTaskNow(todo);
   const plans = useFeed((s) => s.plans);
@@ -266,7 +283,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, subt
   ) : null;
   if (!waitInfo && !opens) return row;
   return (
-    <div>
+    <div ref={opened} className="scroll-m-2">
       {row}
       {waitInfo}
       {opens && todo && (
