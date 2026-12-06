@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -16,6 +18,35 @@ import (
 // A plan handoff starts a new Agent on the same to-do while its owner decision is still the live round. The start
 // transition must not invalidate that round: the answer is recorded and goes to the Agent that now does the work.
 func TestDecisionAnswerSurvivesAgentHandoff(t *testing.T) {
+	for _, option := range []string{"Wait for Monday", "Ship Friday"} { // own option and the recommendation's claim path
+		t.Run(option, func(t *testing.T) {
+			st, s, f, todo, asked, replacement, sentBefore := handoffDecisionTask(t)
+			rec := answerDecisionOption(s, todo.ID, asked.AskedAt, option)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("answer after handoff: %d %s", rec.Code, rec.Body.String())
+			}
+			rows, err := st.ListTodoDecisions(context.Background(), todo.ID, false)
+			if err != nil || len(rows) != 1 || rows[0].Choice != option {
+				t.Fatalf("answer not recorded on the to-do: %+v, %v", rows, err)
+			}
+			f.mu.Lock()
+			var delivered []map[string]any
+			for _, msg := range f.agentSent[sentBefore:] {
+				if msg["session_id"] == replacement {
+					delivered = append(delivered, msg)
+				}
+			}
+			f.mu.Unlock()
+			if len(delivered) != 1 || !strings.Contains(delivered[0]["text"].(string), option) {
+				t.Fatalf("answer was not relayed to replacement %s: %+v", replacement, delivered)
+			}
+		})
+	}
+}
+
+// handoffDecisionTask raises a decision and performs a real continues handoff, returning the replacement session.
+func handoffDecisionTask(t *testing.T) (*db.DB, *Service, *fakeHub, Todo, acceptAsk, string, int) {
+	t.Helper()
 	st := todoTestDB(t)
 	s, f, todos := newBatchDecisionEnvForStore(t, st)
 	todo := todos[0]
@@ -32,13 +63,10 @@ func TestDecisionAnswerSurvivesAgentHandoff(t *testing.T) {
 		t.Fatalf("decision was not persisted as the current owner ask: %+v", before.State)
 	}
 	sentBefore := len(f.agentSent)
-
 	if _, err := s.toolTaskPlan(context.Background(), "conv1", continuesArgs(todo.ID)); err != nil {
 		t.Fatalf("continues: %v", err)
 	}
 	replacement := waitReplacementAgent(t, s, todo.ID)
-	// A real node lists the Agent it just started; the fake's onStart runs before session.start answers, so add the
-	// row after the link is observed.
 	f.mu.Lock()
 	f.sessions["box"] = []proto.Session{{SessionID: replacement, MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Status: proto.StatusIdle, State: proto.StateUnread, UpdatedAt: time.Now()}}
@@ -50,26 +78,32 @@ func TestDecisionAnswerSurvivesAgentHandoff(t *testing.T) {
 	if after.State.RunEpoch != before.State.RunEpoch+1 {
 		t.Fatalf("handoff did not advance the run epoch: before %d after %d", before.State.RunEpoch, after.State.RunEpoch)
 	}
+	return st, s, f, todo, asked, replacement, sentBefore
+}
 
-	rec := answerDecisionOption(s, todo.ID, asked.AskedAt, "Wait for Monday")
+func TestDecisionTextAnswerAfterHandoff(t *testing.T) {
+	st, s, f, todo, asked, replacement, sentBefore := handoffDecisionTask(t)
+	askID := projection.DecisionAskID(asked.AskedAt)
+	body, _ := json.Marshal(map[string]string{"text": "Wait until Monday and then deploy"})
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/todos/"+todo.ID+"/asks/"+url.PathEscape(askID)+"/answer", strings.NewReader(string(body)))
+	ownerAppHeaders(r)
+	s.ServeHTTP(rec, r)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("answer after handoff: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("text answer after handoff: %d %s", rec.Code, rec.Body.String())
 	}
 	rows, err := st.ListTodoDecisions(context.Background(), todo.ID, false)
-	if err != nil || len(rows) != 1 || rows[0].Choice != "Wait for Monday" {
-		t.Fatalf("answer not recorded on the to-do: %+v, %v", rows, err)
+	if err != nil || len(rows) != 1 || rows[0].Choice != "Wait until Monday and then deploy" {
+		t.Fatalf("text answer not recorded: %+v, %v", rows, err)
 	}
 	f.mu.Lock()
-	var delivered []map[string]any
+	defer f.mu.Unlock()
 	for _, msg := range f.agentSent[sentBefore:] {
-		if msg["session_id"] == replacement {
-			delivered = append(delivered, msg)
+		if msg["session_id"] == replacement && strings.Contains(msg["text"].(string), "Wait until Monday and then deploy") {
+			return
 		}
 	}
-	f.mu.Unlock()
-	if len(delivered) != 1 || !strings.Contains(delivered[0]["text"].(string), "Wait for Monday") {
-		t.Fatalf("answer was not relayed to replacement %s: %+v", replacement, delivered)
-	}
+	t.Fatalf("text answer did not reach %s", replacement)
 }
 
 // A genuinely superseded round is still refused, but the accept route answers like the asks route: 409 ask_stale with

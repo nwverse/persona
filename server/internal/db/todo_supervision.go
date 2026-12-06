@@ -182,7 +182,7 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 			}
 		}
 		if answer != "" && edit.record.AskID == "" {
-			live, checkErr := liveDecisionAsk(ctx, tx, d.settingsTable(), edit.row, answer)
+			live, checkErr := liveDecisionAsk(ctx, tx, d.settingsTable(), edit.row, edit.record.Lifecycle, answer, true)
 			if checkErr != nil {
 				return checkErr
 			}
@@ -215,7 +215,7 @@ func (d *DB) CheckTodoAsk(ctx context.Context, id, ask string) error {
 	}
 	_, err = edit.observed.Transition(TodoStateRecord{}, ask)
 	if errors.Is(err, ErrTodoStateConflict) && edit.record.AskID == "" {
-		live, checkErr := liveDecisionAsk(ctx, d.pool, d.settingsTable(), edit.row, ask)
+		live, checkErr := liveDecisionAsk(ctx, d.pool, d.settingsTable(), edit.row, edit.record.Lifecycle, ask, false)
 		if checkErr != nil {
 			return checkErr
 		}

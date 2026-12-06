@@ -21,10 +21,10 @@ const decisionAskPrefix = "todo:decision@"
 //
 // q is the caller's transaction for a supervision commit, so the ledger and its answer fence are atomic. CheckTodoAsk
 // uses the same reads without a transaction.
-func liveDecisionAsk(ctx context.Context, q queryRower, settingsTable string, row TodoStateRow, ask string) (bool, error) {
+func liveDecisionAsk(ctx context.Context, q queryRower, settingsTable string, row TodoStateRow, lifecycle, ask string, claimedOK bool) (bool, error) {
 	rawRound, ok := strings.CutPrefix(ask, decisionAskPrefix)
 	if !ok || rawRound == "" || row.State.AskID != "" || row.SupervisionState != "needs_user" ||
-		row.State.Lifecycle == "closed" || row.State.Lifecycle == "cancelled" {
+		lifecycle == "closed" || lifecycle == "cancelled" {
 		return false, nil
 	}
 	asked, err := time.Parse(time.RFC3339Nano, rawRound)
@@ -71,6 +71,10 @@ func liveDecisionAsk(ctx context.Context, q queryRower, settingsTable string, ro
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return false, err
 	}
-	return a.AskedAt.Equal(asked) && a.AcceptedAt.IsZero() && a.RecheckAt.IsZero() && a.WithdrawnAt.IsZero() &&
+	// Before delivery the card must be unanswered. The recommended option marks its in-flight claim accepted_at
+	// before sending and clears it only when the send fails; the ledger commit after a successful send must accept
+	// that same claimed round, not mistake it for an answer from another device.
+	accepted := a.AcceptedAt.IsZero() || claimedOK && !a.AcceptedAt.IsZero()
+	return a.AskedAt.Equal(asked) && accepted && a.RecheckAt.IsZero() && a.WithdrawnAt.IsZero() &&
 		!a.Superseded && a.Conclusion && a.Outcome == "decide" && a.OutsideID == "", nil
 }
