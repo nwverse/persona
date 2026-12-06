@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/update/updatetest"
@@ -1000,6 +1001,10 @@ func TestOnlyTheHubsVersionDeploysByItself(t *testing.T) {
 			m.info = proto.NodeInfo{OS: otherOS, Arch: otherArch, Version: "v8-1", Protocol: nodeproto.Version,
 				ProtocolMin: nodeproto.MinManagerVersion, Capabilities: nodeproto.Announced}
 			m.mu.Unlock()
+			// An automatic update over ssh asks the node whether a restart would cut work first (deploy_ssh_auto.go).
+			attachExplicitSessionsListPeer(t, m, func(*rpc.Peer) (any, error) {
+				return map[string]any{"sessions": []proto.Session{}, "update_busy": false}, nil
+			})
 			_, _ = d.resolvedTargetKnown(ctx, m.info)
 			if s := m.snapshot(); !s.NodeMismatch || s.CanDeploy == nil || !*s.CanDeploy {
 				t.Fatalf("another build is not offered an update: %+v", s)
