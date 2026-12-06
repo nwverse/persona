@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -249,25 +252,25 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	c, ok := s.session(ctx, m.ID, r.PathValue("sid"))
 	if !ok || c.Assistant {
-		apierr.WriteCode(w, http.StatusNotFound, "no_session", sessionReviewErr(s.requestCtxLang(ctx), "no_session"))
+		apierr.WriteCode(w, http.StatusNotFound, "no_session", sessionReviewErr(s.models().RequestCtxLang(ctx), "no_session"))
 		return
 	}
 	if c.Starting || c.Status == proto.StatusWorking || c.Status == proto.StatusBlocked {
-		apierr.WriteCode(w, http.StatusConflict, "session_busy", sessionReviewErr(s.requestCtxLang(ctx), "session_busy"))
+		apierr.WriteCode(w, http.StatusConflict, "session_busy", sessionReviewErr(s.models().RequestCtxLang(ctx), "session_busy"))
 		return
 	}
 	if c.Agent != "" && c.Agent != "claude" {
 		apierr.WriteCode(w, http.StatusConflict, "read_only_unsupported",
-			sessionReviewErr(s.requestCtxLang(ctx), "read_only_unsupported", i18n.Args{"agent": agentLabel(c)}))
+			sessionReviewErr(s.models().RequestCtxLang(ctx), "read_only_unsupported", i18n.Args{"agent": agentLabel(c)}))
 		return
 	}
 	cwd := cmp.Or(c.WorkspaceCwd, c.Cwd)
 	if cwd == "" {
-		apierr.WriteCode(w, http.StatusConflict, "no_change", sessionReviewErr(s.requestCtxLang(ctx), "no_change_not_git"))
+		apierr.WriteCode(w, http.StatusConflict, "no_change", sessionReviewErr(s.models().RequestCtxLang(ctx), "no_change_not_git"))
 		return
 	}
 	now := time.Now().UTC()
-	lang := s.requestCtxLang(ctx)
+	lang := s.models().RequestCtxLang(ctx)
 	e := sessionReview{ID: sessionReviewPrefix + randomHex(8), MachineID: m.ID, SessionID: c.SessionID,
 		ReviewerID: newSessionReviewUUID(), SessionTitle: agentLabel(c), Cwd: c.Cwd, ReviewCwd: cwd,
 		Launcher: cmp.Or(c.Launcher, "claude"), Language: string(lang), StartedAt: now, State: sessionReviewRunning}
@@ -279,9 +282,9 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}); err != nil {
 		if errors.Is(err, errSessionReviewRunning) {
-			apierr.WriteCode(w, http.StatusConflict, "review_running", sessionReviewErr(s.requestCtxLang(ctx), "review_running"))
+			apierr.WriteCode(w, http.StatusConflict, "review_running", sessionReviewErr(s.models().RequestCtxLang(ctx), "review_running"))
 		} else {
-			apierr.Write(w, http.StatusServiceUnavailable, sessionReviewErr(s.requestCtxLang(ctx), "store_failed"))
+			apierr.Write(w, http.StatusServiceUnavailable, sessionReviewErr(s.models().RequestCtxLang(ctx), "store_failed"))
 		}
 		return
 	}
@@ -293,7 +296,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(rev.Files) == 0 && !rev.Truncated {
 		s.abortSessionReview(ctx, e, "no_change")
-		apierr.WriteCode(w, http.StatusConflict, "no_change", sessionReviewErr(s.requestCtxLang(ctx), "no_change"))
+		apierr.WriteCode(w, http.StatusConflict, "no_change", sessionReviewErr(s.models().RequestCtxLang(ctx), "no_change"))
 		return
 	}
 	diff, omitted := reviewDiff(*rev)
@@ -308,7 +311,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			apierr.Call(w, err)
 		} else {
-			apierr.WriteCode(w, http.StatusConflict, "not_supported", sessionReviewErr(s.requestCtxLang(ctx), "not_supported"))
+			apierr.WriteCode(w, http.StatusConflict, "not_supported", sessionReviewErr(s.models().RequestCtxLang(ctx), "not_supported"))
 		}
 		return
 	}
@@ -321,33 +324,43 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}); err != nil {
 		s.abortSessionReview(ctx, e, "store")
-		apierr.Write(w, http.StatusServiceUnavailable, sessionReviewErr(s.requestCtxLang(ctx), "store_failed"))
+		apierr.Write(w, http.StatusServiceUnavailable, sessionReviewErr(s.models().RequestCtxLang(ctx), "store_failed"))
 		return
 	}
 	prompt := prompts.RenderAgentReview(prompts.AgentReview{Language: answerLanguage(string(lang)), Title: c.Title,
 		Ask: ask, Scope: scope, Diff: diff, Omitted: omitted})
-	params := map[string]any{"cwd": snap.Path, "launcher": e.Launcher, "permission_mode": "plan", "prompt": prompt,
+	params := map[string]any{"cwd": snap.Path, "permission_mode": "plan", "prompt": prompt,
 		"tab_name": "review-" + short(c.SessionID), "async": true, "session_id": e.ReviewerID}
-	var res struct {
-		Session proto.Session `json:"session"`
-	}
 	sctx, cancel := context.WithTimeout(ctx, sessionReviewStartWait)
-	err = s.call(sctx, m.ID, DeviceSessionStart, params, &res)
+	resolved, _, err := s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
+		Draft: assistantwire.LaunchDraftInput{
+			Machine: m.ID, Workdir: snap.Path, Launcher: e.Launcher, Capability: "readonly", ReadonlyWork: true,
+		},
+		DraftFn:           launchadapt.DraftFromSessionReview,
+		Caller:            assistantwire.LaunchCallerInput{Ceiling: "readonly", ParentMachine: m.ID, ParentSession: c.SessionID, Outbound: "denied"},
+		SkipModelDefaults: true,
+	})
+	var started proto.Session
+	if err == nil {
+		started, err = s.startResolved(sctx, resolved, params, launchCustodyMeta{
+			ParentMachine: m.ID, ParentSession: c.SessionID, Origin: sourceReview,
+		})
+	}
 	cancel()
-	if err == nil && (res.Session.SessionID == "" || res.Session.StartError != "") {
-		err = errors.New(cmp.Or(res.Session.StartError, "no session"))
+	if err == nil && (started.SessionID == "" || started.StartError != "") {
+		err = errors.New(cmp.Or(started.StartError, "no session"))
 	}
 	if err != nil {
 		s.abortSessionReview(ctx, e, "start")
 		var re *rpc.Error
 		if errors.As(err, &re) && re.Code == "readonly_unsupported" {
-			apierr.WriteCode(w, http.StatusConflict, "read_only_unsupported", sessionReviewErr(s.requestCtxLang(ctx), "read_only_unsupported", i18n.Args{"agent": agentLabel(c)}))
+			apierr.WriteCode(w, http.StatusConflict, "read_only_unsupported", sessionReviewErr(s.models().RequestCtxLang(ctx), "read_only_unsupported", i18n.Args{"agent": agentLabel(c)}))
 		} else {
-			apierr.WriteCode(w, http.StatusConflict, "not_supported", sessionReviewErr(s.requestCtxLang(ctx), "start_failed", i18n.Args{"error": err.Error()}))
+			apierr.WriteCode(w, http.StatusConflict, "not_supported", sessionReviewErr(s.models().RequestCtxLang(ctx), "start_failed", i18n.Args{"error": err.Error()}))
 		}
 		return
 	}
-	e.ReviewerID = res.Session.SessionID // a node that assigned its own id is correlated by this acknowledged answer
+	e.ReviewerID = started.SessionID // a node that assigned its own id is correlated by this acknowledged answer
 	if err := s.mutateSessionReview(ctx, e.ID, func(v *sessionReview) error {
 		if v.State != sessionReviewRunning {
 			return errGone(v.ID)
@@ -356,7 +369,7 @@ func (s *Service) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}); err != nil {
 		s.abortSessionReview(ctx, e, "store")
-		apierr.Write(w, http.StatusServiceUnavailable, sessionReviewErr(s.requestCtxLang(ctx), "store_failed"))
+		apierr.Write(w, http.StatusServiceUnavailable, sessionReviewErr(s.models().RequestCtxLang(ctx), "store_failed"))
 		return
 	}
 	s.publishSoon()
@@ -372,12 +385,12 @@ func (s *Service) sessionReviewState(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	c, ok := s.session(ctx, m.ID, r.PathValue("sid"))
 	if !ok || c.Assistant {
-		apierr.WriteCode(w, http.StatusNotFound, "no_session", sessionReviewErr(s.requestCtxLang(ctx), "no_session"))
+		apierr.WriteCode(w, http.StatusNotFound, "no_session", sessionReviewErr(s.models().RequestCtxLang(ctx), "no_session"))
 		return
 	}
 	reviews, err := s.sessionReviewRecords(ctx)
 	if err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, sessionReviewErr(s.requestCtxLang(ctx), "store_failed"))
+		apierr.Write(w, http.StatusServiceUnavailable, sessionReviewErr(s.models().RequestCtxLang(ctx), "store_failed"))
 		return
 	}
 	out := map[string]any{"running": false, "has_changes": true, "started_at": ""}

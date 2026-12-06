@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -18,7 +19,7 @@ import (
 const (
 	// limitContinueAfter / limitContinueSpread: the manager continues a turn its usage limit stopped this long after
 	// the reset, spread over limitContinueSpread so that the agents on one account do not all start in the same second.
-	limitContinueAfter  = time.Minute
+	limitContinueAfter  = models.LimitContinueAfter
 	limitContinueSpread = 30 * time.Second
 	// maxLimitContinues: how many times the manager continues after a usage limit with no turn that did any work in
 	// between (a reset read too early: each continuation is refused again at once).
@@ -31,6 +32,17 @@ const (
 	maxScheduledRecoveryHorizon = 7 * 24 * time.Hour
 )
 
+// usageLimitTurnText recognizes subscription quota without turning a CLI's non-quota 429 into a reset wait.
+func usageLimitTurnText(text string) bool {
+	if transcript.UsageLimitText(text) {
+		return true
+	}
+	if kind, _ := proto.CLIErrorKind(text); kind != "" {
+		return kind == proto.CLIErrorQuota
+	}
+	return models.ClassifyLauncherError(text) == models.ErrKindUsageLimit
+}
+
 // decorateLimit completes what the session list says of a usage limit (sess decorated with its turn error): Claude
 // Code's own line for one counts as one when the node did not say (an older node, an older Claude Code), its reset
 // read off its words when they name a time zone. Known gateway quota/capacity wording also completes older nodes
@@ -39,7 +51,7 @@ func decorateLimit(sess *proto.Session) {
 	if sess.TurnErrorKind == "" {
 		if kind, _ := transcript.GatewayErrorKind(sess.TurnError, sess.UpdatedAt); kind != "" {
 			sess.TurnErrorKind = kind
-		} else if transcript.UsageLimitText(sess.TurnError) {
+		} else if usageLimitTurnText(sess.TurnError) {
 			sess.TurnErrorKind = proto.TurnErrorUsageLimit
 		}
 	}
@@ -48,7 +60,7 @@ func decorateLimit(sess *proto.Session) {
 		return
 	}
 	if sess.TurnErrorResetsAt == nil {
-		if t, ok := transcript.UsageLimitReset(sess.TurnError, sess.UpdatedAt); ok {
+		if t, ok := models.UsageLimitResetText(sess.TurnError, sess.UpdatedAt); ok {
 			sess.TurnErrorResetsAt = &t
 		}
 	}
@@ -84,7 +96,7 @@ func limitTakenUp(sess proto.Session, now time.Time) bool {
 		return false
 	}
 	w := sess.Work
-	return w != nil && w.ResetsAt != nil && (w.WakeAt != nil || w.InteractionID != "")
+	return w != nil && !w.ResetsAt.IsZero() && (!w.WakeAt.IsZero() || w.InteractionID != "")
 }
 
 // limitLookAgain is when a usage-limit wait sess's CLI or the manager takes up is looked at again for its task's

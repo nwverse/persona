@@ -51,7 +51,7 @@ Code: `server/internal/extension/secret_refs.go`, `server/internal/extmgr/secret
 
 ## Launcher keys
 
-Code: `server/internal/assistant/launcher_secrets.go`, `server/internal/extmgr/secret_kept.go`. Feature `launcher_secret_references` in hello.
+Code: `server/internal/assistant/models/launcher_secrets.go`, `server/internal/extmgr/secret_kept.go`. Feature `launcher_secret_references` in hello.
 
 - **Saving**: a Persona-managed model provider's key (`api_key_reference`) and a computer's own key for it (`machine_key_references: {"<machine id>": "<reference>" or ""}`) on `POST` / `PUT /api/v1/launchers` ([launchers.md](../integrations/launchers.md) "API"). A key and a reference for the same key at once: 400. Refused (400) like an extension secret's: text that is not a reference, and a scheme no enabled extension supplies; a reference new to that key must also resolve now, so a typo fails the save with the provider's words (one the key already is answers from what is kept, below). A key given later replaces it.
 - **Stored** sealed in the same field a key would be (`key_sealed`), behind the same marker, so no setting changes shape. Saving it is the owner's standing approval to use the value for that provider; it ends when the key is replaced or the provider is deleted, or the secret provider extension is switched off or removed.
@@ -105,7 +105,10 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
   with a ticket: the hub's and other managers' calls of either are refused (`handoff_refused`). A computer this manager does
   not connect, or a node without `secret_env`, is refused before the card. Only a resident node (Persona Link, `personad node
   --attach`) announces `secret_env`: one that serves a single connection (`--stdio`) would forget what it hides when that
-  connection ends while its Agents still run.
+  connection ends while its Agents still run. The refusal says which case applies and what fixes it (`secretNodeMissing`):
+  the computer is offline; it has no resident node (install Persona Link there, or on a Mac the hub reaches over ssh run
+  `scripts/deploy/node-launchd.sh install`, then reconnect it); or its resident node is older (update it). Browser and app
+  fills answer the same way, and `machines_list` gives each computer `secret_fill`: `true`, or `false` with that reason.
 - **A one-time ticket**: the node keeps the values in memory for at most 2 minutes under a random ticket; the start carries
   only the ticket (`session.start`'s `secret_ticket`, [protocol.md](../protocol/protocol.md) "hub ↔ node"). The first start
   that names it takes it (another is refused with `secret_env_gone`), only that start's fetch gets the values, and the first
@@ -211,6 +214,59 @@ restrictions shut the direct and accidental paths, not a sandbox. A site that ma
 compromised gets the value, as with any password manager; a one-time code goes stale on a slow page or a clock a whole
 period off (retry). Codes split over one box per digit are not filled.
 
+## Filling an app
+
+`computer_run` fills a sign-in form in an app on a user's Mac (Cua Driver's `run_steps`) the same way, and the assistant
+never holds the values either (#20352). Code: `server/internal/extmgr/computer_secrets.go` (the manager),
+`server/internal/assistant/secret_fill.go` (the card), `server/internal/node/computer_fill.go` (the node).
+
+```json
+{"machine": "studio", "app": "Example Sign In", "steps": [
+  {"type_text": {"role": "textfield", "name": "Username", "secret": "op://Personal/Example Login/username"}},
+  {"set_value": {"role": "textfield", "name": "Password", "secret": "op://Personal/Example Login/password"}},
+  {"type_text": {"role": "textfield", "name": "Code", "secret": "op://Personal/Example Login/one-time password", "otp": true}},
+  {"click": {"role": "button", "name": "Sign In"}}]}
+```
+
+- **References** are the `secret` of `type_text` and `set_value` steps, at most 8 a call, with `otp` as in the browser. A
+  script cannot take them (refused when it holds one as a string literal).
+- **Checked before the card**, each failing the tool with nothing read: the call gives steps and `app` (not `pid` or
+  `window_id`), on a Mac that runs Cua Driver (not LCU); the app is one Cua Driver lists (its bundle id is what the card
+  and the rules name), not a browser (a page is filled with `browser_run`, which checks the page's site) and not a
+  terminal, a password manager or System Settings (the apps always asked about, `askedEveryTime`); the gate and the node
+  as for the browser, the node announcing `computer_secret_fill_v1`; each provider describes its item anew. An app has no
+  website to match: the card names the app and the user decides.
+- **The card** is the hand-off card with `app` and `app_id` (its name and bundle id; `agent` is the app's name for apps
+  from before): "<Mac> fills N secrets into the app <name>". **Always** keeps one rule per item, app (`app://<bundle id>`)
+  and computer, under the same conditions as a site's. An approved card stands for the app approval the call would
+  otherwise ask.
+- **Delivered** as a browser fill's (`secret.stage` with `fill`, purpose `fill` with the id `app://<bundle id>`), right
+  after the Mac is looked at again (an app that must never be operated in front) and the conversation's Cua Driver session
+  is read once, so a session that lapsed while the card waited starts again before the one-use ticket goes out. The call
+  carries the ticket, the app and the references with their kinds (`computer.call`'s `secrets`).
+- **On the node** the steps are held to the approved app before any value is touched: the batch's `app` is its bundle
+  id; no step, check or the batch names another app, window, process, element token or a point on the screen (a later
+  step inherits an earlier step's window); steps are clicks, `type_text`, `set_value` and `press_key` without modifiers
+  (no hotkeys, drags or pointer moves); `wait_for` and `expect` never check `value` or `value_contains`. Steps that fill
+  name a text field's role (`textfield`). Each value goes into its step only in the input Cua Driver reads on stdin, never
+  an argument or a log.
+- **A password only into a password field**: Cua Driver's role filter does not tell a password field from another text
+  field (it matches `AXSecureTextField` to any `AXTextField`), so the node proves the field first. The steps before a
+  password run, then a probe character is typed into the password step's target and the window read back: a field that
+  shows it, or does not say it holds secure text (`value_description`), has the probe deleted and the call stops, the
+  password never sent. Otherwise the probe is deleted, the password goes into that very element (its token from the
+  read, not looked up again) and the field is read once more; a field that shows the password is emptied and the call
+  stops. Nothing after a stop runs, so a sign-in is not submitted. A code or other text goes into a text field as it is.
+- **Hidden in what comes back**: the result, Cua Driver's errors and the conversation's computer results for 30 minutes
+  after have the values (and the codes) replaced with `***`, in JSON's escaped form too.
+
+**What it does not stop.** Cua Driver acts through macOS accessibility, so the app and anything else that reads the
+accessibility tree can read a text field (a user name); a password field does not show its value. The probe character
+shows for a moment in a field that turns out not to be a password field before it is deleted. A password field that does
+not tell accessibility it holds secure text (custom-drawn, some web views) is refused, never filled. A screenshot shows a
+text field as it is. An app that is not what its name and bundle id say gets the value: the user approves the app on the
+card. Cua Driver's own records of a call (its history and recordings, when turned on) may keep the text it typed.
+
 ## Always rules
 
 **Always for this launcher on this computer** on a hand-off card keeps one rule per variable: reference × launcher × computer, for
@@ -296,7 +352,7 @@ holds every answer to it before it reaches the manager:
 
 ## In the apps
 
-- **Web** (`web/src/views/chat/Interactions.tsx` `SecretHandoffCard`, `web/src/views/settings/Extensions.tsx`): the hand-off card
+- **Web** (`web/src/views/chat/Interactions.tsx` `SecretHandoffCard`, `web/src/views/settings/integrations/ExtensionConfiguration.tsx`): the hand-off card
   names each variable with its provider and item, the Agent and its computer, the directory and the start of the prompt, with
   Deny, Always allow (when the card offers it, with what it covers) and Allow; only its own buttons approve it, their request
   carrying `X-Persona-Features: secret_handoff`, while Overview's rows and the browser's notifications open the chat

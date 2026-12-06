@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
@@ -22,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/toolschema"
 )
 
@@ -71,6 +74,7 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 		wg        sync.WaitGroup
 		werr      error
 		watching  bool
+		opIDDedup atomic.Bool
 		onCleanup = afterInflightCleanup
 	)
 	writeNotificationFor := func(nctx context.Context) func(notification) {
@@ -131,7 +135,11 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 			}
 			stopProgress := keepAlive(rctx, token, writeNotificationFor(rctx))
 			var listed *toolSnapshot
-			rctx = context.WithValue(rctx, toolsListedKey{}, func(snapshot toolSnapshot) { listed = &snapshot })
+			rctx = withOpIDDedup(rctx, &opIDDedup)
+			rctx = context.WithValue(rctx, toolsListedKey{}, func(snapshot toolSnapshot) {
+				listed = &snapshot
+				opIDDedup.Store(snapshot.OpIDDedup)
+			})
 			res, rerr := handle(rctx, version, req)
 			stopProgress() // no progress line after the answer
 			if onCleanup != nil {
@@ -168,7 +176,9 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 				wg.Add(1)
 				go func(snapshot toolSnapshot) {
 					defer wg.Done()
-					watchTools(ctx, snapshot, writeNotificationFor(ctx))
+					watchTools(ctx, snapshot, writeNotificationFor(ctx), func(next toolSnapshot) {
+						opIDDedup.Store(next.OpIDDedup)
+					})
 				}(*listed)
 			}
 		}()
@@ -348,13 +358,15 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		if p.ProtocolVersion == "" {
 			p.ProtocolVersion = "2025-06-18"
 		}
+		instructions := "Persona tools reach the user's iPhone (phone_* tools: contacts, calendar, reminders, location, health, photos, " +
+			"clipboard, notifications) and email accounts (mail_* tools). phone_* tools need the Persona app to be open on the iPhone. " +
+			"mail_send asks the user to approve on the phone before sending." + assistantInstructions()
+		instructions = foldInstructions(ctx, instructions)
 		return map[string]any{
 			"protocolVersion": p.ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": true}},
 			"serverInfo":      map[string]any{"name": "persona", "version": version},
-			"instructions": "Persona tools reach the user's iPhone (phone_* tools: contacts, calendar, reminders, location, health, photos, " +
-				"clipboard, notifications) and email accounts (mail_* tools). phone_* tools need the Persona app to be open on the iPhone. " +
-				"mail_send asks the user to approve on the phone before sending." + assistantInstructions(),
+			"instructions":    instructions,
 		}, nil
 	case "ping":
 		return map[string]any{}, nil
@@ -364,6 +376,9 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		snapshot, err := listTools(ctx)
 		if err != nil {
 			return nil, &rpcError{Code: -32603, Message: "Persona tools are unavailable: " + err.Error()}
+		}
+		if flag, ok := ctx.Value(opIDDedupKey{}).(*atomic.Bool); ok && flag != nil {
+			flag.Store(snapshot.OpIDDedup)
 		}
 		if listed, ok := ctx.Value(toolsListedKey{}).(func(toolSnapshot)); ok {
 			listed(snapshot)
@@ -389,7 +404,21 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			return nil, rerr
 		}
 		p.Name = compat.MCPToolIdentity(p.Name)
-		if p.Name == workSearchName && isAssistant() && !isGuest() && toolSet() == "" {
+		foldVia := false
+		if route := routeFoldCall(ctx, p.Name, p.Arguments); route.matched {
+			if route.rpcErr != nil {
+				return nil, route.rpcErr
+			}
+			if route.answer != nil {
+				return route.answer, nil
+			}
+			// Validated persona_tool_call / persona_call dispatch: unpack to the original tool name and continue
+			// through the exact same mcp.call chain below (param checks already ran on the outer request; the inner
+			// object was validated by routeFoldCall).
+			p.Name = compat.MCPToolIdentity(route.inner)
+			p.Arguments = route.args
+			foldVia = route.via
+		} else if p.Name == workSearchName && isAssistant() && !isGuest() && toolSet() == "" {
 			if result := searchWorkTools(ctx, p.Arguments); result != nil {
 				return result, nil
 			}
@@ -410,8 +439,16 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		defer cancel()
 		// pane: an agent's MCP server has no session id of its own; the node knows the session in its pane
 		// (report_to_supervisor and the todo tools need to know whose call it is: node callerTools).
+		// op_id names this one call: the same on every try while callNode waits out a hub switch, and handed on to
+		// the hub by the node, so the call is one operation wherever it is answered.
 		call := map[string]any{"kind": "mcp.call", "away_ok": true, "name": p.Name, "args": p.Arguments,
-			"session_id": sessionID(), "assistant": isAssistant(), "guest": isGuest(), "pane": nodeclient.HookPane(os.Getenv)}
+			"session_id": sessionID(), "assistant": isAssistant(), "guest": isGuest(), "pane": nodeclient.HookPane(os.Getenv),
+			"op_id": newOpID()}
+		if foldVia {
+			// Optional fold-hit statistics marker (#23568 §4.4); older nodes ignore the extra envelope field, and
+			// hub usage/statistics already record the call under the original name.
+			call["via"] = "fold"
+		}
 		if thread := os.Getenv("CODEX_THREAD_ID"); thread != "" {
 			call["codex_thread_id"] = thread
 		}
@@ -472,14 +509,39 @@ var (
 	afterInflightCleanup func(key string)
 )
 
-// callNode is dialNode for a tool call, tried again only while no node listens (nothing was sent): a resident node's
-// socket belongs to the Node serving the hub's connection, so it is gone for a moment while a hub restart replaces
-// that connection (docs/operations/hub-restart.md "Chats not interrupted: hosting by the resident node"). A call that reached the node is never sent twice.
+type opIDDedupKey struct{}
+
+func withOpIDDedup(ctx context.Context, flag *atomic.Bool) context.Context {
+	return context.WithValue(ctx, opIDDedupKey{}, flag)
+}
+
+func opIDDedupEnabled(ctx context.Context) bool {
+	flag, ok := ctx.Value(opIDDedupKey{}).(*atomic.Bool)
+	return ok && flag != nil && flag.Load()
+}
+
+func hasCallOpID(req any) bool {
+	m, ok := req.(map[string]any)
+	if !ok {
+		return false
+	}
+	id, _ := m["op_id"].(string)
+	return strings.TrimSpace(id) != ""
+}
+
+// callNode sends a tool call to the local node, waiting up to callRedialFor across a hub switch or node restart.
+// While no node listens (ErrNoNode), nothing was sent so every peer can retry. When the manager announced receiver-side
+// op_id deduplication (opIDDedupEnabled) and the request carries an op_id, a transport drop after sending is also
+// retried with the same op_id; older managers without that announcement keep the send-once guard.
 func callNode(ctx context.Context, req any) ([]byte, error) {
 	deadline := time.Now().Add(callRedialFor)
+	canResend := opIDDedupEnabled(ctx) && hasCallOpID(req)
 	for {
 		line, err := dialNode(ctx, req)
-		if err == nil || !errors.Is(err, nodeclient.ErrNoNode) || time.Now().After(deadline) {
+		if err == nil || ctx.Err() != nil || time.Now().After(deadline) {
+			return line, err
+		}
+		if !errors.Is(err, nodeclient.ErrNoNode) && !canResend {
 			return line, err
 		}
 		select {
@@ -503,8 +565,18 @@ func callFailure(ctx context.Context, err error) string {
 	return fmt.Sprintf("Lost the connection to the Persona node after sending the call; it may have run, so check its effect before retrying (%v).", err)
 }
 
-// callRedialFor: how long callNode waits for the node's socket to come back.
-var callRedialFor = 15 * time.Second
+// callRedialFor: how long callNode waits for the node's socket to come back: the whole of a hub switch, as the node
+// waits for the hub itself (node/runtimehost_hubwait.go hubSwitchWindow) and the apps do after a restart (30 s).
+var callRedialFor = 30 * time.Second
+
+// newOpID is a random UUID (version 4) naming one tool call.
+func newOpID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
 
 // listTools asks the local node for the tools until ctx ends: the node may still be starting or reconnecting to the hub.
 func listTools(ctx context.Context) (toolSnapshot, error) {
@@ -545,11 +617,13 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 		return toolSnapshot{}, fmt.Errorf("Persona node could not list tools: %s", res.Error)
 	}
 	if res.Unchanged {
-		previous.Revision, previous.Session = res.Revision, res.Session.String()
+		previous.Revision, previous.Session, previous.OpIDDedup = res.Revision, res.Session.String(), res.OpIDDedup
 		return previous, nil
 	}
 	tools := []map[string]any{}
 	var work map[string]bool
+	var foldEntries []toolfold.Entry
+	foldCore := map[string]bool{}
 	for _, t := range res.Tools {
 		if os.Getenv("PERSONA_MCP_EXCLUDE_A2A") == "1" && assistantwire.IsA2ATool(t.Name) {
 			continue
@@ -570,6 +644,20 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 		if t.Name == clipboardSetTool && !isGuest() { // its file argument is read here (clipboard_file.go)
 			schema, description = withClipboardFile(schema, description)
 		}
+		if res.Folding {
+			// ST2 (#23568): the ST1 manager plan marks the fixed scene core eager and every other permitted tool
+			// deferred. The advertisement is the eager core (sorted below) plus the two synthesized meta-tools;
+			// deferred definitions are kept only in the local search snapshot with these exact Portable schemas.
+			// A reply that somehow carries a meta/alias name never duplicates the synthesized advertisement.
+			if foldMetaNames[t.Name] {
+				continue
+			}
+			if t.DeferLoading {
+				foldEntries = append(foldEntries, toolfold.NewEntry(t.Name, foldGroup(t.Name), description, schema))
+				continue
+			}
+			foldCore[t.Name] = true
+		}
 		tool := map[string]any{"name": t.Name, "description": description, "inputSchema": schema}
 		if isAssistant() && !t.DeferLoading {
 			// Claude Code keeps these loaded up front (#5838); the tools the manager deferred and other MCP servers'
@@ -577,6 +665,16 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 			tool["_meta"] = map[string]any{"anthropic/alwaysLoad": true}
 		}
 		tools = append(tools, tool)
+	}
+	if res.Folding {
+		// Reconnects can return the same tools in a different order; the advertised prefix must be canonical and
+		// stable for prompt caching (design §3.2). The two meta-tools follow the sorted core in a fixed order.
+		slices.SortStableFunc(tools, func(a, b map[string]any) int {
+			return strings.Compare(a["name"].(string), b["name"].(string))
+		})
+		tools = append(tools, foldMetaTool(foldSearchTool), foldMetaTool(foldCallTool))
+		return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
+			OpIDDedup: res.OpIDDedup, Fold: newFoldState(foldEntries, foldCore)}, nil
 	}
 	if len(work) > 0 {
 		cwd, err := os.Getwd()
@@ -592,7 +690,7 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 			tools = append(tools, workSearchTool)
 		}
 	}
-	return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String()}, nil
+	return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup}, nil
 }
 
 // The assistant's processes start this server with PERSONA_ASSISTANT / PERSONA_SESSION_ID (node/assistant.go): it

@@ -21,14 +21,19 @@ type Config struct {
 	// output_config.effort. "off" maps to Chat/Responses "none" and the model's supported Messages no-thinking mode,
 	// or low effort when it cannot disable it.
 	ReasoningEffort string `json:"reasoning_effort"`
+	// ModelEfforts holds the model's declared supported thinking levels from the provider catalog (AllEfforts when set,
+	// else Efforts); empty means unknown. Used at request time when Request.DisableThinking overrides ReasoningEffort.
+	ModelEfforts []string `json:"-"`
+	// ModelNoEffort reports that the provider catalog explicitly declared this model takes no thinking level.
+	ModelNoEffort bool `json:"-"`
 	// Bearer sends the key to the Messages API as Authorization: Bearer instead of x-api-key, for gateways that take
 	// only that (what Claude Code does with ANTHROPIC_AUTH_TOKEN). Responses and Chat Completions always use Bearer.
 	Bearer bool `json:"bearer,omitempty"`
 	// ViaMachine is the computer whose node sends the requests (an API connection's "Send through"); empty: the
-	// manager sends them itself. The manager's client is built for it (assistant/models_via.go).
+	// manager sends them itself. The manager's client is built for it (assistant/models/models_via.go).
 	ViaMachine string `json:"-"`
 	// RunLauncher is a launcher on ViaMachine whose CLI answers each request headless there instead of an HTTP API: no
-	// address or key here (assistant/models_run.go, docs/assistant/model-config.md "Running API purposes on a launcher").
+	// address or key here (assistant/models/models_run.go, docs/assistant/model-config.md "Running API purposes on a launcher").
 	RunLauncher          string `json:"-"`
 	OrchestratorPlanner  string `json:"-"`
 	OrchestratorExecutor string `json:"-"`

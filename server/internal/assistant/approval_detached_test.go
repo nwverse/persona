@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -13,28 +15,12 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type detachedTestResult struct {
-	res proto.Resolution
-	err error
-}
-
-type relayWriteFailStore struct {
-	*fleetMem
-	fail atomic.Bool
-}
-
-func (s *relayWriteFailStore) PutSetting(ctx context.Context, key string, value any) error {
-	if key == relayKey && s.fail.Load() {
-		return errors.New("synthetic relay queue write failure")
-	}
-	return s.fleetMem.PutSetting(ctx, key, value)
-}
 
 type grantWriteFailStore struct {
 	*fleetMem
@@ -153,37 +139,6 @@ func putTerminalOccurrenceJournal(t *testing.T, ft *fleetTest, ix proto.Interact
 		t.Fatal(err)
 	}
 	return entry
-}
-
-// Detached transport fixtures exercise owner-only approval; internal command
-// routing has separate source and supervisor lifecycle regressions.
-func detachedTestCard(id string) proto.Interaction {
-	return proto.Interaction{ID: id, MachineID: "mac", SessionID: "s1", Cwd: "/home/u/.persona/assistant",
-		ExecutionCwd: "/home/u/.persona/assistant", Kind: proto.IxPermission, OutwardWrite: true,
-		ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"printf approved"}`), Detachable: true, Resumable: true,
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
-}
-
-func startDetachedTest(t *testing.T, ft *fleetTest, ix proto.Interaction) <-chan detachedTestResult {
-	t.Helper()
-	done := make(chan detachedTestResult, 1)
-	go func() {
-		res, err := ft.s.nodeInteraction(context.Background(), ix)
-		done <- detachedTestResult{res: res, err: err}
-	}()
-	ft.waitPending(1)
-	return done
-}
-
-func awaitDetachedTest(t *testing.T, done <-chan detachedTestResult) detachedTestResult {
-	t.Helper()
-	select {
-	case got := <-done:
-		return got
-	case <-time.After(5 * time.Second):
-		t.Fatal("the detached command call did not return")
-		return detachedTestResult{}
-	}
 }
 
 func shortDetachedTimers(t *testing.T) {
@@ -349,11 +304,11 @@ func TestDetachedGrantConsumptionFailureDoesNotAllow(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitApprovalResult(t, ft, "ix_detached_durable")
-		ft.st.setFailPut(errors.New("synthetic write failure"))
+		ft.st.FailPuts(errors.New("synthetic write failure"))
 		if got, err := ft.s.nodeInteraction(context.Background(), detachedTestCard("ix_failed_consume")); err == nil || got.Allow != nil {
 			t.Fatalf("failed consumption = %+v, %v; want no execution", got, err)
 		}
-		ft.st.setFailPut(nil)
+		ft.st.FailPuts(nil)
 		got, err := ft.s.nodeInteraction(context.Background(), detachedTestCard("ix_successful_consume"))
 		if err != nil || got.Allow == nil || !*got.Allow {
 			t.Fatalf("retry after the durable write recovered = %+v, %v", got, err)
@@ -451,23 +406,6 @@ func TestImmediateDetachedAllowLeavesNoSecondGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitDetachedTest(t, second)
-}
-
-func TestDetachedFingerprintUsesTheExecutionDirectory(t *testing.T) {
-	a := detachedTestCard("ix_cwd_a")
-	b := a
-	b.ID, b.ExecutionCwd = "ix_cwd_b", "/home/u/.persona/assistant/subdir"
-	fa, err := detachedFingerprint(a)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fb, err := detachedFingerprint(b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fa == fb {
-		t.Fatal("identical command text in different execution directories has the same grant fingerprint")
-	}
 }
 
 func TestDetachedReusedIDDoesNotInheritAnImmediateAllow(t *testing.T) {
@@ -1234,62 +1172,16 @@ func TestRestoreRetriesTheInitialExpirationReadWithoutCancellingLiveCards(t *tes
 	})
 }
 
-func TestDetachedFingerprintCanonicalizesJSONKeyOrder(t *testing.T) {
-	first := detachedTestCard("ix_canonical_fingerprint")
-	first.ToolInput = json.RawMessage(`{"command":"pwd","x":1,"nested":{"z":2,"a":3}}`)
-	second := first
-	second.ToolInput = json.RawMessage(`{"nested":{"a":3,"z":2},"x":1,"command":"pwd"}`)
-	a, err := detachedFingerprint(first)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := detachedFingerprint(second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a != b {
-		t.Fatal("JSON object key order changed the detached occurrence identity")
-	}
-	second.ToolInput = json.RawMessage(`{"nested":{"a":3,"z":2},"x":1,"command":"printf changed"}`)
-	b, err = detachedFingerprint(second)
-	if err != nil || a == b {
-		t.Fatalf("a changed command kept the same fingerprint: err=%v", err)
-	}
-}
-
-func TestDetachedFingerprintCanonicalizesJSONBNumbers(t *testing.T) {
-	for _, tc := range []struct{ name, before, after string }{
-		{"exponent", `{"command":"pwd","x":1e2}`, `{"x":100,"command":"pwd"}`},
-		{"decimal scale", `{"command":"pwd","x":1.00}`, `{"x":1,"command":"pwd"}`},
-		{"nested signed zero", `{"command":"pwd","x":[-0.0,0.01]}`, `{"x":[0,1e-2],"command":"pwd"}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			first := detachedTestCard("ix_jsonb_number")
-			first.ToolInput = json.RawMessage(tc.before)
-			second := first
-			second.ToolInput = json.RawMessage(tc.after)
-			a, err := detachedFingerprint(first)
-			if err != nil {
-				t.Fatal(err)
-			}
-			b, err := detachedFingerprint(second)
-			if err != nil || a != b {
-				t.Fatalf("a JSONB numeric round trip changed identity: err=%v\nfirst  %s\nsecond %s", err, a, b)
-			}
-		})
-	}
-}
-
 func TestPreCanonicalDetachedGrantRemainsConsumable(t *testing.T) {
 	ft := newFleetTest(t)
 	preparedTestConversation(ft)
 	ix := detachedTestCard("ix_pr1_raw_grant")
 	ix.ToolInput = json.RawMessage(`{"x":1,"command":"pwd"}`)
-	legacy, err := legacyDetachedFingerprint(ix)
+	legacy, err := commandgate.LegacyFingerprint(ix)
 	if err != nil {
 		t.Fatal(err)
 	}
-	canonical, err := detachedFingerprint(ix)
+	canonical, err := commandgate.Fingerprint(ix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1323,7 +1215,7 @@ func TestPreCanonicalDetachedGrantAcceptsReorderedRetry(t *testing.T) {
 			preparedTestConversation(ft)
 			ix := detachedTestCard("ix_pr1_raw_grant_reordered")
 			ix.ToolInput = json.RawMessage(`{"x":1,"command":"pwd"}`)
-			legacy, err := legacyDetachedFingerprint(ix)
+			legacy, err := commandgate.LegacyFingerprint(ix)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1839,10 +1731,10 @@ func TestAlwaysAllowClosesLateSiblingWithoutAnotherContinuation(t *testing.T) {
 		if got := len(ft.s.pendingInteractions()); got != 0 {
 			t.Fatalf("the covered sibling stayed actionable; pending = %d", got)
 		}
-		ft.s.detached.mu.Lock()
-		_, siblingGrant := ft.s.detached.grants[sibling.ID]
-		_, sourceGrant := ft.s.detached.grants[source.ID]
-		ft.s.detached.mu.Unlock()
+		ft.s.approvals.detached.mu.Lock()
+		_, siblingGrant := ft.s.approvals.detached.grants[sibling.ID]
+		_, sourceGrant := ft.s.approvals.detached.grants[source.ID]
+		ft.s.approvals.detached.mu.Unlock()
 		if siblingGrant || !sourceGrant {
 			t.Fatalf("grants after Always: sibling=%v source=%v, want no sibling grant and the source's one retry", siblingGrant, sourceGrant)
 		}
@@ -2300,9 +2192,9 @@ func TestDetachedApprovalEditedTextDualFingerprint(t *testing.T) {
 					t.Fatalf("tampered retry %s unexpectedly consumed grant: %+v ok=%v err=%v", tc.name, got, ok, err)
 				}
 				// Grant must still remain intact after rejected tamper probe.
-				ft.s.detached.mu.Lock()
-				_, stillPresent := ft.s.detached.grants[ix.ID]
-				ft.s.detached.mu.Unlock()
+				ft.s.approvals.detached.mu.Lock()
+				_, stillPresent := ft.s.approvals.detached.grants[ix.ID]
+				ft.s.approvals.detached.mu.Unlock()
 				if !stillPresent {
 					t.Fatalf("rejected tamper probe %s evicted unused grant", tc.name)
 				}
@@ -2319,9 +2211,9 @@ func TestDetachedApprovalEditedTextDualFingerprint(t *testing.T) {
 		if err := ft.s.putDetachedGrant(context.Background(), ix, proto.Resolution{Allow: &allow, EditedText: "edited body"}); err != nil {
 			t.Fatal(err)
 		}
-		ft.s.detached.mu.Lock()
-		grant := ft.s.detached.grants[ix.ID]
-		ft.s.detached.mu.Unlock()
+		ft.s.approvals.detached.mu.Lock()
+		grant := ft.s.approvals.detached.grants[ix.ID]
+		ft.s.approvals.detached.mu.Unlock()
 		if grant.EditedFingerprint != "" {
 			t.Fatalf("non-rewritable input unexpectedly populated EditedFingerprint=%q", grant.EditedFingerprint)
 		}

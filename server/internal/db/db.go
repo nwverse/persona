@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"slices"
+	neturl "net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -61,6 +61,8 @@ type DB struct {
 	closeDone chan struct{}
 	// pids are the server processes of this pool's connections (OtherManagers tells them from another process's).
 	pids *pidSet
+	// writerLease, when set on a manager pool, fences all setting writes against the active epoch (writer_lease.go).
+	writerLease atomic.Pointer[ManagerWriterLease]
 }
 
 // QueryRow runs one ordinary read on the existing pool. It carries no manager-owned types.
@@ -152,6 +154,19 @@ func Attach(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB
 	return attach(ctx, url, sets, opts)
 }
 
+// AttachReadOnly attaches to the database at raw with every transaction read-only (Postgres refuses any write): the
+// readouts and dry runs of the assistant's commands (north-star, owner-utterances backfill --dry-run).
+func AttachReadOnly(ctx context.Context, raw string, sets Sets) (*DB, error) {
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return nil, errors.New("not a postgres:// URL")
+	}
+	q := u.Query()
+	q.Set("default_transaction_read_only", "on")
+	u.RawQuery = q.Encode()
+	return attach(ctx, u.String(), sets, nil)
+}
+
 func attach(ctx context.Context, url string, sets Sets, opts []OpenOption) (*DB, error) {
 	cfg := newOpenConfig(opts)
 	pids := &pidSet{}
@@ -189,6 +204,7 @@ func (d *DB) dialDedicatedConn(ctx context.Context, purpose string) (*pgx.Conn, 
 	if cfg.RuntimeParams == nil {
 		cfg.RuntimeParams = map[string]string{}
 	}
+	delete(cfg.RuntimeParams, "statement_timeout")
 	delete(cfg.RuntimeParams, "idle_in_transaction_session_timeout")
 	delete(cfg.RuntimeParams, "lock_timeout")
 	if base := cfg.RuntimeParams["application_name"]; base != "" && purpose != "" {
@@ -267,7 +283,7 @@ func connectPool(ctx context.Context, url, app string, role PoolRole, maxConns i
 	}
 	applySessionTimeouts(cfg.ConnConfig.RuntimeParams, role, openCfg)
 	cfg.MaxConns = maxConns
-	if rp != nil && rp.sem != nil {
+	if rp != nil {
 		cfg.ConnConfig.Tracer = releaseTracer{rp: rp}
 	}
 	cfg.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
@@ -410,28 +426,26 @@ func (d *DB) migrateFrom(ctx context.Context, fsys fs.FS) error {
 	if err != nil {
 		return err
 	}
-	fresh := ledger.fresh()
+	// Compatibility recognizes historical aliases before the actual ledger is rewritten.
+	candidate := ledger.normalizedCopy()
+	fresh := ledger.Fresh()
 	var initialReceipts []MigrationReceipt
 	for _, part := range parts {
 		track := MigrationTrack{part}
 		policy := CurrentCompatibility(track)
-		if d.compatibility.Track == track {
+		explicitPolicy := d.compatibility.Track == track
+		if explicitPolicy {
 			policy = d.compatibility
-			// Compatibility recognizes historical aliases before they are rewritten below.
-			candidate := ledger
-			if len(policy.RequiredMigrations) != 0 && !fresh {
-				// Keep the original names for the actual renumbering step.
-				candidate.records = make(schemaRecords, len(ledger.records))
-				for version, records := range ledger.records {
-					candidate.records[version] = slices.Clone(records)
-				}
-				candidate.normalizeRenumbered()
-			}
-			if err := candidate.requireWritable(policy); err != nil {
-				return err
-			}
-		} else if gen := ledger.Generation(track); !fresh && !policy.Write.includes(gen) {
-			return fmt.Errorf("%w: %s generation %d", ErrUnsupportedGeneration, track, gen)
+		}
+		result, err := candidate.ClassifyAt(policy, candidate.Generation(track))
+		if err != nil {
+			return err
+		}
+		// Implicit baseline Open is also used to initialize a new track in an existing database.
+		initializeTrack := !explicitPolicy && result.Status.code == "untracked" &&
+			policy.Write.Min == BaselineGeneration && len(policy.RequiredMigrations) == 0
+		if !result.Writable && !initializeTrack {
+			return incompatibleMigration(policy, result)
 		}
 		if fresh && policy.Write.Min > BaselineGeneration {
 			initialReceipts = append(initialReceipts, MigrationReceipt{track, freshInstallReceiptID, policy.Write.Min})
@@ -467,7 +481,7 @@ func (d *DB) migrateFrom(ctx context.Context, fsys fs.FS) error {
 		}
 	}
 	for _, part := range parts {
-		if err := migrateSet(ctx, writer, relation, fsys, part, plan[part], ledger.records); err != nil {
+		if err := migrateSet(ctx, writer, layout, fsys, part, plan[part], ledger.records); err != nil {
 			return err
 		}
 	}
@@ -589,7 +603,7 @@ func planMigrations(fsys fs.FS, parts []string) (map[string][]migrationFile, err
 
 // migrateSet applies part's migrations (planMigrations) that part has not (recs), adding each to recs as it records
 // it.
-func migrateSet(ctx context.Context, conn migrationConn, relation string, fsys fs.FS, part string, files []migrationFile, recs schemaRecords) error {
+func migrateSet(ctx context.Context, conn migrationConn, layout migrationLayout, fsys fs.FS, part string, files []migrationFile, recs schemaRecords) error {
 	for _, f := range files {
 		if recs.done(f.version, f.name, part) {
 			continue
@@ -599,7 +613,10 @@ func migrateSet(ctx context.Context, conn migrationConn, relation string, fsys f
 			return err
 		}
 		err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-			return applyMigration(ctx, tx, relation, part, f, func() error {
+			return applyMigration(ctx, tx, layout.relation(), part, f, func() error {
+				if err := layout.useMigrationSchema(ctx, tx); err != nil {
+					return err
+				}
 				_, err := tx.Exec(ctx, string(sql))
 				return err
 			})
@@ -614,7 +631,7 @@ func migrateSet(ctx context.Context, conn migrationConn, relation string, fsys f
 
 // applyMigration records a migration in the same transaction as its changes and assertions.
 func applyMigration(ctx context.Context, tx pgx.Tx, relation, part string, f migrationFile, change func() error) error {
-	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '0'; SET LOCAL idle_in_transaction_session_timeout = '0'`); err != nil {
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '0'; SET LOCAL lock_timeout = '0'; SET LOCAL idle_in_transaction_session_timeout = '0'`); err != nil {
 		return err
 	}
 	if err := change(); err != nil {

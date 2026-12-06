@@ -4,7 +4,7 @@ Launchers on your computers break silently: the gateway rejects a bare model nam
 the gateway key expires, the CLI is too old, or starting an Agent keeps timing out (`context deadline exceeded`). Nobody used to notice, and a dispatched Agent failed on its first message.
 Now a hub manager (`server/internal/assistant/launcher_health*.go`) periodically checks every launcher on every computer, routes work around broken ones, repairs known errors itself, and records what it cannot repair as blocked.
 **Record only, never push**: no notifications, nothing on the Dynamic Island; the App and the board read it themselves.
-**Off by default** (decided 2026-11-05): general periodic checks and automatic repair only run when the manager's `manager.json` sets `agents.launcher_health.enabled: true` (`docs/operations/config.md` ("manager.json")); when it is off, failed Agent starts are still recorded and still routed around. Known subscription-limit failures are an exception, without scanning healthy launchers or starting repairs. Antigravity uses independent model cooldowns of 5/10/20/30 minutes (see below); other launchers retain the five-minute recovery interval.
+**Off by default** (decided 2026-11-05): general periodic checks and automatic repair only run when the manager's `manager.json` sets `agents.launcher_health.enabled: true` (`docs/operations/config.md` ("manager.json")); when it is off, failed Agent starts are still recorded and still routed around. Recorded subscription limits and transient failures can still get recovery checks. Antigravity uses independent model cooldowns of 5/10/20/30 minutes (see below); other subscription limits are checked every five minutes.
 
 ## Checks
 
@@ -19,12 +19,13 @@ runtime errors. Shell launchers, managed launchers and older runtimes keep their
   A headless `claude -p` probe answers even while the first-run setup is unfinished, but an interactive start then stops on the first-run screens (style picker, sign-in) and ends with a generic readiness timeout; the check therefore fails at once with an error that names the unfinished setup, without spending a request. A missing config file means Claude Code has never run there and counts as unfinished; an unreadable or malformed config is not a verdict and the real probe runs anyway. An interactive start that still reaches its readiness timeout gets the same explanation appended when the flag says the setup is unfinished.
 - It reuses "Test availability" (`docs/integrations/launchers.md`): the node's `launchers.check` runs `claude -p … --max-turns 1` / `codex exec` once in an empty directory, with a 150-second timeout, spending a few tokens.
 - When: it looks every 5 minutes (`healthTick`); on computers that are online (`Reachable`), any launcher last checked longer ago than the interval (default 30 minutes) is rerun.
-  When a computer goes from offline to online, all its launchers are checked right away. Launchers on one computer run one after another (no burst of claude processes); computers run in parallel, 12 seconds apart.
+  When a computer comes back online, eligible launchers last checked at least ten minutes ago are rechecked, even if a transient retry is still pending. Other checks follow their usual deadlines. Launchers on one computer run one after another, and computers run in parallel, 12 seconds apart.
   Every computer runs the same probe prompt, and a model gateway can pin the same prompt to one upstream account: without the gap a round sent all computers' identical requests at once and the account served them behind one another until each timed out (2026-11-13). The gap also lets the later computers find the cache the first one wrote.
 - A check that times out is asked once more right away, and only a second timeout in a row is recorded (`probeLauncherWithRetry`). A gateway can leave a single request without a first token while the same upstream account answers its other requests in seconds (2026-11-14: one shared account left a few percent of its requests silent for 90 seconds and longer); one such request used to mark a working launcher `failing` until the next round, half an hour later. Other errors (a 401, a model the gateway refuses) are recorded at once.
+- **Transient recovery** (#21796): a current `other` or `timeout` failure is due for a recovery check after 5, 10, or 20 minutes according to the consecutive failure count. Each delay is capped by `agents.launcher_health.interval_minutes`. The loop wakes at an earlier retry deadline and uses the usual machine staggering. After three extra checks, the launcher returns to its regular cadence when general checks are enabled. With general checks off, only due recovery checks run and they stop when the budget runs out or a check passes. An unanswered recovery check uses one retry and keeps the last recorded health result. The count and retry timing survive a restart.
 - What is checked: launchers this computer can start (`machineLaunchers`: those from ~/.zshrc minus hidden ones, plus Persona-managed ones; `kind: api` launchers do not run on a computer and are not checked).
-  Runtime launchers (DSH, agy and others, whose `source` is the runtime's id) are not checked unless they are the main chat's launcher, the Agents' default launcher, or have a recorded subscription usage limit.
-  While one of those has a failing record on a computer that lists it (`failing`, `repairing` or `blocked` within 6 hours, or a usage limit in force), the round checks it there like any launcher (once per interval, through the runtime's own `launchers.check`, as the on-demand probe below already does), and so does `POST /api/v1/launchers/health/check`; a failure updates the record's check time, a pass clears it.
+  Runtime launchers (DSH, agy and others, whose `source` is the runtime's id) are checked when they serve the main chat or Agents' default and have an active failure, or when they are due for subscription-limit or transient recovery.
+  The round uses the runtime's own `launchers.check`, as do on-demand probes and `POST /api/v1/launchers/health/check`. A reported failure updates the record's check time and a pass clears it.
   A runtime launcher of theirs that passed, or never failed there, is not checked again, so no runtime spends a request each interval; its record stays while the computer lists the launcher. Before, nothing rechecked such a record (a round dropped it instead, as a launcher the computer does not have), so the main chat's readiness could stay in setup for up to 6 hours after the cause was fixed.
   Asked for by name (`POST /api/v1/launchers/health/check?machine=<id>&launcher=<name>`, the alert sheet's **Test again**), any runtime launcher the computer lists is checked, whatever its record says and whoever runs on it (#14534): a person asked for that one request. Before, a runtime launcher that was neither the main chat's nor the Agents' got no check and an empty answer, so a failure a start had recorded stayed until it went stale.
   A check drops only the records of launchers the computer no longer lists (its whole list, not just the ones that run checks), so checking one launcher never erases another's record.
@@ -177,7 +178,7 @@ A `not_in_terminal` record and a usage limit before its known reset stay; a chan
 A **usage limit** (`usage_limit`) is `failing`, never `repairing` or `blocked`: the request got through to the subscription, so a block left by an earlier error is lifted and no repair round takes it. An **upstream pool outage** (`upstream`, #13372) likewise never starts a repair round (`repairNow` is false), since nothing on the computer is broken.
 Its reset (`resets_at`) is read off the words when they name a time zone (`resets 4:20pm (Area/City)`), or comes from the Agent's own record of the limit (source `session`); Codex's "try again at 3:05 PM" names none.
 With a reset, the launcher is unavailable until then unless a passing check proves quota recovered earlier (not bounded by the 6 hours; a reset more than 8 days off is taken as misread, as if there were none), and available again from that moment. A successful `session.start` alone does not prove the subscription can answer a model request and does not clear this record.
-Periodic rounds recheck known subscription-limit failures every five minutes, including runtime launchers that are not the current default and while general health scans are off. A known future reset does not suppress a check: quota may recover early. A forced check can also run before the reset; the first round from a minute after the reset is due whatever the interval. A passing check clears it.
+Periodic rounds recheck recorded subscription-limit failures every five minutes, including runtime launchers that are not the current default and while general health scans are off. Quota may recover ahead of its reset, so periodic and forced checks can run beforehand. For a known reset, the loop wakes one minute after the reset and checks the launcher if its record predates that deadline (#21796). A passing check clears it.
 A check asked for by hand of that launcher (`POST /api/v1/launchers/health/check?machine=&launcher=`, or the apps' Test availability) still runs.
 Without a reset it follows the usual rules: unavailable for 6 hours (an Agent's turn: 6 hours from the turn), checked at the interval; a family of it whose reset is known holds until that reset ("Usage-limit record rules"). Until the reset it counts in the main chat's readiness as a rate limit that passes by itself (`rate_limited`), and not at all after it.
 
@@ -313,6 +314,14 @@ multiplier stays four for every computer: memory is the swap line's job, and a l
 also hold back CPU-light Agents on a small computer that has room. A computer that needs a tighter load line sets
 `machines.<id>.load_per_core`.
 
+The health line (#20496) refuses a computer whose latest sample carries a machine problem that would make every start
+fail there ([machines.md](machines.md) "Health problems"): the user's processes or the node's open files at their limit,
+or a full disk holding Persona's data or the home directory. The reason names the numbers ("The computer's processes are
+at their limit (2666 of 2666)"). Warnings, a full temporary disk, a full disk holding only another Agent's directory, a
+kind this manager does not know and an older node's sample (no problems) never refuse; the node itself still checks the
+start's own directory and refuses `session.start` with `machine_unhealthy`. The line has no setting: switching the gate
+off removes it with the others.
+
 `persona_settings` changes `assistant.admission` behind an approval card. The card lists each line that changes, one per
 row, with the old value and the new one in words: what the number bounds, on which computer, direction, project or
 launcher group, and memory in binary units. A value the setting does not carry is shown as the line it falls back to,
@@ -351,6 +360,29 @@ rechecks flexible alternatives through ordinary placement. After two consecutive
 a pinned task with a healthy recommended computer, the task's supervisor receives one notice for that wait with the
 reason and recommendation. The queue keeps retrying. After 10 refusals or 30 minutes the start fails with the last
 reason. A refused `agent_start` tool call is answered immediately.
+
+A start that a runtime refuses because it has no room right now waits in the same queue (#23413,
+`server/internal/assistant/runtime_busy_queue.go`). These are the Antigravity companion's `agy_pool_full` (its shared
+worker pool is at `PERSONA_AGY_SHARED_MAX`), `agy_upgrading` and `agy_cold_start_timeout`, and any other coded
+`session.start` refusal whose data says both `"delivered": "none"` and `"retryable": true` (a cancelled start is not
+one). Nothing ran on the computer, so a later start cannot open a second Agent. The task stays open, its card reads
+as waiting with the reason, its supervisor is not woken and the stuck watch treats it as starting. The queue loop starts
+it again on the next minute sweep until it starts. The admission queue's 10 attempts and 30 minutes do not apply: the
+wait is bounded by `runtime_busy_max_wait_minutes` in `assistant.admission` (one hour by default, a positive number of
+minutes, changed through the same approval card), counted from the first busy refusal. Only past that bound does the
+start fail, with the ordinary receipt, supervisor signal and escalation. A non-retryable refusal such as
+`agy_incompatible` still fails at once.
+
+The gate also reads the runtimes' worker pools before it dispatches (#23413). A runtime that runs sessions in a
+bounded pool (the Antigravity companion's shared pool) reports its limit, busy and waiting counts to the node
+(`runtime.pools`, [protocol.md](../protocol/protocol.md) "Runtime ↔ node"), which sends them in its metrics sample
+(`runtime_pools`). A start whose launcher belongs to a pool with `busy + waiting >= limit` is refused at the gate with
+"The Agent runtime for launcher … is already running as many tasks as it can": a flexible task may move to another
+computer, otherwise it waits in the admission queue and starts on the first sweep after the pool reports a free slot.
+That wait shares the busy-runtime budget above (`runtime_busy_max_wait_minutes`, one stretch whether the gate or the
+runtime held the task back), not the 10 attempts and 30 minutes. The reading is at most one metrics sample old (10
+seconds), so a start can still race the last slot; the runtime's own `agy_pool_full` then queues it as above. An older
+node or runtime reports no pools and the line is skipped.
 
 **Launcher groups** (#9674) cap tasks across launchers that draw on one shared resource, such as one subscription account pool behind several
 Claude Code compatible launchers, while other launchers stay free. Off by default: without `launcher_groups` no launcher line applies. Each

@@ -9,6 +9,14 @@ import (
 
 // Wording of an interaction and how it was answered, shared by the cards, the briefing and the asks (moved out of feishu_cards.go, #13404).
 
+// cmpOr is s, or fallback when s is blank. The models component keeps its own (#23574).
+func cmpOr(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
 // interactionText is what a card of ix says, for tagging it on its way out: what it asks first, its titles and the
 // terminal last.
 func interactionText(ix proto.Interaction) string {
@@ -20,6 +28,9 @@ func interactionText(ix proto.Interaction) string {
 		}
 	}
 	parts = append(parts, ix.Plan, ix.Reason, ix.EditableText, ix.ReviewReport)
+	for _, o := range ix.SenderOptions {
+		parts = append(parts, o.Label, o.Detail, o.UnavailableReason, o.Hint)
+	}
 	if ix.Elicitation != nil {
 		parts = append(parts, ix.Elicitation.Message)
 	}
@@ -60,6 +71,8 @@ func resolutionText(l i18n.Lang, ix proto.Interaction, r proto.Resolution) strin
 		return i18n.T(l, "assistant-feishu_cards.by_default", i18n.Args{"how": how})
 	case proto.AnsweredByTerminal:
 		return i18n.T(l, "assistant-feishu_cards.by_terminal", i18n.Args{"how": how})
+	case proto.AnsweredByTimeout:
+		return i18n.T(l, "assistant-feishu_cards.by_timeout", i18n.Args{"how": how})
 	}
 	return i18n.T(l, "assistant-feishu_cards.by_other", i18n.Args{"how": how})
 }
@@ -87,10 +100,17 @@ func answerText(l i18n.Lang, ix proto.Interaction, r proto.Resolution) string {
 		}
 		return i18n.T(l, "assistant-feishu_cards.sent_back")
 	case r.Allow != nil && *r.Allow:
-		if r.Always {
-			return i18n.T(l, "assistant-feishu_cards.allowed_always")
+		base := i18n.T(l, "assistant-feishu_cards.allowed")
+		switch {
+		case r.Always:
+			base = i18n.T(l, "assistant-feishu_cards.allowed_always")
+		case strings.TrimSpace(r.EditedText) != "":
+			base = i18n.T(l, "assistant-feishu_cards.allowed_edited")
 		}
-		return i18n.T(l, "assistant-feishu_cards.allowed")
+		if sender := resolvedSenderLabel(ix, r); sender != "" {
+			return base + " · " + clip(oneLine(sender), 80)
+		}
+		return base
 	case r.Allow != nil:
 		if r.Message != "" {
 			return i18n.T(l, "assistant-feishu_cards.denied_note", i18n.Args{"note": clip(r.Message, 200)})
@@ -117,4 +137,33 @@ func answerText(l i18n.Lang, ix proto.Interaction, r proto.Resolution) string {
 		return i18n.T(l, "assistant-feishu_cards.responded")
 	}
 	return i18n.T(l, "assistant-feishu_cards.handled")
+}
+
+// resolvedSenderLabel returns the display label of the sender identity used to allow ix,
+// aligning with web/src/lib/answered.ts so closed cards and receipts distinguish bot vs personal sends.
+// When r.SelectedSender is omitted, it falls back to ix.DefaultSender only if that default is enabled.
+func resolvedSenderLabel(ix proto.Interaction, r proto.Resolution) string {
+	if len(ix.SenderOptions) == 0 {
+		return ""
+	}
+	key := r.SelectedSender
+	explicit := key != ""
+	if !explicit {
+		key = ix.DefaultSender
+	}
+	if key == "" {
+		return ""
+	}
+	for _, o := range ix.SenderOptions {
+		if o.Key == key {
+			if !explicit && o.Disabled {
+				return ""
+			}
+			if label := strings.TrimSpace(o.Label); label != "" {
+				return label
+			}
+			return strings.TrimSpace(string(o.Key))
+		}
+	}
+	return ""
 }

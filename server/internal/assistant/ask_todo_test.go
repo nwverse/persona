@@ -1,13 +1,16 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -15,98 +18,6 @@ import (
 
 // An ask_user nobody answers in time becomes a to-do that waits for the owner's call, and the call goes back to the
 // conversation that asked (#1617, ask_todo.go). All ids are placeholders.
-
-const askTodoArgs = `{"why_owner":"priority","questions":[{"question":"Merge the release PR now?","header":"Merge","options":[` +
-	`{"label":"Merge (Recommended)","description":"CI is green"},{"label":"Wait","description":"until the review is in"}]}]}`
-
-// askTodoEnv is threadEnv (a paired bot, the main conversation m1 and the conversation c1x1x1 on server) where c1x1x1 asks.
-type askTodoEnv struct{ *threadEnv }
-
-func newAskTodoEnv(t *testing.T, st Store) *askTodoEnv {
-	t.Helper()
-	e := &askTodoEnv{newThreadEnv(t, st)}
-	e.f.mu.Lock()
-	e.f.known["c1x1x1"], e.f.known["m1"] = true, true
-	e.f.mu.Unlock()
-	e.sessions("server", proto.Session{SessionID: "m1", Assistant: true, Status: proto.StatusIdle},
-		proto.Session{SessionID: "c1x1x1", Title: "Release chat", Assistant: true, Status: proto.StatusIdle})
-	return e
-}
-
-// ask has c1x1x1 ask with ask_user and hands its question answer (what askOnPhone hands it when the card ends) once its
-// card is out; it returns the card and the tool's result.
-func (e *askTodoEnv) ask(answer string) (proto.Interaction, string) {
-	e.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	done := make(chan string, 1)
-	go func() {
-		text, err := e.s.toolAskUser(ctx, "server", "c1x1x1", json.RawMessage(askTodoArgs))
-		if err != nil {
-			text = "error: " + err.Error()
-		}
-		done <- text
-	}()
-	var ix proto.Interaction
-	waitFor(e.t, "the question out", func() bool {
-		if qs := e.s.pendingQuestions(); len(qs) == 1 {
-			ix = qs[0]
-			return true
-		}
-		return false
-	})
-	if answer == "user spoke" {
-		e.s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "c1x1x1"})
-	} else if _, err := e.s.Action(ctx, Action{Op: "answer", InteractionID: ix.ID, Answer: json.RawMessage(answer)}); err != nil {
-		e.t.Fatal(err)
-	}
-	select {
-	case text := <-done:
-		return ix, text
-	case <-ctx.Done():
-		e.t.Fatal("ask_user did not return")
-		return ix, ""
-	}
-}
-
-// expire is ask with the expiry askOnPhone hands the question when its card expires unanswered.
-func (e *askTodoEnv) expire() (proto.Interaction, string) {
-	return e.ask(`{"dismiss":true,"reason":"` + proto.DismissedExpired + `"}`)
-}
-
-// askTodos are the to-dos that came from a question.
-func (e *askTodoEnv) askTodos() []Todo {
-	var out []Todo
-	for _, t := range e.list() {
-		if isAskTodo(t.ID) {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-func (e *askTodoEnv) onlyAskTodo() Todo {
-	e.t.Helper()
-	list := e.askTodos()
-	if len(list) != 1 {
-		e.t.Fatalf("%d to-dos from the question, want 1: %+v", len(list), list)
-	}
-	return list[0]
-}
-
-// told are the messages sent into conversation id (through the relay queue, assistant.send).
-func (e *askTodoEnv) told(id string) []string {
-	e.f.mu.Lock()
-	defer e.f.mu.Unlock()
-	var out []string
-	for _, a := range e.f.sends {
-		if a["session_id"] == id {
-			text, _ := a["text"].(string)
-			out = append(out, text)
-		}
-	}
-	return out
-}
 
 // An ask_user whose card expires unanswered becomes one to-do: the question its title, the options (descriptions and the
 // recommended one as written), when and where it was asked in its notes, no Agent and no origin (it is no task of the
@@ -200,31 +111,153 @@ func TestAskTodoWaitsInTheBriefingAndTheSnapshot(t *testing.T) {
 	}
 }
 
-// A decision recorded on it (the apps' decision form) goes to the asking conversation as one message, saying when it
-// asked what, and what the user chose; the to-do closes, and a second decision sends nothing.
-func TestAskTodoDecisionGoesBackToTheConversationOnce(t *testing.T) {
-	e := newAskTodoEnv(t, todoTestDB(t))
-	ix, _ := e.expire()
+type askRunOrderStore struct {
+	*db.DB
+	askMu    *sync.Mutex
+	unlocked bool
+}
+
+func (s *askRunOrderStore) ReadTodoRun(ctx context.Context, id string) (db.TodoRun, error) {
+	s.unlocked = s.askMu.TryLock()
+	if s.unlocked {
+		s.askMu.Unlock()
+	}
+	return s.DB.ReadTodoRun(ctx, id)
+}
+
+func TestInlineDefaultFailureLeavesNoEvidenceAndReadsRunBeforeClaimLock(t *testing.T) {
+	database := todoTestDB(t)
+	store := &askRunOrderStore{DB: database}
+	e := newAskTodoEnv(t, store)
+	store.askMu = &e.s.askTodos.mu
+	e.expireWith(strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1))
 	todo := e.onlyAskTodo()
-	e.must("POST", "/api/v1/todos/"+todo.ID+"/decisions", `{"question":"Merge the release PR now?","choice":"Merge","reason":"CI is green"}`)
-	waitFor(t, "the to-do closed", func() bool { cur := e.get(todo.ID); return cur != nil && cur.DoneAt != nil })
-	got := e.told("c1x1x1")
-	if len(got) != 1 {
-		t.Fatalf("%d messages to the conversation, want 1: %q", len(got), got)
+	rejectExpiredAnswerWrite(t, database, "todos", `NEW.done_at IS NOT NULL AND OLD.done_at IS NULL`)
+	if got := e.s.askTodoDue(context.Background(), todo.ID, true, time.Now().Add(7*time.Hour)); got != nil || !store.unlocked {
+		t.Fatalf("inline failure: choices=%+v, run read under lock=%v", got, !store.unlocked)
 	}
-	when := ix.CreatedAt.In(e.s.location(context.Background())).Format("01-02 15:04")
-	for _, want := range []string{when, "Merge the release PR now?", "Merge", "CI is green", todo.ID} {
-		if !strings.Contains(got[0], want) {
-			t.Errorf("message lacks %q:\n%s", want, got[0])
-		}
+	if stored := e.get(todo.ID); stored.DoneAt != nil || len(decisionsOf(t, database, todo.ID)) != 0 {
+		t.Fatalf("failed inline close left completion evidence: todo=%+v decisions=%+v", stored, decisionsOf(t, database, todo.ID))
 	}
-	e.must("POST", "/api/v1/todos/"+todo.ID+"/decisions", `{"question":"Merge the release PR now?","choice":"Wait"}`)
-	time.Sleep(100 * time.Millisecond) // a second message would have gone by now
-	if got := e.told("c1x1x1"); len(got) != 1 {
-		t.Fatalf("a second decision was sent too: %q", got)
+	a, _ := e.s.askTodoOf(context.Background(), todo.ID)
+	if !a.AnsweredAt.IsZero() || !a.ClaimedAt.IsZero() || a.ClaimedRun != nil || a.ByDefault {
+		t.Fatalf("failed inline close stayed settled: %+v", a)
 	}
-	if got := e.told("m1"); len(got) != 0 {
-		t.Fatalf("the main conversation was told: %q", got)
+}
+
+func TestAsyncAskAnswersCannotCloseAReopenedRound(t *testing.T) {
+	for _, kind := range []string{"deadline", "lark"} {
+		t.Run(kind, func(t *testing.T) {
+			database := todoTestDB(t)
+			e := newAskTodoEnv(t, database)
+			var ix proto.Interaction
+			if kind == "deadline" {
+				ix, _ = e.expireWith(strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1))
+			} else {
+				needsLarkLayer(t)
+				ix, _ = e.expire()
+			}
+			todo := e.onlyAskTodo()
+			if kind == "lark" {
+				e.must("PUT", "/api/v1/todos/"+todo.ID+"/thread", `{"channel":"feishu","chat_id":"`+testChat+`","thread_id":"`+testThread+`","title":"t"}`)
+			}
+			sending, release, deliveryDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			finish := sync.OnceFunc(func() { close(release) })
+			defer finish()
+			e.f.mu.Lock()
+			if kind == "deadline" {
+				e.f.beforeAssistantSend = func() { close(sending); <-release }
+			} else {
+				blocked := false
+				e.f.onSendOnce = func(_ *fakeHub, _ map[string]any) {
+					if !blocked {
+						blocked = true
+						close(sending)
+						<-release
+					}
+				}
+			}
+			e.f.mu.Unlock()
+			go func() {
+				defer close(deliveryDone)
+				if kind == "deadline" {
+					e.s.askTodoDue(context.Background(), todo.ID, false, time.Now().Add(7*time.Hour))
+				} else {
+					e.deliver(topicEvent("om_stale_round", "Merge it"))
+				}
+			}()
+			select {
+			case <-sending:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the answer did not reach the blocked delivery")
+			}
+			done := true
+			if _, err := database.EditTodo(context.Background(), todo.ID, db.TodoEdit{Done: &done}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			done = false
+			if _, err := database.EditTodo(context.Background(), todo.ID, db.TodoEdit{Done: &done}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "lark" {
+				e.s.todos.mu.Lock()
+				e.s.todos.todos[todo.ID].DoneAt = new(time.Time) // a stale reader can look done while the DB is reopened
+				e.s.todos.mu.Unlock()
+			}
+			finish()
+			waitFor(t, "the stale delivery to finish", func() bool {
+				a, ok := e.s.askTodoOf(context.Background(), todo.ID)
+				return ok && a.ClaimedAt.IsZero()
+			})
+			if kind == "lark" {
+				<-deliveryDone
+			}
+			stored, err := database.GetTodo(context.Background(), todo.ID)
+			if err != nil || stored.DoneAt != nil {
+				t.Fatalf("the pre-reopen answer closed the reopened question: %+v, %v", stored, err)
+			}
+			a, _ := e.s.askTodoOf(context.Background(), todo.ID)
+			if !a.AnsweredAt.IsZero() || kind == "deadline" && a.ByDefault {
+				t.Fatalf("the stale answer stayed settled: %+v", a)
+			}
+			if kind == "deadline" {
+				if rows := decisionsOf(t, database, todo.ID); len(rows) != 0 {
+					t.Fatalf("the refused default entered the ledger: %+v", rows)
+				}
+			} else {
+				e.s.setTodoRow(todo.ID, *stored, nil)
+			}
+			if kind == "deadline" {
+				e.must("POST", "/api/v1/todos/"+todo.ID+"/decisions", `{"question":"Merge the release PR now?","choice":"Wait","reason":"CI is green"}`)
+			} else {
+				e.deliver(topicEvent("om_fresh_round", "Wait"))
+			}
+			waitFor(t, "a fresh answer to close", func() bool { cur := e.get(todo.ID); return cur != nil && cur.DoneAt != nil })
+			if kind == "deadline" {
+				got := e.told("c1x1x1")
+				when := ix.CreatedAt.In(e.s.location(context.Background())).Format("01-02 15:04")
+				if len(got) != 2 {
+					t.Fatalf("the fresh decision did not return once: %q", got)
+				}
+				for _, want := range []string{when, "Merge the release PR now?", "Wait", "CI is green", todo.ID} {
+					if !strings.Contains(got[1], want) {
+						t.Errorf("fresh answer lacks %q: %s", want, got[1])
+					}
+				}
+				e.must("POST", "/api/v1/todos/"+todo.ID+"/decisions", `{"question":"Merge the release PR now?","choice":"Merge"}`)
+				time.Sleep(100 * time.Millisecond)
+				if got := e.told("c1x1x1"); len(got) != 2 || len(e.told("m1")) != 0 {
+					t.Fatalf("duplicate or wrong-conversation delivery: %q", got)
+				}
+			}
+			if kind == "lark" {
+				got, rows, relayed := handoffs(e.f), decisionsOf(t, database, todo.ID), e.told("c1x1x1")
+				if len(got) != 2 || got[1].session != "c1x1x1" || !strings.Contains(got[1].text, "Merge the release PR now?") ||
+					!strings.Contains(got[1].text, "Wait") || len(rows) != 2 || rows[1].Choice != "Wait" || len(relayed) != 0 {
+					t.Fatalf("fresh topic delivery: handoffs=%+v decisions=%+v relay=%q", got, rows, relayed)
+				}
+			}
+		})
 	}
 }
 
@@ -247,31 +280,6 @@ func TestAskTodoAnswerLostInARestartLetsTheNextOneGo(t *testing.T) {
 	waitFor(t, "the to-do closed", func() bool { cur := again.get(todo.ID); return cur != nil && cur.DoneAt != nil })
 	if got := again.told("c1x1x1"); len(got) != 1 || !strings.Contains(got[0], "Wait") {
 		t.Fatalf("told %q", got)
-	}
-}
-
-// A reply in the Lark topic the to-do is bound to is its decision too: one message to the asking conversation (the
-// bot's send, so the answer comes back into the topic), and the to-do closes.
-func TestAskTodoTopicReplyGoesBackToTheConversation(t *testing.T) {
-	needsLarkLayer(t) // the chat is the lark module's
-	database := todoTestDB(t)
-	e := newAskTodoEnv(t, database)
-	e.expire()
-	todo := e.onlyAskTodo()
-	e.must("PUT", "/api/v1/todos/"+todo.ID+"/thread", `{"channel":"feishu","chat_id":"`+testChat+`","thread_id":"`+testThread+`","title":"t"}`)
-	e.deliver(topicEvent("om_a1", "Merge it"))
-	h := onlyHandoff(t, e.f)
-	if h.session != "c1x1x1" || !strings.Contains(h.text, "Merge the release PR now?") || !strings.Contains(h.text, "Merge it") {
-		t.Fatalf("handed over: %+v", h)
-	}
-	if got := e.told("c1x1x1"); len(got) != 0 {
-		t.Fatalf("sent a second time through the relay: %q", got)
-	}
-	if cur := e.get(todo.ID); cur == nil || cur.DoneAt == nil {
-		t.Fatalf("the to-do is not closed: %+v", cur)
-	}
-	if list := decisionsOf(t, database, todo.ID); len(list) != 1 {
-		t.Fatalf("decisions %+v", list)
 	}
 }
 
@@ -398,17 +406,4 @@ func TestAskUserExpiringOnTheQueueMovesToTodos(t *testing.T) {
 	if strings.Contains(a.closed(), i18n.T(a.s.botLang(context.Background()), "assistant-channels.ended")) {
 		t.Errorf("the card says ended: %q", a.closed())
 	}
-}
-
-func TestGoldenAskTodo(t *testing.T) {
-	golden(t, "ask_todo.tool_result", prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{TodoID: "todo_ask_0a1b2c", Title: "Merge the release PR now?"}))
-	at := time.Date(2026, 11, 8, 15, 4, 0, 0, time.UTC)
-	golden(t, "ask_todo.answer_manual", renderAskAnswer(askTodo{TodoID: "todo_ask_0a1b2c", Questions: []string{"Merge the release PR now?"}, AskedAt: at},
-		time.UTC, []askChoice{{Question: "Merge the release PR now?", Choice: "Merge", Reason: "CI is green"}}, false, false))
-	golden(t, "ask_todo.answer_thread", renderAskAnswer(askTodo{TodoID: "todo_ask_0a1b2c", Questions: []string{"Merge the release PR now?", "Tag it?"}, AskedAt: at},
-		time.UTC, []askChoice{{Choice: "Merge it, no tag"}}, true, false))
-	golden(t, "assistant_snapshot.asked", prompts.RenderSnapshot(prompts.Snapshot{Now: at, Zone: "UTC",
-		Asked: []prompts.SnapshotAsked{{TodoID: "todo_ask_0a1b2c", Question: "Merge the release PR now?", At: at.Add(-3 * time.Hour)}}}))
-	golden(t, "ask_todo.dropped", renderAskAnswer(askTodo{TodoID: "todo_ask_0a1b2c", Questions: []string{"Merge the release PR now?"}, AskedAt: at},
-		time.UTC, nil, false, true))
 }

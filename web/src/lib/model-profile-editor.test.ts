@@ -102,6 +102,15 @@ describe("model-profile-editor", () => {
     expect(draft.tiers[0].candidates[0].permission_mode).toBe("plan");
   });
 
+  it("preserves an assistant TRAE permission when saving a model profile", () => {
+    const draft = profileToDraft(baseProfile);
+    draft.purposes.assistant.provider = "launcher.traex";
+    draft.purposes.assistant.permission_mode = "plan";
+    const p: ModelPurpose = { id: "assistant", name: "Assistant", group: "", kind: "launcher", launch: "headless",
+      fields: ["permission_mode"], revision: 1, override: {}, effective: {} };
+    expect(profileDraftProblems(draft, { gw: "launcher" }, [], [p])).toEqual([]);
+  });
+
   it("accepts a provider's single declared permission mode without requiring a picker", () => {
     const draft = profileToDraft(baseProfile);
     draft.purposes.assistant.provider = "launcher.single";
@@ -184,7 +193,7 @@ describe("model-profile-editor", () => {
       changes: [],
     };
     const draft = profileToDraft(legacy);
-    // Untouched legacy model ID does not block editing unrelated fields (mirrors server/internal/assistant/model_profiles_edit.go).
+    // Untouched legacy model ID does not block editing unrelated fields (mirrors server/internal/assistant/models/model_profiles_edit.go).
     expect(profileDraftProblems(draft)).toEqual([]);
 
     // Adding a duplicate tier name is flagged.

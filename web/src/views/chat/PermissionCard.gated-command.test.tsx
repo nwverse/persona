@@ -2,7 +2,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { t } from "../../i18n";
+import { initI18n, t } from "../../i18n";
+import { interactionAsk } from "../../lib/inbox";
 import type { Interaction } from "../../lib/types";
 import { PermissionBody, PermissionCard } from "./PermissionCard";
 
@@ -17,6 +18,7 @@ vi.hoisted(() => {
 
 let host: HTMLDivElement;
 let root: Root;
+const details = () => host.querySelector<HTMLButtonElement>("button[aria-controls]")!;
 const base: Interaction = { id: "ix_gate", machine_id: "m", session_id: "s", kind: "permission", tool_name: "Bash" };
 const claim = "Just a harmless sign-in check";
 
@@ -33,6 +35,28 @@ afterEach(() => {
 
 describe("gated command permission card", () => {
   it.each([
+    ["en", "Write operation", "Change data in a remote service."],
+    ["zh-Hans", "写操作", "更改远程服务中的数据。"],
+    ["ja", "書き込み操作", "外部サービスのデータを変更。"],
+  ])("describes a pending write without claiming approval in %s", async (language, label, title) => {
+    await initI18n(language);
+    try {
+      const ix: Interaction = {
+        ...base,
+        tool_name: "Lark",
+        tool_input: { command: "lark-cli docs +update" },
+        gated_command: { risk: "write", references: ["lark-cli docs +update"], line_count: 1 },
+      };
+      act(() => root.render(<PermissionCard ix={ix} />));
+      expect(host.textContent).toContain(title);
+      expect(host.querySelector("[data-gated-risk]")?.textContent).toBe(label);
+      expect(interactionAsk(ix)).toBe(`${label} · lark-cli docs +update`);
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
+
+  it.each([
     { risk: "read", command: "lark-cli auth status", label: "lib-inbox.gated_read" },
     { risk: "write", command: "lark-cli im +messages-send", label: "lib-inbox.gated_write" },
   ] as const)("shows the Node's $risk classification and operation", ({ risk, command, label }) => {
@@ -43,8 +67,10 @@ describe("gated command permission card", () => {
       gated_command: { risk, references: [command], line_count: 1 },
     }} />));
     expect(host.querySelector("[data-gated-risk]")?.textContent).toBe(t(label));
-    expect(host.textContent).toContain(command);
+    expect(host.textContent).not.toContain(command);
     expect(host.textContent).not.toContain(claim);
+    act(() => details().click());
+    expect(host.querySelector("[data-gated-command]")?.textContent).toBe(command);
   });
 
   it("opens the exact script and raw parameters on request without promoting the Agent's description", () => {
@@ -59,22 +85,17 @@ describe("gated command permission card", () => {
       },
     }} />));
     expect(host.querySelector("[data-gated-risk]")?.textContent).toBe(t("lib-inbox.gated_unknown"));
-    expect(host.querySelector("[data-gated-summary]")?.textContent).toBe(t("chat-interactions.gated_script_unknown"));
-    expect(host.textContent).toContain(t("chat-interactions.gated_script_with", { count: 5, interpreter: "python3" }));
-    expect(host.textContent).toContain(t("chat-interactions.gated_local_files"));
-    expect(host.textContent).toContain("lark-cli auth status");
     expect(host.textContent).not.toContain("set -e");
     expect(host.textContent).not.toContain(claim);
 
     const toggle = host.querySelector<HTMLButtonElement>("button[aria-controls]")!;
-    expect(toggle.textContent).toBe(t("chat-interactions.gated_show_command"));
+    expect(toggle.textContent).toBe(t("ui-disclosure.details"));
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     act(() => toggle.click());
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(host.querySelector("[data-gated-command]")?.textContent).toBe(script);
     expect(host.textContent).toContain(t("chat-interactions.gated_parameters"));
     expect(host.textContent).toContain(JSON.stringify({ description: claim, toolSummary: claim, timeout: 120 }, null, 2));
-    expect(host.querySelector("[data-gated-summary]")?.textContent).not.toContain(claim);
 
     act(() => toggle.click());
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
@@ -91,10 +112,53 @@ describe("gated command permission card", () => {
       gated_command: { risk: "unknown", script: true, references: ["lark-cli"], line_count: 1 },
     }} />));
     expect(host.textContent).toContain(t("chat-interactions.gated_script_unknown"));
-    expect(host.textContent).not.toContain(t("approval-impact.external"));
+    expect(host.textContent).toContain(t("approval-impact.external"));
     const allow = [...host.querySelectorAll<HTMLButtonElement>("[data-card-actions] button")]
       .find((button) => button.textContent === t("chat-interactions.allow"))!;
     act(() => allow.click());
     expect(host.textContent).toContain(t("approval-impact.confirm"));
+  });
+
+  it("shows a trusted node-generated summary alongside an ID-only classified command, without promoting unknown summaries", () => {
+    const trusted = 'Reply to Alex in #release-notes: "Shipped v2"';
+    const command = "lark-cli im +messages-reply --message-id om_123 --text 'Shipped v2'";
+    act(() => root.render(<PermissionBody ix={{
+      ...base,
+      summary: trusted,
+      tool_input: { command },
+      gated_command: { risk: "write", references: ["lark-cli im +messages-reply"], line_count: 1 },
+    }} />));
+    act(() => details().click());
+    expect(host.querySelector("[data-gated-trusted-summary]")?.textContent).toBe(trusted);
+    expect(host.querySelector("[data-gated-command]")?.textContent).toBe(command);
+
+    act(() => root.render(<PermissionBody ix={{
+      ...base,
+      summary: claim,
+      tool_input: { command },
+      gated_command: { risk: "unknown", references: ["lark-cli im +messages-reply"], line_count: 1 },
+    }} />));
+    expect(host.querySelector("[data-gated-trusted-summary]")).toBeNull();
+    expect(host.textContent).not.toContain(claim);
+  });
+
+  it("preserves exact trailing newlines for short and multi-line commands", () => {
+    const oneLineWithNewline = "lark-cli auth status\n";
+    act(() => root.render(<PermissionBody ix={{
+      ...base,
+      tool_input: { command: oneLineWithNewline },
+      gated_command: { risk: "read", references: ["lark-cli auth status"], line_count: 1 },
+    }} />));
+    expect(host.querySelector("[data-gated-command]")).toBeNull();
+    act(() => details().click());
+    expect(host.querySelector("[data-gated-command]")?.textContent).toBe(oneLineWithNewline);
+
+    const twoLinesWithNewline = "lark-cli docs +update --doc d1\necho done\n";
+    act(() => root.render(<PermissionBody ix={{
+      ...base,
+      tool_input: { command: twoLinesWithNewline },
+      gated_command: { risk: "write", references: ["lark-cli docs +update"], line_count: 2 },
+    }} />));
+    expect(host.querySelector("[data-gated-command]")?.textContent).toBe(twoLinesWithNewline);
   });
 });

@@ -4,10 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // runtimeOf is the runtime that runs launcher name in a terminal host's start: the one offering it, unless the login
@@ -62,6 +65,8 @@ func (n *Node) runtimeStart(ctx context.Context, p runtimeStartParams) (*proto.S
 	return s, instead, err, true
 }
 
+const runtimeStartBudget = nodeproto.SessionStartSeconds * time.Second
+
 // runtimeStartTimeoutMS returns the remaining context deadline in milliseconds (>= 1)
 // so a runtime can bound pre-spawn waits and abort in-flight session creation before
 // the caller gives up.
@@ -83,11 +88,6 @@ func runtimeStartTimeoutMS(ctx context.Context) int64 {
 // none of them still starts its own way. Its answer is the session and what it was asked for and does not run with
 // (instead: a runtime that runs only its own launchers says it), nil when it runs as asked.
 func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStartParams) (*proto.Session, *proto.StartInstead, error) {
-	if h.agent() == agyAgent && n.runtimeHost != nil && n.runtimeHost.agyDraining(h.instance()) {
-		err := refusal(proto.CodeAgyUpgrading, "Antigravity is upgrading and waiting to restart.", map[string]any{"retryable": true})
-		n.logf("runtime %s session.start failed (reason=%s)", h.id(), creationFailureReason(err))
-		return nil, nil, err
-	}
 	if p.PermissionMode == "plan" {
 		// Only a runtime that promises read-only starts (caps.readonly) gets one: without that promise its provider
 		// may ignore the mode, or fall back to a writable one.
@@ -103,7 +103,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		// its provider by it
 		p.AgentType = ""
 	}
-	ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, runtimeStartBudget)
 	defer cancel()
 	params := map[string]any{"cwd": p.Cwd, "prompt": p.Prompt}
 	for k, v := range map[string]string{"launcher": p.Launcher, "model": p.Model, "permission_mode": p.PermissionMode,
@@ -186,7 +186,16 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if ms := runtimeStartTimeoutMS(ctx); ms > 0 {
 		params["timeout_ms"] = ms
 	}
-	if err := h.peer.Call(ctx, "session.start", params, &res); err != nil {
+	// A workspace retry relies on the durable launch receipt. Keep its lock
+	// briefly after cancellation so a crossed success or refusal can settle it.
+	var grace time.Duration
+	if backendLaunchFrom(ctx) != nil {
+		grace = 2 * time.Second
+	}
+	if err := h.peer.CallWithCancelGrace(ctx, "session.start", params, &res, grace); err != nil {
+		if grace > 0 && (errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)) {
+			return nil, nil, refusal("backend_workspace_start_refused", err.Error(), nil)
+		}
 		if p.SessionID != "" && p.Prompt != "" && !maybeDelivered(err) {
 			n.ttft.disarm(p.SessionID, sentAt)
 		}
@@ -267,6 +276,10 @@ func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtime
 			st.Launcher = launcher
 			changed = true
 		}
+		if h.remoteAgent() && !st.RemoteAgent {
+			st.RemoteAgent = true
+			changed = true
+		}
 		return changed
 	}) {
 		return
@@ -278,6 +291,7 @@ func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtime
 		ModelEffort:  cmp.Or(s.Effort, p.Effort),
 		AppMode:      mode,
 		AutoDegraded: autoDegraded,
+		RemoteAgent:  h.remoteAgent(),
 		StartedAt:    time.Now().UTC(),
 	})
 }
@@ -289,12 +303,17 @@ func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeSta
 		return
 	}
 	if n.state.update(s.SessionID, func(st *sessionState) bool {
-		if transcript == "" || st.LaunchTranscript != "" {
-			return false
+		changed := false
+		if h.remoteAgent() && !st.RemoteAgent {
+			st.RemoteAgent = true
+			changed = true
 		}
-		st.LaunchTranscript = transcript
-		n.state.indexStartAlias(s.SessionID, transcript)
-		return true
+		if transcript != "" && st.LaunchTranscript == "" {
+			st.LaunchTranscript = transcript
+			n.state.indexStartAlias(s.SessionID, transcript)
+			changed = true
+		}
+		return changed
 	}) {
 		return
 	}

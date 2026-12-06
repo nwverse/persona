@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -10,35 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// These tests inspect decisions and queued signals, not digest delivery. Keep the digest timer out of the fixture's
-// short-lived reachability settings so it cannot outlive a subtest and race their restoration.
-func newDecisionAnswerServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
-	t.Helper()
-	s, f := newQuietServiceOn(t, st)
-	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	f.judge = `{"verdict":"done","reason":"The example change is reviewed."}`
-	args := json.RawMessage(`{"tasks":[{"title":"Fix the example UI","prompt":"Fix the example UI and add regression tests.","machine":"box","cwd":"/code/app","readonly":true,"why":"The example project is on this computer.","done_when":["The change is reviewed","Regression tests pass"],"expect_minutes":30}]}`)
-	if _, err := s.toolTaskPlan(context.Background(), "conv1", args); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "the task agent link", func() bool { return len(onlyTodo(s).Agents) == 1 })
-	return s, f, onlyTodo(s)
-}
-
-func assertAnswerDismissal(t *testing.T, s *Service, st Store, id string, want taskReviewDismissal) {
-	t.Helper()
-	s.reviewDismissals.mu.Lock()
-	got := s.reviewDismissals.byTodo[id]
-	s.reviewDismissals.mu.Unlock()
-	var saved map[string]taskReviewDismissal
-	if _, err := st.Setting(context.Background(), taskReviewDismissalsKey, &saved); err != nil {
-		t.Fatal(err)
-	}
-	if got != want || saved[id] != want {
-		t.Fatalf("dismissal changed: memory %+v, stored %+v; want %+v", got, saved[id], want)
-	}
-}
 
 func dismissalAnswerEnv(t *testing.T) (*todoEnv, *memStore, taskReviewDismissal) {
 	t.Helper()
@@ -81,7 +54,7 @@ func TestTaskReviewDismissalInvalidAcceptanceKeepsIt(t *testing.T) {
 				e.s.todos.todos["task"].Supervision.State = reviewRework
 			case "ask read failure":
 				e.s.accept.loaded = false
-				st.failKey(acceptanceKey, errors.New("ask read failed"))
+				st.FailKey(acceptanceKey, errors.New("ask read failed"))
 			}
 			result, err := e.s.acceptTry(context.Background(), "task", card)
 			if result.taken || kind == "ask read failure" && !errors.Is(err, errAcceptStore) || kind != "ask read failure" && err != nil {
@@ -172,9 +145,9 @@ func TestTaskReviewDismissalAnswerDelivery(t *testing.T) {
 				switch failure {
 				case "dismissal read":
 					e.s.reviewDismissals.loaded = false
-					st.failKey(taskReviewDismissalsKey, errors.New("read failed"))
+					st.FailKey(taskReviewDismissalsKey, errors.New("read failed"))
 				case "dismissal write":
-					st.setFailPut(errors.New("write failed"))
+					st.FailPuts(errors.New("write failed"))
 				case "delivery":
 					e.f.failSend = errors.New("send refused")
 				}
@@ -183,8 +156,8 @@ func TestTaskReviewDismissalAnswerDelivery(t *testing.T) {
 					if ok || err == nil || failure != "delivery" && !errors.Is(err, errAcceptStore) {
 						t.Fatalf("failed answer: %v, %v", ok, err)
 					}
-					st.failKey(taskReviewDismissalsKey, nil)
-					st.setFailPut(nil)
+					st.FailKey(taskReviewDismissalsKey, nil)
+					st.FailPuts(nil)
 					assertAnswerDismissal(t, e.s, st, "task", before)
 					if len(sentToAgent(e.f)) != 0 {
 						t.Fatal("a failed answer was delivered")

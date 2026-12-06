@@ -745,9 +745,10 @@ const feishuPlainTextFallbackMaxBytes = 30000
 
 // botPostJSONKeyedOpt is botPostJSONKeyed with noDetour (replyOrSendOpt).
 // When Feishu rejects a card's content/parameters (CardRejected), it degrades step by step:
-//  1. strip open_url link buttons and retry as a card (if any link buttons were present),
-//  2. fall back to PostMarkdown rich text,
-//  3. if rich text is also refused for content/parameter validation (PostRejected), fall back to plain text.
+//  1. strip img elements and retry as a card (if any img elements were present),
+//  2. strip open_url link buttons and retry as a card (if any link buttons were present),
+//  3. fall back to PostMarkdown rich text,
+//  4. if rich text is also refused for content/parameter validation (PostRejected), fall back to plain text.
 func (h *Manager) botPostJSONKeyedOpt(ctx context.Context, api botport.Client, chatID, replyTo, card, fallback, key string, inThread, noDetour bool) (string, error) {
 	key = cutUTF8(key, feishuMaxUUID-4)
 	uuidFor := func(kind, content string) string {
@@ -773,6 +774,14 @@ func (h *Manager) botPostJSONKeyedOpt(ctx context.Context, api botport.Client, c
 	id, err := send(botcard.TypeInteractive, card, uuidFor("c", card))
 	if err == nil || !botcard.CardRejected(err) {
 		return id, err
+	}
+	if strippedImg, ok := botcard.StripImages(card); ok {
+		h.logf("bots: card refused (code=%d: %v); retrying without images", botcard.ErrorCode(err), err)
+		card = strippedImg
+		id, err = send(botcard.TypeInteractive, card, uuidFor("i", card))
+		if err == nil || !botcard.CardRejected(err) {
+			return id, err
+		}
 	}
 	if stripped, ok := botcard.StripLinkButtons(card); ok {
 		h.logf("bots: card refused (code=%d: %v); retrying without link buttons", botcard.ErrorCode(err), err)

@@ -23,10 +23,14 @@ func (n *Node) canRewindCodex(id string) bool {
 	return ok
 }
 
+func nativeCodexPaneCapabilities() *proto.SessionCapabilities {
+	return &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Approve: true, Terminal: true}
+}
+
 func (n *Node) codexRewindRow(id string, s *proto.Session) {
 	if s.Capabilities == nil {
 		// Native panes previously allowed these operations through the clients' legacy capability fallback.
-		s.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Approve: true, Terminal: true}
+		s.Capabilities = nativeCodexPaneCapabilities()
 	}
 	can := !s.IsSubagent && n.canRewindCodex(id)
 	s.Capabilities.Rewind = proto.CanModes(can)
@@ -69,10 +73,14 @@ func readCodexRewindTurns(ctx context.Context, c *codexConn, id string) ([]codex
 		if codexMethodMissing(err) && cursor == "" {
 			var old struct {
 				Thread struct {
+					ID    string            `json:"id"`
 					Turns []codexRewindTurn `json:"turns"`
 				} `json:"thread"`
 			}
 			err = c.call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": true}, &old)
+			if err == nil && old.Thread.ID != "" && old.Thread.ID != id {
+				return nil, rewindError(rewindMismatch, "The Codex conversation changed.")
+			}
 			return old.Thread.Turns, err
 		}
 		if err != nil {

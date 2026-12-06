@@ -2,8 +2,6 @@ package assistant
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -16,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -130,24 +129,18 @@ func outboundTonePromptLanguage(l i18n.Lang) string {
 	}
 }
 
-func newOutboundToneDraftTag(draft string) string {
-	lowerDraft := strings.ToLower(draft)
-	var raw [8]byte
-	for range 4 {
-		_, _ = rand.Read(raw[:])
-		tag := "draft_" + hex.EncodeToString(raw[:])
-		if !strings.Contains(lowerDraft, tag) {
-			return tag
-		}
-	}
-	return "draft_" + hex.EncodeToString(raw[:])
+func newOutboundToneDraftTag(draft string, samples []string, profile string) string {
+	combined := make([]string, 0, len(samples)+2)
+	combined = append(combined, draft, profile)
+	combined = append(combined, samples...)
+	return newIsolatedStyleNonceTag("draft_", nil, combined)
 }
 
 func (s *Service) resolveOutboundToneModel(ctx context.Context) (outboundToneChatModel, error) {
 	if s.toneAdaptModel != nil {
 		return s.toneAdaptModel, nil
 	}
-	client, cfg, err := s.resolveDirectPurposeClientFailFast(ctx, outboundTonePurpose, outboundToneOperation)
+	client, cfg, err := s.models().ResolveDirectPurposeClientFailFast(ctx, outboundTonePurpose, outboundToneOperation)
 	if err != nil {
 		return nil, err
 	}
@@ -166,6 +159,62 @@ func outboundToneMaxTokens(origRunes int) int {
 		return outboundToneCapMaxTokens
 	}
 	return n
+}
+
+func validateOutboundToneConversation(source string, conv assistantwire.OutboundConversationID) (string, string, bool) {
+	if source == "" && conv == "" {
+		return "", "", true
+	}
+	if source == "" || conv == "" {
+		return "", "", false
+	}
+	rawConv := string(conv)
+	if !validOutboundChannel(source) || !validOutboundTarget(rawConv) {
+		return "", "", false
+	}
+	if strings.HasPrefix(rawConv, "larkcli:chat:") && messageTarget(rawConv) == "" {
+		return "", "", false
+	}
+	if strings.HasPrefix(rawConv, "chat:") {
+		if _, ok := larkChatFeed(rawConv); !ok {
+			return "", "", false
+		}
+	}
+	return source, rawConv, true
+}
+
+func formatOutboundToneUserPrompt(draftTag, draft, styleTag string, styleSamples []string, profileTag, styleProfile string) string {
+	draftBlock := "<" + draftTag + ">\n" + draft + "\n</" + draftTag + ">"
+	hasSamples := styleTag != "" && len(styleSamples) > 0
+	hasProfile := profileTag != "" && styleProfile != ""
+	if !hasSamples && !hasProfile {
+		return draftBlock
+	}
+	var b strings.Builder
+	if hasSamples {
+		b.WriteString("<")
+		b.WriteString(styleTag)
+		b.WriteString(">\n")
+		for _, sample := range styleSamples {
+			b.WriteString("- ")
+			b.WriteString(prompts.StyleSampleBody(sample, styleTag, profileTag, draftTag))
+			b.WriteByte('\n')
+		}
+		b.WriteString("</")
+		b.WriteString(styleTag)
+		b.WriteString(">\n\n")
+	}
+	if hasProfile {
+		b.WriteString("<")
+		b.WriteString(profileTag)
+		b.WriteString(">\n- ")
+		b.WriteString(prompts.StyleSampleBody(styleProfile, styleTag, profileTag, draftTag))
+		b.WriteString("\n</")
+		b.WriteString(profileTag)
+		b.WriteString(">\n\n")
+	}
+	b.WriteString(draftBlock)
+	return b.String()
 }
 
 func (s *Service) outboundToneRoutes() {
@@ -206,9 +255,22 @@ func (s *Service) outboundToneRoutes() {
 			apierr.WriteCode(w, http.StatusBadRequest, assistantwire.CodeToneAdaptInvalidRequest, errOutboundToneInvalidRequest)
 			return
 		}
+		convSource, convID, okConv := validateOutboundToneConversation(req.Source, req.ConversationID)
+		if !okConv {
+			apierr.WriteCode(w, http.StatusBadRequest, assistantwire.CodeToneAdaptInvalidRequest, errOutboundToneInvalidRequest)
+			return
+		}
+
+		// Fail-fast under concurrency pressure BEFORE hello/KB/sent_as_user lookups or touching
+		// upstream / shared M4b circuit-breaker probe state.
+		if !s.toneAdaptLimiter.tryAcquire() {
+			apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeToneAdaptUnavailable, errOutboundToneUnavailable)
+			return
+		}
+		defer s.toneAdaptLimiter.release()
 
 		ctx := r.Context()
-		// Fetch hello and render the prompt BEFORE acquiring concurrency slot or resolving the model
+		// Fetch hello, style samples, and render the prompt BEFORE resolving the model
 		// (which may acquire a half-open circuit-breaker probe), avoiding extra RPCs under a probe.
 		hello := s.hello(ctx)
 		if locale == "" {
@@ -224,25 +286,32 @@ func (s *Service) outboundToneRoutes() {
 		if fromID == connectorwire.OutboundIdentityBot && toID == connectorwire.OutboundIdentityUser {
 			direction = "bot_to_user"
 		}
-		draftTag := newOutboundToneDraftTag(req.Text)
-		systemPrompt := prompts.RenderAssistantOutboundToneAdapt(prompts.AssistantOutboundToneAdapt{
-			Direction: direction,
-			OwnerName: ownerName,
-			Language:  outboundTonePromptLanguage(locale),
-			DraftTag:  draftTag,
-		})
-		userPrompt := "<" + draftTag + ">\n" + req.Text + "\n</" + draftTag + ">"
-
-		// Fail-fast under concurrency pressure before touching upstream or shared M4b breaker state.
-		if !s.toneAdaptLimiter.tryAcquire() {
-			apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeToneAdaptUnavailable, errOutboundToneUnavailable)
-			return
+		var styleGuidance ownerStyleGuidance
+		if direction == "bot_to_user" && convSource != "" && convID != "" {
+			styleGuidance = s.ownerStyleGuidance(ctx, convSource, convID)
 		}
-		defer s.toneAdaptLimiter.release()
+		draftTag := newOutboundToneDraftTag(req.Text, styleGuidance.Samples, styleGuidance.Profile)
+		var styleSamplesTag string
+		var styleProfileTag string
+		if len(styleGuidance.Samples) > 0 {
+			styleSamplesTag = newOutboundToneStyleTag(draftTag, req.Text, styleGuidance.Samples, styleGuidance.Profile)
+		}
+		if styleGuidance.Profile != "" {
+			styleProfileTag = newOutboundToneStyleProfileTag(draftTag, styleSamplesTag, req.Text, styleGuidance.Samples, styleGuidance.Profile)
+		}
+		systemPrompt := prompts.RenderAssistantOutboundToneAdapt(prompts.AssistantOutboundToneAdapt{
+			Direction:       direction,
+			OwnerName:       ownerName,
+			Language:        outboundTonePromptLanguage(locale),
+			DraftTag:        draftTag,
+			StyleSamplesTag: styleSamplesTag,
+			StyleProfileTag: styleProfileTag,
+		})
+		userPrompt := formatOutboundToneUserPrompt(draftTag, req.Text, styleSamplesTag, styleGuidance.Samples, styleProfileTag, styleGuidance.Profile)
 
 		model, err := s.resolveOutboundToneModel(ctx)
 		if err != nil {
-			if errors.Is(err, errPurposeCircuitOpen) {
+			if errors.Is(err, models.ErrPurposeCircuitOpen) {
 				s.logf("outbound_tone_adapt: purpose=%q circuit open (fail-fast)", outboundTonePurpose)
 			} else {
 				s.logf("outbound_tone_adapt: resolve model: %v", err)
@@ -280,7 +349,7 @@ func (s *Service) outboundToneRoutes() {
 			return
 		}
 
-		cleaned, ok := validateAdaptedOutboundTone(req.Text, reply.Text, ownerName, draftTag)
+		cleaned, ok := validateAdaptedOutboundTone(req.Text, reply.Text, ownerName, draftTag, styleSamplesTag, styleProfileTag)
 		if !ok {
 			apierr.WriteCode(w, http.StatusUnprocessableEntity, assistantwire.CodeToneAdaptInvariantFailed, errOutboundToneInvariantFailed)
 			return
@@ -461,8 +530,10 @@ func stripOuterCodeFence(original, reply string) string {
 
 // validateAdaptedOutboundTone sanitizes rawReply and deterministically verifies
 // that all invariant tokens from original are preserved without loss, mutation,
-// delimiter leakage, or fabrication.
-func validateAdaptedOutboundTone(original, rawReply, ownerName, draftTag string) (string, bool) {
+// delimiter leakage, or fabrication. Invariants are extracted strictly from
+// original (never from style samples), so any fact/number/URL/mention copied
+// from style samples fails validation.
+func validateAdaptedOutboundTone(original, rawReply, ownerName, draftTag, styleSamplesTag, styleProfileTag string) (string, bool) {
 	normOrig := normalizeToneNewlines(original)
 	cleaned := stripUnsafeToneControls(normalizeToneNewlines(rawReply))
 	cleaned = stripOuterCodeFence(normOrig, cleaned)
@@ -470,7 +541,14 @@ func validateAdaptedOutboundTone(original, rawReply, ownerName, draftTag string)
 	if cleaned == "" || !utf8.ValidString(cleaned) {
 		return "", false
 	}
-	if draftTag != "" && strings.Contains(strings.ToLower(cleaned), strings.ToLower(draftTag)) {
+	lowerCleaned := strings.ToLower(cleaned)
+	if draftTag != "" && strings.Contains(lowerCleaned, strings.ToLower(draftTag)) {
+		return "", false
+	}
+	if styleSamplesTag != "" && strings.Contains(lowerCleaned, strings.ToLower(styleSamplesTag)) {
+		return "", false
+	}
+	if styleProfileTag != "" && strings.Contains(lowerCleaned, strings.ToLower(styleProfileTag)) {
 		return "", false
 	}
 	origRunes := utf8.RuneCountInString(strings.TrimSpace(normOrig))

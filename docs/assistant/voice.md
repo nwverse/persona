@@ -254,6 +254,8 @@ the hub forwards App HTTP / WS unchanged through `/api/v1/bus/relay` to the mana
 ### 3.1 Version negotiation
 
 1. The App uses `GET /api/v1/extensions` to find the first extension with `kind == "voice"` and `status == "running"`, matching Android (`HttpVoiceExtensions.kt`). The channel view in `extmgr/channels.go` differs: it selects the first `kind == "voice"` regardless of status, mapping that status to channel status.
+   With several managers the hub merges that list and stamps every item with its `manager` (`docs/protocol/protocol.md` "Per-manager routing"). iOS and the web name the picked extension's manager on every request to it (`/info`, `/models`, `/voices`, `/speak`, `/ws` and the use `plugin.<id>`): `X-Persona-Manager`, and on the web `?manager=` for `/ws`. They name none for the default manager's extension or an unstamped one, as before (iOS takes the hub's own assistant for the default until it has read the roster). Unnamed, a request goes to the default manager, which answers 404 for an extension that runs on another (#21994).
+   On iOS the same manager also decides where Open Settings goes from a voice note (the extension's page on that manager, and its use `plugin.<id>` for the model), whose device preferences a call reads (6.7), and whom a speech contribution's `/speech/<cid>/info` and `/speak` name (the contributing extension's manager, `MeetingVoiceRoutes.speechRoute`).
 2. Request `GET /api/v1/extensions/<id>/info`:
    - 200 and `protocol >= 2`: show iOS entry;
    - 404 or protocol below 2: **no iOS entry**, because iOS has no protocol 1 client;
@@ -1115,6 +1117,8 @@ Reject (ii), "add realtime type to model providers": it would need a new API ret
 | `PERSONA_EXTENSION_CONFIG` | Form config |
 | `PERSONA_EXTENSION_SECRETS` | `{"key": "…", "tts_key": "…"}` (decrypted only in process environment) |
 | `PERSONA_VOICE_HUB_CONFIG` (new) | Adopted entry's original `config` (`providers`, `default`, `owner`, `notes`, `archive_*`, `tts_*` except `tts_key`); entry `env` also retained |
+| `PERSONA_VOICE_GATEWAY_CONFIG` | The upstream a quota gateway extension's `gateway_url` and API key give (id `gateway`, codex dialect) |
+| `PERSONA_VOICE_VOLC_CONFIG` | The upstream the built-in Volcengine Speech extension's key gives (id `volc`, volc dialect, #1229, 5.11): only while that extension is on with a new-console key (an old console's App ID gives none). A change of it restarts the voice extension |
 | `PERSONA_HUB_URL` / `PERSONA_HUB_TOKEN` | Unchanged |
 
 ### 5.5 Merge (`voice.LoadConfig`)
@@ -1142,8 +1146,28 @@ Reject (ii), "add realtime type to model providers": it would need a new API ret
 ### 5.7 Model and voice
 
 - **Model**: purpose `plugin.<id>`; App sends `effective.model` as `start.model` (matching Android `resolveVoiceModel`). Change in call "⋯" with `.modelConfigurationSheet(isPresented:purposeID:)`.
-- **Voice**: read `/voices?model=`, select in the call's "⋯" or outside a call on the voice extension's settings page (6.7), remembered on the device per group of hubs and extension (`VoiceTimbre`) and sent as `start.voice`. Changing it during a call keeps the call: a new connection picks it up where it was (resume), and the new name shows at once.
+- **Voice**: read `/voices?model=`, select in the call's "⋯" or outside a call on the voice extension's settings page (6.7), remembered on the device per group of hubs, extension and the manager it runs on (`VoiceTimbre`, 6.7) and sent as `start.voice`. Changing it during a call keeps the call: a new connection picks it up where it was (resume), and the new name shows at once.
 - **The list when the service's cannot be read** (#2411): `catalog.voices` (`server/internal/modules/voice/models.go`) answers with the last good list for that model, else the dialect's built-in one (the public GPT-Live voices, Codex's for codex), with `"stale": true`, never 502. Good lists are kept 10 minutes; a failure is never kept as an answer, so the next request asks the service again. A service that has no list (404 / 405 / 501) gets the built-in one as its list (not stale, kept). With no model named and the service's model list unreadable (no default model to find), it answers with the last good list of any of the first upstream's models, else the built-in one, stale. The last good model list also stands in for `/models` and a call's default model. Each failing list is logged once until it reads again, with the status or the network error only (never the credential, the key command's output, the service's answer or its address). Only an unknown provider (404), no upstream (503 `no_upstream`) and a malformed model id (400) are errors.
+
+### 5.11 Volcengine upstream (#1229)
+
+The `volc` dialect (`server/internal/modules/voice/volc_wire.go`) speaks Volcengine's realtime dialogue (Seeduplex,
+the Doubao realtime speech model 3.0) at `wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue`, model
+`1.2.6.1`. Its upstream is never typed in: the manager hands the voice extension the key the owner saved in Volcengine
+Speech (`docs/extensions/volcengine-speech.md`) as `PERSONA_VOICE_VOLC_CONFIG` (5.4), so one key covers meetings and
+calls, and with only that key saved a call connects (`/info.setup` empty, the extension not `needs_setup`).
+
+- **Wire**: the key as `X-Api-Key`, never a Bearer. `session.create` with PCM16 in at 16 kHz, `pcm_s16le` out at 24 kHz,
+  a voice of its own (`zh_female_vv_jupiter_bigtts` unless the call names one of its voices), the instructions and
+  Persona's tools as flat function schemas. Audio goes up as `input_audio_buffer.append`; the service detects turns
+  itself and answers without `response.create`.
+- **Mapping**: `response.output_audio.delta` is the model's audio, `response.output_text.delta` its captions,
+  `conversation.item.input_audio_transcription.*` the user's, `response.output_audio.started` / `response.done` a
+  reply's start and end, `response.canceled` the user cutting it off, `response.function_call_arguments.done` a tool
+  call (its `items`, or the call itself), answered with a `conversation.item.create` tool item by `call_id`; something
+  to speak about now is a user item followed by `input_audio_buffer.commit`; `error` keeps the service's numeric code.
+- **Voices**: its own list (`builtinVoices`), Vivi first.
+- What is documented and what is assumed, and the real-key check: `docs/lessons/voice.md` "Volcengine (#1229)".
 
 ### 5.8 Migration and rollback
 
@@ -1363,8 +1387,8 @@ struct VoiceDeps { var api: () -> APIClient?                 // Refetch each con
 
 - Phase one generic **Settings › Extensions › Realtime Voice** details: address, name, protocol, model list, sample rate, write-only Key, enabled state.
 - Changed address host shows Key cleared.
-- **Voice outside a call** (#2411, `VoiceTimbreSection`): on that page, while the extension is on and running, on a device with calls (iPhone, iPad, Apple Vision Pro) and for the default manager's copy (calls talk to that one), a "Voice Chat" section with a Voice row: the voices of the model the use `plugin.<id>` picks (`VoiceConversation.resolveModel`, its default when that cannot be used) and the current one. A pick is stored per group of hubs and extension (`VoiceTimbre`, the same key the call's "⋯" writes), so the next call starts with it, and a call going on with this extension takes it up at once (`change(voice:)`). States as in the call's menu: "Loading voices…", "Couldn't load voices" with Retry, "None for this model". It is the app's own section: the extension's form, secrets and switch are unchanged, and other extensions' pages have nothing new. Voice Chat's "Open Settings" (the "+" menu's explanation, 6.1) already lands on this page.
-- **Only Send What I Just Said** (#5904, `VoiceSpeechGateSection` under the Voice row, shown with it and only when the extension's `/info` lists `speech_gate`): a switch, on by default, with the footer "When on, Persona sends a request only right after you speak, so an agent's results read aloud can't give instructions for you. Turn it off if it keeps holding back your own requests." Kept per group of hubs and extension on this device (`VoiceSpeechGate`, UserDefaults `voice.speechGate.<group or ->.<extension>`, nothing kept while on); every call's `start` carries it, `speech_gate: false` when off and `true` when on (4.4: saying it also tells the hub the app has Send Anyway), and a call going on with this extension picks itself up again with it (`change(speechGate:)`, like the voice). A meeting call's `start` leaves it out and the switch never reopens one (4.17: the gate always holds there, with no Send Anyway). Visible and reversible (principle 3); the hub still logs what the gate would have decided. The web has no switch yet.
+- **Voice outside a call** (#2411, `VoiceTimbreSection`): on that page, while the extension is on and running, on a device with calls (iPhone, iPad, Apple Vision Pro), a "Voice Chat" section with a Voice row: the voices of the model the use `plugin.<id>` picks (`VoiceConversation.resolveModel`, its default when that cannot be used) and the current one. A pick is stored per group of hubs, extension and the manager that copy runs on (`VoiceTimbre`, the same key the call's "⋯" writes), so the next call to that copy starts with it, and a call going on with this copy takes it up at once (`change(voice:)`). Every manager's running copy has its own section (#21994): the default manager's preferences keep the keys they always had (`voice.timbre.<group or ->.<extension>`), so nothing saved before is lost, and another manager's are kept as `<extension>@<manager>` (the web's `ownedSub`). The jitter buffer's lead (`VoiceLeadMemory`) is kept the same way. States as in the call's menu: "Loading voices…", "Couldn't load voices" with Retry, "None for this model". It is the app's own section: the extension's form, secrets and switch are unchanged, and other extensions' pages have nothing new. Voice Chat's "Open Settings" (the "+" menu's explanation, 6.1) already lands on this page.
+- **Only Send What I Just Said** (#5904, `VoiceSpeechGateSection` under the Voice row, shown with it and only when the extension's `/info` lists `speech_gate`): a switch, on by default, with the footer "When on, Persona sends a request only right after you speak, so an agent's results read aloud can't give instructions for you. Turn it off if it keeps holding back your own requests." Kept per group of hubs, extension and manager on this device (`VoiceSpeechGate`, UserDefaults `voice.speechGate.<group or ->.<extension>` for the default manager's copy and `….<extension>@<manager>` for another's, nothing kept while on); every call's `start` carries it, `speech_gate: false` when off and `true` when on (4.4: saying it also tells the hub the app has Send Anyway), and a call going on with this extension picks itself up again with it (`change(speechGate:)`, like the voice). A meeting call's `start` leaves it out and the switch never reopens one (4.17: the gate always holds there, with no Send Anyway). Visible and reversible (principle 3); the hub still logs what the gate would have decided. The web has no switch yet.
 - Model in call "⋯"; a dedicated model selector is phase two.
 
 ### 6.8 DEBUG and screenshots

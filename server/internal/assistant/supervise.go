@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -122,10 +123,12 @@ func (v *Supervision) assigned() bool {
 // what it said in a line, and when. Line and Detail are for the apps only (#3181): no prompt, supervision message,
 // briefing, card or push reads them.
 type TaskProgress struct {
-	Kind  string `json:"kind"`
-	Step  int    `json:"step,omitempty"`
-	Steps int    `json:"steps,omitempty"`
-	Text  string `json:"text"`
+	// Evidence retains explicit report artifacts for wait-progress comparison, never report timestamps.
+	Evidence []string `json:"evidence,omitempty"`
+	Kind     string   `json:"kind"`
+	Step     int      `json:"step,omitempty"`
+	Steps    int      `json:"steps,omitempty"`
+	Text     string   `json:"text"`
 	// Line: the report paraphrased in one sentence in the user's language (report_line.go), for the Progress row; ""
 	// until the model wrote it, and for good when there is no model or it failed (the apps show Text).
 	Line string `json:"line,omitempty"`
@@ -141,14 +144,16 @@ type TaskProgress struct {
 
 // TaskReview is one review: the assistant's verdict, with each criterion's evidence or gap.
 type TaskReview struct {
-	At                  time.Time     `json:"at"`
-	Verdict             string        `json:"verdict"`
-	By                  string        `json:"by,omitempty"`                    // "reviewer": the independent reviewer's rework (#2173); "judge": the done judge's own acceptance (#3128); "" the supervisor's
-	Round               int           `json:"round,omitempty"`                 // the total rework round it started (rework)
-	ReworkKind          string        `json:"rework_kind,omitempty"`           // external_input, substantive_new, repeated_error, low_roi_edge (rework)
-	StalledReworkRounds int           `json:"stalled_rework_rounds,omitempty"` // consecutive stalled/low-ROI rework rounds after this rework
-	Checks              []ReviewCheck `json:"checks,omitempty"`
-	Note                string        `json:"note,omitempty"`
+	// WaitReading persists progress across Agent turns and manager restarts.
+	WaitReading         *parkWaitReading `json:"wait_reading,omitempty"`
+	At                  time.Time        `json:"at"`
+	Verdict             string           `json:"verdict"`
+	By                  string           `json:"by,omitempty"`                    // "reviewer": the independent reviewer's rework (#2173); "judge": the done judge's own acceptance (#3128); "" the supervisor's
+	Round               int              `json:"round,omitempty"`                 // the total rework round it started (rework)
+	ReworkKind          string           `json:"rework_kind,omitempty"`           // external_input, substantive_new, repeated_error, low_roi_edge (rework)
+	StalledReworkRounds int              `json:"stalled_rework_rounds,omitempty"` // consecutive stalled/low-ROI rework rounds after this rework
+	Checks              []ReviewCheck    `json:"checks,omitempty"`
+	Note                string           `json:"note,omitempty"`
 	// UserCheck: an accepted review that still wants the owner to look themselves (task_review user_check): its
 	// "Please verify" waits for them instead of being passed by the supervisor (acceptance_supervisor.go, #3240).
 	UserCheck bool   `json:"user_check,omitempty"`
@@ -166,6 +171,7 @@ type TaskReview struct {
 	Headline       string           `json:"headline,omitempty"`
 	Reason         string           `json:"reason,omitempty"`
 	EvidenceDetail string           `json:"evidence_detail,omitempty"`
+	VisualEvidence *visualEvidence  `json:"visual_evidence,omitempty"`
 	Recommend      string           `json:"recommend,omitempty"`
 	Options        []DecisionOption `json:"options,omitempty"`
 	CostOfWaiting  string           `json:"cost_of_waiting,omitempty"`
@@ -176,7 +182,7 @@ type TaskReview struct {
 	Deadline   *time.Time `json:"deadline,omitempty"`
 	Reversible *bool      `json:"reversible,omitempty"`
 	// A parked review's (parked.go): until when it waits, what kind of thing it waits on (Reason says what), how many
-	// parks in a row this one is with no agent turn in between, and when a supervision message carried its parked_due.
+	// identical wait readings this one records (legacy: parks without a turn), and when parked_due was delivered.
 	Until     time.Time `json:"until,omitzero"`
 	WaitingOn string    `json:"waiting_on,omitempty"`
 	Parks     int       `json:"parks,omitempty"`
@@ -184,6 +190,8 @@ type TaskReview struct {
 	// DueResends: how many times its parked_due was told again because no task_review followed the reminder.
 	DueResends        int                       `json:"due_resends,omitempty"`
 	DueDeliveredAt    time.Time                 `json:"due_delivered_at,omitzero"`
+	WatchStopped      bool                      `json:"watch_stopped,omitempty"`
+	WatchObservation  *parkWatchObservation     `json:"watch_observation,omitempty"`
 	DeployObservation parkDeploymentObservation `json:"deploy_observation,omitzero"`
 	// ParkEndedAt is recorded when this wait is replaced or resolved, so its time is excluded from stalled checks.
 	ParkEndedAt time.Time `json:"park_ended_at,omitzero"`
@@ -256,6 +264,20 @@ func (v *Supervision) clone() *Supervision {
 	out.Reviews = make([]TaskReview, len(v.Reviews))
 	for i, r := range v.Reviews {
 		out.Reviews[i] = r
+		if r.WaitReading != nil {
+			reading := *r.WaitReading
+			reading.Criteria = slices.Clone(reading.Criteria)
+			reading.Artifacts = slices.Clone(reading.Artifacts)
+			out.Reviews[i].WaitReading = &reading
+		}
+		if r.WatchObservation != nil {
+			o := *r.WatchObservation
+			if o.Failure != nil {
+				failure := *o.Failure
+				o.Failure = &failure
+			}
+			out.Reviews[i].WatchObservation = &o
+		}
 		if r.Handoff != nil {
 			handoff := *r.Handoff
 			out.Reviews[i].Handoff = &handoff
@@ -265,6 +287,7 @@ func (v *Supervision) clone() *Supervision {
 			out.Reviews[i].Checks[j].Artifacts = slices.Clone(r.Checks[j].Artifacts)
 		}
 		out.Reviews[i].Options = slices.Clone(r.Options)
+		out.Reviews[i].VisualEvidence = r.VisualEvidence.Clone()
 		out.Reviews[i].Evidence = r.Evidence.clone()
 		if r.Automatic != nil {
 			a := *r.Automatic
@@ -284,6 +307,7 @@ func (v *Supervision) clone() *Supervision {
 	}
 	if v.Progress != nil && !isCodexRouteProgress(v.Progress) {
 		p := *v.Progress
+		p.Evidence = slices.Clone(v.Progress.Evidence)
 		out.Progress = &p
 	} else {
 		out.Progress = nil
@@ -298,6 +322,7 @@ func (v *Supervision) clone() *Supervision {
 	}
 	if v.AutoReview != nil {
 		a := *v.AutoReview
+		a.OtherRepos = slices.Clone(v.AutoReview.OtherRepos)
 		out.AutoReview = &a
 	}
 	if v.Waits != nil {
@@ -394,9 +419,10 @@ func supervisionFromRow(r db.TodoSupervisionRow) *Supervision {
 		_ = json.Unmarshal(r.InvestigationFindings, v.Investigation)
 	}
 	if len(r.AutoReview) > 0 {
-		var a AutoReview
+		var a storedAutoReview
 		if json.Unmarshal(r.AutoReview, &a) == nil {
-			v.AutoReview = &a
+			a.workerSessionID = a.WorkerSessionID
+			v.AutoReview = &a.AutoReview
 		}
 	}
 	if len(r.Waits) > 0 {
@@ -488,7 +514,7 @@ func (v *Supervision) row(todoID string) db.TodoSupervisionRow {
 		ownerWork = json.RawMessage("[]")
 	}
 	if v.AutoReview != nil {
-		auto, _ = json.Marshal(v.AutoReview)
+		auto, _ = json.Marshal(storedAutoReview{AutoReview: *v.AutoReview, WorkerSessionID: v.AutoReview.workerSessionID})
 	}
 	if v.Waits != nil {
 		waits, _ = json.Marshal(v.Waits)
@@ -551,6 +577,7 @@ func (s *Service) startSupervisionRound(ctx context.Context, id string) {
 		return
 	}
 	s.clearDriftCheck(id)
+	s.clearPlaceholderState(ctx, id, false)
 	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		changed := false
 		if v.State == reviewAccepted || v.State == reviewCancelled {
@@ -896,10 +923,10 @@ func taskHealth(t Todo, agents []proto.Session, now time.Time) (string, int) {
 		}
 	}
 	for _, c := range agents {
-		if c.State != proto.StateWorking || aliveBackgroundWork(c, now) {
+		if c.State != proto.StateWorking || taskprojection.AliveBackgroundWork(c, now) {
 			continue
 		}
-		moved := stalledSessionMoved(c)
+		moved := taskprojection.LastSessionProgress(c)
 		if still := now.Sub(moved); !moved.IsZero() && still >= stallAfter(v.ExpectMinutes) {
 			return "卡住 " + humanDuration(still), 2
 		}

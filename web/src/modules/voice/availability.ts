@@ -1,6 +1,7 @@
 // Whether a conversation's page offers Voice chat, and if not why (docs/assistant/voice.md 3.1, 6.1; docs/web/web.md "Voice").
 // Pure: the hub's answers (the extension list, the voice extension's /info) and what the browser can do come in, the
 // verdict goes out. The browser's own limit comes last: there is nothing to say about HTTPS on a hub without voice.
+import type { SpeechSetupOffer } from "../../lib/speech-setup";
 import { sessionCan } from "../../lib/format";
 import type { HubExtension } from "../../lib/extensions";
 import type { Session } from "../../lib/types";
@@ -33,7 +34,7 @@ export interface VoiceBrowser {
 }
 
 export type VoiceAvailability =
-  | { kind: "available"; extensionID: string }
+  | { kind: "available"; extensionID: string; manager?: string }
   /** No conversation to bind (the assistant's home before there is one). */
   | { kind: "noConversation" }
   /** A meeting's room conversation (origin `meeting`, #3862): it takes only the iPhone's meeting calls, and the extension
@@ -44,21 +45,26 @@ export type VoiceAvailability =
   /** The hub has no voice extension running (none, switched off, or a hub too old to list them). */
   | { kind: "noExtension" }
   /** The voice extension runs but has no upstream yet (no address or key). */
-  | { kind: "needsSetup"; extensionID: string; reasons: string[] }
+  | { kind: "needsSetup"; extensionID: string; manager?: string; reasons: string[]; offer?: SpeechSetupOffer }
   /** The extension is from before protocol 2 (no /info, or a lower protocol): the web has no protocol 1 client. */
-  | { kind: "outdated"; extensionID: string }
+  | { kind: "outdated"; extensionID: string; manager?: string }
   /** This credential may only answer: the hub refuses it the extension. */
   | { kind: "limitedDevice" }
   /** Not known yet (being asked, or the last ask failed). */
   | { kind: "unknown" }
   /** The page is not a secure context (plain HTTP on another address): no microphone. */
-  | { kind: "insecure"; extensionID: string }
+  | { kind: "insecure"; extensionID: string; manager?: string }
   /** A browser without the microphone or audio APIs a call needs. */
-  | { kind: "noAudio"; extensionID: string };
+  | { kind: "noAudio"; extensionID: string; manager?: string };
 
 /** The extension a call talks to: the first with kind "voice" that runs (as iOS, Android and the hub's channel list). */
 export function pickVoice(extensions: readonly HubExtension[]): HubExtension | undefined {
   return extensions.find((e) => e.kind === "voice" && e.status === "running" && validExtensionID(e.id));
+}
+
+function voiceManager(ext: Pick<HubExtension, "manager">): string | undefined {
+  const m = ext.manager?.trim();
+  return m || undefined;
 }
 
 const cleanReasons = (list: readonly unknown[]): string[] =>
@@ -83,17 +89,22 @@ export const MEETING_ROOM_ORIGIN = "meeting";
  * (knowledge search, the agents) in front of it, so the extension refuses one (docs/assistant/meeting-minutes.md
  * "Phase 4: realtime voice in the meeting"). Its follow-up (origin `meeting_followup`) is an ordinary conversation.
  */
-export function evaluate(o: { session: Session | undefined; extensions: readonly HubExtension[] | undefined; info: VoiceInfoState | undefined; browser: VoiceBrowser }): VoiceAvailability {
+export function evaluate(o: { session: Session | undefined; extensions: readonly HubExtension[] | undefined; info: VoiceInfoState | undefined; browser: VoiceBrowser; offer?: SpeechSetupOffer }): VoiceAvailability {
   if (!o.session) return { kind: "noConversation" };
   if (o.session.origin === MEETING_ROOM_ORIGIN) return { kind: "meetingRoom" };
   if (!sessionCan(o.session, "send")) return { kind: "readOnly" };
   if (!o.extensions) return { kind: "unknown" };
   const voice = pickVoice(o.extensions);
+  // The hub's offer of a speech service for calls (#23457): set up with it right here, even with the voice extension off.
+  const offer = o.offer ? { offer: o.offer } : {};
   if (!voice) {
     const waiting = o.extensions.find((e) => e.kind === "voice" && e.status === "needs_setup" && validExtensionID(e.id));
-    return waiting ? { kind: "needsSetup", extensionID: waiting.id, reasons: cleanReasons(waiting.needs_setup ?? []) } : { kind: "noExtension" };
+    if (!waiting) return o.offer ? { kind: "needsSetup", extensionID: o.offer.extension, reasons: [], ...offer } : { kind: "noExtension" };
+    const manager = voiceManager(waiting);
+    return { kind: "needsSetup", extensionID: waiting.id, ...(manager ? { manager } : {}), reasons: cleanReasons(waiting.needs_setup ?? []), ...offer };
   }
-  const extensionID = voice.id;
+  const manager = voiceManager(voice);
+  const ext = manager ? { extensionID: voice.id, manager } : { extensionID: voice.id };
   switch (o.info?.kind) {
     case undefined:
     case "failed":
@@ -101,14 +112,14 @@ export function evaluate(o: { session: Session | undefined; extensions: readonly
     case "forbidden":
       return { kind: "limitedDevice" };
     case "missing":
-      return { kind: "outdated", extensionID };
+      return { kind: "outdated", ...ext };
     case "info":
-      if (o.info.info.protocol < 2) return { kind: "outdated", extensionID };
-      if (o.info.info.setup.length) return { kind: "needsSetup", extensionID, reasons: o.info.info.setup };
+      if (o.info.info.protocol < 2) return { kind: "outdated", ...ext };
+      if (o.info.info.setup.length) return { kind: "needsSetup", ...ext, reasons: o.info.info.setup, ...offer };
   }
-  if (!o.browser.secure) return { kind: "insecure", extensionID };
-  if (!o.browser.audio) return { kind: "noAudio", extensionID };
-  return { kind: "available", extensionID };
+  if (!o.browser.secure) return { kind: "insecure", ...ext };
+  if (!o.browser.audio) return { kind: "noAudio", ...ext };
+  return { kind: "available", ...ext };
 }
 
 /**

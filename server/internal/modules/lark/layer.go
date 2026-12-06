@@ -89,6 +89,9 @@ type Host interface {
 	// BoardCard is the waiting list as a card (the core's board_rows.go), drawn as of now; said is the card without its
 	// "updated at" note. FleetReady: the pending cards are read (before it a board would say nothing is waiting).
 	BoardCard(ctx context.Context, now time.Time) (card *botcard.Card, fallback, said string)
+	// OverviewDigest is the server-owned read-only projection consumed by overviewcard.
+	OverviewDigest(ctx context.Context, axis string, limit int) (assistantwire.OverviewDigest, error)
+	FeishuCardChartsEnabled(ctx context.Context) bool
 	FleetReady() bool
 	// InboxDone files an item (dismissed: muted along with it); InboxMute mutes what is tagged tag = value in source.
 	InboxDone(ctx context.Context, id string, dismissed bool) error
@@ -120,6 +123,8 @@ type Host interface {
 	AnswerLanguage(locale string) string
 	// ReminderTodo is the to-do a reply to its reminder carries (nil: gone, unreadable or kept private).
 	ReminderTodo(ctx context.Context, todoID string) *prompts.BotTodo
+	// ReportTodoRecipientInvalid records a permanent recipient failure attributed to this bound todo; it never closes it.
+	ReportTodoRecipientInvalid(ctx context.Context, todoID string, code int)
 
 	// What the owner's message may be besides a message to its target (message.go): "don't report back" for a
 	// to-do taken in the chat, an answer to a conclusion's question or a "Please verify" card, the exact approval of
@@ -214,7 +219,7 @@ type Host interface {
 	TopicWake(ctx context.Context, todoID, label, text, key string)
 	AskTodoTopicAnswer(ctx context.Context, todoID, text string) (answer string, ok bool)
 	SettleAskClaim(ctx context.Context, todoID string, ok bool)
-	CloseAskTodo(ctx context.Context, todoID string)
+	CloseAskTodo(ctx context.Context, todoID string) error
 	// TodoTitle is an opened to-do's title from the words (linkLabel: they are a link's label, kept as they are);
 	// retitle: it is named again later.
 	TodoTitle(ctx context.Context, words string, l i18n.Lang, linkLabel bool) (title string, retitle bool)
@@ -237,11 +242,21 @@ type Host interface {
 type Layer struct {
 	h     Host
 	turns *turns
-	done  agentDigest
+	// done is the single background-Agent completion digest window (#19008); tasks is the
+	// per-conversation scheduled-task digest coalescer (Feishu-PR1). Both share keyedCoalescer.
+	done  *keyedCoalescer[agentDigestEntry]
+	tasks *keyedCoalescer[taskDigestEntry]
 }
 
 // New is the layer of one manager's host.
-func New(h Host) *Layer { return &Layer{h: h, turns: newTurns(h)} }
+func New(h Host) *Layer {
+	l := &Layer{h: h, turns: newTurns(h)}
+	l.done = newKeyedCoalescer[agentDigestEntry](digestWindow, digestRenotify, digestMost, agentDigestDriver{l: l})
+	l.tasks = newKeyedCoalescer[taskDigestEntry](digestWindow, digestRenotify, digestMost, taskDigestDriver{l: l})
+	// Same turn replayed (mirror retry/redrive) counts once per task window via turn.Turn.
+	l.tasks.dedupKey = func(e taskDigestEntry) string { return e.turnID }
+	return l
+}
 
 // Status is the bot as the hub has it now: on and paired, its switches.
 func (l *Layer) Status(ctx context.Context) (assistantwire.FeishuStatus, error) {

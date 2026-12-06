@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -18,77 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	rq "github.com/nwverse/persona/server/internal/resourcequeue"
 )
-
-type orchPolicyMemStore struct {
-	*memStore
-	repos map[string]repository.TaskSet
-	plans []db.TaskPlanRow
-}
-
-func (m *orchPolicyMemStore) TodoRepositories(_ context.Context, id string) (repository.TaskSet, error) {
-	if set, ok := m.repos[id]; ok {
-		return set, nil
-	}
-	return repository.TaskSet{TodoID: id}, nil
-}
-
-func (m *orchPolicyMemStore) CreateTodoWithRepositories(context.Context, db.TodoRow, repository.CreateBindings) error {
-	return nil
-}
-
-func (m *orchPolicyMemStore) SetTodoRepositories(context.Context, string, repository.SetInput) (repository.TaskSet, error) {
-	return repository.TaskSet{}, nil
-}
-
-func (m *orchPolicyMemStore) SetTodoRepositoryLinks(context.Context, string, string, repository.LinksInput) (repository.TaskSet, error) {
-	return repository.TaskSet{}, nil
-}
-
-func (m *orchPolicyMemStore) TaskPlansQueued(_ context.Context, _ time.Time) ([]db.TaskPlanRow, error) {
-	return append([]db.TaskPlanRow(nil), m.plans...), nil
-}
-
-func (m *orchPolicyMemStore) CreateTaskPlan(_ context.Context, row db.TaskPlanRow) error {
-	m.plans = append(m.plans, row)
-	return nil
-}
-
-func (m *orchPolicyMemStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
-	for i := range m.plans {
-		if m.plans[i].ID == id {
-			cp := m.plans[i]
-			return &cp, nil
-		}
-	}
-	return nil, nil
-}
-
-func (m *orchPolicyMemStore) TaskPlans(_ context.Context, conv string) ([]db.TaskPlanRow, error) {
-	var out []db.TaskPlanRow
-	for _, r := range m.plans {
-		if r.Conversation == conv {
-			out = append(out, r)
-		}
-	}
-	return out, nil
-}
-
-func (m *orchPolicyMemStore) UpdateTaskPlan(_ context.Context, id, fromState, toState string, tasks json.RawMessage, at time.Time) (bool, error) {
-	for i := range m.plans {
-		if m.plans[i].ID == id && (fromState == "" || m.plans[i].State == fromState) {
-			m.plans[i].State = toState
-			m.plans[i].Tasks = tasks
-			m.plans[i].UpdatedAt = at
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func (m *orchPolicyMemStore) AppendFeed(context.Context, db.FeedRow) error { return nil }
-func (m *orchPolicyMemStore) Feed(context.Context, string, time.Time, int) ([]db.FeedRow, error) {
-	return nil, nil
-}
 
 func TestOrchestrationPolicySettingsHTTP(t *testing.T) {
 	ctx := context.Background()
@@ -901,6 +832,27 @@ func TestOrchestrationPolicyClassAHardGuardrailsMatrix(t *testing.T) {
 	})
 }
 
+func TestFormatSupervisorBacklogHintCapacityModes(t *testing.T) {
+	ready := []Todo{{ID: "todo-ready", Title: "Ready item"}}
+	for _, capLimit := range []int{0, -1} {
+		got := formatSupervisorBacklogHint(ready, 2, capLimit, "")
+		if want := "active agents 2 (unlimited)):"; !strings.Contains(got, want) {
+			t.Fatalf("cap %d must render an unlimited prompt, got %q", capLimit, got)
+		}
+		if strings.Contains(got, "active agents 2/") || strings.Contains(got, "/0") {
+			t.Fatalf("cap %d must not render a zero denominator, got %q", capLimit, got)
+		}
+	}
+
+	got := formatSupervisorBacklogHint(ready, 1, 2, "")
+	if want := "active agents 1/2):"; !strings.Contains(got, want) {
+		t.Fatalf("positive cap must keep active/limit format, got %q", got)
+	}
+	if strings.Contains(got, "unlimited") {
+		t.Fatalf("positive cap must not be labeled unlimited, got %q", got)
+	}
+}
+
 func TestOrchestrationPolicyC1BacklogHintOnCloseout(t *testing.T) {
 	ctx := context.Background()
 
@@ -973,7 +925,7 @@ func TestOrchestrationPolicyC1BacklogHintOnCloseout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("model_led accept failed: %v", err)
 	}
-	if !strings.Contains(resML, "Open unstarted backlog in this direction (6 ready, active agents 0/8):") {
+	if !strings.Contains(resML, "Open unstarted backlog in this direction (6 ready, active agents 0 (unlimited)):") {
 		t.Fatalf("missing backlog header/cap: %s", resML)
 	}
 	if !strings.Contains(resML, "(+1 more ready)") {

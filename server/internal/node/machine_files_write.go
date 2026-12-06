@@ -12,11 +12,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -63,6 +66,21 @@ func machineNotEmptyError() error {
 
 // validateMachineEntryName validates a single file/directory name component before any path join.
 func validateMachineEntryName(name string) (string, error) {
+	return validateMachineEntryNameForOS(name, runtime.GOOS == "windows")
+}
+
+func validateMachineEntryNameForOS(name string, isWin bool) (string, error) {
+	if strings.TrimSpace(name) == "" {
+		return "", machineBoundaryError("entry name is invalid")
+	}
+	for _, r := range name {
+		if r == 0 || r < 0x20 || r == 0x7f {
+			return "", machineBoundaryError("entry name contains invalid control characters")
+		}
+	}
+	if isWin && strings.TrimRight(name, ". ") != name {
+		return "", machineBoundaryError("entry name must not end with a dot or space on Windows")
+	}
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" || trimmed == "." || trimmed == ".." {
 		return "", machineBoundaryError("entry name is invalid")
@@ -70,9 +88,12 @@ func validateMachineEntryName(name string) (string, error) {
 	if strings.ContainsAny(trimmed, `/\`) {
 		return "", machineBoundaryError("entry name must not contain path separators")
 	}
-	for _, r := range trimmed {
-		if r == 0 || r < 0x20 || r == 0x7f {
-			return "", machineBoundaryError("entry name contains invalid control characters")
+	if isWin {
+		if strings.ContainsRune(trimmed, ':') {
+			return "", machineBoundaryError("entry name must not contain a colon on Windows")
+		}
+		if isWindowsReservedName(trimmed) {
+			return "", machineBoundaryError("entry name uses a reserved Windows device name")
 		}
 	}
 	return trimmed, nil
@@ -90,6 +111,67 @@ func validateMachineUTF8Text(path string, data []byte) error {
 		return machineBinaryError("binary content is not allowed for text editing")
 	}
 	return nil
+}
+
+// dataSecretAncestor reports whether rel (a folded path relative to a Persona data directory)
+// is the data directory itself or an ancestor of a protected data secret/directory (such as
+// "managers", "managers/<id>", or "extensions" above "extensions/data").
+func dataSecretAncestor(rel string) bool {
+	if rel == "" {
+		return true
+	}
+	parts := strings.Split(rel, "/")
+	if parts[0] == "managers" {
+		if len(parts) <= 2 {
+			return true
+		}
+		parts = parts[2:]
+	}
+	return slices.ContainsFunc(identity.DataSecretDirs, func(dir string) bool {
+		d := strings.Split(dir, "/")
+		return len(parts) < len(d) && slices.Equal(parts, d[:len(parts)])
+	})
+}
+
+// machineProtectedEntry reports whether canonical (parent already canonically resolved, leaf unfollowed)
+// is a protected secret/state/agent-config/manager ancestor directory (or manager.json* marker) whose
+// relocation, deletion, modification, or creation/planting would expose secrets or replace/weaponize
+// a protected directory.
+func (n *Node) machineProtectedEntry(canonical string) bool {
+	check := func(p string) bool {
+		p = longPath(p)
+		if strings.HasPrefix(fold(filepath.Base(p)), "manager.json") {
+			return true
+		}
+		if n.offLimitsResolved(p) != nil {
+			return true
+		}
+		if n.hasProtectedDescendant(p) {
+			return true
+		}
+		if slices.ContainsFunc(n.inDataDirs(fold(p)), dataSecretAncestor) {
+			return true
+		}
+		if isManagerDir(p) && !isHome(fold(p), n.home) {
+			return true
+		}
+		if n.secretBehind(p) {
+			return true
+		}
+		return false
+	}
+	if check(canonical) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		base := filepath.Base(canonical)
+		if trimmed := strings.TrimRight(base, ". "); trimmed != "" && trimmed != "." && trimmed != ".." && trimmed != base {
+			if check(filepath.Join(filepath.Dir(canonical), trimmed)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // resolveMachineEntryNoFollow resolves an entry's parent canonically (enforcing symlink/off-limits/root guards)
@@ -140,14 +222,17 @@ func (n *Node) resolveMachineEntryNoFollow(asked, boundaryRoot string) (*machine
 		}
 		return nil, explainDenied(display, n.home, err)
 	}
-	parentReal = filepath.Clean(parentReal)
-	canonicalLeaf := filepath.Clean(filepath.Join(parentReal, leafName))
+	parentReal = filepath.Clean(longPath(parentReal))
+	canonicalLeaf := filepath.Clean(longPath(filepath.Join(parentReal, leafName)))
 
 	if realRoot != "" && !isWithinCanonicalRoot(canonicalLeaf, realRoot) {
 		return nil, machineBoundaryError("path escapes the allowed root boundary")
 	}
 	if err := n.offLimitsResolved(canonicalLeaf); err != nil {
 		return nil, machineBoundaryError(err.Error())
+	}
+	if n.machineProtectedEntry(canonicalLeaf) {
+		return nil, machineBoundaryError("cannot modify or delete protected directory or file path")
 	}
 	if canonicalLeaf == parentReal || (n.home != "" && isHome(fold(canonicalLeaf), n.home)) {
 		return nil, machineBoundaryError("cannot modify or delete protected root directory")
@@ -183,30 +268,30 @@ func (n *Node) buildMachineEntry(displayPath, canonicalPath, rootPath string, in
 	}
 	switch {
 	case isSymlink:
-		item.Kind = "symlink"
+		item.Kind = proto.MachineFileEntryKindSymlink
 		if target, err := os.Readlink(canonicalPath); err == nil {
 			item.LinkTarget = target
 		}
 		if resolvedTarget, tst, err := n.statSafe(canonicalPath); err == nil {
 			if rootPath != "" && !isWithinCanonicalRoot(resolvedTarget, rootPath) {
-				item.TargetKind = "other"
+				item.TargetKind = proto.MachineFileTargetKindOther
 			} else if tst.IsDir() {
-				item.TargetKind = "dir"
+				item.TargetKind = proto.MachineFileTargetKindDir
 			} else if tst.Mode().IsRegular() {
-				item.TargetKind = "file"
+				item.TargetKind = proto.MachineFileTargetKindFile
 				item.Size = tst.Size()
 			} else {
-				item.TargetKind = "other"
+				item.TargetKind = proto.MachineFileTargetKindOther
 			}
 		} else if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errTooManyLinks) {
 			item.LinkBroken = true
 		}
 	case info.IsDir():
-		item.Kind = "dir"
+		item.Kind = proto.MachineFileEntryKindDir
 	case info.Mode().IsRegular():
-		item.Kind = "file"
+		item.Kind = proto.MachineFileEntryKindFile
 	default:
-		item.Kind = "other"
+		item.Kind = proto.MachineFileEntryKindOther
 	}
 
 	sensitive, reason := classifyMachineSensitivePath(displayPath, canonicalPath)
@@ -216,7 +301,7 @@ func (n *Node) buildMachineEntry(displayPath, canonicalPath, rootPath string, in
 	}
 	item.Sensitive = sensitive
 	item.SensitiveReason = reason
-	if item.Kind == "file" || (item.Symlink && item.TargetKind == "file") {
+	if item.Kind == proto.MachineFileEntryKindFile || (item.Symlink && item.TargetKind == proto.MachineFileTargetKindFile) {
 		item.Binary = isBinaryExtension(name)
 	}
 	return item
@@ -237,6 +322,10 @@ func (n *Node) machineFileWrite(req proto.MachineFileWriteRequest) (*proto.Machi
 	res, err := n.resolveMachinePath(req.Path, req.Root, machinePathOptions{})
 	if err != nil {
 		return nil, err
+	}
+	res.CanonicalPath = filepath.Clean(longPath(res.CanonicalPath))
+	if n.machineProtectedEntry(res.CanonicalPath) {
+		return nil, machineBoundaryError("cannot modify protected directory or file path")
 	}
 	if res.Sensitive && !req.ConfirmSensitive {
 		return nil, machineSensitiveConfirmError(res.SensitiveReason)
@@ -317,7 +406,7 @@ func (n *Node) machineFileWrite(req proto.MachineFileWriteRequest) (*proto.Machi
 		}
 		return nil, explainDenied(res.DisplayPath, n.home, err)
 	}
-	rechecked = filepath.Clean(rechecked)
+	rechecked = filepath.Clean(longPath(rechecked))
 	if res.RootPath != "" && !isWithinCanonicalRoot(rechecked, res.RootPath) {
 		return nil, machineBoundaryError("path escapes the allowed root boundary")
 	}
@@ -359,8 +448,8 @@ func (n *Node) machineFileWrite(req proto.MachineFileWriteRequest) (*proto.Machi
 
 // machineFileCreate creates a new regular file or directory inside Dir, never overwriting an existing entry.
 func (n *Node) machineFileCreate(req proto.MachineFileCreateRequest) (*proto.MachineFileCreateResponse, error) {
-	kind := strings.TrimSpace(req.Kind)
-	if kind != "file" && kind != "dir" {
+	kind := proto.MachineFileCreateKind(strings.TrimSpace(string(req.Kind)))
+	if !kind.Valid() {
 		return nil, fmt.Errorf("kind must be 'file' or 'dir'")
 	}
 	name, err := validateMachineEntryName(req.Name)
@@ -384,6 +473,18 @@ func (n *Node) machineFileCreate(req proto.MachineFileCreateRequest) (*proto.Mac
 	if err != nil {
 		return nil, err
 	}
+	targetRes.CanonicalPath = filepath.Clean(longPath(targetRes.CanonicalPath))
+	dirCanonical := filepath.Clean(longPath(dirRes.CanonicalPath))
+	sameParent := filepath.Dir(targetRes.CanonicalPath) == dirCanonical
+	if runtime.GOOS == "windows" {
+		sameParent = fold(filepath.Dir(targetRes.CanonicalPath)) == fold(dirCanonical)
+	}
+	if !sameParent {
+		return nil, machineBoundaryError("target directory changed during creation")
+	}
+	if n.machineProtectedEntry(targetRes.CanonicalPath) {
+		return nil, machineBoundaryError("cannot create protected directory or file path")
+	}
 	if targetRes.Sensitive && !req.ConfirmSensitive {
 		return nil, machineSensitiveConfirmError(targetRes.SensitiveReason)
 	}
@@ -393,7 +494,7 @@ func (n *Node) machineFileCreate(req proto.MachineFileCreateRequest) (*proto.Mac
 		return nil, explainDenied(targetRes.DisplayPath, n.home, err)
 	}
 
-	if kind == "dir" {
+	if kind == proto.MachineFileCreateKindDir {
 		if err := os.Mkdir(targetRes.CanonicalPath, 0o755); err != nil {
 			if errors.Is(err, fs.ErrExist) {
 				return nil, errExists(name)
@@ -566,12 +667,12 @@ func (n *Node) machineFileDelete(req proto.MachineFileDeleteRequest) (*proto.Mac
 		return nil, machineSensitiveConfirmError(res.SensitiveReason)
 	}
 
-	kind := "file"
+	kind := proto.MachineFileDeleteKindFile
 	switch {
 	case st.Mode()&fs.ModeSymlink != 0:
-		kind = "symlink"
+		kind = proto.MachineFileDeleteKindSymlink
 	case st.IsDir():
-		kind = "dir"
+		kind = proto.MachineFileDeleteKindDir
 		df, derr := os.Open(res.CanonicalLeaf)
 		if derr != nil {
 			return nil, explainDenied(res.DisplayPath, n.home, derr)
@@ -590,7 +691,7 @@ func (n *Node) machineFileDelete(req proto.MachineFileDeleteRequest) (*proto.Mac
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, errNotFound(res.DisplayPath)
 		}
-		if kind == "dir" {
+		if kind == proto.MachineFileDeleteKindDir {
 			if ents, rerr := os.ReadDir(res.CanonicalLeaf); rerr == nil && len(ents) > 0 {
 				return nil, machineNotEmptyError()
 			}
@@ -610,7 +711,7 @@ func (n *Node) machineFileDelete(req proto.MachineFileDeleteRequest) (*proto.Mac
 
 type machineFileUploads struct {
 	mu   sync.Mutex
-	open map[string]*machineFileUpload
+	open map[proto.MachineFileUploadID]*machineFileUpload
 }
 
 type machineFileUpload struct {
@@ -662,13 +763,13 @@ func (up *machineFileUpload) stopIdleLocked() {
 	}
 }
 
-func (u *machineFileUploads) armLocked(id string, up *machineFileUpload) {
+func (u *machineFileUploads) armLocked(id proto.MachineFileUploadID, up *machineFileUpload) {
 	up.stopIdleLocked()
 	epoch := up.epoch
 	up.idle = time.AfterFunc(machineFileUploadIdle, func() { u.expire(id, up, epoch) })
 }
 
-func (u *machineFileUploads) retireLocked(id string, up *machineFileUpload) {
+func (u *machineFileUploads) retireLocked(id proto.MachineFileUploadID, up *machineFileUpload) {
 	up.retired = true
 	up.stopIdleLocked()
 	u.mu.Lock()
@@ -678,13 +779,13 @@ func (u *machineFileUploads) retireLocked(id string, up *machineFileUpload) {
 	u.mu.Unlock()
 }
 
-func (u *machineFileUploads) lookup(id string) *machineFileUpload {
+func (u *machineFileUploads) lookup(id proto.MachineFileUploadID) *machineFileUpload {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return u.open[id]
 }
 
-func (u *machineFileUploads) start(id string) (*machineFileUpload, error) {
+func (u *machineFileUploads) start(id proto.MachineFileUploadID) (*machineFileUpload, error) {
 	up := u.lookup(id)
 	if up == nil {
 		return nil, errUploadRetired
@@ -702,7 +803,7 @@ func (u *machineFileUploads) start(id string) (*machineFileUpload, error) {
 	return up, nil
 }
 
-func (u *machineFileUploads) expire(id string, up *machineFileUpload, epoch uint64) {
+func (u *machineFileUploads) expire(id proto.MachineFileUploadID, up *machineFileUpload, epoch uint64) {
 	up.mu.Lock()
 	if up.retired || up.epoch != epoch {
 		up.mu.Unlock()
@@ -716,7 +817,7 @@ func (u *machineFileUploads) expire(id string, up *machineFileUpload, epoch uint
 	}
 }
 
-func (u *machineFileUploads) abort(id string) {
+func (u *machineFileUploads) abort(id proto.MachineFileUploadID) {
 	up := u.lookup(id)
 	if up == nil {
 		return
@@ -736,7 +837,7 @@ func (u *machineFileUploads) abort(id string) {
 
 func (u *machineFileUploads) abortAll() {
 	u.mu.Lock()
-	ids := make([]string, 0, len(u.open))
+	ids := make([]proto.MachineFileUploadID, 0, len(u.open))
 	for id := range u.open {
 		ids = append(ids, id)
 	}
@@ -774,15 +875,19 @@ func (n *Node) machineFileUploadBegin(req proto.MachineFileUploadBeginRequest) (
 		return nil, fmt.Errorf("upload target is not a directory")
 	}
 
+	dirCanonical := filepath.Clean(longPath(dirRes.CanonicalPath))
 	destDisplay := filepath.Join(dirRes.DisplayPath, name)
-	// Resolve the leaf inside dirRes.CanonicalPath without following a leaf symlink,
+	// Resolve the leaf inside dirCanonical without following a leaf symlink,
 	// so symlink guards trigger on the link itself and the final rename stays in the temp file's directory.
-	destLeaf := filepath.Clean(filepath.Join(dirRes.CanonicalPath, name))
+	destLeaf := filepath.Clean(longPath(filepath.Join(dirCanonical, name)))
 	if dirRes.RootPath != "" && !isWithinCanonicalRoot(destLeaf, dirRes.RootPath) {
 		return nil, machineBoundaryError("path escapes the allowed root boundary")
 	}
 	if err := n.offLimitsResolved(destLeaf); err != nil {
 		return nil, machineBoundaryError(err.Error())
+	}
+	if n.machineProtectedEntry(destLeaf) {
+		return nil, machineBoundaryError("cannot modify protected directory or file path")
 	}
 	sensitive, sensitiveReason := classifyMachineSensitivePath(destDisplay, destLeaf)
 	if sensitive && !req.ConfirmSensitive {
@@ -803,16 +908,16 @@ func (n *Node) machineFileUploadBegin(req proto.MachineFileUploadBeginRequest) (
 		return nil, explainDenied(destDisplay, n.home, err)
 	}
 
-	tmp, err := os.CreateTemp(dirRes.CanonicalPath, ".persona-mfupload-*")
+	tmp, err := os.CreateTemp(dirCanonical, ".persona-mfupload-*")
 	if err != nil {
 		return nil, explainDenied(destDisplay, n.home, err)
 	}
-	id := randHex(8)
+	id := proto.MachineFileUploadID(randHex(8))
 	up := &machineFileUpload{
 		f:             tmp,
 		tmpPath:       tmp.Name(),
 		dirDisplay:    dirRes.DisplayPath,
-		dirCanonical:  dirRes.CanonicalPath,
+		dirCanonical:  dirCanonical,
 		destDisplay:   destDisplay,
 		destCanonical: destLeaf,
 		rootPath:      dirRes.RootPath,
@@ -826,7 +931,7 @@ func (n *Node) machineFileUploadBegin(req proto.MachineFileUploadBeginRequest) (
 	up.mu.Lock()
 	n.mfUps.mu.Lock()
 	if n.mfUps.open == nil {
-		n.mfUps.open = map[string]*machineFileUpload{}
+		n.mfUps.open = map[proto.MachineFileUploadID]*machineFileUpload{}
 	}
 	n.mfUps.open[id] = up
 	n.mfUps.mu.Unlock()
@@ -929,18 +1034,23 @@ func (n *Node) machineFileUploadEnd(req proto.MachineFileUploadEndRequest) (*pro
 	if err != nil {
 		return nil, err
 	}
-	if dirRecheck.CanonicalPath != up.dirCanonical {
+	dirRecheckCanon := filepath.Clean(longPath(dirRecheck.CanonicalPath))
+	if dirRecheckCanon != up.dirCanonical {
 		return nil, machineBoundaryError("upload destination changed during transfer")
 	}
-	if up.rootPath != "" && !isWithinCanonicalRoot(up.destCanonical, up.rootPath) {
+	destRecheck := filepath.Clean(longPath(up.destCanonical))
+	if up.rootPath != "" && !isWithinCanonicalRoot(destRecheck, up.rootPath) {
 		return nil, machineBoundaryError("path escapes the allowed root boundary")
 	}
-	if err := n.offLimitsResolved(up.destCanonical); err != nil {
+	if err := n.offLimitsResolved(destRecheck); err != nil {
 		return nil, machineBoundaryError(err.Error())
+	}
+	if n.machineProtectedEntry(destRecheck) {
+		return nil, machineBoundaryError("cannot modify protected directory or file path")
 	}
 
 	mode := os.FileMode(0o644)
-	if lst, lerr := os.Lstat(up.destCanonical); lerr == nil {
+	if lst, lerr := os.Lstat(destRecheck); lerr == nil {
 		if lst.Mode()&fs.ModeSymlink != 0 {
 			return nil, machineBoundaryError("refusing to upload over a symlink")
 		}
@@ -969,9 +1079,9 @@ func (n *Node) machineFileUploadEnd(req proto.MachineFileUploadEndRequest) (*pro
 	}
 	var renameErr error
 	if up.overwrite {
-		renameErr = os.Rename(up.tmpPath, up.destCanonical)
+		renameErr = os.Rename(up.tmpPath, destRecheck)
 	} else {
-		renameErr = renameExcl(up.tmpPath, up.destCanonical)
+		renameErr = renameExcl(up.tmpPath, destRecheck)
 	}
 	if renameErr == nil {
 		up.closed = true
@@ -986,20 +1096,20 @@ func (n *Node) machineFileUploadEnd(req proto.MachineFileUploadEndRequest) (*pro
 		return nil, explainDenied(up.destDisplay, n.home, renameErr)
 	}
 
-	st, err := os.Lstat(up.destCanonical)
+	st, err := os.Lstat(destRecheck)
 	if err != nil {
 		return nil, err
 	}
 	return &proto.MachineFileUploadEndResponse{
-		Entry:         n.buildMachineEntry(up.destDisplay, up.destCanonical, up.rootPath, st),
-		CanonicalPath: up.destCanonical,
+		Entry:         n.buildMachineEntry(up.destDisplay, destRecheck, up.rootPath, st),
+		CanonicalPath: destRecheck,
 		Size:          st.Size(),
 		SHA256:        hex.EncodeToString(up.hasher.Sum(nil)),
 	}, nil
 }
 
 func (n *Node) machineFileUploadAbort(req proto.MachineFileUploadAbortRequest) {
-	if strings.TrimSpace(req.UploadID) == "" {
+	if strings.TrimSpace(string(req.UploadID)) == "" {
 		return
 	}
 	n.mfUps.abort(req.UploadID)

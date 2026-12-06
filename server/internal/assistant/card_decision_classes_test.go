@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
@@ -18,52 +20,68 @@ import (
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
-// TestAllAssistantPushesTagCardSource guards every non-test push/deliver call site in internal/assistant
-// so no new untagged owner push can quietly slip into card ledger category 0.
+// TestAllAssistantPushesTagCardSource guards every non-test push/deliver call site in internal/assistant and in the
+// models component (internal/assistant/models, which pushes through its Host's Push, #23574) so no new untagged owner
+// push can quietly slip into card ledger category 0.
 func TestAllAssistantPushesTagCardSource(t *testing.T) {
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatal(err)
-	}
 	fset := token.NewFileSet()
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, filepath.Join(".", name), nil, 0)
+	for _, dir := range []string{".", "models"} {
+		entries, err := os.ReadDir(dir)
 		if err != nil {
-			t.Fatalf("parse %s: %v", name, err)
+			t.Fatal(err)
 		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".go") && !strings.HasSuffix(entry.Name(), "_test.go") {
+				checkPushesTagCardSource(t, fset, filepath.Join(dir, entry.Name()))
 			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			pos := fset.Position(call.Pos())
-			switch sel.Sel.Name {
-			case "push", "pushResult":
-				// Service.push(ctx, n) / pushResult(ctx, n) always take 2 arguments (excluding
-				// Service.push itself in service.go and unrelated 1-arg helpers like r.push(kind)).
-				if name == "service.go" || len(call.Args) != 2 {
-					return true
-				}
-				if !isWithCardExpr(call.Args[0]) {
-					t.Errorf("%s:%d: %s call must tag its ledger source with withCard(ctx, ...)", name, pos.Line, sel.Sel.Name)
-				}
-			case "deliver":
-				// Service.deliver is allowed only for NotifyDone (which deliverCard maps to agent_done).
-				if len(call.Args) == 0 || !isNotifyDoneExpr(call.Args[0]) {
-					t.Errorf("%s:%d: deliver call must use deliverCard(source, ...) unless Notification.Kind is assistantwire.NotifyDone", name, pos.Line)
-				}
-			}
-			return true
-		})
+		}
 	}
+}
+
+// checkPushesTagCardSource is TestAllAssistantPushesTagCardSource on one file.
+func checkPushesTagCardSource(t *testing.T, fset *token.FileSet, name string) {
+	t.Helper()
+	f, err := parser.ParseFile(fset, name, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", name, err)
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		pos := fset.Position(call.Pos())
+		switch sel.Sel.Name {
+		case "push", "pushResult", "Push":
+			// Service.push(ctx, n) / pushResult(ctx, n) and a component's c.host.Push(ctx, n) always take 2
+			// arguments (excluding Service.push itself in service.go, the platform.Base forwarder Push in
+			// platform_host.go that hands on its caller's ctx, unrelated 1-arg helpers like r.push(kind), and a
+			// Push that is no Host's, heap.Push).
+			if name == "service.go" || name == "platform_host.go" || len(call.Args) != 2 ||
+				sel.Sel.Name == "Push" && !isHostExpr(sel.X) {
+				return true
+			}
+			if !isWithCardExpr(call.Args[0]) {
+				t.Errorf("%s:%d: %s call must tag its ledger source with withCard(ctx, ...)", name, pos.Line, sel.Sel.Name)
+			}
+		case "deliver":
+			// Service.deliver is allowed only for NotifyDone (which deliverCard maps to agent_done).
+			if len(call.Args) == 0 || !isNotifyDoneExpr(call.Args[0]) {
+				t.Errorf("%s:%d: deliver call must use deliverCard(source, ...) unless Notification.Kind is assistantwire.NotifyDone", name, pos.Line)
+			}
+		}
+		return true
+	})
+}
+
+// isHostExpr says whether expr is a component's Host: c.host.
+func isHostExpr(expr ast.Expr) bool {
+	sel, ok := expr.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "host"
 }
 
 func isWithCardExpr(expr ast.Expr) bool {
@@ -95,12 +113,6 @@ func isNotifyDoneExpr(expr ast.Expr) bool {
 		}
 	}
 	return false
-}
-
-func todayLedgerTally(t *testing.T, s *Service) cardTally {
-	t.Helper()
-	ctx := context.Background()
-	return tallyCards(s.cardsOn(ctx, time.Now().In(s.location(ctx)).Format(time.DateOnly)))
 }
 
 // TestUntaggedFixesSideHandoverAndHealthTell proves the two previously untagged push sites
@@ -255,19 +267,27 @@ func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 // 3. An expired owner ask_user retains its owner decision source on overdue deadline reminders (0 category-0).
 func TestAskUserPrivateInternalAndOverdueDeadline(t *testing.T) {
 	t.Run("private_internal_ask_user_rejected_and_suppressed", func(t *testing.T) {
-		e := newRouteEnv(t, nil, true)
-		e.s.justMeSent("server", "conv1")
-		e.s.justMeStarted("server", "conv1", true, false)
-
 		args := json.RawMessage(`{"decision_scope":"internal","questions":[{"question":"Which flag?","options":[{"label":"A"},{"label":"B"}]}]}`)
-		if _, err := e.s.toolAskUser(context.Background(), "server", "conv1", args); err == nil {
-			t.Fatal("private internal ask_user was not rejected by toolAskUser")
-		}
-		if len(e.f.pushed()) != 0 {
-			t.Fatalf("rejected private internal ask_user pushed %d times", len(e.f.pushed()))
-		}
+		// Just me is the recording module's: where the build leaves it out no turn is private, and the tool would
+		// route the question and wait for its answer. The check below on a private card runs in every build.
+		t.Run("tool_rejects_during_just_me", func(t *testing.T) {
+			needsRecordingModule(t)
+			e := newRouteEnv(t, nil, true)
+			e.s.justMeSent("server", "conv1")
+			e.s.justMeStarted("server", "conv1", true, false)
+			if !e.s.justMeNow("server", "conv1") {
+				t.Fatal("fixture did not activate Just me turn")
+			}
+			if _, err := e.s.toolAskUser(context.Background(), "server", "conv1", args); err == nil {
+				t.Fatal("private internal ask_user was not rejected by toolAskUser")
+			}
+			if len(e.f.pushed()) != 0 {
+				t.Fatalf("rejected private internal ask_user pushed %d times", len(e.f.pushed()))
+			}
+		})
 
 		// Defense-in-depth: even if a private internal ask_user reaches announce, handNonOwnerCard closes it without pushing.
+		e := newRouteEnv(t, nil, true)
 		now := time.Now().UTC()
 		ix := proto.Interaction{
 			ID: "ix_private_internal_ask", MachineID: "server", SessionID: "conv1",

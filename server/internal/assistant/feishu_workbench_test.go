@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -12,15 +14,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The workbench (feishu_workbench*.go, feishu_companions.go, #1961): off, the bot is what it was; on, /home pins one
 // home card and keeps it the only one, every card gets a way back to it, /start asks for a permission mode, and a
 // polling notifications companion takes the notices. All ids are placeholders.
-
-var workbenchOnFeatures = FeishuFeatures{Main: true, Agents: true, Pushes: true, Reports: true, Workbench: true}
 
 // workbenchEnv is the board's env with the workbench's transport calls recorded.
 type workbenchEnv struct {
@@ -553,16 +552,6 @@ func TestWorkbenchInboxCardFilesAnItem(t *testing.T) {
 	if strings.Contains(string(redrawn), "Alex") || !strings.Contains(string(redrawn), "Sam") {
 		t.Fatalf("the redrawn card: %s", redrawn)
 	}
-}
-
-// tokenSpanStore is the chat's store that also sums the machines' usage (db.DB's UsageSpans), with made-up spans.
-type tokenSpanStore struct {
-	Store
-	spans []db.UsageSpan
-}
-
-func (u tokenSpanStore) UsageSpans(context.Context, []time.Time, db.UsageBy) ([]db.UsageSpan, error) {
-	return u.spans, nil
 }
 
 // What waits for the owner is rows pressed whole: a card that holds something up comes down. An agent's row says its

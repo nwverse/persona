@@ -48,6 +48,9 @@ type Hello struct {
 	// Pins are the pinned spaces / agents (the hub's settings pins) of the manager's own machines only (as
 	// fleet.pins); nil from an older hub or while the hub cannot read them (fleet.pins brings them later).
 	Pins *Pins `json:"pins,omitempty"`
+	// DeletedSessions are the hub's session deletion notes (settings sessions.deleted) of the manager's own
+	// machines only (as fleet.deleted_sessions, #21216); nil from an older hub or while the hub cannot read them.
+	DeletedSessions *DeletedSessions `json:"deleted_sessions,omitempty"`
 	// LegacyConfig is what of the hub's hub.json the hello carried before config.own (managerconf.HelloSections:
 	// owner, notes, Agents, kb, ai, a card's wait, the inbox's models and AI twin machine), raw. Only in the handshake's
 	// answer to a built-in manager the hub did not start (its hello's deploy is not "child"), which takes them over into
@@ -65,6 +68,9 @@ type Hello struct {
 	// ApprovalMirrors: the hub validates deterministic display copies, normalizes their actions to the authoritative
 	// interaction and withdraws them with it. An older hub omits this; the manager then sends only authoritative cards.
 	ApprovalMirrors bool `json:"approval_mirrors,omitempty"`
+	// WebBundleReviewSelection means the Hub binds an optional reviewer choice
+	// to the owner request and supports jobs executed entirely by the manager.
+	WebBundleReviewSelection bool `json:"web_bundle_review_selection,omitempty"`
 	// QuietPush: the hub's push tiering switch (the low-distraction switch, docs/server/server.md) is on. The manager
 	// then holds back what is its own to send, by the same levels the hub filters pushes by: a supervised card is not
 	// handed to the owner on a timeout, a P1 escalation and conclusion / progress cards post nothing. An older hub never
@@ -73,6 +79,48 @@ type Hello struct {
 	// PushGradingCards is the effective cards section of the hub's push grading configuration for this manager when
 	// QuietPush is on. Nil from an older hub or while push grading is off for the manager.
 	PushGradingCards *PushGradingCards `json:"push_grading_cards,omitempty"`
+	// PushGrading carries the effective and owner-only base rules a manager needs for local notifications to reach
+	// the same verdict as notify_user. Nil from an older hub or while push grading is off for the manager.
+	PushGrading *PushGradingSnapshot `json:"push_grading,omitempty"`
+}
+
+// PushGradingSnapshot is the per-manager push grading configuration for local notification decisions. Base excludes
+// extension layers so an active owner attention mode cannot be weakened; Effective is the configuration delivery uses.
+type PushGradingSnapshot struct {
+	Effective PushGradingEffective `json:"effective"`
+	Base      PushGradingEffective `json:"base"`
+}
+
+// PushGradingAction is the configured delivery action for one urgency level.
+type PushGradingAction string
+
+const (
+	PushGradingActionPush    PushGradingAction = "push"
+	PushGradingActionHold    PushGradingAction = "hold"
+	PushGradingActionSilence PushGradingAction = "silence"
+)
+
+// PushGradingActions is the effective action for each urgency level.
+type PushGradingActions struct {
+	P0 PushGradingAction `json:"P0"`
+	P1 PushGradingAction `json:"P1"`
+	P2 PushGradingAction `json:"P2"`
+}
+
+// PushGradingNotifyUser is the effective level derivation for notify_user and its local phone equivalent.
+type PushGradingNotifyUser struct {
+	Main      string `json:"main"`
+	Others    string `json:"others"`
+	OthersMax string `json:"others_max,omitempty"`
+}
+
+// PushGradingEffective is the part of the hub's resolved configuration needed to agree on a local notification.
+// By records whether notify_user level fields are defaults or explicit owner/extension overrides.
+type PushGradingEffective struct {
+	Enabled    bool                  `json:"enabled"`
+	Actions    PushGradingActions    `json:"actions"`
+	NotifyUser PushGradingNotifyUser `json:"notify_user"`
+	By         map[string]string     `json:"by,omitempty"`
 }
 
 // PushGradingCards is the effective cards section of the hub's push grading configuration, delivered per manager
@@ -123,6 +171,9 @@ type Placement struct {
 	TaskExecutionLegacyFallback *bool `json:"task_execution_legacy_fallback,omitempty"`
 	// NodeUpdateHandoffGraceSeconds bounds natural-idle update waits before new headless turns are refused (default 60).
 	NodeUpdateHandoffGraceSeconds *int `json:"node_update_handoff_grace_seconds,omitempty"`
+	// ClosedWorktreeTTLHours is manager.json's assistant.closed_worktree_ttl_hours (#23208): a closed task's own
+	// worktree is reclaimed this many hours after the task closed, when nothing in it would be lost. Nil or zero is off.
+	ClosedWorktreeTTLHours *int `json:"closed_worktree_ttl_hours,omitempty"`
 	// AssistantRewindOff disables Assistant conversation rewind and in-place editing when set to true via
 	// manager.json ("assistant_rewind_enabled": false). Default is enabled (false); never disables read-only viewing
 	// of already saved historical branches (#18238).
@@ -189,8 +240,11 @@ type Device struct {
 	ModelConfiguration bool   `json:"model_configuration,omitempty"`
 	// ExternalInventory is announced only by a node with an enabled, trusted local model adapter.
 	ExternalInventory bool `json:"external_inventory,omitempty"`
+	// RepoAdapters is announced by an online node with a local repository adapter registration.
+	RepoAdapters bool `json:"repo_adapters,omitempty"`
 	// TaskInstructions: this node preserves delegated instructions separately, including fallback/resume.
 	TaskInstructions bool `json:"task_instructions,omitempty"`
+	StartIdempotency bool `json:"start_idempotency,omitempty"`
 	// ScratchWorkspace: this node supports managed isolated scratch directories (workspace.scratch.prepare).
 	ScratchWorkspace bool `json:"scratch_workspace,omitempty"`
 	// ClaudeVersion is Claude Code's version there ("" when it has none or never said): 设置 › 模型供应商's built-in
@@ -304,15 +358,16 @@ type NotifyRequest struct {
 	Notification Notification `json:"notification"`
 }
 
-// NotifyResult is notify.request's answer. Held says the hub's low-distraction (ln) mode kept the push off the phone
-// (for the "Needs you" list / briefings); Reason is why, one of the hub's intercept reasons. For an assistant's push or
-// a finished turn the hub also says where it went: Devices, how many devices it was handed to now (a push route, a
-// ws_notify connection, a browser's Web Push; not a delivery receipt), and Kept, how many offline devices keep it for
-// their next connection. With Devices 0 and nothing held, Reason is "no_device" or "filtered" (every device that could
-// take it turned it off), as POST /api/v1/notify answers. Devices is nil from a hub that does not report it (older,
-// a card's push, or a notification handed over before). Queued is the manager's own: its outbox kept the push while
-// the hub is away (never on the wire). The assistant's notify_user tool tells the model what happened from it, so the
-// model never assumes the user was alerted when nobody was.
+// NotifyResult is notify.request's answer. Held says the hub's grading, attention or structured-dedup policy kept the
+// push off the phone; Reason says why. A session mute or keyless notify_user cooldown instead has Held=false and
+// Reason="muted" or "ln_notify_cooldown_10m": these delivery drops are not grading holds and create no held-push
+// intercept. For an assistant's push or a finished turn the hub also says where it went: Devices, how many device
+// routes it was handed to now (APNs, a ws_notify connection or a browser's Web Push; not a delivery receipt), and Kept,
+// how many offline devices keep it for their next connection. With Devices 0 and nothing held or dropped, Reason is
+// "no_device" or "filtered" (every device that could take it turned it off), as POST /api/v1/notify answers. Devices
+// is nil from a hub that does not report it (older, a card's push, or a notification handed over before). Queued is the
+// manager's own: its outbox kept the push while the hub is away (never on the wire). The assistant's notify_user tool
+// tells the model what happened from it, so the model never assumes the user was alerted when nobody was.
 type NotifyResult struct {
 	OK      bool   `json:"ok"`
 	Held    bool   `json:"held,omitempty"`
@@ -373,6 +428,10 @@ type Notification struct {
 	// carries it as `interaction_id`, and once the manager says the card is over (EventFleetResolved with it) the hub
 	// takes the push back from the devices it went to, as an interaction's (#4349). Older hubs drop it.
 	CardID string `json:"card_id,omitempty"`
+	// GateClass is the server-determined decision-rights class used when push grading is off (default):
+	// decision, subscribed, urgent, or silent. Older hubs drop it; newer hubs ignore it when push grading
+	// or an owner attention mode is active.
+	GateClass PushGateClass `json:"gate_class,omitempty"`
 }
 
 // Push levels a Notification may carry (hub low-distraction mode, docs/server/server.md "Push policy").
@@ -559,7 +618,7 @@ type SessionView struct {
 	// Direction: the conversation is (or was) a leader, one direction of the owner's work (assistant/directions.go,
 	// #3484); nil for any other.
 	Direction *proto.Direction `json:"direction,omitempty"`
-	// ModelPick: what the user set the conversation to run on (assistant/model_pick.go, #5033); nil follows the default.
+	// ModelPick: what the user set the conversation to run on (assistant/models/model_pick.go, #5033); nil follows the default.
 	ModelPick *proto.ModelPick `json:"model_pick,omitempty"`
 }
 

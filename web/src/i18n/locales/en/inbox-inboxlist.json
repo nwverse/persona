@@ -80,12 +80,14 @@
   "rules_list": "Rules",
   "mutes_offline": "Offline: its mutes show here once it is back.",
   "selection": "Selected items",
+  "stop_selecting": "Stop selecting",
   "select_all": "Select all",
   "deselect_all": "Deselect all",
   "selected_count_one": "{count} selected",
   "selected_count_other": "{count} selected",
   "grouping": "Group by",
   "by_source": "By source",
+  "by_channel": "By channel",
   "by_time": "By time",
   "jump_to": "Jump to",
   "fold_all": "Collapse all",
@@ -111,5 +113,12 @@
   "todo_title_other": "Add {count} rows to to-dos",
   "todo_add": "Add",
   "todo_add_short": "Add to to-dos",
-  "todo_due": "Due"
+  "todo_due": "Due",
+  "todo_section_menu": "Add to section",
+  "todo_section_default": "Default section",
+  "todo_pick_section": "Choose due & section…",
+  "todo_section_label": "Section",
+  "todo_section_placeholder": "Optional section name…",
+  "todo_section_too_long": "Section name must be 64 characters or fewer",
+  "empty_noise": "Nothing collapsed"
 }

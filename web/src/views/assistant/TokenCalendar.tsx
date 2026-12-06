@@ -3,18 +3,14 @@
 // the theme color in four steps by rank. Its line says today's and the last 30 days' tokens; a clicked day (or the
 // arrow keys on the grid) shows that day's tokens and four kinds. Read when the page opens and when the tab comes back
 // to the front, never on a timer. Not on the first screen: a lazy import, its strings the namespace `tokencalendar`.
-// The line opens Token usage (#10042, TokenUsagePage.tsx) in a dialog (a sheet on a phone), in this chunk (a chunk of
-// its own would name itself on the first screen); there the calendar is drawn again with only a picked day's line
-// (`page`). A project picked under By project (#16530, TokenProjects.tsx) shows in the same dialog, its title going back.
+// The line opens the Resources page at its token usage (#21789; it was a dialog, #10042), where Token usage
+// (TokenUsagePage.tsx) draws the calendar again with only a picked day's line (`page`).
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatDate, t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
+import { navigate } from "../../lib/router";
 import { formatTokens } from "../../lib/tokens";
 import { calendarLayout, dayTotal, fetchUsageDays, lastDays, weeksThatFit, type UsageDay, type UsageDays } from "../../lib/usage-history";
-import type { UsageProject } from "../../lib/usage-projects";
-import { Dialog } from "../../ui/atoms";
-import { ProjectTitle } from "./TokenProjects";
-import TokenUsage from "./TokenUsagePage";
 
 // The squares' size and spacing (the iPhone's Theme.Heat, a little smaller for a page's 13 px text), and the theme
 // color's strength at each step above none: inline, so no class is added to the first screen's styles.
@@ -56,9 +52,6 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
   const data = days !== undefined ? days : own;
   const [width, setWidth] = useState(0);
   const [picked, setPicked] = useState<string | null>(null);
-  const [opened, setOpened] = useState(false);
-  // The project Token usage shows (By project, #16530): the dialog's title goes back from it.
-  const [project, setProject] = useState<UsageProject | null>(null);
   // The squares' room, measured where they are drawn: a narrower window shows fewer weeks.
   const measure = useCallback((el: HTMLDivElement | null) => {
     if (!el) return;
@@ -93,7 +86,7 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
             </div>
           </>
         ) : page ? null : (
-          <button type="button" onClick={() => setOpened(true)} title={t("tokencalendar.open_page")} aria-haspopup="dialog" className="text-left hover:underline" data-token-calendar-line>
+          <button type="button" onClick={() => navigate({ name: "machines" }, false, { resourcesSection: "tokens" })} title={t("tokencalendar.open_page")} className="text-left hover:underline" data-token-calendar-line>
             {tRich("tokencalendar.line", {
               today: <b className="font-semibold text-ink">{formatTokens(lastDays(data.days, 1))}</b>,
               month: <b className="font-semibold text-ink">{formatTokens(lastDays(data.days, 30))}</b>,
@@ -153,19 +146,6 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
           </div>
         </div>
       </div>
-      {!page && (
-        <Dialog
-          open={opened}
-          onClose={() => {
-            setOpened(false);
-            setProject(null);
-          }}
-          title={project ? <ProjectTitle project={project} onBack={() => setProject(null)} /> : t("tokencalendar.title")}
-          width={720}
-        >
-          {opened && <TokenUsage project={project} onProject={setProject} />}
-        </Dialog>
-      )}
     </div>
   );
 }

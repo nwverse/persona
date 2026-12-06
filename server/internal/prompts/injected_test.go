@@ -279,3 +279,87 @@ func TestParseInjectedAskLater(t *testing.T) {
 		t.Fatal("a user's text taken for an ask_later message")
 	}
 }
+
+func TestParseAskLaterAnswers(t *testing.T) {
+	raw := RenderAskLater(AskLater{
+		When:      "12-03 21:00",
+		Questions: []string{"Add tomorrow's event to reminders?", "Notify me later?", "Deploy?", "Deploy? → stage"},
+		Answers: []AskTodoChoice{
+			{Question: "Add tomorrow's event to reminders?", Choice: "Don't add"},
+			{Question: "Notify me later?", Choice: "No\n  thanks"},
+			{Question: "Deploy?", Choice: "Yes → staging → canary"},
+			{Question: "Deploy? → stage", Choice: "Skip → keep current"},
+		},
+	})
+	wrapped := RenderCardWakeRetry(CardWakeRetry{Language: "English", Original: raw, OwnerAnswer: true})
+	for _, sample := range []struct {
+		name, text string
+	}{
+		{"raw", raw},
+		{"retry_wrapped", wrapped},
+	} {
+		t.Run(sample.name, func(t *testing.T) {
+			got := ParseAskLaterAnswers(sample.text)
+			if len(got) != 4 ||
+				got[0].Question != "Add tomorrow's event to reminders?" || got[0].Choice != "Don't add" ||
+				got[1].Question != "Notify me later?" || got[1].Choice != "No thanks" ||
+				got[2].Question != "Deploy?" || got[2].Choice != "Yes → staging → canary" ||
+				got[3].Question != "Deploy? → stage" || got[3].Choice != "Skip → keep current" {
+				t.Fatalf("ParseAskLaterAnswers(%s) = %+v", sample.name, got)
+			}
+		})
+	}
+	if got := ParseAskLaterAnswers("用户在卡片上回答了：\n- Q → A"); len(got) != 0 {
+		t.Fatalf("ParseAskLaterAnswers accepted text without ask_later marker: %+v", got)
+	}
+	expired := RenderAskLater(AskLater{When: "12-03 21:00", Questions: []string{"Q?"}, Expired: "Moved to to-do."})
+	if got := ParseAskLaterAnswers(expired); len(got) != 0 {
+		t.Fatalf("ParseAskLaterAnswers returned answers for expired card: %+v", got)
+	}
+}
+
+func TestParseInjectedRoutedCard(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data RoutedCard
+	}{
+		{"zh-Hans permission", RoutedCard{Language: "zh-Hans", Source: "agent_permission", InteractionID: "ix_1", Kind: "permission", Machine: "box", SessionID: "sess-1", Tool: "Bash", Ask: "git status", Answer: true, Approval: true}},
+		{"en permission", RoutedCard{Language: "en", Source: "agent_permission", InteractionID: "ix_2", Kind: "permission", Machine: "box", SessionID: "sess-1", Tool: "Bash", Ask: "git status", Answer: true, Approval: true}},
+		{"ja question", RoutedCard{Language: "ja", Source: "agent_question", InteractionID: "ix_3", Kind: "question", Machine: "box", SessionID: "sess-1", Tool: "ask_user", Ask: "Proceed?", Answer: true}},
+		{"supervisory", RoutedCard{Language: "en", Supervisory: true, Source: "confirm_outbound", InteractionID: "ix_4", Kind: "permission", Machine: "box", SessionID: "sess-1", Tool: "agent_send"}},
+	} {
+		raw := RenderRoutedCard(tc.data)
+		got := ParseInjected(raw)
+		if !IsRoutedCardInjected(got) || got.Level != "triage" {
+			t.Fatalf("%s: ParseInjected = %+v", tc.name, got)
+		}
+		withSupervision := RelayMessageText(raw, &proto.MessageSource{Kind: proto.SourceSupervision}, "relay-card-1")
+		if got := ParseInjected(withSupervision); !IsRoutedCardInjected(got) {
+			t.Fatalf("%s with supervision source: ParseInjected = %+v", tc.name, got)
+		}
+		withLegacyNotice := RelayMessageText(raw, &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}, "relay-card-legacy")
+		if got := ParseInjected(withLegacyNotice); !IsRoutedCardInjected(got) {
+			t.Fatalf("%s with legacy notice source: ParseInjected = %+v", tc.name, got)
+		}
+		retry := RenderCardWakeRetry(CardWakeRetry{Language: tc.data.Language, Original: raw, OwnerAnswer: false})
+		if got := ParseInjected(retry); !IsRoutedCardInjected(got) {
+			t.Fatalf("%s retry: ParseInjected = %+v", tc.name, got)
+		}
+		if got := ParseInjected(ProtectUserMessage(raw)); got != nil {
+			t.Fatalf("%s user-protected copy misclassified: %+v", tc.name, got)
+		}
+		fromConv := MessageSourceText(raw, &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "c2", Title: "Research"})
+		if got := ParseInjected(fromConv); got != nil {
+			t.Fatalf("%s conversation relay misclassified: %+v", tc.name, got)
+		}
+	}
+	for _, nonCard := range []string{
+		"请审核这张内部卡片（agent_permission）。\n帮我看看这段文案",
+		"Non-owner card (agent_permission) routed to you for a decision.\nJust discussing it.",
+		RenderCardWakeRetry(CardWakeRetry{Language: "zh-Hans", Original: "用户在卡片上回答了：好", OwnerAnswer: true}),
+	} {
+		if got := ParseInjected(nonCard); got != nil {
+			t.Fatalf("non-card %q misclassified: %+v", nonCard, got)
+		}
+	}
+}

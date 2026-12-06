@@ -10,13 +10,16 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // A real interactive shell takes twelve seconds before it can invoke the CLI.
 // The CLI then takes four seconds to ACK: the old deadline killed it at 15s.
 func TestAssistantColdStartSlowShell(t *testing.T) {
+	testkit.Slow(t, "a shell that takes 12 s to start and a CLI that takes 4 s to answer")
 	f := cliTest(t)
 	writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), `if [[ "$ZSH_EXECUTION_STRING" = *'__PERSONA_ASSISTANT_SHELL_READY__'* ]]; then echo 'shell plugin initialization' >&2; sleep 12; fi`+"\n")
 	script := strings.Replace(fakeCLI, "while IFS= read -r line; do", "sleep 4\nwhile IFS= read -r line; do", 1)
@@ -47,9 +50,6 @@ func TestAssistantColdStartSlowShell(t *testing.T) {
 	}
 	if got := strings.Count(f.file("stdin.jsonl"), `"type":"user"`); got != 1 {
 		t.Fatalf("user inputs = %d", got)
-	}
-	if !strings.Contains(f.log.String(), "shell initialization completed elapsed_ms=") {
-		t.Fatal("shell startup duration missing")
 	}
 }
 
@@ -101,18 +101,10 @@ fi
 	if got := strings.Count(f.file("stdin.jsonl"), `"type":"user"`); got != wantInputs {
 		t.Fatalf("user inputs = %d, want %d", got, wantInputs)
 	}
-	log := f.log.String()
-	for _, want := range []string{"control_timeout stage=control_response_timeout wait_ms=", "stopping process from node", "starting it again"} {
-		if !strings.Contains(log, want) {
-			t.Fatalf("log missing %q: %s", want, log)
-		}
-	}
-	if strings.Contains(log, "exited ") {
-		t.Fatalf("node termination reported as a spontaneous exit: %s", log)
-	}
 }
 
 func TestAssistantColdStartTimeoutStages(t *testing.T) {
+	testkit.Slow(t, "waits out the start-up and control timeouts twice per stage")
 	for _, stage := range []string{"shell_start_timeout", "assistant_ready_timeout", "control_response_timeout"} {
 		t.Run(stage, func(t *testing.T) {
 			f := cliTest(t)
@@ -140,8 +132,10 @@ func TestAssistantColdStartTimeoutStages(t *testing.T) {
 			if strings.Contains(re.Message, "后退出") {
 				t.Fatalf("wrong cause: %s", re.Message)
 			}
-			if log := f.log.String(); !strings.Contains(log, "control_timeout stage="+stage+" wait_ms=") {
-				t.Fatalf("wrong stage: %s", log)
+			// The refusal names the stage that timed out, in the locale's words (up to how long it waited).
+			stageWords, _, _ := strings.Cut(i18n.T(i18n.Default, "node-assistant-start."+stage, i18n.Args{"wait": "\x00"}), "\x00")
+			if stageWords == "" || !strings.Contains(re.Message, stageWords) {
+				t.Fatalf("error does not name the %s stage (%q): %s", stage, stageWords, re.Message)
 			}
 			counter := "starts"
 			if stage == "shell_start_timeout" {

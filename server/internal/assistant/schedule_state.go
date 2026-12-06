@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const taskStateMaxBytes = 4096
@@ -123,9 +123,10 @@ const (
 )
 
 type taskStateDraft struct {
-	machine string
-	session string
-	text    string
+	machine  string
+	session  string
+	text     string
+	openedAt time.Time
 }
 
 func (s *Service) openTaskStateDraft() string {
@@ -135,8 +136,24 @@ func (s *Service) openTaskStateDraft() string {
 	if s.sched.stateDrafts == nil {
 		s.sched.stateDrafts = make(map[string]taskStateDraft)
 	}
-	s.sched.stateDrafts[key] = taskStateDraft{}
+	s.sched.stateDrafts[key] = taskStateDraft{openedAt: s.scheduleNow()}
 	return key
+}
+
+// restoreTaskStateDraft reopens an active scheduled run's state draft after a manager restart,
+// preserving the original run start time so the runWatchTimeout deadline is not extended.
+func (s *Service) restoreTaskStateDraft(key string, openedAt time.Time) {
+	if key == "" {
+		return
+	}
+	s.sched.mu.Lock()
+	defer s.sched.mu.Unlock()
+	if s.sched.stateDrafts == nil {
+		s.sched.stateDrafts = make(map[string]taskStateDraft)
+	}
+	if _, exists := s.sched.stateDrafts[key]; !exists {
+		s.sched.stateDrafts[key] = taskStateDraft{openedAt: openedAt}
+	}
 }
 
 func (s *Service) takeTaskStateDraft(key string) taskStateDraft {
@@ -170,10 +187,13 @@ func (s *Service) toolScheduleStateSet(ctx context.Context, machine, session str
 	}
 	s.sched.mu.Lock()
 	defer s.sched.mu.Unlock()
-	if _, ok := s.sched.stateDrafts[input.RunKey]; !ok {
+	draft, ok := s.sched.stateDrafts[input.RunKey]
+	if !ok || (!draft.openedAt.IsZero() && s.scheduleNow().Sub(draft.openedAt) > runWatchTimeout) {
+		delete(s.sched.stateDrafts, input.RunKey)
 		return "", fmt.Errorf("this scheduled run is no longer accepting state")
 	}
-	s.sched.stateDrafts[input.RunKey] = taskStateDraft{machine: machine, session: session, text: *input.Text}
+	draft.machine, draft.session, draft.text = machine, session, *input.Text
+	s.sched.stateDrafts[input.RunKey] = draft
 	return "State staged, but not yet saved. The hub attempts to save it after confirming that this run succeeded.", nil
 }
 
@@ -255,48 +275,87 @@ func currentTaskStateRun(items []proto.Item, key string) bool {
 // has background work that has not reported back, the draft stays open until it has and the conversation is idle, or
 // the run's watch (ctx) ends. A run that staged its state already, or sent nothing to the background, is saved at its
 // first stop as before. sess is the conversation as its turn ended.
-func (s *Service) finishTaskStateRun(ctx context.Context, t Task, run ScheduleRun, machine string, sess proto.Session) {
-	if sess.State == proto.StateNeedsYou || sess.Starting {
-		return
+func (s *Service) finishTaskStateRun(ctx context.Context, t Task, run ScheduleRun, machine string, sess proto.Session) proto.Session {
+	if sess.State == proto.StateNeedsYou || sess.Starting || schedulewatch.SessionHardStopped(sess) {
+		return sess
 	}
 	items, ok := s.taskStateItems(ctx, machine, run.SessionID)
-	if !ok {
-		return
-	}
-	if !s.taskStateStaged(t.stateRunKey) && runBackground(items, t.stateRunKey) > 0 {
-		if items, ok = s.waitRunBackground(ctx, machine, run.SessionID, t.stateRunKey); !ok {
-			return
+	needWait := !ok || s.shouldWaitTaskStateRun(ctx, machine, run.SessionID, t.stateRunKey, items)
+	for {
+		if needWait {
+			var settled proto.Session
+			items, settled, ok = s.waitRunBackground(ctx, machine, run.SessionID, t.stateRunKey)
+			if !ok {
+				return sess
+			}
+			sess = settled
 		}
-	}
-	if s.stillEnded(ctx, machine, run.SessionID, items) && currentTaskStateRun(items, t.stateRunKey) {
-		s.finishTaskState(ctx, t, run)
+		if !currentTaskStateRun(items, t.stateRunKey) {
+			return sess
+		}
+		if s.stillEnded(ctx, machine, run.SessionID, items) {
+			if sess.TurnError == "" && s.lastTurnAPIError(ctx, machine, run.SessionID) == "" {
+				s.finishTaskState(ctx, t, run)
+			}
+			return sess
+		}
+		if ctx.Err() != nil {
+			return sess
+		}
+		needWait = true
 	}
 }
 
-// waitRunBackground waits, after the run's first stop, until the conversation is idle (read so twice in a row, as
-// waitTurnEnd) and the run has staged its state or has no background work left; items are the conversation's latest
-// turns then. ok is false when the run is not to be saved: the watch ended first, the conversation waits on the user,
-// the next run's prompt came, or the turn that carried the run on failed.
-func (s *Service) waitRunBackground(ctx context.Context, machine, sid, key string) (items []proto.Item, ok bool) {
+func (s *Service) shouldWaitTaskStateRun(ctx context.Context, machine, sid, key string, items []proto.Item) bool {
+	if idx, current := latestRunPrompt(items); idx >= 0 && current != key {
+		return false
+	}
+	staged := s.taskStateStaged(key)
+	if !staged && runBackground(items, key) > 0 {
+		return true
+	}
+	if currentTaskStateRun(items, key) && !runPromptAnswered(items, key) {
+		return true
+	}
+	if c, ok := s.ownSession(ctx, machine, sid); ok && schedulewatch.SessionInProgress(c) {
+		return true
+	}
+	if len(items) > 0 {
+		if id, ok := s.lastItemID(ctx, machine, sid); ok && id != items[len(items)-1].ID {
+			return true
+		}
+	}
+	return false
+}
+
+func runPromptAnswered(items []proto.Item, key string) bool {
+	start, current := latestRunPrompt(items)
+	if start < 0 || current != key {
+		return false
+	}
+	return schedulewatch.RunPromptAnswered(items, start, turnDurationKind)
+}
+
+func (s *Service) waitRunBackground(ctx context.Context, machine, sid, key string) (items []proto.Item, sess proto.Session, ok bool) {
 	poll := turnPollInterval
 	if s.turnPoll > 0 {
 		poll = s.turnPoll
 	}
-	quiet, looked := 0, ""
+	quiet, looked, hasLooked, lookedStaged := 0, "", false, false
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, false
+			return nil, proto.Session{}, false
 		case <-time.After(poll):
 		}
-		c, read := s.session(ctx, machine, sid)
+		c, read := s.ownSession(ctx, machine, sid)
 		if !read {
 			continue
 		}
-		if c.State == proto.StateNeedsYou {
-			return nil, false
+		if c.State == proto.StateNeedsYou || schedulewatch.SessionHardStopped(c) {
+			return nil, proto.Session{}, false
 		}
-		if c.Status == proto.StatusWorking || c.State == proto.StateWorking || c.Starting {
+		if schedulewatch.SessionInProgress(c) {
 			quiet = 0
 			continue
 		}
@@ -304,68 +363,46 @@ func (s *Service) waitRunBackground(ctx context.Context, machine, sid, key strin
 			continue
 		}
 		last, read := s.lastItemID(ctx, machine, sid)
-		if !read || last == looked {
-			continue // nothing new since the last look: its background work has not reported back
+		staged := s.taskStateStaged(key)
+		if !read || (hasLooked && last == looked && staged == lookedStaged) {
+			continue
 		}
 		if items, read = s.taskStateItems(ctx, machine, sid); !read {
 			continue
 		}
-		looked = last
+		looked, hasLooked, lookedStaged = last, true, staged
 		if !currentTaskStateRun(items, key) {
-			return nil, false
+			return nil, proto.Session{}, false
 		}
-		if s.taskStateStaged(key) || runBackground(items, key) == 0 {
-			if c.TurnError != "" || s.lastTurnAPIError(ctx, machine, sid) != "" {
-				return nil, false
-			}
-			return items, true
+		if c.TurnError != "" || s.lastTurnAPIError(ctx, machine, sid) != "" {
+			return nil, proto.Session{}, false
+		}
+		if !runPromptAnswered(items, key) {
+			continue
+		}
+		if staged || runBackground(items, key) == 0 {
+			return items, c, true
 		}
 	}
 }
 
-// taskStateStaged: the run holding key has staged its state.
 func (s *Service) taskStateStaged(key string) bool {
 	s.sched.mu.Lock()
 	defer s.sched.mu.Unlock()
 	return s.sched.stateDrafts[key].session != ""
 }
 
-// runBackground is how much of the work the run holding key sent to the background has not reported back yet: the
-// calls after its prompt (latestRunPrompt) whose result says they went on in the background (startsBackground: a
-// subagent launched async needs no run_in_background) without a notice of theirs that they ended. Claude Code's notice
-// names the call it reports on (<tool-use-id>, TaskNote.ToolUseID).
 func runBackground(items []proto.Item, key string) int {
 	start, current := latestRunPrompt(items)
 	if start < 0 || current != key {
 		return 0
 	}
-	waiting := map[string]bool{}
-	for _, it := range items[start+1:] {
-		switch {
-		case it.Kind == proto.KindToolResult && it.ToolUseID != "" && startsBackground(it.Text):
-			waiting[it.ToolUseID] = true
-		case it.Task != nil && it.Task.ToolUseID != "" && taskEnded(it.Task.Status):
-			delete(waiting, it.Task.ToolUseID)
-		}
-	}
-	return len(waiting)
+	return schedulewatch.RunBackground(items, start)
 }
 
-// startsBackground: a call's result says the call goes on in the background and reports back with a notice when it
-// ends (transcript.LaunchedBackgroundID: a background command, one moved there, an async subagent, a workflow). A
-// Monitor's start is not one: it reports events, not an end.
-func startsBackground(result string) bool {
-	return transcript.LaunchedBackgroundID(result) != "" && !strings.HasPrefix(strings.TrimSpace(result), "Monitor started")
-}
+func startsBackground(result string) bool { return schedulewatch.StartsBackground(result) }
 
-// taskEnded: a background task's notice says it is over (proto.TaskNote.Status).
-func taskEnded(status string) bool {
-	switch status {
-	case "completed", "failed", "killed", "stopped", "ended":
-		return true
-	}
-	return false
-}
+func taskEnded(status string) bool { return schedulewatch.TaskEnded(status) }
 
 func (s *Service) finishTaskState(ctx context.Context, task Task, run ScheduleRun) {
 	draft := s.takeTaskStateDraft(task.stateRunKey)

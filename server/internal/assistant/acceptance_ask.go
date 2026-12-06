@@ -122,7 +122,7 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 		b.mu.Lock()
 		if c := b.asks[t.ID]; c != nil && c.AskedAt.IsZero() {
 			a.Earlier = c.Earlier
-			prepared := a
+			prepared := copyAcceptAsk(&a)
 			c.prepared = &prepared
 		}
 		err := s.saveAcceptErrLocked(ctx)
@@ -149,6 +149,7 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 	case stErr != nil:
 		s.logf("task %s: acceptance: %v (its card is tried again later)", t.ID, stErr)
 	case st.Ready && st.Features.Reports:
+		s.prepareVisualEvidence(ctx, t, &a)
 		mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, a, false), askSummary(s.botLang(ctx), &a), acceptCardKey(t.ID, a.AskedAt))
 		if err != nil {
 			s.logf("task %s: acceptance: %v (its card is tried again later)", t.ID, err)
@@ -213,7 +214,7 @@ func (s *Service) acceptLines(ctx context.Context, t Todo, machine, session, rep
 	}
 	input := prompts.RenderAcceptanceInput(prompts.Acceptance{Title: t.Title, Prompt: clipMiddle(strings.TrimSpace(t.Notes), 800),
 		Reply: clipMiddle(reply, 2000), Links: links})
-	if err := s.purposeModel("inbox.judge").JSON(ctx, prompts.RenderAcceptance(), input, &out); err != nil {
+	if err := s.models().PurposeModel("inbox.judge").JSON(ctx, prompts.RenderAcceptance(), input, &out); err != nil {
 		s.logf("task %s: acceptance lines: %v (plain ones)", t.ID, err)
 		return a
 	}

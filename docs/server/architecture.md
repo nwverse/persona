@@ -126,6 +126,7 @@ The parts (the hub, the managers, the node on each computer, extensions) talk on
 | `dialogwire` | A terminal dialog read off a screen, as the node and the apps see it |
 | `repositorywire` | A task's requested refs, repository layouts and the preparation snapshot a manager hands to a node, with the alias and ref rules both apply; `assistant/repository` aliases them |
 | `noderunner/runnerproto` | Local `runner_v1` handshake, output/control frames, runtime metadata and the reserved off-by-default runner configuration; no business state (`docs/operations/node-update.md` "Internal runner foundation") |
+| `sessionhost` | The session host contract: the `Host` interface both host kinds (stdio, pty) implement, what a host reports about a session, the input sequence that makes a replay idempotent, and the frozen `persona.handover/v2` snapshot with its digest; the hot-handover state machine that uses them is `sessionhost/handover` (application) |
 | `nodeproto` | The node protocol handshake: the protocol version and capability names a node announces (`docs/protocol/protocol.md` "Node handshake") |
 | `proto`, `rpc`, `relayproto` | The client API and node protocol types, the JSON-RPC framing, the push relay |
 | `githubwire` | What the extension manager and the GitHub connector module pass (manager.json's `github` section, the token source, the CI-check snapshot the assistant reads) and the `Connector` the manager drives (`docs/architecture/core-and-modules.md` "Provider seams") |
@@ -704,12 +705,22 @@ Code that moves takes its lines along. A change that moves a package's files wit
 `python3 scripts/test/name_freezes.py moves`: from git's renames of `.go` files under `server/` since its merge base
 with `origin/main`, it puts the packages a frozen one's files went to in `undeclared.txt` in its place, renames the
 moved imports in `legacy_edges.txt`, and sets the counts of the packages files moved between to their counts now,
-provided their total has not risen; a waiting allowance of a package that is gone goes to the package most of its
-files went to. With a base, the packages files moved between are held together: their total no higher than at the
-merge base, their lines' room no more than it was, and a name the merge base's lists lack passes only as one a move
-carried. A move that also adds a record
-therefore still fails. The failures of a moved package whose lines were not carried name the command, and a legacy
-core that moves is renamed in `legacyCores` in the same change.
+provided their total has not risen beyond what the move carried (below); a waiting allowance of a package that is
+gone goes to the package most of its files went to. With a base, the packages files moved between are held
+together: their total no higher than at the merge base, their lines' room no more than it was, and a name the merge
+base's lists lack passes only as one a move carried. A record a move exports is carried too, since code that leaves a
+package must export what the package still uses (#23574): a struct type one of those packages declared with an
+unexported name or no exported field that another declares now as a record, named alike (`Foo` for `foo`, its fields
+renamed or not) or, in a file git renamed, with the same fields, while no copy stays (the type under its name, a
+function's with its fields, or one the moved file keeps under another name). The records a move unexports the same way
+take as many off, so the total rises by the move's net exports only and gives no room for a new record: any other
+record fails, named as new, unless the change removes as many (a removal makes room, as it always did). The merge
+gate holds the group to the same carry (#23961): `scripts/ci/changed_ratchets.py`, run by `scripts/hooks/merge-pr.sh`
+from its own clone, has that clone's archguard (`TestDomainCarry`, the same `domainrules` code) count the moved
+packages' files at the base and as the merge leaves them; their record lines may rise by what the moves carried, their
+count may not pass the base's and that, and they take no new allowance, so a change cannot relax the check with its
+own code. The failures of a moved package whose lines were not carried name the command, and a legacy core that moves
+is renamed in `legacyCores` in the same change.
 
 The day the rules landed, the open PRs' additions to the record and named-primitive counts became allowances,
 `<key> <rule> <Type> #PR ...`, each naming the type a PR adds. An allowance adds one to its count's limit only while
@@ -1100,9 +1111,10 @@ of entry goes through the same design. The central lists keep the entries they h
 ### One registry per Service
 
 - **The registry**: package `seam`, under `server/internal/assistant/kernel`, holds one registry per assistant
-  `Service`, with a slot for each kind of entry. Routes (installed through `Service.handle`), bus methods, the hooks
-  for a settled turn and a new connection, and snapshot parts are there; tools (each placed after a named anchor
-  tool) and loops come with the steps below. `Kernel.Bus` is where any domain adds a new bus method, not only the
+  `Service`, with a slot for each kind of entry. Routes (installed through `Service.handle`), bus methods and the
+  hub's events, the answers to tools, a module's loops, the hooks for a settled turn, a kept hello, a new connection
+  and the service's stop, and snapshot parts are there; listing a tool (each placed after a named anchor tool) and the
+  package-level front doors come with the steps below. `Kernel.Bus` is where any domain adds a new bus method, not only the
   Inbox.
   Package `kernel` itself hosts the built-in feature modules (`docs/architecture/core-and-modules.md`), which a build
   may leave out and the owner may switch off; the modules registered here are part of Persona Core.
@@ -1127,8 +1139,12 @@ of entry goes through the same design. The central lists keep the entries they h
   1. the registry, with `saved` (S1, #15182);
   2. the Inbox's routes, bus methods, hooks and snapshot part (S4, #15418), as the module "inbox"
      (`server/internal/assistant/inbox_module.go`);
-  3. `registerRoutes` and `registerLoop` (#7891);
-  4. `registerTools`, with or just before the Inbox's tools (S5).
+  3. the knowledge base's bus methods, events, loops and hello and stop hooks (#22702), as the module "knowledge"
+     (`server/internal/assistant/knowledge/module.go`), with the raw bus method and the event, hello and stop slots.
+     Its loops take the `Loop` slot #16163 designed, `server/internal/assistant/kernel/seam/loops.go` as draft
+     #16183 wrote it, which `registerLoop` then adds the listed loops through;
+  4. `registerRoutes` and `registerLoop` (#7891);
+  5. `registerTools`, with or just before the Inbox's tools (S5).
 
   Until a slot exists, its entries go where they went before. The route calls already in `New`, and the tools and
   loops already listed, stay where they are.
@@ -1166,7 +1182,8 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   registered. Only their constructors make a `ModuleName` or a `Route`: a zero one is a defect wherever it is used.
 - **The Kernel.** Only `Registry.Register` makes one, for the module it registers, and any method of a zero `Kernel`
   is a defect. It offers the services every module uses (`Route`, `Full` and `BodyError`) and the slots that replace
-  central lines (`Bus`, `TurnSettled`, `Connected` and `Snapshot` below; tools and loops with later steps); never a
+  central lines (`Bus`, `Event`, `Tool`, `Loop`, `TurnSettled`, `Connected`, `Helloed`, `Stopped` and `Snapshot`
+  below); never a
   store, an untyped event or a domain method. `Kernel.Publish(ctx, assistantwire.Event)`, the service that publishes
   contract events to the apps, comes with its first user, saved's events (#15222, with `assistantwire.Event` and a
   golden per event kind): no module of the kernel builds a `map[string]any` event yet. A module takes its own
@@ -1180,23 +1197,52 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   by dots (`inbox.repo_mutes`), a name no domain lists as a module's, and a nil `fn`; `Kernel.Bus` refuses a name
   another module registered. A domain lists its modules' methods from an init() in its own wire file,
   `func init() { addModuleMethods(…) }` (`server/internal/assistantwire/module_methods.go`; the Inbox's are in
-  `server/internal/assistantwire/inbox_bus.go`), so a module cannot take a name the central dispatch answers.
+  `server/internal/assistantwire/inbox_bus.go`, the knowledge base's in `server/internal/assistantwire/kb.go`), so a
+  module cannot take a name the central dispatch answers.
   `BusHub.request` asks `Registry.Answer` after its own cases, where the Inbox's switch was, and before the extension
   manager and the devices: the params are decoded into `P` once (a field `P` lacks is ignored), a body that does not
   decode is answered `invalid_params` as the switch answered it, and the reply is encoded as the bus encodes answers.
   `P` and `R` are contract types (`typed-seam-contract` in `TestDomainTyped` checks every instantiation, inferred type
-  arguments included). archguard's `TestModuleBusMethodsAreNoCentralCase` keeps the list off the central
+  arguments included). `seam.NewRawBusMethod[R](name, fn)`, or `NewTypedRawBusMethod` bound to a descriptor, takes
+  the same names and hands `fn` the params as they came, for a module whose calls decode the way an entry of its own
+  decodes them: the knowledge base's kb.* calls share `DecodeParams` with the apps' and MCP's entry, which refuses an
+  unknown field, more than 1 MiB and more than one object, and `NewBusMethod`'s decoder would loosen that; `fn`
+  answers what it refuses itself. archguard's `TestModuleBusMethodsAreNoCentralCase` keeps the list off the central
   dispatch: it reads the cases of `BusHub.request`, of each function in package assistant it hands the method name
   to, and of the extension manager's and the devices' `Request`, and fails on a listed name among them or on a case
   whose name is not a string literal or constant. `TestTheCentralSwitchLeavesTheKernelsBusMethods`
   (`server/internal/assistant/inbox_module_test.go`) sends each listed name through `BusHub.request` with a kernel
   that has no module.
+- **Events.** `seam.NewBusEvent(name, fn)` refuses an empty name, one that is not lower-case words joined by dots
+  (`kb.kick`), a name no domain lists as a module's event and a nil `fn`; `Kernel.Event` refuses a name another module
+  registered. A domain lists its modules' events beside their methods, `func init() { addModuleEvents(…) }`.
+  `BusHub.event` asks `Registry.Event` in its default branch, after its own cases and `FleetEvent`, where the knowledge
+  base's events were taken: `fn` decodes the params as they came (a `kb.kick` from an older hub carries none), and its
+  error is logged with the event's name, as one of the central cases' is. archguard's
+  `TestModuleBusEventsAreNoCentralCase` reads the cases of `BusHub.event` and of each function it hands the name to,
+  and fails on a listed name among them.
+- **Loops.** `seam.NewLoopName(name)` refuses what `seam.NewModuleName` does; `Kernel.Loop(name, run)` refuses a
+  zero name, a name another loop took (whichever module registered it) and a nil `run`. `Service.Run` calls
+  `Registry.StartLoops` once, after the loops it lists and before `scheduleLoop`, and each registered loop runs on a
+  goroutine of its own until Run's context ends, with no recover around it, as the listed ones have none: the knowledge
+  base's `knowledge-archive` and `knowledge-history` loops.
+- **Tools.** `seam.NewTool(name, fn)` refuses an empty name, one that is not lower-case words of `[a-z0-9]` joined by
+  single underscores (`owner_messages`), and a nil `fn`; `Kernel.Tool` refuses a name another module registered.
+  `Service.runTool` asks `Registry.RunTool` after its own cases and before the feature modules' tools, so a call has
+  passed every check `Service.tool` runs first (availability, visibility, guards, the caller in the context). Only
+  the answer moves: the tool's description stays in `internal/prompts` and its place in the assistant's list in
+  `toolNames`. The component holds its state in its registration's closure, so the `Service` keeps no field for it;
+  the first is owner_messages (`server/internal/assistant/owner_agent_words.go`, #22324).
 - **Settled turn.** `Kernel.TurnSettled(func(ctx, agentref.Ref))`: `turnEnded` parses the session once with
   `agentrefadapt.FromWire` and, inside its `!meeting` branch, runs the hooks after the settle delay
   (`server/internal/assistant/seam_slots.go`). Ids that name no session run no hook and are logged as they came: that
   is the hub's bad input, not a defect. No hook takes `(machine, session string)`.
 - **Handshake.** `Kernel.Connected(func(ctx))`: after each handshake with the hub, once the connection counts as up,
-  on a goroutine of its own (`BusHub.onHello`).
+  on a goroutine of its own (`BusHub.onHello`). `Kernel.Helloed(func(ctx))` runs earlier, once the hello is kept and
+  before the connection counts as up, on a goroutine of its own: the knowledge base files there the agents' turns that
+  waited for the hub's kb settings.
+- **Stop.** `Kernel.Stopped(func())`: as `BusHub.Serve` returns, after the connection's last calls; the knowledge base
+  lets its data directory go for good there.
 - **Snapshot part.** `Kernel.Snapshot(func(ctx, *assistantwire.Snapshot))`: where `Service.snapshot` filled the
   Inbox's part, before `snap.Work`, because `fleetTakeSnapshot` reads the parts back.
 - **One hook of a kind per module.** A hook has no name of its own, so its module is its key: a second hook of a
@@ -1206,9 +1252,10 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   with each `Service.handle` in them registering through `k`, so the Inbox's `inboxRoutes` stays as it was; a new
   module calls `Kernel.Route` itself. archguard's `TestCentralFilesNameNoInboxCode` keeps the Inbox's names out of
   `bus.go` and `handler.go`, and in `service.go` to a shrink-only list.
-- **Sealed.** `New` seals the registry before it returns. `Register`, any slot (`Route`, `Bus`, `TurnSettled`,
-  `Connected`, `Snapshot`) or `Seal` after that is a defect; `Full` and `BodyError` stay open, because requests use
-  them, and so do the `Registry` methods that run the slots (`Answer`, `TurnSettled`, `Connected`, `Snapshot`).
+- **Sealed.** `New` seals the registry before it returns. `Register`, any slot (`Route`, `Bus`, `Event`, `Tool`,
+  `Loop`, `TurnSettled`, `Connected`, `Helloed`, `Stopped`, `Snapshot`) or `Seal` after that is a defect; `Full` and
+  `BodyError` stay open, because requests use them, and so do the `Registry` methods that run the slots (`Answer`,
+  `Event`, `RunTool`, `StartLoops`, `TurnSettled`, `Connected`, `Helloed`, `Stopped`, `Snapshot`).
 - **One catch site.** Each route registered through the kernel is served under `defer defect.Catch(…)` in
   `server/internal/assistant/kernel/seam/dispatch.go`: a defect raised while serving is reported (the assistant logs it
   with its stack) and answered with 500 (`internal`), so that request fails alone and the manager goes on. Any other
@@ -1294,7 +1341,8 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   - the `assistantwire.Routes` literal, by each entry's source text (`"GET /api/v1/todos"`, `"GET " + StarredImportPath`);
   - the top-level declarations of `prompts/assistant.go`, a method as `Type.Method`;
   - the `proto.Features` literal, by each entry's source text (`"locale"`, `FeatureTodoSendState`);
-  - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`).
+  - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`);
+  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `pageToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the knowledge-history module's `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
 
   Each later seam's PR adds its own list's row. That PR shows a planted entry failing and a registered one passing.
 - **Pending names**: `python3 scripts/test/name_freezes.py pending` lists the names that open PRs add, read from their
@@ -1309,6 +1357,108 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   list.
 - **The mock hub too**: `scripts/mock/mock_hub_switches.py` uses the same module for the mock hub's switch freeze
   (`docs/operations/testing.md` "Mock hub domains").
+
+## The assistant root package
+
+Package `assistant`, `server/internal/assistant` without its subpackages, held 1,055 source files and 1,941 test
+files in December 2026: 0.41M source lines and 0.66M test lines, up from about 38,000 lines in early November, mostly
+through new files. Go compiles a package's tests as one binary, so every change there, and every `go test -run` of a
+single test, compiles all 1.07M lines: about a minute and 17 GiB of memory each time on a 32-core Linux machine,
+half of it single-threaded, and a few Agent lanes on one machine run out of memory. The way out is components with
+packages of their own (#22545); meanwhile the root package only shrinks.
+
+- **The platform base** (`server/internal/assistant/platform`, #22547) is what every component reaches the assistant
+  through: `platform.Base`, sixteen methods a component needs of the assistant as a whole (the store, the request's
+  language and the user's time zone, the hub's hello, a device or app call, the sessions and devices, publishing an
+  event, a push, the run context, logging, the web base), and `platform.Store`, the store interface the root once
+  declared itself. The root's `platform_host.go` forwards each one from `*Service`, so a component's `Host` interface
+  embeds `platform.Base` and declares only what it needs of the *other parts* on top of it. The root's adapter for a
+  component's `Host` (`knowledgeHost` in `knowledge_wire.go`) holds the `*Service` in a field `s` and as its
+  `platform.Base`, and its other methods call `h.s`. It does not embed `*Service`, which would make the compiler write
+  it a wrapper for each of the Service's thousands of methods: about 13,700 symbols per adapter (#23973). Only
+  `closedTasksHost` (`tasks_close.go`) still embeds it, as part of the task cluster, which is left as it is (#19908).
+  The platform's testkit, `platform/platformtest`, is `MemStore` and `FakeBase` (with the calls, events, pushes and
+  log lines it recorded), so a component's tests need no fake of the root package. The root keeps
+  `type Store = platform.Store` in `aliases_platform.go`, whose alias list only shrinks: nothing new goes there, and a
+  type a component needs is named from its own package.
+- **The first component** is `assistant/knowledge` (#22547): the knowledge base, 27 files moved out of the root with
+  the codemod `server/scripts/assistant_extract` (a `report`, `host` and `rewrite` mode over `go/types`; its doc
+  comment says how to replay a move). The root builds it with `knowledge.New(host, options)` (`newKnowledge` in
+  `knowledge_wire.go`, its `Host` in the root, one line per method), and it registers its routes, the hub's kb.* calls
+  and events, its loops and its hello and stop hooks through the kernel as `knowledge.Module`
+  (`server/internal/assistant/kernel/seam`, #22702): `New`'s `reg.Register(knowledge.NewModule(…))` is the only
+  central line for those. The root's features still call the component directly, as the port it is (`Get`, `Dir`,
+  `Writable`; `AgentTurn` for an agent's turn the manager saw end itself; `Wake`), and archguard's
+  `TestCentralLinesNameNoKnowledgeCode` keeps it out of `bus.go` and `Service.Run`. What it still takes through its
+  `Host` that the kernel could carry, and why, is in its `module.go`.
+  A component's test hooks, the entry points only the root's integration tests still use, live in one `hooks.go` and
+  only shrink: `TestComponentTestHooksOnlyShrink` holds their number and
+  `TestComponentTestHooksAreNotCalledInProduction` keeps production code off them. The few whose names production
+  code also uses for other things (`http.Request`, `Registry.Event`), entry points it called until the kernel took
+  their calls over, are listed by name in archguard's `componentTestEntries` instead, and
+  `TestComponentTestEntriesOnlyShrink` and `TestComponentTestEntriesAreNotCalledInProduction` hold them the same way:
+  the knowledge base's `Request`, `Event`, `RPCRequest` and `End` (#22702), which go once the root's tests ask the
+  kernel (`Registry.Answer`, `Event`, `Stopped`) or move into the component.
+- **The models component** is `assistant/models` (#23574): the model configuration and profiles, the launchers and
+  their health, fit and repair, the execution channels and declarations, key rotation and the launch catalog, moved
+  with the same codemod (`server/scripts/assistant_extract/models.map` has the replay command). Its state (the model
+  configuration, the launcher and purpose health books, the model picks, the execution channels) is the component's;
+  the root reaches it through `s.models()` (`models_wire.go`, with its `Host`), which makes it for a `Service` a test
+  builds as a literal too. It still registers its routes itself through `Host.Handle`, as they were before the move.
+  The root's integration tests of these clusters stay in the root while they build a `Service`; the hooks they seed and
+  read its state through, and the two rediscovery waits the root's `TestMain` shortens, are its `hooks.go`. The 147
+  tests of those clusters that need no root production code are internal tests of the component, so a change to it
+  runs them without compiling the root package; the key rotation's take their own database (`dbtest`) in the
+  component's own `TestMain`.
+
+- **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
+  package from its source, every file whatever its build constraints, against
+  `server/internal/archguard/testdata/assistant_root.txt`. Source files, test files and `Service` fields may not rise.
+  Source and test lines may not rise either, since the platform base and the knowledge component landed (#22547).
+  The `Service` fields are the ones declared in `type Service struct` (an embedded type counts once); fields of the
+  state structs it holds (the books) are not counted, and the line counts hold those. When a line count turned hard,
+  its baseline took the merge base's count, no more. `Service` methods are printed only, and turn hard when the
+  components take `Service`'s methods. `scripts/hooks/merge-pr.sh` runs it on the merge result
+  (`scripts/ci/merge_assistant_root.py`) and refuses a PR that adds what no row admits. With `CI_BASE_SHA`, which
+  check-fast's diff mode sets, the counts are held to the
+  merge base's too, the message names the new files or fields, and the baseline may rise only by the allowances that
+  landed (a fold). A line count has no allowance rows. A
+  count that falls passes with a notice: `python3 scripts/ci/lower_baselines.py --only assistant-root` lowers the
+  baseline ("Count ratchets" in `docs/operations/testing.md`).
+- **Where new code goes**, in this order:
+  1. a module, when it passes #13430's membership test (`docs/architecture/core-and-modules.md`: the owner can say "I
+     never use this" and the core still works);
+  2. else its component package, `server/internal/assistant/<component>`. A component owns its state and declares the
+     `Host` interface it needs from the rest; the root implements it and registers the component's entries through
+     `server/internal/assistant/kernel/seam` ("Registering a domain's entries"). Its `Host` embeds `platform.Base`
+     (above) and its tests build on `platform/platformtest`, so it declares only what it needs of the other parts;
+     `assistant/knowledge` is the worked example;
+  3. else open an issue for a new component. Never the root.
+
+  A test of code that stays in the root goes into the existing test file of what it tests. Wiring a new component
+  takes a root file (`<component>_wire.go`) and a `Service` field holding it; the PR that adds them moves at least as
+  many root files and fields into the component, so the counts do not rise, unless an `issue-N` row reserved the room
+  the day the ratchet landed.
+- **Components on their way**: `assistant/ownerwords`, the owner's words (#22393): its wiring file
+  `ownerwords_wire.go` and its `Service` field `ownerwords` (another package's type, such as `*ownerwords.Component`,
+  so its own fields are not counted) are reserved as `issue-22393` rows, and those exact names are the room; the Task
+  Kernel's application code under `assistant/task/taskapp` (the name is being confirmed in #19908).
+  `assistant/knowledge` landed with the platform base (#22547).
+- **Allowances**: the PRs open the day the ratchet landed keep their room.
+  `server/internal/archguard/testdata/assistant_root_pending.txt` has a row `<key> <ref> <name>` for each file or
+  `Service` field one adds, ref the PR's number, or `issue-N` for room an issue reserved (#22393's wiring file and
+  field). A row raises its key's limit by one only while its name is in the tree. Rows come off:
+  `python3 scripts/test/assistant_root_pending.py fold --write`, on `main`, moves a landed row into the baseline (the
+  limit stays) and drops one whose PR closed without it. The file's `cutoff` line is the highest issue or PR number
+  the day the ratchet landed. A PR numbered at most the cutoff that has no row asks for one in #7891 with its number
+  and the file or field names; once granted there, the PR adds the rows itself, with its number as the ref and a link
+  to the grant, and the ratchet takes a new row only for such a PR and a name the merge base lacks. A later PR gets
+  none: its new code goes into a component. The one exception is a row the owner granted in an issue comment, named in
+  the row's fourth column as `grant-<issue>-<comment id>` (`src_files 22626 owner_messages_wire.go grant-22545-7410414641`):
+  it passes after the cutoff, for an issue, and for a file that landed before the rows caught it.
+- **Landing it**: `python3 scripts/test/assistant_root_pending.py pending --write` writes the rows and the baseline;
+  it refuses unless the checkout's root package is `main`'s. A root file or field that lands on `main` between that
+  run and the ratchet's merge is in neither, and fails `main`: run it again on the rebased branch right before merging.
 
 ## Key flows
 
@@ -1357,4 +1507,8 @@ Every database caller in the hub and managers follows four structural rules enfo
 - **R1 (No I/O or same-pool re-entry under a held handle)**: Never run node/hub/bus RPCs, HTTP requests, model calls, human approval waits, or same-pool queries while holding a `pgx.Tx`, an explicit `*pgxpool.Conn`, or an open `pgx.Rows`. Session-level advisory locks (`LockKeyRotation`, `LockManagerMove`) dial a dedicated non-pooled connection.
 - **R2 (No transaction callbacks without `pgx.Tx`)**: `server/internal/db` and store adapters must never export `With*` wrappers that hold a transaction without passing `pgx.Tx` to their callback; pure in-memory commit-boundary callbacks invoked inside a transaction must never accept `context.Context` or call back into the pool.
 - **R3 (Compile-time I/O boundary & durable leases)**: Logical conversation RPCs enter `logicalPhysical` exclusively via `PhysicalCtx` (`server/internal/assistant/physical_ctx.go`) and coordinate via short-transaction `conversation_execution_leases` / `manager_background_leases` rather than held row locks.
-- **R4 (Bounded waits, pool isolation, and O(1) read loops)**: Managers isolate `:fg`, `:bg`, and `:ctl` pools with per-pool `idle_in_transaction_session_timeout` / `lock_timeout` (kill switch `PERSONA_DB_SESSION_TIMEOUTS=off`) and bounded acquire waits (`PERSONA_DB_GUARD=off`). Node event handling runs on a per-machine ordered asynchronous queue (`PERSONA_DEVICES_ASYNC_EVENT_QUEUE=0` kill switch) with a `state.load` flush barrier so `Peer.Serve` stays O(1). `/api/v1/health` remains pure in-memory 200 for the self-update watchdog; readiness and deep diagnostics live on `/api/v1/ready` and `/api/v1/health/deep`.
+- **R4 (Bounded waits, pool isolation, and O(1) read loops)**: Managers isolate `:fg`, `:bg`, and `:ctl` pools with per-pool `statement_timeout`, `idle_in_transaction_session_timeout` / `lock_timeout` (kill switch `PERSONA_DB_SESSION_TIMEOUTS=off`) and bounded acquire waits (`PERSONA_DB_GUARD=off`). Node event handling runs on a per-machine ordered asynchronous queue (`PERSONA_DEVICES_ASYNC_EVENT_QUEUE=0` kill switch) with a `state.load` flush barrier so `Peer.Serve` stays O(1). `/api/v1/health` remains pure in-memory 200 for the self-update watchdog; readiness and deep diagnostics live on `/api/v1/ready` and `/api/v1/health/deep`.
+
+`statement_timeout` defaults to 30s on `:fg`, 5m on `:bg`, 10s on `:ctl`, and 2m on a single primary pool. `PERSONA_DB_STATEMENT_TIMEOUT` changes every role and `PERSONA_DB_STATEMENT_TIMEOUT_FG`, `_BG`, or `_CTL` overrides one; values are milliseconds or Go duration strings, and `0` or `off` disables the bound. An explicit `statement_timeout` in `database_url` wins over defaults and environment values; `WithStatementTimeout` is the explicit code override. Migration transactions, manager data-move `COPY` transactions (`CopyTables`), and key-rotation `ResealSecrets`/`SealingKeySettled` transactions use `SET LOCAL statement_timeout = '0'`, so intentionally long operations are not cut off by the pool default while pooled connections keep their default timeout once each transaction ends. These bounds are a backstop, not a substitute for ending transactions before I/O.
+
+Deep health exposes each pool's maximum, total, acquired, idle and waiting connections. `db_lock_waiting` counts this process's backends currently waiting for a Postgres lock, with bounded per-backend rows; `db_lock_not_available_total` counts SQLSTATE `55P03` from both `lock_timeout` and `NOWAIT`. They are telemetry only: they add no alert, restart, or other private operational policy.

@@ -3,6 +3,7 @@ package node
 import (
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/url"
 	"os"
 	"path"
@@ -19,6 +20,9 @@ const (
 	originInbox = "inbox"
 	// inboxLarkRefusal is deliberately actionable: the model has a supported way to finish its turn without sending.
 	inboxLarkRefusal = "Inbox conversations cannot make outbound Lark calls directly; use inbox_suggest so the owner can confirm the action."
+	// inboxMemoryWriteRefusal tells an Inbox AI twin to record durable conclusions in the knowledge base instead of
+	// shared auto-memory, without blocking on an approval card (#21454).
+	inboxMemoryWriteRefusal = "Inbox conversations do not write to shared auto-memory; record conclusions in the knowledge base with kb_update instead."
 )
 
 // inboxPermissionMode accepts only the manager's dedicated AI-twin field. Missing, Plan and unknown values stay in
@@ -278,12 +282,176 @@ func (n *Node) inboxAgySecretDenyPaths() []string {
 	return patterns
 }
 
-func (n *Node) inboxRuntimePolicy() inboxRuntimePolicy {
+func (n *Node) inboxRuntimePolicy(cwds ...string) inboxRuntimePolicy {
+	patterns := n.inboxAgySecretDenyPaths()
+	for _, pat := range n.inboxSharedMemoryDenyPaths(cwds...) {
+		if !slices.Contains(patterns, pat) {
+			patterns = append(patterns, pat)
+		}
+	}
 	return inboxRuntimePolicy{
-		DenyReadPaths:     n.inboxAgySecretDenyPaths(),
+		DenyReadPaths:     patterns,
 		ForbidElicitation: true,
 		ForceCommandAsk:   true,
 	}
+}
+
+// assistantSharedMemoryDirs returns the assistant's shared auto-memory directories (default profile and any other
+// configured profile copies) for the assistant workspace(s) in cwds, n.dir/assistant, and n.home/.persona/assistant.
+func (n *Node) assistantSharedMemoryDirs(cwds ...string) []string {
+	var dirs []string
+	add := func(dir string) {
+		if dir == "" {
+			return
+		}
+		dir = filepath.Clean(dir)
+		if !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	var candidates []string
+	addCwd := func(c string) {
+		if c = strings.TrimSpace(c); c != "" && !slices.Contains(candidates, c) {
+			candidates = append(candidates, c)
+		}
+	}
+	for _, c := range cwds {
+		addCwd(c)
+	}
+	if n.dir != "" {
+		addCwd(filepath.Join(n.dir, "assistant"))
+	}
+	if n.home != "" {
+		addCwd(identity.AssistantDir(n.home))
+	}
+	for _, cwd := range candidates {
+		if !oneMemory(cwd) {
+			continue
+		}
+		key := memoryKey(cwd)
+		add(n.memoryDir(cwd))
+		for _, p := range n.projectDirs() {
+			add(filepath.Join(p, key, "memory"))
+		}
+	}
+	return dirs
+}
+
+func (n *Node) inboxSharedMemoryDenyPaths(cwds ...string) []string {
+	var patterns []string
+	for _, dir := range n.assistantSharedMemoryDirs(cwds...) {
+		for _, p := range inboxOriginalAndResolved(dir) {
+			pat := filepath.ToSlash(filepath.Clean(p))
+			if pat == "" {
+				continue
+			}
+			pat += "/**"
+			if !slices.Contains(patterns, pat) {
+				patterns = append(patterns, pat)
+			}
+		}
+	}
+	return patterns
+}
+
+func (n *Node) isInboxSharedMemoryPath(rawPath, baseCwd string, sessionCwds ...string) bool {
+	if rawPath == "" {
+		return false
+	}
+	uncleanedList, _ := inboxUncleanedCandidates(rawPath, baseCwd, n.home)
+	if len(uncleanedList) == 0 {
+		return false
+	}
+	var candidates []string
+	for _, uncleaned := range uncleanedList {
+		clean := filepath.Clean(uncleaned)
+		for _, c := range inboxOriginalAndResolved(clean) {
+			if !slices.Contains(candidates, c) {
+				candidates = append(candidates, c)
+			}
+		}
+		for _, probe := range []string{uncleaned, clean} {
+			if real, err := n.realPath(probe); err == nil && real != "" && !slices.Contains(candidates, real) {
+				candidates = append(candidates, real)
+			}
+		}
+	}
+	patterns := n.inboxSharedMemoryDenyPaths(append(slices.Clone(sessionCwds), baseCwd)...)
+	for _, cand := range candidates {
+		for _, pat := range patterns {
+			if inboxDenyPatternMatches(cand, pat) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (n *Node) isInboxSharedMemoryWrite(toolName string, toolInput json.RawMessage, baseCwd string, sessionCwds ...string) bool {
+	switch toolName {
+	case "Write", "Edit", "MultiEdit", "NotebookEdit":
+	default:
+		return false
+	}
+	p := workspaceToolPath(toolName, toolInput)
+	if p == "" {
+		return false
+	}
+	return n.isInboxSharedMemoryPath(p, baseCwd, sessionCwds...)
+}
+
+func (n *Node) codexPathsTouchSharedMemory(paths []string, grantRoot, cwd, sessionCwd string) bool {
+	for _, p := range paths {
+		if n.isInboxSharedMemoryPath(p, cwd, sessionCwd) {
+			return true
+		}
+	}
+	return grantRoot != "" && n.isInboxSharedMemoryPath(grantRoot, cwd, sessionCwd)
+}
+
+func (n *Node) inboxRuntimePermissionMemoryDenied(toolName string, toolInput json.RawMessage, baseCwd, sessionCwd string) bool {
+	isBash := strings.EqualFold(strings.TrimSpace(toolName), "bash") || strings.EqualFold(strings.TrimSpace(toolName), "run_command")
+	if isBash {
+		return false
+	}
+	if strings.TrimSpace(string(toolInput)) == "" {
+		return false
+	}
+	var v any
+	if err := json.Unmarshal(toolInput, &v); err != nil {
+		return false
+	}
+	var paths, cwds, patterns []string
+	if collectInboxToolPaths(v, 0, &paths, &cwds, &patterns) {
+		return false
+	}
+	bases := []string{}
+	if baseCwd != "" {
+		bases = append(bases, baseCwd)
+	}
+	for _, c := range cwds {
+		if n.isInboxSharedMemoryPath(c, baseCwd, sessionCwd) {
+			return true
+		}
+		if resolved, bad := n.resolveInboxBaseDir(c, baseCwd); !bad {
+			for _, r := range resolved {
+				if r != "" && !slices.Contains(bases, r) {
+					bases = append(bases, r)
+				}
+			}
+		}
+	}
+	if len(bases) == 0 {
+		bases = []string{""}
+	}
+	for _, p := range paths {
+		for _, b := range bases {
+			if n.isInboxSharedMemoryPath(p, b, sessionCwd) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // inboxSecretPathDenied reports whether rawPath (or its resolved symlink target) refers to a credential or secret path
@@ -328,42 +496,132 @@ func inboxJoinUncleaned(baseCwd, rel string) string {
 	return strings.TrimRight(baseCwd, `/\`) + string(os.PathSeparator) + rel
 }
 
+// inboxExpandHomeUncleaned expands "~" and "~/..." (and `~\...` on Windows) against home without calling
+// filepath.Join/filepath.Clean, preserving any symlink + ".." components so realPath resolves symlinks before ".." climbs.
+func inboxExpandHomeUncleaned(p, home string) string {
+	if home == "" {
+		return p
+	}
+	if p == "~" {
+		return home
+	}
+	if strings.HasPrefix(p, "~/") || (filepath.Separator == '\\' && strings.HasPrefix(p, `~\`)) {
+		return inboxJoinUncleaned(home, p[2:])
+	}
+	return p
+}
+
+// inboxLiteralTildePresent reports whether baseCwd contains a literal "~" entry (or cannot be safely checked),
+// which could cause a quoted "~/..." or literal tool argument to diverge between $HOME/... and <baseCwd>/~/....
+func inboxLiteralTildePresent(baseCwd string) bool {
+	if strings.TrimSpace(baseCwd) == "" || !filepath.IsAbs(baseCwd) {
+		return true
+	}
+	_, err := os.Lstat(inboxJoinUncleaned(baseCwd, "~"))
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// inboxUncleanedCandidates expands rawPath against home and baseCwd without trimming literal filename whitespace
+// or collapsing symlink + ".." segments. When rawPath has leading/trailing whitespace, both the verbatim path
+// (what OS file APIs open) and the trimmed variant (what trimming tools open) are checked. When rawPath starts
+// with "~" and baseCwd contains a literal "~" entry, both $HOME/... and <baseCwd>/~/... are checked. A non-empty
+// relative baseCwd fails closed (bad == true).
+func inboxUncleanedCandidates(rawPath, baseCwd, home string) ([]string, bool) {
+	if rawPath == "" {
+		return nil, false
+	}
+	variants := []string{rawPath}
+	if trimmed := strings.TrimSpace(rawPath); trimmed != rawPath && trimmed != "" {
+		variants = append(variants, trimmed)
+	}
+	var out []string
+	add := func(cand string) {
+		if cand != "" && !slices.Contains(out, cand) {
+			out = append(out, cand)
+		}
+	}
+	anyBad := false
+	for _, v := range variants {
+		if truncatedCommandNoteRe.MatchString(v) {
+			anyBad = true
+			continue
+		}
+		if decoded, isURI, bad := inboxDecodeFileURI(v); isURI {
+			if bad {
+				anyBad = true
+				continue
+			}
+			v = decoded
+		}
+		exp := inboxExpandHomeUncleaned(v, home)
+		resolveBase := baseCwd
+		if filepath.IsAbs(exp) {
+			add(exp)
+			if strings.HasPrefix(v, "~") {
+				if resolveBase == "" {
+					if wd, err := os.Getwd(); err == nil && filepath.IsAbs(wd) {
+						resolveBase = wd
+					} else {
+						anyBad = true
+						continue
+					}
+				} else if !filepath.IsAbs(resolveBase) {
+					anyBad = true
+					continue
+				}
+				if inboxLiteralTildePresent(resolveBase) {
+					add(inboxJoinUncleaned(resolveBase, v))
+				}
+			}
+			continue
+		}
+		if resolveBase == "" {
+			if wd, err := os.Getwd(); err == nil && filepath.IsAbs(wd) {
+				resolveBase = wd
+			} else {
+				anyBad = true
+				continue
+			}
+		} else if !filepath.IsAbs(resolveBase) {
+			anyBad = true
+			continue
+		}
+		add(inboxJoinUncleaned(resolveBase, exp))
+	}
+	return out, anyBad
+}
+
 func (n *Node) inboxSecretPathDeniedWithMode(rawPath, baseCwd string, recursive bool) bool {
-	p := strings.TrimSpace(rawPath)
-	if p == "" {
+	if rawPath == "" {
 		return false
 	}
-	if truncatedCommandNoteRe.MatchString(p) {
-		return true // fail closed on clipped paths
+	uncleanedList, bad := inboxUncleanedCandidates(rawPath, baseCwd, n.home)
+	if bad {
+		return true
 	}
-	if decoded, isURI, bad := inboxDecodeFileURI(p); isURI {
-		if bad {
+	var candidates []string
+	for _, uncleaned := range uncleanedList {
+		clean := filepath.Clean(uncleaned)
+		if !filepath.IsAbs(uncleaned) || !filepath.IsAbs(clean) {
 			return true
 		}
-		p = decoded
-	}
-	p = proto.ExpandHome(p, n.home)
-	uncleaned := p
-	if !filepath.IsAbs(uncleaned) {
-		if baseCwd != "" {
-			uncleaned = inboxJoinUncleaned(baseCwd, uncleaned)
-		} else {
-			uncleaned = absPath(uncleaned)
-		}
-	}
-	clean := filepath.Clean(uncleaned)
-	candidates := inboxOriginalAndResolved(clean)
-	// Resolve symlinks on the UNCLEANED path first so symlink + ".." cannot escape lexical cleaning.
-	for _, probe := range []string{uncleaned, clean} {
-		if real, err := n.realPath(probe); err != nil {
-			if errors.Is(err, errOffLimits) || errors.Is(err, errTooManyLinks) {
-				return true
+		for _, c := range inboxOriginalAndResolved(clean) {
+			if !slices.Contains(candidates, c) {
+				candidates = append(candidates, c)
 			}
-			if real != "" && !slices.Contains(candidates, real) {
+		}
+		// Resolve symlinks on the UNCLEANED path first so symlink + ".." cannot escape lexical cleaning.
+		for _, probe := range []string{uncleaned, clean} {
+			if real, err := n.realPath(probe); err != nil {
+				if errors.Is(err, errOffLimits) || errors.Is(err, errTooManyLinks) {
+					return true
+				}
+				if real != "" && !slices.Contains(candidates, real) {
+					candidates = append(candidates, real)
+				}
+			} else if real != "" && !slices.Contains(candidates, real) {
 				candidates = append(candidates, real)
 			}
-		} else if real != "" && !slices.Contains(candidates, real) {
-			candidates = append(candidates, real)
 		}
 	}
 	patterns := n.inboxAgySecretDenyPaths()
@@ -451,17 +709,17 @@ func isInboxFileOrSearchTool(toolName string) bool {
 }
 
 func inboxPatternCheck(pat string) (prefix string, denied bool) {
-	s := strings.TrimSpace(pat)
-	if s == "" {
+	if pat == "" {
 		return "", false
 	}
-	if truncatedCommandNoteRe.MatchString(s) {
+	trimmed := strings.TrimSpace(pat)
+	if truncatedCommandNoteRe.MatchString(pat) || (trimmed != pat && truncatedCommandNoteRe.MatchString(trimmed)) {
 		return "", true
 	}
-	norm := strings.ReplaceAll(s, `\`, "/")
+	norm := strings.ReplaceAll(pat, `\`, "/")
 	// Reject any ".." path segment anywhere in a glob pattern (e.g. "../secret.key", "*/../../secret.key", "{../a,b}").
 	for _, piece := range strings.FieldsFunc(norm, func(r rune) bool { return r == '/' || r == '{' || r == '}' || r == ',' }) {
-		if piece == ".." {
+		if piece == ".." || strings.TrimSpace(piece) == ".." {
 			return "", true
 		}
 	}
@@ -509,61 +767,55 @@ func inboxPatternCheck(pat string) (prefix string, denied bool) {
 	if braceDepth > 0 && (strings.ContainsAny(norm, "/~") || strings.Contains(norm, "..")) {
 		return "", true
 	}
-	if !strings.ContainsAny(norm, "/") && !strings.HasPrefix(norm, "~") && !strings.HasPrefix(strings.ToLower(s), "file:") {
+	trimmedNorm := strings.TrimSpace(norm)
+	if !strings.ContainsAny(norm, "/") && !strings.HasPrefix(norm, "~") && !strings.HasPrefix(trimmedNorm, "~") &&
+		!strings.HasPrefix(strings.ToLower(pat), "file:") && !strings.HasPrefix(strings.ToLower(trimmed), "file:") {
 		return "", false
 	}
-	if idx := strings.IndexAny(s, "*?[{"); idx >= 0 {
-		head := s[:idx]
+	if idx := strings.IndexAny(pat, "*?[{"); idx >= 0 {
+		head := pat[:idx]
 		if slash := strings.LastIndexAny(head, `/\`); slash >= 0 {
 			head = head[:slash+1]
 		} else if strings.TrimSpace(head) == "~" {
-			return "~", false
+			return head, false
 		} else {
 			return "", false
 		}
-		return strings.TrimSpace(head), false
+		return head, false
 	}
-	return s, false
+	return pat, false
 }
 
 func (n *Node) resolveInboxBaseDir(raw, fallbackBase string) ([]string, bool) {
-	p := strings.TrimSpace(raw)
-	if p == "" {
+	if raw == "" {
 		return nil, false
 	}
-	if truncatedCommandNoteRe.MatchString(p) {
+	uncleanedList, bad := inboxUncleanedCandidates(raw, fallbackBase, n.home)
+	if bad {
 		return nil, true
 	}
-	if decoded, isURI, bad := inboxDecodeFileURI(p); isURI {
-		if bad {
+	var out []string
+	add := func(cand string) {
+		if cand != "" && !slices.Contains(out, cand) {
+			out = append(out, cand)
+		}
+	}
+	for _, uncleaned := range uncleanedList {
+		clean := filepath.Clean(uncleaned)
+		if !filepath.IsAbs(uncleaned) || !filepath.IsAbs(clean) {
 			return nil, true
 		}
-		p = decoded
-	}
-	p = proto.ExpandHome(p, n.home)
-	uncleaned := p
-	if !filepath.IsAbs(uncleaned) {
-		if strings.TrimSpace(fallbackBase) != "" {
-			uncleaned = inboxJoinUncleaned(fallbackBase, uncleaned)
-		} else {
-			uncleaned = absPath(uncleaned)
-		}
-	}
-	clean := filepath.Clean(uncleaned)
-	out := []string{uncleaned}
-	if clean != uncleaned {
-		out = append(out, clean)
-	}
-	for _, probe := range []string{uncleaned, clean} {
-		if real, err := n.realPath(probe); err != nil {
-			if errors.Is(err, errOffLimits) || errors.Is(err, errTooManyLinks) {
-				return nil, true
+		add(uncleaned)
+		add(clean)
+		for _, probe := range []string{uncleaned, clean} {
+			if real, err := n.realPath(probe); err != nil {
+				if errors.Is(err, errOffLimits) || errors.Is(err, errTooManyLinks) {
+					return nil, true
+				}
+				add(real)
+			} else {
+				add(real)
 			}
-			if real != "" && !slices.Contains(out, real) {
-				out = append(out, real)
-			}
-		} else if real != "" && !slices.Contains(out, real) {
-			out = append(out, real)
 		}
 	}
 	return out, false
@@ -597,9 +849,9 @@ func (n *Node) inboxRuntimePermissionSecretDenied(toolName string, toolInput jso
 	if !fileOrSearch && len(paths) == 0 && len(cwds) == 0 && len(patterns) == 0 {
 		return false
 	}
-	fallbackBase := baseCwd
-	if len(baseDirs) > 0 {
-		fallbackBase = baseDirs[0]
+	fallbackBases := slices.Clone(baseDirs)
+	if len(fallbackBases) == 0 {
+		fallbackBases = []string{baseCwd}
 	}
 	searchCwds := []string{}
 	addBase := func(dst *[]string, cand string) {
@@ -608,18 +860,20 @@ func (n *Node) inboxRuntimePermissionSecretDenied(toolName string, toolInput jso
 		}
 	}
 	for _, c := range cwds {
-		if strings.TrimSpace(c) == "" {
+		if c == "" {
 			continue
 		}
-		if n.inboxSecretPathDeniedWithMode(c, fallbackBase, recursive) {
-			return true
-		}
-		resolved, bad := n.resolveInboxBaseDir(c, fallbackBase)
-		if bad {
-			return true
-		}
-		for _, r := range resolved {
-			addBase(&searchCwds, r)
+		for _, fb := range fallbackBases {
+			if n.inboxSecretPathDeniedWithMode(c, fb, recursive) {
+				return true
+			}
+			resolved, bad := n.resolveInboxBaseDir(c, fb)
+			if bad {
+				return true
+			}
+			for _, r := range resolved {
+				addBase(&searchCwds, r)
+			}
 		}
 	}
 	for _, b := range baseDirs {
@@ -633,8 +887,10 @@ func (n *Node) inboxRuntimePermissionSecretDenied(toolName string, toolInput jso
 			return true // fail closed when recursive search omits both path and cwd
 		}
 		for _, c := range searchCwds {
-			if c != "" && n.inboxSecretPathDeniedWithMode(c, fallbackBase, true) {
-				return true
+			for _, fb := range fallbackBases {
+				if c != "" && n.inboxSecretPathDeniedWithMode(c, fb, true) {
+					return true
+				}
 			}
 		}
 	}
@@ -672,7 +928,7 @@ func (n *Node) inboxRuntimePermissionSecretDenied(toolName string, toolInput jso
 func appendInboxStringOrSlice(val any, out *[]string) bool {
 	switch x := val.(type) {
 	case string:
-		if strings.TrimSpace(x) != "" {
+		if x != "" {
 			*out = append(*out, x)
 		}
 		return true
@@ -680,7 +936,7 @@ func appendInboxStringOrSlice(val any, out *[]string) bool {
 		allStrings := true
 		for _, item := range x {
 			if s, ok := item.(string); ok {
-				if strings.TrimSpace(s) != "" {
+				if s != "" {
 					*out = append(*out, s)
 				}
 			} else {

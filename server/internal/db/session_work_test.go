@@ -108,7 +108,7 @@ func TestSessionWork(t *testing.T) {
 	turn := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
 	wake := turn.Add(2 * time.Hour)
 	w := SessionWork{MachineID: "server", SessionID: "s", TurnAt: turn, WakeAt: &wake, Retries: 1, InteractionID: "work_1",
-		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "等部署", WakeAt: &wake}, UpdatedAt: turn}
+		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "等部署", WakeAt: wake}, UpdatedAt: turn}
 	if err := d.PutSessionWork(ctx, w); err != nil {
 		t.Fatal(err)
 	}
@@ -139,9 +139,8 @@ func TestSessionWork(t *testing.T) {
 	}
 }
 
-// Older active CI outbox entries survive a manager restart; ordinary old turns
-// and cancelled watches are not restored by the recent-work query.
-func TestSessionWorkRestoresOldCI(t *testing.T) {
+// Older active wakes survive a manager restart and pruning; cancelled watches are not restored by the recent-work query.
+func TestSessionWorkRestoresOldPendingWork(t *testing.T) {
 	d, ctx := open(t), context.Background()
 	_, _ = d.pool.Exec(ctx, `TRUNCATE session_work, session_work_events`)
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -164,7 +163,11 @@ func TestSessionWorkRestoresOldCI(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := d.SessionWorks(ctx, now.Add(-48*time.Hour))
-	if err != nil || len(got) != 1 || got[0].SessionID != "active" || got[0].Work.CI == nil || got[0].Work.CI.Message != "CI finished" {
+	if err != nil || len(got) != 2 ||
+		!slices.ContainsFunc(got, func(w SessionWork) bool {
+			return w.SessionID == "active" && w.Work.CI != nil && w.Work.CI.Message == "CI finished"
+		}) ||
+		!slices.ContainsFunc(got, func(w SessionWork) bool { return w.SessionID == "ordinary" && w.WakeAt != nil }) {
 		t.Fatalf("restored %+v: %v", got, err)
 	}
 	ancient := old
@@ -178,7 +181,7 @@ func TestSessionWorkRestoresOldCI(t *testing.T) {
 	}
 	retired := cancelled
 	retired.SessionID, retired.UpdatedAt = "retired", now
-	retired.Work = proto.WorkState{RetiredAt: &now}
+	retired.Work = proto.WorkState{RetiredAt: now}
 	if err := d.PutSessionWork(ctx, retired); err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +189,7 @@ func TestSessionWorkRestoresOldCI(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err = d.SessionWorks(ctx, now.Add(-48*time.Hour))
-	if err != nil || len(got) != 3 {
-		t.Fatalf("active CI watches and retirement not retained: %+v, %v", got, err)
+	if err != nil || len(got) != 4 {
+		t.Fatalf("active wakes and retirement not retained: %+v, %v", got, err)
 	}
 }

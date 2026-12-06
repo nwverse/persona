@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -74,7 +76,8 @@ func TestAgentsListViewSurvivesOlderFields(t *testing.T) {
 	}
 }
 
-// sort_by_activity and sort convert both ways: the switch on is updated, off is structural; updated alone reads as on.
+// sort_by_activity and sort convert both ways: the switch on is updated, off is the default priority (#21940), never
+// structural; updated alone reads as on.
 func TestAgentsListViewSortConvertsWithTheActivitySwitch(t *testing.T) {
 	st := &agentsDisplayStore{settingsBoardStore: newSettingsBoardStore()}
 	s, _ := navigationService(t, st)
@@ -90,7 +93,10 @@ func TestAgentsListViewSortConvertsWithTheActivitySwitch(t *testing.T) {
 	if got := put(`{"sort_by_activity":true}`); got.Sort != "updated" || !got.SortByActivity {
 		t.Fatalf("switch on: %+v", got)
 	}
-	if got := put(`{"sort_by_activity":false}`); got.Sort != "structural" || got.SortByActivity {
+	if got := put(`{"sort":"structural"}`); got.Sort != "structural" || got.SortByActivity {
+		t.Fatalf("sort structural: %+v", got)
+	}
+	if got := put(`{"sort_by_activity":false}`); got.Sort != "priority" || got.SortByActivity {
 		t.Fatalf("switch off: %+v", got)
 	}
 	if got := put(`{"sort":"updated"}`); got.Sort != "updated" || !got.SortByActivity {
@@ -125,7 +131,8 @@ func TestAgentsListViewReadsOlderAndUnknownSavedValues(t *testing.T) {
 	if err := st.PutSetting(ctx, agentsSortByActivityKey, false); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.readAgentsDisplay(ctx); err != nil || got.Sort != "structural" || got.SortByActivity {
+	// off alone is the default order, as a hub that saved it before #18767 had it from a web that picked Priority (#21940)
+	if got, err := s.readAgentsDisplay(ctx); err != nil || got.Sort != "priority" || got.SortByActivity {
 		t.Fatalf("switch off only: %+v %v", got, err)
 	}
 	for key, word := range map[string]string{agentsGroupingKey: "kanban", agentsSortKey: "random"} {
@@ -133,8 +140,15 @@ func TestAgentsListViewReadsOlderAndUnknownSavedValues(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, err := s.readAgentsDisplay(ctx); err != nil || got.Grouping != "" || got.Sort != "structural" || got.SortByActivity {
+	if got, err := s.readAgentsDisplay(ctx); err != nil || got.Grouping != "" || got.Sort != "priority" || got.SortByActivity {
 		t.Fatalf("unknown saved words: %+v %v", got, err)
+	}
+	// an explicit structural is kept over the switch
+	if err := st.PutSetting(ctx, agentsSortKey, "structural"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.readAgentsDisplay(ctx); err != nil || got.Sort != "structural" || got.SortByActivity {
+		t.Fatalf("saved structural: %+v %v", got, err)
 	}
 }
 

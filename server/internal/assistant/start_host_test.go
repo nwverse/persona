@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -8,35 +10,10 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// companionLaunchers is a computer whose Antigravity companion is connected: its launcher list names the companion's
-// own agy launcher (source agy) beside Claude Code's.
-func companionLaunchers() []proto.Launcher {
-	return []proto.Launcher{{Name: "claude", Agent: "claude"}, {Name: "agy", Agent: "agy", Source: "agy", BuiltinCompanion: true}}
-}
-
-// paneLaunchers is the same computer with its companion away: agy is the login shell's CLI, which runs in a pane.
-func paneLaunchers() []proto.Launcher {
-	return []proto.Launcher{{Name: "claude", Agent: "claude"}, {Name: "agy", Agent: "agy", Source: "zshrc"}}
-}
-
-// startHosts is the host each session.start f saw named, "" for none.
-func startHosts(f *fakeHub) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var hosts []string
-	for _, start := range f.starts {
-		host, _ := start["host"].(string)
-		hosts = append(hosts, host)
-	}
-	return hosts
-}
-
-var companionAwayErr = &rpc.Error{Code: proto.CodeAgyCompanionOffline, Message: "the companion is not connected"}
 
 // An agy task that names no host starts on the computer's Antigravity companion while that is connected, in the
 // default host (a herdr pane) while it is not, and in the default host again when the companion the hub picked went
@@ -79,7 +56,7 @@ func TestTaskPlanStartHost(t *testing.T) {
 				if tc.tierHost != nil {
 					st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 					s.setStore(func() Store { return st })
-					putTierProfiles(t, s, "economy", map[string]ModelTier{"agy-work": {Launcher: "agy", Host: tc.tierHost}}, nil)
+					putTierProfiles(t, s, "economy", map[string]models.ModelTier{"agy-work": {Launcher: "agy", Host: tc.tierHost}}, nil)
 					task.Tier = "agy-work"
 				}
 				if _, err := s.toolTaskPlan(ctx, "host-chat", readonlyTaskArgs(t, task)); err != nil {
@@ -165,7 +142,7 @@ func TestAgentStartHost(t *testing.T) {
 			s, f := newTaskServiceOn(t, st)
 			f.launcherList = tc.launchers
 			if tc.usePreset {
-				putTierProfiles(t, s, "economy", map[string]ModelTier{"agy-work": {Launcher: "agy", Host: new(proto.EngineHerdr)}}, nil)
+				putTierProfiles(t, s, "economy", map[string]models.ModelTier{"agy-work": {Launcher: "agy", Host: new(proto.EngineHerdr)}}, nil)
 			}
 			if tc.away {
 				f.refuseHost = map[string]error{proto.HostAgy: companionAwayErr}

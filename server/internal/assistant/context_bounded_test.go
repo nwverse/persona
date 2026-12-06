@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -7,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -43,11 +46,11 @@ func oversizedSnapshot(now time.Time, lookup string) prompts.Snapshot {
 		s.Chats.Other = append(s.Chats.Other, prompts.SnapshotChat{Name: fmt.Sprintf("普通闲聊群 %03d", i), Unread: 9})
 	}
 	s.ModelProfile = &prompts.SnapshotProfile{ID: "performance", Name: "Performance", Lookup: lookup}
-	for i := range maxModelTiers {
+	for i := range models.MaxModelTiers {
 		tier := prompts.SnapshotTier{Name: fmt.Sprintf("tier-%02d", i), Launcher: "launcher-gateway", Model: fmt.Sprintf("provider/model-name-%02d", i),
-			Effort: "high", Speed: "fast", PermissionMode: "acceptEdits", More: maxTierCandidates - 1,
-			Description: strings.Repeat("适合这一类活的用途说明", modelTierAbout/11+1)[:modelTierAbout*3]}
-		for j := range maxTierAliases {
+			Effort: "high", Speed: "fast", PermissionMode: "acceptEdits", More: models.MaxTierCandidates - 1,
+			Description: strings.Repeat("适合这一类活的用途说明", models.ModelTierAbout/11+1)[:models.ModelTierAbout*3]}
+		for j := range models.MaxTierAliases {
 			tier.Aliases = append(tier.Aliases, fmt.Sprintf("old-name-%02d-%d", i, j))
 		}
 		s.ModelProfile.Tiers = append(s.ModelProfile.Tiers, tier)
@@ -87,7 +90,7 @@ func TestSnapshotBoundsAmbientDetail(t *testing.T) {
 		"  - 完成未看：300 个，agents_list state=unread 查；其中停在等用户决定的：停在你决定上的重构 0（build-2，session_id=a0000000）：等你定：先拆表还是先迁数据；停在你决定上的重构 1",
 		"等你定：要不要回滚昨晚的发布",
 		"  - 做完的（24 小时内）：300 个，agents_list state=done 查",
-		"- 模型档位：Performance (performance)；Agent 预设（agent_start / task_plan 的 tier）：tier-00、tier-01、",
+		"- 模型档位：Performance (performance)；预设是快捷方式；每台电脑能跑什么用 a2a_sessions 或 machines_list 查：tier-00、tier-01、",
 		"tier-11（各预设的用途和配置没列在这里，挑预设前先用 model_profiles_list 查）",
 		"- 飞书未读会话 203 个",
 		"  - @我：发布群 0（3 条）：@你：第 0 版今天能发吗；发布群 1（3 条）：@你：第 1 版今天能发吗；发布群 2（3 条）",
@@ -124,7 +127,7 @@ func TestSnapshotKeepsTierPurposesWithoutALookup(t *testing.T) {
 			t.Errorf("missing %q:\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "适合这一类活的用途说明"); n < maxModelTiers*(modelTierAbout/11) {
+	if n := strings.Count(got, "适合这一类活的用途说明"); n < models.MaxModelTiers*(models.ModelTierAbout/11) {
 		t.Errorf("%d tier descriptions' worth of text stayed, want every tier's:\n%s", n, got)
 	}
 	for _, unwanted := range []string{"做完没看的任务", "一天内做完的任务", "session_id=f0", "普通闲聊群", "model_profiles_list 查", "model_profile_get 查"} {
@@ -185,13 +188,13 @@ func boundedService(t *testing.T) (*Service, *downStore) {
 	st := &downStore{memStore: &memStore{}}
 	s := newServiceOn(t, f, st)
 	ctx := context.Background()
-	profiles := modelProfiles{Revision: 1, Profiles: []ModelProfile{{ID: "performance", Name: "Performance", Tiers: map[string]ModelTier{
+	profiles := models.ModelProfiles{Revision: 1, Profiles: []models.ModelProfile{{ID: "performance", Name: "Performance", Tiers: map[string]models.ModelTier{
 		"review": {Launcher: "gw", Model: "gw/model-x", Effort: "high", Description: "Code review and design"},
 		"dev":    {Launcher: "claude", Description: "Development and debugging"}}}}}
-	if err := st.PutSetting(ctx, modelProfilesKey, profiles); err != nil {
+	if err := st.PutSetting(ctx, models.ModelProfilesKey, profiles); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.PutSetting(ctx, modelProfileStateKey, modelProfileState{Active: "performance"}); err != nil {
+	if err := st.PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: "performance"}); err != nil {
 		t.Fatal(err)
 	}
 	s.live.mu.Lock()
@@ -271,7 +274,7 @@ func TestContextTiersByToolList(t *testing.T) {
 	s, st := boundedService(t)
 	ctx := context.Background()
 	main := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "main"}).Text
-	short := "- 模型档位：Performance (performance)；Agent 预设（agent_start / task_plan 的 tier）：dev、review（各预设的用途和配置没列在这里，挑预设前先用 model_profiles_list 查）\n"
+	short := "- 模型档位：Performance (performance)；预设是快捷方式；每台电脑能跑什么用 a2a_sessions 或 machines_list 查：dev、review（各预设的用途和配置没列在这里，挑预设前先用 model_profiles_list 查）\n"
 	if !strings.Contains(main, short) {
 		t.Errorf("the main conversation's profile line, want %q:\n%s", short, main)
 	}
@@ -281,12 +284,12 @@ func TestContextTiersByToolList(t *testing.T) {
 		}
 	}
 	round := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "back"}).Text
-	whole := "- 模型档位：Performance (performance)；Agent 预设（agent_start / task_plan 的 tier）：dev = claude · 默认模型（Development and debugging）；review = gw · gw/model-x · high（Code review and design）\n"
+	whole := "- 模型档位：Performance (performance)；预设是快捷方式；每台电脑能跑什么用 a2a_sessions 或 machines_list 查：dev = claude · 默认模型（Development and debugging）；review = gw · gw/model-x · high（Code review and design）\n"
 	if !strings.Contains(round, whole) {
 		t.Errorf("the background supervisor's profile line, want %q:\n%s", whole, round)
 	}
 	// No profile in use, so no tiers to look up: the conversation's tool list is not read for the message.
-	if err := st.PutSetting(ctx, modelProfileStateKey, modelProfileState{}); err != nil {
+	if err := st.PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{}); err != nil {
 		t.Fatal(err)
 	}
 	none := s.contextSnapshot(ctx, "", false, func() string {

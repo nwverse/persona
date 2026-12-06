@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -133,6 +134,8 @@ type Host interface {
 	DayRecap() DayRecapPort
 	Prompts() PromptPort
 	WeeklyReview() WeeklyReviewPort
+	// OwnerUtterances is the queue of the owner's own words and its triage (owner_utterances.go): built-in modules only.
+	OwnerUtterances() OwnerUtterancePort
 }
 
 // FullDeviceRequest reports whether the hub relayed a request with full device credentials. An omitted role is
@@ -158,8 +161,9 @@ type Setting struct {
 	// Check reads a proposed value: the value to store, nil for JSON null (back to the default), or an error that
 	// tells the model what is allowed.
 	Check func(proposed json.RawMessage) (json.RawMessage, error)
-	// Describe is a value in force (Value's) on one line, for the before / after approval card.
-	Describe func(value json.RawMessage) string
+	// Describe is a value in force (Value's) on one line, for the before / after approval card, in lang: the language
+	// the card is shown in, an i18n code (en, zh-Hans, ja). A module words it through its Host's Prompts().Translate.
+	Describe func(value json.RawMessage, lang string) string
 }
 
 // ScheduleFacts is a module's part in the facts a scheduled routine with facts on opens with (the briefing). The core
@@ -195,9 +199,44 @@ type WaitRules interface {
 // the built-in modules' flags unless the modules setting switches it off, so a client that gates one on the hello
 // (docs/architecture/core-and-modules.md "Hub flags") keeps it on by default and the owner can turn it off from the
 // hub. An id leaves this list in the PR that gives the module a server half with its own feature
-// (internal/modules/all checks that no built-in module is listed).
+// (internal/modules/all checks that no built-in module is listed), and joins it when its server half moves to a module
+// of another id: knowledge-ui, the knowledge pages Android gates, whose history import is knowledge-history (#16266).
 func ClientModules() []string {
-	return []string{"glasses"}
+	return []string{"glasses", "knowledge-ui"}
+}
+
+// FullEditionClientModules are the client-only modules (ClientModules) whose flag Persona Core alone
+// (persona_core_only) does not announce, as it never did while a built-in module announced it: knowledge-ui, whose
+// flag came from the history import module until #16266. Whether the knowledge pages are core on every client is a
+// separate decision; until it is made, a core-only hub's hello is what it was.
+func FullEditionClientModules() []string {
+	return []string{"knowledge-ui"}
+}
+
+// ImpliedOff are, by module id, the modules the modules setting switches off with it: one whose server half moved to a
+// module of its own id keeps switching that half off, so an owner's disabled list written before the move means what
+// it meant (knowledge-ui and its history import, #16266). Only the host adds to it.
+func ImpliedOff() map[string][]string {
+	return map[string][]string{"knowledge-ui": {"knowledge-history"}}
+}
+
+// WithImpliedOff is off with every module ImpliedOff switches off with one of it added after off's own, each id once.
+func WithImpliedOff(off []string) []string {
+	out := make([]string, 0, len(off))
+	for _, id := range off {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	implied := ImpliedOff()
+	for _, id := range off {
+		for _, also := range implied[id] {
+			if !slices.Contains(out, also) {
+				out = append(out, also)
+			}
+		}
+	}
+	return out
 }
 
 // OptInModules are the ids of the built-in modules that are off until the owner turns them on: the modules setting

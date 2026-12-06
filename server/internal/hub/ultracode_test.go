@@ -12,9 +12,101 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+func TestSessionModesHonorsRowCapability(t *testing.T) {
+	unsupported, supported := false, true
+	noModes := &proto.SessionCapabilities{Modes: &unsupported}
+	noModel := &proto.SessionCapabilities{Modes: &unsupported, Model: &unsupported}
+	withModel := &proto.SessionCapabilities{Modes: &unsupported, Model: &supported}
+	for _, tc := range []struct {
+		name, body           string
+		caps                 *proto.SessionCapabilities
+		efforts              []string
+		missingRow, oldNode  bool
+		wantMethod, wantCode string
+	}{
+		{name: "model supported", caps: withModel, body: `{"model":"opus"}`, wantMethod: "session.modes"},
+		{name: "empty permission with supported model", caps: withModel, body: `{"permission_mode":"","model":"opus"}`, wantMethod: "session.modes"},
+		{name: "empty permission only", caps: noModes, body: `{"permission_mode":""}`, wantMethod: "session.modes"},
+		{name: "effort via model support", caps: withModel, body: `{"effort":"high"}`, wantMethod: "session.modes"},
+		{name: "permission list leaves value validation to node",
+			caps: &proto.SessionCapabilities{Modes: &unsupported, PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault)},
+			body: `{"permission_mode":"bypassPermissions"}`, wantMethod: "session.modes"},
+		{name: "permission unsupported", caps: noModes, body: `{"permission_mode":"bypassPermissions"}`, wantCode: proto.CodeModesUnsupported},
+		{name: "effort unsupported with unknown model support", caps: noModes, body: `{"effort":"high"}`, wantCode: proto.CodeModesUnsupported},
+		{name: "effort unsupported with model disabled", caps: noModel, body: `{"effort":"high"}`, wantCode: proto.CodeModesUnsupported},
+		{name: "effort supported by advertised levels", caps: noModel, efforts: []string{"high"}, body: `{"effort":"high"}`, wantMethod: "session.modes"},
+		{name: "model disabled with modes enabled", caps: &proto.SessionCapabilities{Modes: &supported, Model: &unsupported},
+			body: `{"model":"opus"}`, wantCode: proto.CodeModesUnsupported},
+		{name: "some fields supported", caps: withModel, body: `{"permission_mode":"bypassPermissions","model":"opus"}`, wantMethod: "session.modes"},
+		{name: "all fields unsupported", caps: noModel, body: `{"permission_mode":"bypassPermissions","model":"opus","effort":"high"}`, wantCode: proto.CodeModesUnsupported},
+		{name: "no mode fields", caps: noModel, body: `{"from":"runtime-profile"}`, wantMethod: "session.modes"},
+		{name: "launcher bypasses row check", caps: noModes, body: `{"launcher":"runtime-profile","permission_mode":"bypassPermissions"}`, wantMethod: "session.modes"},
+		{name: "launcher requires node support", caps: noModes, oldNode: true,
+			body: `{"launcher":"runtime-profile","permission_mode":"bypassPermissions"}`, wantCode: proto.CodeNodeOutdated},
+		{name: "modes enabled", caps: &proto.SessionCapabilities{Modes: &supported}, body: `{"permission_mode":"bypassPermissions","effort":"high"}`, wantMethod: "session.modes"},
+		{name: "legacy row without modes", caps: &proto.SessionCapabilities{Model: &unsupported}, body: `{"model":"opus"}`, wantMethod: "session.modes"},
+		{name: "missing capabilities", body: `{"effort":"high"}`, wantMethod: "session.modes"},
+		{name: "missing row", missingRow: true, body: `{"effort":"high"}`, wantMethod: "session.modes"},
+		{name: "speed only", caps: noModes, body: `{"service_tier":"priority"}`, wantMethod: "session.speed"},
+		{name: "ultracode only", caps: noModes, body: `{"ultracode":true}`, wantMethod: "session.ultracode"},
+		{name: "combined request", caps: noModes, body: `{"effort":"high","ultracode":true}`, wantCode: proto.CodeModesUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHub(t)
+			var calls []string
+			var gotParams map[string]any
+			const id = "runtime-session-1"
+			modelsNode(t, h, MachineConfig{ID: "box"}, func(method string, p map[string]any) (any, error) {
+				calls = append(calls, method)
+				gotParams = p
+				return map[string]any{"ok": true}, nil
+			})
+			m := h.machineByID("box")
+			nodeCaps := []string{nodeproto.Sessions}
+			if !tc.oldNode {
+				nodeCaps = append(nodeCaps, nodeproto.LauncherSwitch)
+			}
+			m.mu.Lock()
+			m.info = proto.NodeInfo{Version: "test", Protocol: 1, Capabilities: nodeCaps}
+			m.mu.Unlock()
+			if !tc.missingRow {
+				setSessions(m, proto.Session{SessionID: id, Launcher: "runtime-profile", Capabilities: tc.caps, Efforts: tc.efforts})
+			}
+			w := modelsRequest(h, http.MethodPost, "/api/v1/sessions/box/"+id+"/modes", tc.body)
+			if tc.wantCode != "" {
+				var out struct {
+					Code      string `json:"code"`
+					Delivered string `json:"delivered"`
+				}
+				wantDelivered := ""
+				if tc.wantCode == proto.CodeModesUnsupported {
+					wantDelivered = "none"
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusConflict ||
+					out.Code != tc.wantCode || out.Delivered != wantDelivered || len(calls) != 0 {
+					t.Fatalf("response = %d %s, node calls = %v, want 409 %s with delivered %q and no calls", w.Code, w.Body, calls, tc.wantCode, wantDelivered)
+				}
+				return
+			}
+			if w.Code != http.StatusOK || len(calls) != 1 || calls[0] != tc.wantMethod {
+				t.Fatalf("response = %d %s, node calls = %v, want 200 and %s", w.Code, w.Body, calls, tc.wantMethod)
+			}
+			var wantParams map[string]any
+			if err := json.Unmarshal([]byte(tc.body), &wantParams); err != nil {
+				t.Fatal(err)
+			}
+			wantParams["session_id"] = id
+			if !reflect.DeepEqual(gotParams, wantParams) {
+				t.Fatalf("node params = %v, want %v", gotParams, wantParams)
+			}
+		})
+	}
+}
 
 func TestSessionModesSplitsUltracode(t *testing.T) {
 	for _, tt := range []struct {

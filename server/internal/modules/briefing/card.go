@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/botcard/overviewcard"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -118,6 +119,13 @@ func (runner *runner) briefCardWithHeader(f *modapi.BriefSnapshot, label, answer
 	// non-owner tail at BriefingWaits.MaxRows; all owner rows are written here. Later optional sections yield room.
 	briefFixedDirections(c, &plain, &room, f)
 	briefFixedDisabled(c, &plain, &room, f)
+	if len(f.SourceSync) > 0 {
+		text := sourceSyncText(f)
+		md := botcard.EscapeMarkdown(text)
+		c.Markdown(md)
+		plain = append(plain, text)
+		room.bytes, room.els = room.bytes-mdCost(md), room.els-1
+	}
 	// Everything through the fixed lists is required. If those lists alone exceed the old 1500-rune phone fallback,
 	// deliver them in full and omit only the optional sections below; clipping the combined string would cut owner rows.
 	requiredPlain := len(plain)
@@ -223,6 +231,14 @@ func (runner *runner) briefCardWithHeader(f *modapi.BriefSnapshot, label, answer
 		for _, line := range contribution.PlainLines() {
 			c.Note(line)
 			plain = append(plain, line)
+		}
+	}
+
+	if f.Overview != nil {
+		var extra string
+		c, extra = overviewcard.Append(c, *f.Overview, l, f.Web, f.OverviewCharts)
+		if extra != "" {
+			plain = append(plain, extra)
 		}
 	}
 

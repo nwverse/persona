@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,11 +35,24 @@ func (s *Service) memoryDreamLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			run, cancel := context.WithTimeout(ctx, 90*time.Second)
-			s.memoryDream(run)
-			cancel()
+			s.memoryDreamTick(ctx)
 		}
 	}
+}
+
+// memoryDreamTick runs both daily dreaming passes independently with separate timeout budgets
+// and separate durable progress keys, so an early return in main-chat memory dreaming (e.g.
+// no new main-session user text) never blocks communication_style distillation.
+func (s *Service) memoryDreamTick(ctx context.Context) {
+	run, cancel := context.WithTimeout(ctx, 90*time.Second)
+	s.memoryDream(run)
+	cancel()
+	if ctx.Err() != nil {
+		return
+	}
+	styleRun, styleCancel := context.WithTimeout(ctx, memoryDreamStyleTimeout)
+	s.memoryDreamStyle(styleRun)
+	styleCancel()
 }
 
 // memoryDreamingOn reports the effective memory dreaming switch: an explicit saved setting wins,
@@ -123,8 +137,14 @@ func (s *Service) memoryDream(ctx context.Context) {
 	}
 	messages, seq := memoryDreamMessages(page.Items, progress.Seq)
 	if len(messages) == 0 {
+		// Only trace a transcript the node actually returned. Leave the daily attempt time and checkpoint alone
+		// so new input on the next poll is eligible right away.
+		if (page.Items != nil || page.History != "") && ctx.Err() == nil && !s.memoryDreamQuiet.Swap(true) {
+			s.logf("memory dreaming: skipped (no new user text in the recent conversation window)")
+		}
 		return
 	}
+	s.memoryDreamQuiet.Store(false)
 
 	var snapshot struct {
 		Note  *string `json:"note"`
@@ -152,7 +172,7 @@ func (s *Service) memoryDream(ctx context.Context) {
 	var result struct {
 		Body string `json:"body"`
 	}
-	if err := s.purposeModel("kb").JSONMax(ctx, prompts.RenderMemoryDream(), string(input), 1800, &result); err != nil {
+	if err := s.models().PurposeModel("kb").JSONMax(ctx, prompts.RenderMemoryDream(), string(input), 1800, &result); err != nil {
 		if ctx.Err() == nil && !ai.IsPaused(err) {
 			s.logf("memory dreaming: model request failed")
 		}
@@ -201,7 +221,7 @@ func memoryDreamMessages(items []proto.Item, after int) ([]string, int) {
 		}
 		text := msg.Text
 		if len(text) > memoryDreamMessageBytes {
-			text = clipBytes(text, memoryDreamMessageBytes-len(memoryDreamExcerptSuffix)) + memoryDreamExcerptSuffix
+			text = knowledge.ClipBytes(text, memoryDreamMessageBytes-len(memoryDreamExcerptSuffix)) + memoryDreamExcerptSuffix
 		}
 		if it.Seq != groupSeq && (left <= 0 || len(text) > left) {
 			break

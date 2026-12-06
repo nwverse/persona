@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -8,35 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type taskHandoffTestHub struct {
-	*fakeHub
-	info      map[string]proto.NodeInfo
-	infoErr   error
-	infoWait  bool
-	infoCalls []string
-}
-
-func (h *taskHandoffTestHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
-	if p.Method == "node.info" {
-		h.mu.Lock()
-		h.infoCalls = append(h.infoCalls, p.Device)
-		h.mu.Unlock()
-		if h.infoWait {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		}
-		if h.infoErr != nil {
-			return nil, h.infoErr
-		}
-		return json.Marshal(h.info[p.Device])
-	}
-	return h.fakeHub.DeviceCall(ctx, p)
-}
 
 func taskHandoffTestFixture(t *testing.T, agent string) (*Service, *fakeHub, *taskHandoffTestHub) {
 	t.Helper()
@@ -69,20 +47,6 @@ func taskHandoffTestCall(t *testing.T, s *Service, f *fakeHub, tool string, args
 	waitFor(t, "the handed-off Agent", func() bool { return len(startsOf(f)) == 1 })
 	waitFor(t, "the dispatch to finish", func() bool { return s.taskStarting.Load() == 0 })
 	return startsOf(f)[0]["prompt"].(string)
-}
-
-func taskHandoffTestExecutable(t *testing.T, prompt string) string {
-	t.Helper()
-	for _, line := range strings.Split(prompt, "\n") {
-		if value, ok := strings.CutPrefix(line, "Executable (JSON string, decode as a path and quote for your terminal's shell): "); ok {
-			var path string
-			if err := json.Unmarshal([]byte(value), &path); err != nil {
-				t.Fatalf("invalid executable data %q: %v", value, err)
-			}
-			return path
-		}
-	}
-	return ""
 }
 
 func assertScopedHandoff(t *testing.T, prompt string) {
@@ -259,13 +223,6 @@ func taskHandoffTestFleet(s *Service, exe string) {
 	s.devs = d
 }
 
-// nodeInfoAsked is the machines node.info was asked of, in order.
-func (h *taskHandoffTestHub) nodeInfoAsked() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return append([]string(nil), h.infoCalls...)
-}
-
 // A node.info that answers later than the hint may wait no longer drops the terminal entry (#14446). A node works
 // node.info out whole, Claude Code's version from an interactive login shell included, so a computer whose shell takes
 // seconds to start never answered within that second. The executable the node named when its connection began, as
@@ -304,7 +261,7 @@ func TestTaskHandoffExecutableSources(t *testing.T) {
 		entry func(s *Service, machine string) prompts.TaskHandoff
 	}{
 		{"start", func(s *Service, machine string) prompts.TaskHandoff {
-			return s.taskEntry(ctx, machine, startAgent{agent: "codex", source: "zshrc"})
+			return s.taskEntry(ctx, machine, models.StartAgent{Agent: "codex", Source: "zshrc"})
 		}},
 		{"adopted", func(s *Service, machine string) prompts.TaskHandoff {
 			return s.adoptedTaskEntry(ctx, machine, proto.Session{Agent: "codex"})
@@ -352,7 +309,7 @@ func TestTaskHandoffUsesFinalDetourFamilyAndMachine(t *testing.T) {
 				"l4": {Executable: "/wrong/personad"}, "server": {Executable: "/actual node/persona-node"},
 			}}
 			s.hub = h
-			s.healthRound(context.Background(), true)
+			s.models().HealthRound(context.Background(), true)
 			args := json.RawMessage(`{"machine":"l4","cwd":"/home/me/code/app","prompt":"Inspect the regression"}`)
 			if tool == "task_plan" {
 				args = json.RawMessage(`{"tasks":[{"title":"Inspect","machine":"l4","cwd":"/home/me/code/app","prompt":"Inspect the regression","role":"worker","machine_policy":"flexible","user_requested":true}]}`)
@@ -401,7 +358,7 @@ func TestTaskHandoffDetourIncludesLegacyWorkMachine(t *testing.T) {
 	}
 	h := &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{"server": {Executable: "/work/persona-node"}}}
 	s.hub = h
-	s.healthRound(context.Background(), true)
+	s.models().HealthRound(context.Background(), true)
 	delegationMachineTrust(t, s, "server", "work")
 	prompt := taskHandoffTestCall(t, s, f, "agent_start", json.RawMessage(`{"machine":"l4","cwd":"/home/me/code/app","prompt":"Inspect the regression"}`))
 	if machines := taskStartMachines(f); len(machines) != 1 || machines[0] != "server" {
@@ -489,9 +446,9 @@ func TestTaskHandoffLastSeenLauncherRetainsSource(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			s, f, h := taskHandoffTestFixture(t, "codex")
 			f.launcherList = nil
-			s.models.zshrcMu.Lock()
-			s.models.zshrc = map[string][]proto.Launcher{"box": {{Name: "test-runner", Agent: "codex", Source: source}}}
-			s.models.zshrcMu.Unlock()
+			s.models().ModelsConfigState().ZshrcMu.Lock()
+			s.models().ModelsConfigState().Zshrc = map[string][]proto.Launcher{"box": {{Name: "test-runner", Agent: "codex", Source: source}}}
+			s.models().ModelsConfigState().ZshrcMu.Unlock()
 			prompt := taskHandoffTestStart(t, s, f, "agent_start")
 			if (source == "path") != (taskHandoffTestExecutable(t, prompt) == h.info["box"].Executable) ||
 				(source == "paseo") != strings.Contains(prompt, "use `task_spawn`") {
@@ -506,7 +463,7 @@ func TestTaskHandoffLastSeenLauncherRetainsSource(t *testing.T) {
 
 func TestTaskHandoffManagedAgyKeepsRuntimeBoundary(t *testing.T) {
 	s, f, h := taskHandoffTestFixture(t, "agy")
-	ctx := withManagedSnapshot(context.Background(), []storedLauncher{{Name: "test-runner", Agent: "agy"}})
+	ctx := models.WithManagedSnapshot(context.Background(), []models.StoredLauncher{{Name: "test-runner", Agent: "agy"}})
 	if _, err := s.runTool(ctx, "server", "conv1", "agent_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"Inspect the regression"}`)); err != nil {
 		t.Fatal(err)
 	}

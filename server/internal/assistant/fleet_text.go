@@ -1,11 +1,14 @@
 package assistant
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -185,11 +188,14 @@ func workLogLine(sess proto.Session) string {
 }
 
 // claudeLiveTexts are what the node says about a Claude session outside Persona's terminals (proto/claudelive.go),
-// with their keys. The pre-#5965 attention sentence stays as an alias so an older node is still localized (#5965).
+// with their keys. The pre-#5965 attention sentence and the pre-#22853 agy terminal sentence stay as aliases so an older
+// node is still localized.
 var claudeLiveTexts = map[string]string{
 	proto.ReadOnlyClaudeBg:                  "read_only_claude_bg",
 	proto.ReadOnlyClaudeNoInbox:             "read_only_claude_no_inbox",
 	proto.ReadOnlyClaudeInbox:               "read_only_claude_inbox",
+	proto.ReadOnlyAgyTerminal:               "read_only_agy_terminal",
+	proto.ReadOnlyAgyTerminalBefore22853:    "read_only_agy_terminal",
 	proto.AttentionClaudeComputer:           "attention_claude_computer",
 	proto.AttentionClaudeComputerBefore5965: "attention_claude_computer",
 	proto.AttentionClaudeDesktopComputer:    "attention_claude_desktop_computer",
@@ -267,4 +273,24 @@ func startErrorText(l i18n.Lang, machine string, s proto.Session) string {
 		return text
 	}
 	return s.StartError
+}
+
+// startFailureText is why an agent did not start on machine, for the task it was for: the hub's sentence in the
+// user's language for a coded refusal (a launcher the new terminal tab cannot run, #1642), else err's own text.
+func (s *Service) startFailureText(ctx context.Context, machine string, err error) string {
+	code, args := models.CodedStartRefusal(err)
+	if code == proto.CodeStartOutcomeUnknown || code == proto.CodeStartIdempotencyExpired {
+		return i18n.T(s.lang(ctx), "assistant-tasks.start_outcome_unknown")
+	}
+	var checkout taskCheckoutRefusal
+	if code == proto.CodeCheckoutDirty && errors.As(err, &checkout) {
+		return checkout.Text(s.lang(ctx))
+	}
+	if code == "" {
+		if text := s.linkFailureText(ctx, machine, err); text != "" { // machine busy or link down (#7511)
+			return text
+		}
+		return err.Error()
+	}
+	return startErrorText(s.lang(ctx), s.machineName(machine), proto.Session{StartError: err.Error(), StartErrorCode: code, StartErrorArgs: args})
 }

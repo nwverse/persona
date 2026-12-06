@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -169,8 +170,8 @@ func (s *Service) deletedConversation(ctx context.Context, machine, id string) (
 }
 
 func (s *Service) conversationAvailable(ctx context.Context, machine, id string) error {
-	if id == "" {
-		return nil
+	if err := webbundlereview.CheckSessions(id); err != nil || id == "" {
+		return err
 	}
 	_, deleted, err := s.deletedConversation(ctx, machine, id)
 	if err != nil {
@@ -194,6 +195,7 @@ func (s *Service) deletedRow(ctx context.Context, row deletedConversation) proto
 func (s *Service) deletionRows(ctx context.Context, machine string, list []proto.Session, complete bool) []proto.Session {
 	rows, err := s.deletedConversationsSnapshot(ctx)
 	if err != nil {
+		rejectTodoListCache(ctx)
 		// Do not expose assistant history while its deletion ledger is unreadable.
 		kept := list[:0]
 		for _, row := range list {
@@ -278,6 +280,11 @@ func (s *Service) deletionRows(ctx context.Context, machine string, list []proto
 }
 
 func (s *Service) deleteConversation(ctx context.Context, machine, id string) error {
+	if s.isLeader(ctx, id) {
+		if err := s.repairDirectionLeaders(ctx); err != nil {
+			return err
+		}
+	}
 	// Writes still out on a node for it come back first, with no lock held (conversation_inflight.go).
 	s.conversationsOut.drain(ctx, id, conversationDeleteDrain)
 	// Main replacement and sending cannot race the eligibility check and commit.
@@ -346,11 +353,26 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 	if responsible {
 		return &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.tasks_active")}
 	}
+	row := deletedConversation{Machine: machine, ID: id, Space: spaceOf(c), At: time.Now().UTC()}
+	if err := s.commitConversationDeletion(ctx, row); err != nil {
+		return err
+	}
+	s.directionTreeSoon()
+	return s.finishDeletedConversation(ctx, machine, id)
+}
+
+// A pin racing with deletion must either protect this chat or see its tombstone.
+func (s *Service) commitConversationDeletion(ctx context.Context, row deletedConversation) error {
+	s.prefs.change.Lock()
+	defer s.prefs.change.Unlock()
+	machine, id := row.Machine, row.ID
+	if s.isLeader(ctx, id) {
+		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.lead_protected")}
+	}
 	st := s.store()
 	if st == nil {
 		return errors.New("no database")
 	}
-	row := deletedConversation{Machine: machine, ID: id, Space: spaceOf(c), At: time.Now().UTC()}
 	if durable, ok := st.(durableConversationDeletions); ok {
 		raw, err := json.Marshal(row)
 		if err != nil {
@@ -368,7 +390,7 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 			}
 			s.pageChanged(page, pageContent)
 		}
-		return s.finishDeletedConversation(ctx, machine, id)
+		return nil
 	}
 	b := &s.deletedConversations
 	b.mu.Lock()
@@ -387,7 +409,7 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 	}
 	b.rows, b.loaded, b.loadedAt = next, true, b.clock()
 	b.mu.Unlock()
-	return s.finishDeletedConversation(ctx, machine, id)
+	return nil
 }
 
 func (s *Service) conversationDeleteRoutes() {
@@ -525,6 +547,10 @@ func conversationWrite(method string) bool {
 // Check every referenced identity: a resume may name both a new session id and
 // the old transcript it would copy, and neither may bypass a tombstone.
 func (s *Service) conversationParamsAvailable(ctx context.Context, machine string, params any) error {
+	ids := assistantwire.ConversationParamIDs(params)
+	if err := webbundlereview.CheckSessions(ids[:]...); err != nil {
+		return err
+	}
 	var err error
 	if _, durable := s.store().(durableConversationDeletions); !durable {
 		b := &s.deletedConversations
@@ -536,7 +562,6 @@ func (s *Service) conversationParamsAvailable(ctx context.Context, machine strin
 			return nil
 		}
 	}
-	ids := conversationParamIDs(params)
 	for _, id := range ids {
 		if id == "" {
 			continue

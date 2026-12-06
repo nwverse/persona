@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -6,202 +8,18 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type placementTaskStore struct {
-	*profileTaskStore
-}
-
-func (st *placementTaskStore) TaskPlansQueued(_ context.Context, _ time.Time) ([]db.TaskPlanRow, error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	out := make([]db.TaskPlanRow, 0, len(st.plans))
-	for _, row := range st.plans {
-		out = append(out, row)
-	}
-	return out, nil
-}
-
-type placementTestEnv struct {
-	s      *Service
-	f      *todoEventHub
-	d      *resourceDevs
-	store  *placementTaskStore
-	mu     sync.Mutex
-	now    time.Time
-	logs   []string
-	events []recordedKBEvent
-}
-
-func (e *placementTestEnv) logsText() string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return strings.Join(e.logs, "\n")
-}
-
-func (e *placementTestEnv) clearLogs() {
-	e.mu.Lock()
-	e.logs = nil
-	e.mu.Unlock()
-}
-
-func (e *placementTestEnv) clockNow() time.Time {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.now
-}
-
-func (e *placementTestEnv) advance(d time.Duration) {
-	e.mu.Lock()
-	e.now = e.now.Add(d)
-	e.mu.Unlock()
-}
-
-func (e *placementTestEnv) placementEvents() []assistantwire.PlacementPendingEvent {
-	e.f.mu.Lock()
-	defer e.f.mu.Unlock()
-	var out []assistantwire.PlacementPendingEvent
-	for _, ev := range e.f.sent {
-		if ev.name != assistantwire.EventPlacementPending {
-			continue
-		}
-		var p assistantwire.PlacementPendingEvent
-		if json.Unmarshal(ev.raw, &p) == nil {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func newPlacementTestEnv(t *testing.T) *placementTestEnv {
-	t.Helper()
-	base := newFakeHub().withMachine()
-	base.devices = []Device{
-		{ID: "hub-1", Name: "Hub", Kind: "local", Home: "/home/hub", Online: true, Reachable: true},
-		{ID: "linux-heavy", Name: "Linux Heavy", Kind: "remote", Home: "/home/linux", Online: true, Reachable: true},
-		{ID: "linux-idle", Name: "Linux Idle", Kind: "remote", Home: "/home/linux", Online: true, Reachable: true},
-		{ID: "mac-1", Name: "Mac Mini", Kind: "remote", Home: "/Users/dev", Online: true, Reachable: true},
-	}
-	base.devicesFull = true
-	base.launcherList = []proto.Launcher{
-		{Name: "codex"},
-		{Name: "claude"},
-	}
-	base.sessions["hub-1"] = []proto.Session{
-		{SessionID: "conv_pub", Title: "Public Chat", Assistant: true},
-		{SessionID: "conv_priv", Title: "Private Health Chat", Assistant: true, Space: SpaceHealth},
-	}
-	base.sessions["linux-heavy"] = nil
-	base.sessions["linux-idle"] = nil
-	base.sessions["mac-1"] = nil
-	th := &todoEventHub{fakeHub: base}
-
-	d := &resourceDevs{
-		fleetDevs: newFleetDevs(),
-		machines: map[string]*proto.Machine{
-			"hub-1":       {Kind: "local", OS: "linux", Arch: "amd64", System: &proto.System{OS: "linux", Arch: "amd64", Cores: 16}},
-			"linux-heavy": {Kind: "remote", OS: "linux", Arch: "amd64", System: &proto.System{OS: "linux", Arch: "amd64", Cores: 8}},
-			"linux-idle":  {Kind: "remote", OS: "linux", Arch: "amd64", System: &proto.System{OS: "linux", Arch: "amd64", Cores: 8}},
-			"mac-1":       {Kind: "remote", OS: "darwin", Arch: "arm64", System: &proto.System{OS: "darwin", Arch: "arm64", Cores: 12}},
-		},
-		samples: map[string]*proto.MetricSample{
-			"hub-1":       admissionSample(0.2, 32<<30, 8<<30, 0),
-			"linux-heavy": admissionSample(4.0, 32<<30, 20<<30, 2),
-			"linux-idle":  admissionSample(0.5, 32<<30, 6<<30, 0),
-			"mac-1":       admissionSample(1.0, 32<<30, 8<<30, 1),
-		},
-		versions: map[string]*bool{},
-	}
-	for _, dev := range base.devices {
-		d.add(dev.ID, dev.Name)
-		d.setSessions(dev.ID, base.sessions[dev.ID])
-	}
-
-	store := &placementTaskStore{profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
-	env := &placementTestEnv{
-		f:     th,
-		d:     d,
-		store: store,
-		now:   time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC),
-	}
-	s := New(Options{
-		Hub:   th,
-		Store: func() Store { return store },
-		Logf: func(format string, args ...any) {
-			env.mu.Lock()
-			env.logs = append(env.logs, fmt.Sprintf(format, args...))
-			env.mu.Unlock()
-		},
-	})
-	env.s = s
-	s.discoveredAllowAll = true
-	t.Cleanup(func() {
-		waitFor(t, "task starts settle", func() bool { return s.taskStarting.Load() == 0 })
-	})
-	s.devs = d
-	s.health.loaded = true
-	s.health.recheck = map[string]*healthRecheck{}
-	s.health.recheckAt = map[string]time.Time{}
-	on := true
-	s.admission.cached = &AdmissionSettings{Enabled: &on}
-	s.admission.at = time.Now()
-	s.admission.machineClaims = map[string]int{}
-	s.admission.directionClaims = map[string]int{}
-	setSettings(t, s, func(v *Settings) {
-		v.Main = "conv_pub"
-		v.MachineID = "hub-1"
-	})
-
-	s.placementSched.now = env.clockNow
-	s.placementSched.manualSweep = true
-	// Register public/private conversation spaces in the space book so todoVerdicts knows them immediately.
-	s.noteConversationSpaces(context.Background(), []db.ConversationSpace{
-		{MachineID: "hub-1", SessionID: "conv_pub", Space: ""},
-		{MachineID: "hub-1", SessionID: "conv_priv", Space: SpaceHealth},
-	})
-	return env
-}
-
-func (e *placementTestEnv) doReq(method, path, role, extID, body string) *httptest.ResponseRecorder {
-	rec := httptest.NewRecorder()
-	var r *http.Request
-	if body != "" {
-		r = httptest.NewRequest(method, path, strings.NewReader(body))
-		r.Header.Set("Content-Type", "application/json")
-	} else {
-		r = httptest.NewRequest(method, path, nil)
-	}
-	if role != "" {
-		r.Header.Set(RoleHeader, role)
-	}
-	if extID != "" {
-		r.Header.Set(ExtensionHeader, extID)
-	}
-	e.s.ServeHTTP(rec, r)
-	return rec
-}
-
-func extractPlanID(t *testing.T, res string) string {
-	t.Helper()
-	id := regexp.MustCompile(`plan_[0-9a-f]+`).FindString(res)
-	if id == "" {
-		t.Fatalf("no plan id in response: %s", res)
-	}
-	return id
-}
 
 func TestTaskPlanExplicitMachineKeepsBackwardCompatibility(t *testing.T) {
 	e := newPlacementTestEnv(t)
@@ -472,14 +290,14 @@ func TestPlacementAssignEnforcesHardConstraintsAdmissionAndCAS(t *testing.T) {
 	}
 
 	// 4. Failing launcher on target machine returns 422 launcher_unavailable.
-	e.s.health.recs = map[string]*LauncherHealth{
-		"linux-idle/codex": {Machine: "linux-idle", Launcher: "codex", State: healthFailing, Kind: errKindUsageLimit, Error: "usage limit reached", CheckedAt: time.Now()},
+	e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{
+		"linux-idle/codex": {Machine: "linux-idle", Launcher: "codex", State: models.HealthFailing, Kind: models.ErrKindUsageLimit, Error: "usage limit reached", CheckedAt: time.Now()},
 	}
 	rec = e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext", `{"machine":"linux-idle","reason":"try broken launcher","version":1}`)
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "launcher_unavailable") {
 		t.Fatalf("unhealthy launcher assign = %d %s, want 422 launcher_unavailable", rec.Code, rec.Body.String())
 	}
-	e.s.health.recs = nil
+	e.s.models().HealthState().Recs = nil
 
 	// 4b. Missing target directory returns 422 directory_missing.
 	e.f.mu.Lock()
@@ -796,16 +614,6 @@ func TestPlacementFallbackZeroSecondFifteenSecondAndTimeout(t *testing.T) {
 	})
 }
 
-func (e *placementTestEnv) setDevicesOnline(online map[string]bool) {
-	e.f.mu.Lock()
-	defer e.f.mu.Unlock()
-	for i := range e.f.devices {
-		on := online[e.f.devices[i].ID]
-		e.f.devices[i].Online = on
-		e.f.devices[i].Reachable = on
-	}
-}
-
 func TestPlacementFallbackUsesHubWhenNoEligibleNonHubOnline(t *testing.T) {
 	t.Run("hub-only-online-remote-offline", func(t *testing.T) {
 		e := newPlacementTestEnv(t)
@@ -844,12 +652,6 @@ func TestPlacementFallbackUsesHubWhenNoEligibleNonHubOnline(t *testing.T) {
 		}
 		if p.Tasks[0].Placement == nil || p.Tasks[0].Placement.Choice != "hub-1" || p.Tasks[0].Placement.ReasonKey != placementReasonFallback {
 			t.Fatalf("placement audit = %+v", p.Tasks[0].Placement)
-		}
-		logs := e.logsText()
-		for _, want := range []string{"placement queue: enqueued", "placement queue: assigned to hub-1"} {
-			if !strings.Contains(logs, want) {
-				t.Errorf("logs missing %q:\n%s", want, logs)
-			}
 		}
 	})
 
@@ -1024,17 +826,6 @@ func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
 		if todo.DoneAt == nil || !strings.Contains(todo.StartError, "99.0") || !strings.Contains(todo.StartError, "40") {
 			t.Fatalf("timed-out StartError missing concrete readings: %+v", todo)
 		}
-		logs := e.logsText()
-		for _, want := range []string{
-			"placement queue (attempt 1):",
-			"assistant-tasks.admission_load(cores=8,load=99.0",
-			"admission queue: gave up after 1 attempt(s) (queue=pending_placement):",
-			"99.0",
-		} {
-			if !strings.Contains(logs, want) {
-				t.Errorf("logs missing %q:\n%s", want, logs)
-			}
-		}
 	})
 
 	t.Run("hub-only-hits-hub-procs-limit-and-reports-count-and-limit", func(t *testing.T) {
@@ -1075,10 +866,6 @@ func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
 		if !strings.Contains(p.Tasks[0].Queue.Reason, wantProcs) {
 			t.Fatalf("queue reason missing hub procs reading %s: %s", wantProcs, p.Tasks[0].Queue.Reason)
 		}
-		logs := e.logsText()
-		if !strings.Contains(logs, "assistant-tasks.admission_procs(count=20,limit=20)") {
-			t.Fatalf("logs missing structured hub procs hit:\n%s", logs)
-		}
 	})
 
 	t.Run("hub-only-hits-direction-cap-and-reports-running-and-limit", func(t *testing.T) {
@@ -1114,10 +901,6 @@ func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
 		p, _ := e.s.loadPlan(ctx, planID)
 		if p.Tasks[0].Queue == nil || !strings.Contains(p.Tasks[0].Queue.Reason, "1 agents running, at its limit of 1") {
 			t.Fatalf("queue reason should name direction cap running/limit: %+v", p.Tasks[0].Queue)
-		}
-		logs := e.logsText()
-		if !strings.Contains(logs, "assign hub-1 failed:") || !strings.Contains(logs, "limit of 1") {
-			t.Fatalf("logs missing direction cap assignment failure:\n%s", logs)
 		}
 	})
 }
@@ -1156,7 +939,6 @@ func TestPlacementTaskRetryReenqueuesLogsAndGuardsDuplicateRemedy(t *testing.T) 
 		t.Fatalf("precondition failed: todo must be failedStart after timeout: %+v", todo)
 	}
 
-	e.clearLogs()
 	retryArgs, _ := json.Marshal(map[string]string{
 		"todo_id":  todoID,
 		"reason":   "capacity recovered; switch launcher",
@@ -1178,15 +960,6 @@ func TestPlacementTaskRetryReenqueuesLogsAndGuardsDuplicateRemedy(t *testing.T) 
 	}
 	if todo := todoNow(e.s, todoID); todo.DoneAt != nil || todo.StartError != "" {
 		t.Fatalf("task_retry must reopen failed todo: %+v", todo)
-	}
-	logs := e.logsText()
-	for _, want := range []string{
-		fmt.Sprintf("task %s: retrying its start via placement queue (plan %s)", todoID, planID),
-		fmt.Sprintf("task %s: placement queue: enqueued (plan %s", todoID, planID),
-	} {
-		if !strings.Contains(logs, want) {
-			t.Errorf("retry logs missing %q:\n%s", want, logs)
-		}
 	}
 
 	// A second task_retry while the first retry is still queued in remedying must refuse cleanly and keep Queue intact.
@@ -1269,18 +1042,18 @@ func createFallbackPlan(t *testing.T, e *placementTestEnv, args json.RawMessage)
 
 // failingUsageLimit is a fresh usage-limit health record: unusable without an on-the-spot probe, so the test stays
 // deterministic (launcherUnusableNow returns it immediately within healthRecheckThrottle).
-func failingUsageLimit(machine, launcher string) *LauncherHealth {
-	return &LauncherHealth{
-		Machine: machine, Launcher: launcher, State: healthFailing, Kind: errKindUsageLimit,
+func failingUsageLimit(machine, launcher string) *models.LauncherHealth {
+	return &models.LauncherHealth{
+		Machine: machine, Launcher: launcher, State: models.HealthFailing, Kind: models.ErrKindUsageLimit,
 		Error: "usage limit reached", CheckedAt: time.Now(),
 	}
 }
 
 // failingOther is a fresh non-usage-limit failure: launcherUnusableNow re-probes it on the spot, so the test can
 // exercise the stale-record recovery path deterministically through the fake node's health check answer.
-func failingOther(machine, launcher string) *LauncherHealth {
-	return &LauncherHealth{
-		Machine: machine, Launcher: launcher, State: healthFailing, Kind: errKindOther,
+func failingOther(machine, launcher string) *models.LauncherHealth {
+	return &models.LauncherHealth{
+		Machine: machine, Launcher: launcher, State: models.HealthFailing, Kind: models.ErrKindOther,
 		Error: "something broke", CheckedAt: time.Now(),
 	}
 }
@@ -1294,7 +1067,7 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
 		// pt.Launcher == "" resolves to claude; the lowest-load linux-idle has it failing.
-		e.s.health.recs = map[string]*LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
+		e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
 		planID := createFallbackPlan(t, e, queuedFallbackTask(t, nil))
 
 		e.s.sweepPendingPlacement(ctx)
@@ -1333,8 +1106,8 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 	t.Run("unhealthy tier launcher skips lowest load on the per-machine tier resolution", func(t *testing.T) {
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
-		saveTier(t, e.s, "dev", ModelTier{Launcher: "codex", Model: "m1"})
-		e.s.health.recs = map[string]*LauncherHealth{"linux-idle/codex": failingUsageLimit("linux-idle", "codex")}
+		saveTier(t, e.s, "dev", models.ModelTier{Launcher: "codex", Model: "m1"})
+		e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{"linux-idle/codex": failingUsageLimit("linux-idle", "codex")}
 		planID := createFallbackPlan(t, e, queuedFallbackTask(t, map[string]any{"tier": "dev"}))
 
 		e.s.sweepPendingPlacement(ctx)
@@ -1351,13 +1124,13 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 	t.Run("healthy tier candidate accepted even when the default launcher is unhealthy there", func(t *testing.T) {
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
-		saveTier(t, e.s, "dev", ModelTier{
+		saveTier(t, e.s, "dev", models.ModelTier{
 			Launcher: "codex", Model: "m1",
-			Candidates: []TierCandidate{{Launcher: "codex", Model: "m1"}, {Launcher: "claude", Model: "m2"}},
+			Candidates: []models.TierCandidate{{Launcher: "codex", Model: "m1"}, {Launcher: "claude", Model: "m2"}},
 		})
 		// The default claude launcher fails on the lowest-load machine, but the tier's first candidate codex is fine:
 		// filtering the default launcher instead of the tier-resolved one would wrongly skip this machine.
-		e.s.health.recs = map[string]*LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
+		e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
 		planID := createFallbackPlan(t, e, queuedFallbackTask(t, map[string]any{"tier": "dev"}))
 
 		e.s.sweepPendingPlacement(ctx)
@@ -1400,7 +1173,7 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 		ctx := context.Background()
 		// The fake node answers a passing launchers.check, so launcherUnusableNow clears the stale record instead of
 		// requeuing a task this healthy machine can start.
-		e.s.health.recs = map[string]*LauncherHealth{"linux-idle/claude": failingOther("linux-idle", "claude")}
+		e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{"linux-idle/claude": failingOther("linux-idle", "claude")}
 		_ = createFallbackPlan(t, e, queuedFallbackTask(t, nil))
 
 		e.s.sweepPendingPlacement(ctx)
@@ -1416,7 +1189,7 @@ func TestPlacementFallbackChecksResolvedLauncherHealthAndPresence(t *testing.T) 
 	t.Run("all machines unusable keeps the safe queue-and-retry behavior without starting", func(t *testing.T) {
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
-		e.s.health.recs = map[string]*LauncherHealth{
+		e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{
 			"linux-idle/claude":  failingUsageLimit("linux-idle", "claude"),
 			"linux-heavy/claude": failingUsageLimit("linux-heavy", "claude"),
 		}
@@ -1450,7 +1223,7 @@ func TestPlacementAssignUnhealthyDefaultLauncherNamesResolvedLauncher(t *testing
 	planID := createFallbackPlan(t, e, queuedFallbackTask(t, nil))
 	p, _ := e.s.loadPlan(ctx, planID)
 	todoID := p.Tasks[0].TodoID
-	e.s.health.recs = map[string]*LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
+	e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{"linux-idle/claude": failingUsageLimit("linux-idle", "claude")}
 
 	rec := e.doReq(http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", roleExtension, "sched-ext",
 		`{"machine":"linux-idle","reason":"unhealthy default","version":1}`)

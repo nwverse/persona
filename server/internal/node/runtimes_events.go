@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -77,8 +78,27 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 		n.runtimeUsageWindows(h, params, time.Now())
 	case proto.EventModeSet:
 		var e proto.ModeSetEvent
-		if json.Unmarshal(params, &e) == nil && n.runtimes.owns(h, e.SessionID) && n.peer != nil {
-			_ = n.peer.Notify(proto.EventModeSet, params)
+		if json.Unmarshal(params, &e) == nil && n.runtimes.owns(h, e.SessionID) {
+			if pending, ok := h.takePendingPlanMode(e.SessionID); ok {
+				if !n.applyAgyPlanApprovedMode(h, e.SessionID, pending, e.To) {
+					return
+				}
+				if n.peer != nil && pending.actor != nil && e.From != e.To {
+					_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{
+						SessionID: e.SessionID,
+						From:      e.From,
+						To:        e.To,
+						Actor:     pending.actor,
+					})
+				}
+				return
+			}
+			if h.agent() == agyAgent {
+				return
+			}
+			if n.peer != nil {
+				_ = n.peer.Notify(proto.EventModeSet, params)
+			}
 		}
 	case "session.items":
 		var p struct {
@@ -106,6 +126,7 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 			raw := n.echoedRaw(p.SessionID, params, "items") // echo.go
 			raw = n.toolViews.attachRaw(p.SessionID, raw, "items", true)
 			raw = n.ttft.annotateRaw(p.SessionID, raw, "items", true)
+			raw = markTextLangRaw(raw, "items")
 			_ = n.peer.Notify("session.items", raw)
 		}
 	case "session.delta":
@@ -361,18 +382,29 @@ func (n *Node) runtimeWatch(h *runtimeConn, id string, since int) error {
 // interaction (one with an id the runtime chose or a tool call id) answers with code node_gone: the runtime asks the
 // next node with the same id.
 func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMessage) (any, error) {
+	// Decode interaction via RawMessage rather than embedding proto.Interaction:
+	// (*proto.Interaction).UnmarshalJSON (#19406) would otherwise promote onto an
+	// outer struct and silently drop sibling fields such as permission_mode.
 	var p struct {
-		Interaction struct {
-			proto.Interaction
-			PermissionMode string `json:"permission_mode"`
-		} `json:"interaction"`
+		Interaction json.RawMessage `json:"interaction"`
 		// TimeoutSeconds: how long the runtime waits at most (default: the hook timeout).
 		TimeoutSeconds int `json:"timeout_seconds"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, fmt.Errorf("bad interaction: %w", err)
 	}
-	ix := p.Interaction.Interaction
+	var ix proto.Interaction
+	var ixMeta struct {
+		PermissionMode string `json:"permission_mode"`
+	}
+	if len(p.Interaction) > 0 {
+		if err := json.Unmarshal(p.Interaction, &ix); err != nil {
+			return nil, fmt.Errorf("bad interaction: %w", err)
+		}
+		if err := json.Unmarshal(p.Interaction, &ixMeta); err != nil {
+			return nil, fmt.Errorf("bad interaction: %w", err)
+		}
+	}
 	switch ix.Kind {
 	case proto.IxQuestion, proto.IxPlan, proto.IxPermission, proto.IxElicitation:
 	default:
@@ -436,16 +468,39 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 			return proto.Resolution{Dismiss: true}, nil
 		}
 		if ix.Kind == proto.IxPermission {
-			inboxBaseCwd := execCwd
+			inboxRawCwd := ix.Cwd
+			var inboxBases []string
 			badRawCwd := false
-			if rawCwd != "" {
-				var resolvedCwds []string
-				resolvedCwds, badRawCwd = n.resolveInboxBaseDir(rawCwd, sessionCwd)
-				if !badRawCwd && len(resolvedCwds) > 0 {
-					inboxBaseCwd = resolvedCwds[0]
+			if inboxRawCwd != "" {
+				inboxBases, badRawCwd = n.resolveInboxBaseDir(inboxRawCwd, sessionCwd)
+			}
+			if len(inboxBases) == 0 && execCwd != "" {
+				inboxBases = []string{execCwd}
+			}
+			if len(inboxBases) == 0 {
+				inboxBases = []string{""}
+			}
+			if !badRawCwd {
+				for _, base := range inboxBases {
+					if n.inboxRuntimePermissionMemoryDenied(ix.ToolName, ix.ToolInput, base, sessionCwd) {
+						return proto.Resolution{
+							Allow:   proto.Bool(false),
+							Reason:  "inbox_memory_deny",
+							Message: inboxMemoryWriteRefusal,
+						}, nil
+					}
 				}
 			}
-			if badRawCwd || (rawCwd != "" && n.inboxSecretPathDeniedWithMode(rawCwd, sessionCwd, false)) || n.inboxRuntimePermissionSecretDenied(ix.ToolName, ix.ToolInput, inboxBaseCwd) {
+			secretDenied := badRawCwd || (inboxRawCwd != "" && n.inboxSecretPathDeniedWithMode(inboxRawCwd, sessionCwd, false))
+			if !secretDenied {
+				for _, base := range inboxBases {
+					if n.inboxRuntimePermissionSecretDenied(ix.ToolName, ix.ToolInput, base) {
+						secretDenied = true
+						break
+					}
+				}
+			}
+			if secretDenied {
 				return proto.Resolution{
 					Allow:   proto.Bool(false),
 					Reason:  "inbox_secret_deny",
@@ -532,7 +587,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	if h.assistantEnvironment() && ix.Kind == proto.IxPermission && strings.EqualFold(ix.ToolName, "Bash") && isAsstSession {
 		requestMode := ""
 		if rt == agyRuntimeID && ix.SessionID == assistantSid {
-			requestMode = p.Interaction.PermissionMode
+			requestMode = ixMeta.PermissionMode
 		}
 		if res, handled, err := n.runtimeAssistantCommandGate(ctx, ix, assistantSid, sessionCwd, execCwd, hasRow, s, requestMode); handled || err != nil {
 			return res, err
@@ -549,9 +604,82 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 		return nil, err
 	}
 	if !ok {
+		if ix.Kind == proto.IxPlan {
+			h.clearPendingPlanMode(ix.SessionID)
+		}
 		return proto.Resolution{Dismiss: true}, nil
 	}
+	if ix.Kind == proto.IxPlan && h.agent() == agyAgent && !h.isDaemon() && !strings.Contains(ix.SessionID, subagentSep) {
+		approved := ctx.Err() == nil && !res.Dismiss && ((res.Approve != nil && *res.Approve) || (res.Allow != nil && *res.Allow))
+		if approved && n.agyPlanModeAllowed(ix.SessionID, res.Mode) {
+			h.notePendingPlanMode(ix.SessionID, res.Mode, res.ModeActor)
+		} else {
+			h.clearPendingPlanMode(ix.SessionID)
+		}
+	}
 	return res, nil
+}
+
+// agyPlanModeAllowed reports whether mode is a valid non-plan target mode for an Antigravity ExitPlanMode approval,
+// respecting Guest lock-down and Inbox mode restrictions (and nil-state lightweight nodes).
+func (n *Node) agyPlanModeAllowed(id, mode string) bool {
+	if id == "" || mode == "" || mode == proto.ModePlan || !slices.Contains(permissionModes, mode) {
+		return false
+	}
+	if n.state != nil {
+		if n.guestOf(id) != nil {
+			return false
+		}
+		if n.assistantOrigin(id) == originInbox && (mode == "auto" || mode == proto.ModePlan) {
+			return false
+		}
+	}
+	return true
+}
+
+// applyAgyPlanApprovedMode persists the settled permission mode reported by the Antigravity companion after
+// applySessionOptions succeeds on an approved ExitPlanMode card. Only the exact requested mode—or an auto->bypassPermissions
+// fallback for non-Inbox, non-Guest sessions—is accepted so a runtime cannot escalate beyond what the user approved.
+func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendingPlanMode, applied string) bool {
+	if h == nil || h.agent() != agyAgent || h.isDaemon() || id == "" || strings.Contains(id, subagentSep) {
+		return false
+	}
+	if !n.agyPlanModeAllowed(id, applied) {
+		return false
+	}
+	degraded := false
+	switch {
+	case applied == pending.requested:
+	case pending.requested == "auto" && applied == proto.ModeBypass:
+		if n.state != nil && (n.guestOf(id) != nil || n.assistantOrigin(id) == originInbox) {
+			return false
+		}
+		degraded = true
+	default:
+		return false
+	}
+	if n.state != nil && n.isAssistantSession(id) {
+		n.noteModes(id, applied, "")
+		n.persistModes(id, applied, "", true)
+		n.setAutoDegraded(id, degraded)
+		n.notifySessionsSoon()
+		return true
+	}
+	n.setAutoDegraded(id, degraded)
+	if n.state != nil {
+		n.state.update(id, func(st *sessionState) bool {
+			if st.AppMode == applied && st.AutoDegraded == degraded {
+				return false
+			}
+			st.AppMode = applied
+			st.AutoDegraded = degraded
+			return true
+		})
+	}
+	if n.state != nil {
+		n.publishSessionsSoon()
+	}
+	return true
 }
 
 var truncatedCommandNoteRe = lazyre.New(`\n…（已截断，共 [0-9]+ 字节）$`)

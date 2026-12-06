@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -71,10 +72,15 @@ func autoRetryableStart(err error) bool {
 		errors.As(err, &reqBlocked) || isAdmissionDenied(err) || errors.Is(err, errGatewayTaskHandled) {
 		return false
 	}
-	if errors.As(err, &problem) && problem.Code != "operation_unknown" {
-		return false // the workspace's own failure: a checkout or directory problem, not a passing one
+	if errors.As(err, &problem) {
+		if problem.Code != "operation_unknown" {
+			return false // the workspace's own failure: a checkout or directory problem, not a passing one
+		}
+		if strings.TrimSpace(problem.Reason) == "" || workspaceProblemStalledReason(problem.Reason) {
+			return false // bare operation_unknown or a node-stalled start cannot heal by blind auto-retry
+		}
 	}
-	if startRefused(err) || startStalled(err) || launcherSpecificFailure(err) {
+	if models.StartRefused(err) || models.StartStalled(err) || launcherSpecificFailure(err) {
 		return false
 	}
 	var re *rpc.Error
@@ -85,7 +91,7 @@ func autoRetryableStart(err error) bool {
 	if errors.As(err, &m) && !errors.Is(err, errMachineOffline) {
 		return false // the hub's own refusal, in words
 	}
-	if transientStartErr(err) || startWaitEnded(err) || errors.Is(err, errMachineOffline) || errors.Is(err, apierr.ErrOffline) {
+	if transientStartErr(err) || models.StartWaitEnded(err) || errors.Is(err, errMachineOffline) || errors.Is(err, apierr.ErrOffline) {
 		return true
 	}
 	text := err.Error()
@@ -93,6 +99,13 @@ func autoRetryableStart(err error) bool {
 		return false
 	}
 	return transientStartWords.MatchString(text)
+}
+
+func workspaceProblemStalledReason(reason string) bool {
+	r := strings.TrimSpace(reason)
+	return strings.HasPrefix(r, proto.CodeAgentStartStalled+":") ||
+		strings.HasPrefix(r, proto.CodeShellWaiting+":") ||
+		strings.HasPrefix(r, proto.CodeStartLineRejected+":")
 }
 
 // startAutoRetries is what the hub kept of a to-do's automatic start retries: how many ran, and why each was needed.
@@ -186,8 +199,8 @@ func (s *Service) findLateWorkspaceSessions(ctx context.Context, m Device, t Pla
 		return nil
 	}
 	dirKey := s.taskDirKey(ctx, m.ID)
-	launcher := s.startLauncher(ctx, t.Launcher)
-	wantAgent := s.launcherAgent(ctx, m.ID, launcher)
+	launcher := s.models().StartLauncher(ctx, t.Launcher)
+	wantAgent := s.models().LauncherAgent(ctx, m.ID, launcher)
 	dedicated := t.hasDedicatedTaskWorkspace()
 	var matches []proto.Session
 	for _, c := range list {
@@ -293,7 +306,7 @@ func (s *Service) autoRetryStart(ctx context.Context, t *PlanTask, retry bool, m
 		}
 		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), t.planStartTimeout())
 		*cancels = append(*cancels, rcancel)
-		if startResultUnknown(err) || taskStartUnconfirmed(err) || t.StartOpID != "" {
+		if t.startAttempt == nil && (startResultUnknown(err) || taskStartUnconfirmed(err) || t.StartOpID != "") {
 			m, session, found, pending, listed := s.startedMeanwhile(rctx, *t)
 			if found {
 				s.logf("task %s: the unknown start made session %s/%s; taken as its start", t.TodoID, m, session)

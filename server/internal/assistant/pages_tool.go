@@ -16,29 +16,17 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The page tool (Dashboards, #15017; docs/assistant/dashboards.md): how a conversation drafts, updates, reads, lists
-// and removes the pages the owner comes back to. One tool with an action, so the tool list grows by one entry
-// (prompts/mcp/assistant/page.md; the prompt size ratchet).
-//
-// Who writes: the main conversation (its pages are owner_kind main: whichever conversation is the main one writes them,
-// and a tap goes to it) and ordinary assistant conversations, direction leaders included (owner_kind conversation:
-// its machine and public id, logical_authority.go). Who never does: a conversation that writes to other people (the
-// Inbox's, Lark /agent's, an extension's: outward_reader.go), a meeting guest, the background supervisor and its rounds
-// (roundToolNames does not list page), a scheduled routine's own conversation, a conversation on a work computer, a
-// space's (the Health space's included), and any conversation of a manager other than the built-in one. Who calls is
-// only ever the MCP route's machine and session, never an argument. The tool is listed only to a conversation that may
-// write (guardTools), and each call checks again.
-//
-// A draft never shows by itself: create puts a preview card in the calling conversation (the page read-only, then Keep
-// in Dashboards, Keep and pin to the sidebar, Not now), and the owner's Keep on it, in the card's own request
-// (applyPageOffer), makes it a kept page in the sidebar. Neither a draft nor an update pushes or counts in the card
-// ledger: the owner looks when they want to.
+// The page tool (Dashboards, #15017; docs/assistant/dashboards.md): how assistant conversations draft, update, read,
+// list, and remove kept dashboards. Sensitive spaces confirm outbound writes via privacy.Decide; outward readers,
+// guests, the background supervisor, routine runs, and non-built-in managers do not write dashboards. Drafts present a
+// preview card and only enter the sidebar when the owner taps Keep (applyPageOffer).
 
 const pageToolName = "page"
 
@@ -64,8 +52,8 @@ func pageOfferAction(action string) bool {
 // pageCaller is a conversation that may write pages: its machine (canonical) and public id, and whether it is the
 // main conversation (it writes the main conversation's pages, and reads every page).
 type pageCaller struct {
-	machine, session string
-	main             bool
+	machine, session, space string
+	main                    bool
 }
 
 // pageRefused is why a conversation does not get the page tool, in a sentence the model can act on.
@@ -102,12 +90,6 @@ func (s *Service) pageCallerOf(ctx context.Context, machine, session string, lis
 	if routine, err := s.routineConversation(ctx, machine, session); err != nil || routine {
 		return pageCaller{}, refusePage("a scheduled routine's run does not make dashboards; the conversation the owner talks in does.")
 	}
-	switch space := s.agentCallerSpace(ctx, machine, session); {
-	case space == SpaceHealth:
-		return pageCaller{}, refusePage("the Health space does not make dashboards.")
-	case space != "":
-		return pageCaller{}, refusePage("a space's conversations do not make dashboards yet; the main conversation does.")
-	}
 	if !listing {
 		if c, ok := s.session(ctx, machine, session); !ok || !c.Assistant {
 			return pageCaller{}, refusePage("only an assistant conversation makes dashboards.")
@@ -115,7 +97,7 @@ func (s *Service) pageCallerOf(ctx context.Context, machine, session string, lis
 	}
 	cfg := s.settings(ctx)
 	main := cfg.Main != "" && cfg.Main == session && s.sameMachine(machine, cfg.mainRouteMachine())
-	return pageCaller{machine: s.canonicalMachine(machine), session: session, main: main}, nil
+	return pageCaller{machine: s.canonicalMachine(machine), session: session, space: s.agentCallerSpace(ctx, machine, session), main: main}, nil
 }
 
 // routineConversation: session on machine is a scheduled task's own conversation (Task.RunSessionID, non-source
@@ -150,7 +132,7 @@ func (s *Service) routineConversation(ctx context.Context, machine, session stri
 }
 
 // pageToolListed narrows tools for conversation session on machine:
-//   - a page-bound routine run gets no notify_user/inbox_post and gets page narrowed to get/patch of its own page
+//   - a page-bound routine run gets no notify_user/inbox_post/phone_notify and gets page narrowed to get/patch of its own page
 //     while its grant and current-run checks pass;
 //   - any other conversation gets page only if it may write dashboards.
 func (s *Service) pageToolListed(ctx context.Context, machine, session string, tools []proto.Tool) []proto.Tool {
@@ -159,7 +141,7 @@ func (s *Service) pageToolListed(ctx context.Context, machine, session string, t
 		out := make([]proto.Tool, 0, len(tools))
 		for _, t := range tools {
 			switch t.Name {
-			case "notify_user", "inbox_post":
+			case "notify_user", "inbox_post", "phone_notify":
 				continue
 			case pageToolName:
 				if allowedErr == nil {
@@ -244,6 +226,12 @@ func (s *Service) toolPage(ctx context.Context, machine, self string, args json.
 		return "", err
 	}
 	st, _ := s.pageStore()
+	if in.Action == "create" || in.Action == "update" || in.Action == "patch" {
+		text := strings.TrimSpace(strings.Join([]string{in.Title, in.Why, in.Note, in.AlertText, string(in.View), string(in.Watch), string(in.Reading), string(in.Items)}, "\n"))
+		if err := s.confirmOutboundOrErr(ctx, machine, self, "", "", pageToolName, text, "page "+in.Action+": "+firstNonEmpty(strings.TrimSpace(in.Title), strings.TrimSpace(in.ID), "dashboard"), args, "the dashboard was not changed"); err != nil {
+			return "", err
+		}
+	}
 	switch in.Action {
 	case "create":
 		return s.pageCreate(ctx, st, machine, c, in)
@@ -373,20 +361,20 @@ func (s *Service) pageCreate(ctx context.Context, st pageStore, callMachine stri
 	var taken *db.AssistantPageTitleTakenError
 	switch {
 	case errors.As(err, &taken):
-		return viewToolJSON(map[string]any{"error": "exists", "id": taken.ID})
+		return assistantwire.ToolJSON(map[string]any{"error": "exists", "id": taken.ID})
 	case errors.Is(err, db.ErrAssistantPagesRate):
 		return "", pageWriteError(err)
 	case err != nil:
 		return "", err
 	}
-	if _, err := s.showView(ctx, views, callMachine, c.session, card, &preview); err != nil {
+	if _, err := s.showView(ctx, views, callMachine, c.session, card, &preview, db.AssistantViewPinNone); err != nil {
 		// the draft has no card to keep it from: it goes, as one the owner did not want
 		if _, _, derr := st.DeclineAssistantPage(context.WithoutCancel(ctx), card, time.Now()); derr != nil {
 			s.logf("assistant pages: dropping draft %s without its card: %v", p.ID, derr)
 		}
 		return "", err
 	}
-	return viewToolJSON(map[string]any{"id": p.ID, "version": p.Version, "status": p.Status})
+	return assistantwire.ToolJSON(map[string]any{"id": p.ID, "version": p.Version, "status": p.Status})
 }
 
 func (s *Service) pageUpdate(ctx context.Context, st pageStore, c pageCaller, in pageToolInput) (string, error) {
@@ -458,7 +446,7 @@ func (s *Service) pageUpdate(ctx context.Context, st pageStore, c pageCaller, in
 	} else {
 		s.pageWritten(row.ID)
 	}
-	return viewToolJSON(map[string]any{"version": row.Version})
+	return assistantwire.ToolJSON(map[string]any{"version": row.Version})
 }
 
 // writablePage is page id when the caller may write it.
@@ -505,8 +493,8 @@ func (s *Service) pageGet(ctx context.Context, st pageStore, c pageCaller, in pa
 		return "", pageWriteError(err)
 	}
 	writes := s.pageWrites(c, p)
-	// the main conversation reads every kept page, to answer what the owner keeps; a draft is its conversation's
-	if !writes && !(c.main && p.Status == db.AssistantPageActive) {
+	// the main conversation reads every kept page outside DenyMainRead spaces; a draft is its conversation's
+	if !writes && !(c.main && p.Status == db.AssistantPageActive && !s.pageOwnerSpaceHidden(ctx, c.space, p)) {
 		return "", errors.New("forbidden: another conversation keeps this page")
 	}
 	return s.pageGetResponse(ctx, st, p, !writes)
@@ -551,7 +539,7 @@ func (s *Service) pageGetResponse(ctx context.Context, st pageStore, p *db.Assis
 	if readOnly {
 		out["read_only"] = true
 	}
-	return viewToolJSON(out)
+	return assistantwire.ToolJSON(out)
 }
 
 // pageEntry is one page as page list gives it.
@@ -575,7 +563,7 @@ func (s *Service) pageList(ctx context.Context, st pageStore, c pageCaller) (str
 		switch {
 		case s.pageWrites(c, p):
 			mine = append(mine, e)
-		case c.main && p.Status == db.AssistantPageActive:
+		case c.main && p.Status == db.AssistantPageActive && !s.pageOwnerSpaceHidden(ctx, c.space, p):
 			others = append(others, e)
 		}
 	}
@@ -583,7 +571,15 @@ func (s *Service) pageList(ctx context.Context, st pageStore, c pageCaller) (str
 	if c.main {
 		out["read_only"] = others // kept by other conversations: the owner may ask what they keep
 	}
-	return viewToolJSON(out)
+	return assistantwire.ToolJSON(out)
+}
+
+func (s *Service) pageOwnerSpaceHidden(ctx context.Context, callerSpace string, p *db.AssistantPageRow) bool {
+	if p.OwnerKind != db.AssistantPageOwnerConversation || p.OwnerRef == "" {
+		return false
+	}
+	sp, known := s.conversationSpace(ctx, p.OwnerRef)
+	return sp != "" && sp != callerSpace && (!known || s.trackPolicy(ctx, sp).DenyMainRead)
 }
 
 func (s *Service) pageRemove(ctx context.Context, st pageStore, c pageCaller, in pageToolInput) (string, error) {
@@ -606,7 +602,7 @@ func (s *Service) pageRemove(ctx context.Context, st pageStore, c pageCaller, in
 		}
 		s.closePageOffer(ctx, row, "offer_withdrawn")
 		s.pageRoutineDeleted(ctx, row.ID, cmp.Or(row.RoutineID, p.RoutineID))
-		return viewToolJSON(map[string]any{"status": row.Status})
+		return assistantwire.ToolJSON(map[string]any{"status": row.Status})
 	}
 	row, changed, err := st.RemoveAssistantPageWithReason(ctx, p.ID, db.AssistantPageRemovedByAgent, reason, time.Now())
 	if err != nil {
@@ -616,7 +612,7 @@ func (s *Service) pageRemove(ctx context.Context, st pageStore, c pageCaller, in
 		s.pageRoutineRemoved(ctx, row.ID, row.RoutineID)
 	}
 	s.pagesTold(ctx, row.ID, changed)
-	return viewToolJSON(map[string]any{"status": row.Status})
+	return assistantwire.ToolJSON(map[string]any{"status": row.Status})
 }
 
 // ---- the preview card ----
@@ -748,14 +744,14 @@ func readOnlySection(sec wire.Section) (wire.Section, bool) {
 	return out, len(out.Items) > 0
 }
 
-// showView puts v in conversation's feed as a new live card id, made on machine (view_show's path).
-func (s *Service) showView(ctx context.Context, st viewStore, machine, conversation, id string, v *wire.View) (wire.AssistantView, error) {
+// showView puts v in conversation's feed as a new live card id, made on machine, pinned as pin (view_show's path).
+func (s *Service) showView(ctx context.Context, st viewStore, machine, conversation, id string, v *wire.View, pin string) (wire.AssistantView, error) {
 	view, err := json.Marshal(v)
 	if err != nil {
 		return wire.AssistantView{}, err
 	}
 	at := time.Now().UTC()
-	row := db.AssistantViewRow{ID: id, Conversation: conversation, MachineID: machine, View: view, Version: 1, CreatedAt: at, UpdatedAt: at}
+	row := db.AssistantViewRow{ID: id, Conversation: conversation, MachineID: machine, View: view, Version: 1, CreatedAt: at, UpdatedAt: at, Pin: pin}
 	out, err := storedView(row)
 	if err != nil {
 		return wire.AssistantView{}, err

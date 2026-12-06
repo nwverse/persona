@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -212,9 +214,10 @@ func TestSnapshotReopenedAcceptedLiveDoesNotAwaitReview(t *testing.T) {
 	}
 }
 
-// In the legacy snapshot, Seen files only an ordinary finished turn. Pending review, supervision and the
-// otherwise identical unseen turn stay awaiting review (#5707, #5732).
-func TestSnapshotOrdinarySeenFinishedTurnIsDone(t *testing.T) {
+// In the legacy snapshot, Seen files only an ordinary finished turn, and as open work the owner still has to close, not
+// as done (#19378). Pending review, supervision and the otherwise identical unseen turn stay awaiting review (#5707,
+// #5732).
+func TestSnapshotOrdinarySeenFinishedTurnWaitsToClose(t *testing.T) {
 	s, f := newQuietService(t)
 	setTodosV2Enabled(t, s, false)
 	ctx := context.Background()
@@ -260,22 +263,17 @@ func TestSnapshotOrdinarySeenFinishedTurnIsDone(t *testing.T) {
 	f.setSessions("box", sessions...)
 
 	got := snapshotStatesForTest(s, ctx)
-	if got[seen.ID].State != "已完成" || got[seen.ID].Health != "" {
-		t.Fatalf("ordinary Seen projection = %+v, want completed", got[seen.ID])
+	if got[seen.ID].State != taskStateLabel(taskStateSeenOpen) || got[seen.ID].Health != "" {
+		t.Fatalf("ordinary Seen projection = %+v, want seen and still open", got[seen.ID])
+	}
+	if got[seen.ID].State == taskStateLabel("done") {
+		t.Fatal("a seen to-do nobody closed reads as done")
 	}
 	for _, todo := range []Todo{unseen, pending, supervised, stale, live} {
 		if got[todo.ID].State != "已交付·待看" {
 			t.Fatalf("%s control = %+v, want awaiting review", todo.Title, got[todo.ID])
 		}
 	}
-}
-
-func snapshotStatesForTest(s *Service, ctx context.Context) map[string]struct{ State, Health string } {
-	out := map[string]struct{ State, Health string }{}
-	for _, task := range s.snapshotTasks(ctx, "https://hub.example.com") {
-		out[task.ID] = struct{ State, Health string }{task.State, task.Health}
-	}
-	return out
 }
 
 func TestSnapshotOpenPRParkedAndConcernStates(t *testing.T) {

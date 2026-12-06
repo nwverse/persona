@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -111,8 +113,24 @@ func TestSecretFillReadyNeedsTheGateAndTheNode(t *testing.T) {
 	r.devs.mu.Lock()
 	r.devs.without["box"] = true
 	r.devs.mu.Unlock()
-	if err := r.s.SecretFillReady(context.Background(), "box"); err == nil || !strings.Contains(err.Error(), "cannot fill secrets") {
-		t.Fatalf("a node without the capability: %v", err)
+	if err := r.s.SecretFillReady(context.Background(), "box"); err == nil ||
+		!strings.Contains(err.Error(), "Box runs a Persona Link older than this, so no secret can be filled there: update Persona on it") {
+		t.Fatalf("a resident node without the capability: %v", err)
+	}
+	// The hub starts its node over ssh: the answer says to install Persona Link (its resident node) and reconnect.
+	r.devs.mu.Lock()
+	r.devs.stdio["box"] = true
+	r.devs.mu.Unlock()
+	if err := r.s.SecretFillReady(context.Background(), "box"); err == nil || !strings.Contains(err.Error(), "Box has no resident node") ||
+		!strings.Contains(err.Error(), "install Persona Link on Box") || !strings.Contains(err.Error(), "reconnect it on the Machines page") {
+		t.Fatalf("no resident node: %v", err)
+	}
+	// Offline: said as such, not as a node to install.
+	r.f.mu.Lock()
+	r.f.devices[1].Reachable, r.f.devices[1].Online = false, false
+	r.f.mu.Unlock()
+	if err := r.s.SecretFillReady(context.Background(), "box"); err == nil || !strings.Contains(err.Error(), "Box is not connected right now") {
+		t.Fatalf("offline: %v", err)
 	}
 	r.devs.mu.Lock()
 	r.devs.foreign["box"] = true
@@ -125,5 +143,38 @@ func TestSecretFillReadyNeedsTheGateAndTheNode(t *testing.T) {
 	r.f.mu.Unlock()
 	if err := r.s.SecretFillReady(context.Background(), "server"); err == nil || !strings.Contains(err.Error(), "older than secret hand-offs") {
 		t.Fatalf("an older hub: %v", err)
+	}
+}
+
+// A computer_run fill's card (site app://<bundle id>, card.App) names the app, not a website, and its Always rule
+// keeps the app.
+func TestSecretFillCardForAnApp(t *testing.T) {
+	r := newHandoffRig(t)
+	card := fillCardForTest()
+	card.Agent, card.Cwd, card.Prompt, card.App, card.AppID = "Example Sign In", "", "", "Example Sign In", "com.example.SignIn"
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan [3]string, 1)
+	go func() {
+		by, answer, err := r.s.ApproveSecretFill(ctx, "server", "s1", "box", "app://com.example.signin", []string{"op://Personal/Example Login"}, card)
+		e := ""
+		if err != nil {
+			e = err.Error()
+		}
+		done <- [3]string{by, answer, e}
+	}()
+	ix := r.card()
+	if !strings.Contains(ix.Summary, "Example Sign In") || strings.Contains(ix.Summary, "app://") || !strings.Contains(ix.Summary, "Box") ||
+		!strings.Contains(ix.AlwaysLabel, "Example Sign In") || strings.Contains(ix.AlwaysLabel, "app://") || !strings.Contains(strings.ToLower(ix.ToolTitle), "app") {
+		t.Fatalf("card %q / %q / %q", ix.ToolTitle, ix.Summary, ix.AlwaysLabel)
+	}
+	if w := r.post(ix.ID, `{"allow":true,"always":true}`, &assistantwire.HandoffApprover{DeviceID: "phone-1", DeviceName: "iPhone"}); w.Code != http.StatusOK {
+		t.Fatalf("the app's approval: %d %s", w.Code, w.Body)
+	}
+	if got := waitFill(t, done); got != [3]string{"device:phone-1", "", ""} {
+		t.Fatalf("approved = %q", got)
+	}
+	if len(r.secrets.rules) != 1 || r.secrets.rules[0].Launcher != "app://com.example.signin" || r.secrets.rules[0].Kind != "fill" {
+		t.Fatalf("rules %+v", r.secrets.rules)
 	}
 }

@@ -7,7 +7,7 @@ import { parse as parseRoute, type Route } from "./router";
 // (docs/extensions/extensions.md "UI slots") adds the slots (nav_page, overview_card, machine_section), chart, stat_grid, segmented,
 // refresh_after and the render context; an item type the web does not know is skipped, never a white page. An
 // inbox_item (docs/extensions/extensions.md "Inbox items") draws the body of an inbox item from the extension's own connector.
-import { api, ApiError, enc } from "./api";
+import { api, ApiError, CLIENT_PLATFORM, enc } from "./api";
 import { stampedHeaders } from "./manager-choice";
 import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { extRoot } from "./extension-api";
@@ -29,11 +29,11 @@ export * from "./extension-ui-slots";
 export * from "./extension-ui-presentation";
 
 /**
- * The UI version the web draws (context.ui_version): all of 13, including a code's navigate (CodeViews.tsx), the map
- * canvas (ViewBody12.tsx), the lazy 3D scene (ViewBody11.tsx), the graph canvas (ViewBody10.tsx), the columns layout
- * (ViewBody8.tsx) and a tile's gauge (ViewBody9.tsx).
+ * The UI version the web draws (context.ui_version): all of 14, including UI v14 reactive DataModel / `$expr` /
+ * `Action.set` and native primitives (`cell_strip`, `matrix_grid`, `diagram`, `formula`, `control_bar`), plus
+ * code navigate (v13), map canvas (v12), 3D scene (v11), graph canvas (v10), tile gauge (v9), and columns layout (v8).
  */
-export const UI_VERSION = 13;
+export const UI_VERSION = 14;
 
 export interface UIAction {
   id: string;
@@ -47,6 +47,8 @@ export interface UIAction {
   push?: UIPush;
   /** UI version 4: values the action carries, sent with the fields' and the component's (these win on a name). */
   values?: Record<string, string>;
+  /** UI version 14: local DataModel mutation map (zero Hub roundtrip). */
+  set?: Record<string, unknown>;
 }
 
 /** A page pushed on the navigation stack (docs/extensions/extensions.md "Page navigation"): drawn with this state, by this ui (the same one
@@ -407,6 +409,12 @@ export interface UISectionLink {
   action: UIAction;
 }
 
+/** A card's page without its leading section keyed `status`: the line a pinned card's count row says instead (#23000).
+ *  A `status` section anywhere else stays. */
+export function withoutLeadingStatus(view: UIView): UIView {
+  return view.sections[0]?.key === "status" ? { ...view, sections: view.sections.slice(1) } : view;
+}
+
 export interface UIView {
   title?: string;
   sections: UISection[];
@@ -422,6 +430,10 @@ export interface UIView {
   layout?: "stack" | "split" | "columns" | string;
   /** UI version 5: the pending review's bar */
   review?: UIReview;
+  /** UI version 14: bounded client-local reactive DataModel. */
+  model?: Record<string, unknown>;
+  /** UI version 14: preferred display mode ("inline" | "side_panel" | "fullscreen"). */
+  display_mode?: "inline" | "side_panel" | "fullscreen" | string;
 }
 
 /** The pending review (UI version 5): how many drafts, a summary sent as name with the button pressed, discard. */
@@ -478,7 +490,9 @@ export function uiContext(context?: UIContext): UIContextSent {
     tz = undefined;
   }
   const locale = typeof navigator !== "undefined" ? navigator.language || undefined : undefined;
-  const platform = typeof window !== "undefined" && window.personaDesktop ? "desktop" : "web";
+  // REST headers identify the Web renderer. Keep the desktop surface hint in
+  // the existing render context for compatibility with older hubs and pages.
+  const platform = typeof window !== "undefined" && window.personaDesktop ? "desktop" : CLIENT_PLATFORM;
   const out: UIContextSent = { platform, ui_version: UI_VERSION };
   if (tz) out.tz = tz;
   if (locale) out.locale = locale;
@@ -513,7 +527,9 @@ export const uiPath = (extension: string, ui: string) =>
 /** Draws the view (no action). A view that does not read at all is an error; unknown items are left out. */
 function requestUI<T>(path: string, json: unknown, manager?: string, client?: ScopedAssistantClient) {
   const mutation = { method: "POST", json } as const;
-  return client ? client.request<T>(path, mutation) : api<T>(path, { ...mutation, headers: stampedHeaders(manager) });
+  // A space-scoped page (the Health intake's `?space=health`) is that space's own, whichever assistant is shown:
+  // stamping a manager makes the hub refuse it (lib/manager-choice.ts `managerHeaderFor` leaves such requests bare too).
+  return client ? client.request<T>(path, mutation) : api<T>(path, { ...mutation, headers: stampedHeaders(/[?&]space=/.test(path) ? undefined : manager) });
 }
 
 export const renderUI = (extension: string, ui: string, context?: UIContext, state?: string, manager?: string, client?: ScopedAssistantClient) =>
@@ -533,10 +549,11 @@ export const actUI = (extension: string, ui: string, action: string, opts: {
   }));
 
 /**
- * The extension said this is not its gateway (a launcher_section without `hosts` is listed on every launcher; docs/extensions/extensions.md
- * "Declarative UI"): 404 {code: "unsupported"}. The section is hidden, not an error.
+ * A section declined this gateway, or the hub found no view for this client.
+ * Embedded sections are hidden and full pages show the reason.
  */
-export const isUnsupported = (e: unknown) => e instanceof ApiError && e.status === 404 && e.code === "unsupported";
+export const isUnsupported = (e: unknown): e is ApiError & { status: 404; code: "unsupported" | "unsupported_client" } =>
+  e instanceof ApiError && e.status === 404 && (e.code === "unsupported" || e.code === "unsupported_client");
 
 // ── reading a view ──────────────────────────────────────
 
@@ -706,6 +723,7 @@ export const KNOWN_ITEMS: readonly string[] = [
   "graph", // UI version 10
   "scene", // UI version 11
   "map", // UI version 12
+  "cell_strip", "matrix_grid", "diagram", "formula", "control_bar", // UI version 14
 ];
 
 /** An item the web can draw: a known type with what it needs to be drawn at all (a chart with points, a grid with stats). */
@@ -754,6 +772,17 @@ function drawable(it: unknown): it is UIItem {
     // UI version 12: an interactive map with required alt text and valid geometry
     case "map":
       return Boolean(readMap(it));
+    // UI version 14: reactive visual primitives & local controls
+    case "cell_strip":
+      return Array.isArray(it.cells) && it.cells.length > 0 && it.cells.every(isObject);
+    case "matrix_grid":
+      return typeof it.columns === "number" && it.columns >= 1 && Array.isArray(it.cells) && it.cells.length > 0;
+    case "diagram":
+      return typeof it.alt === "string" && !!it.alt && Array.isArray(it.view_box) && it.view_box.length === 4 && Array.isArray(it.nodes) && it.nodes.length > 0;
+    case "formula":
+      return Array.isArray(it.terms) && it.terms.length > 0;
+    case "control_bar":
+      return (it.kind === "pills" || it.kind === "slider") && typeof it.bind === "string" && !!it.bind;
     default:
       return true;
   }
@@ -790,6 +819,10 @@ export function readView(raw: unknown, opts: { html?: boolean } = {}): UIView {
   if (typeof raw.title === "string") view.title = raw.title;
   if (typeof raw.state === "string") view.state = raw.state;
   if (typeof raw.refresh_after === "number") view.refresh_after = raw.refresh_after;
+  if (isObject(raw.model)) view.model = raw.model;
+  if (raw.display_mode === "inline" || raw.display_mode === "side_panel" || raw.display_mode === "fullscreen") {
+    view.display_mode = raw.display_mode;
+  }
   if (isObject(raw.search) && readAction(raw.search.action)) {
     view.search = {
       action: readAction(raw.search.action)!,

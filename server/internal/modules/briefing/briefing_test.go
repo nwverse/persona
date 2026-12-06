@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -47,7 +48,7 @@ func TestSettingValueAndCheck(t *testing.T) {
 	if err != nil || string(stored) != `{"stalled_minutes":25,"silent_minutes":150,"orphan_minutes":12,"card_minutes":4,"max_rows":7}` {
 		t.Fatalf("stored %s, %v", stored, err)
 	}
-	if got := describe(value(stored)); got != "stalled=25m, silent=150m, orphan=12m, cards=4m, max_rows=7" {
+	if got := describe(echoPrompts{})(value(stored), "zh-Hans"); got != "zh-Hans:assistant-settings_tool.briefing_waits_line{cards=4,orphan=12,rows=7,silent=150,stalled=25}" {
 		t.Fatalf("describe %q", got)
 	}
 }
@@ -183,6 +184,7 @@ func (h *fakeHost) Feed() modapi.FeedPort                                      {
 func (h *fakeHost) Delivery() modapi.DeliveryPort                              { return h.delivery }
 func (h *fakeHost) DayRecap() modapi.DayRecapPort                              { return h.dayRecap }
 func (h *fakeHost) WeeklyReview() modapi.WeeklyReviewPort                      { return nil }
+func (h *fakeHost) OwnerUtterances() modapi.OwnerUtterancePort                 { return nil }
 func (h *fakeHost) Prompts() modapi.PromptPort                                 { return h.prompts }
 
 type fakeTasks struct {
@@ -200,6 +202,10 @@ type fakeTasks struct {
 	setup        *modapi.BriefSetup
 	setupTold    int
 	digestMarked bool
+	digest       []modapi.BriefTask
+	overview     assistantwire.OverviewDigest
+	overviewErr  error
+	charts       bool
 }
 
 func (f *fakeTasks) BotLang(context.Context) string          { return f.lang }
@@ -210,6 +216,10 @@ func (f *fakeTasks) FeishuPushesOn(context.Context) bool     { return f.feishuPu
 func (f *fakeTasks) BoardRows(context.Context, string, string, time.Time) []modapi.BriefBoardRow {
 	return f.board
 }
+func (f *fakeTasks) OverviewDigest(context.Context, string, int) (assistantwire.OverviewDigest, error) {
+	return f.overview, f.overviewErr
+}
+func (f *fakeTasks) FeishuCardChartsEnabled(context.Context) bool { return f.charts }
 func (f *fakeTasks) AskCopy(id, _ string) (modapi.BriefAsk, bool) {
 	a, ok := f.asks[id]
 	return a, ok
@@ -235,7 +245,7 @@ func (f *fakeTasks) TaskBriefDigest(_ context.Context, _ time.Time, _ *time.Loca
 	if mark {
 		f.digestMarked = true
 	}
-	return nil, nil
+	return f.digest, nil
 }
 func (f *fakeTasks) SetupFor(context.Context, time.Time, *time.Location, string, string) *modapi.BriefSetup {
 	return f.setup
@@ -266,9 +276,53 @@ func (f *fakeTodos) DeferredSupervision(context.Context, time.Time) []modapi.Bri
 }
 func (f *fakeTodos) SupervisionBriefed(context.Context, []string, time.Time) {}
 
-type fakeInbox struct{ signals []modapi.BriefInboxSignal }
+type fakeInbox struct {
+	signals    []modapi.BriefInboxSignal
+	sourceSync []string
+}
 
 func (f *fakeInbox) FollowingSignals(context.Context) []modapi.BriefInboxSignal { return f.signals }
+
+func (f *fakeInbox) SourceSyncFacts(context.Context, time.Time, string) []string { return f.sourceSync }
+
+func TestSourceSyncFactsSurviveModelFailure(t *testing.T) {
+	ctx := t.Context()
+	h := newFakeHost(t)
+	const line = "Mail is behind. Open Settings › Inbox Sources."
+	h.inbox.sourceSync = []string{line}
+	if err := (Module{}).Register(h); err != nil {
+		t.Fatal(err)
+	}
+	r := h.facts.Runner
+	now := time.Now().UTC()
+	task := modapi.BriefTaskInfo{ID: "daily", Label: "Daily", Report: true}
+	r.StartReport(ctx, task, now)
+	r.NotStarted(ctx, task, modapi.BriefScheduleRun{RefID: task.ID, Due: now}, false)
+	var notice string
+	for _, item := range h.feed.items {
+		if item.kind == "notice" {
+			raw, err := json.Marshal(item.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body struct{ Text string }
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Fatal(err)
+			}
+			notice = body.Text
+		}
+	}
+	if !strings.Contains(notice, line) {
+		t.Errorf("existing notice renderer has no fixed facts: %q", notice)
+	}
+	if len(h.delivery.fallbacks) != 1 {
+		t.Fatalf("fallback deliveries = %d, want 1", len(h.delivery.fallbacks))
+	}
+	_, plain, _ := r.RenderCards(h.delivery.fallbacks[0].Facts, "Daily", "", "Model unavailable", "", "")
+	if !strings.Contains(plain, line) {
+		t.Errorf("fallback card omitted fixed facts: %q", plain)
+	}
+}
 
 type fakeLater struct {
 	rows  []modapi.BriefBoardRow
@@ -695,4 +749,19 @@ type laterFunc func(context.Context, string) (bool, error)
 func (fn laterFunc) Handle(ctx context.Context, id string) (bool, error) { return fn(ctx, id) }
 func (laterFunc) Rows(context.Context, string, string, time.Time, int) ([]modapi.BriefBoardRow, int) {
 	return nil, 0
+}
+
+// echoPrompts echoes what a setting's line asks the host's catalog for: the language, the key and the arguments in
+// key order (the words themselves: assistant/settings's TestModuleSettingCardLinesInTheOwnersLanguage).
+type echoPrompts struct{ modapi.PromptPort }
+
+func (echoPrompts) Translate(lang, key string, args map[string]any) string {
+	var parts []string
+	for _, k := range slices.Sorted(maps.Keys(args)) {
+		parts = append(parts, k+"="+fmt.Sprint(args[k]))
+	}
+	if len(parts) == 0 {
+		return lang + ":" + key
+	}
+	return lang + ":" + key + "{" + strings.Join(parts, ",") + "}"
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -7,8 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,16 +22,6 @@ func launcherRetryDBHub(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
 	_, f := launcherRetryHub(t)
 	return newServiceOn(t, f, todoTestDB(t)), f
-}
-
-// retryMoves reports whether conversation's feed records a move of todo's start from launcher from to launcher to.
-func retryMoves(s *Service, conversation, todo, from, to string) bool {
-	items, _, _ := s.feed(context.Background(), conversation, time.Time{})
-	return slices.ContainsFunc(items, func(it FeedItem) bool {
-		var b startRemedyBody
-		_ = json.Unmarshal(it.Body, &b)
-		return it.Kind == feedStartRemedy && it.Ref == todo && b.LauncherFrom == from && b.LauncherTo == to
-	})
 }
 
 // A task whose tier or start-defaults policy chose launcher work names no launcher itself. "Use claude instead"
@@ -52,7 +44,7 @@ func TestRetryOnAnotherLauncherOfATaskWhoseLauncherWasChosenForIt(t *testing.T) 
 			ctx := context.Background()
 			conv := "retry_" + randomHex(6)
 			setSettings(t, s, func(v *Settings) { v.Main = conv; v.MachineID = "server" })
-			saveTier(t, s, "fast", ModelTier{Launcher: "work"})
+			saveTier(t, s, "fast", models.ModelTier{Launcher: "work"})
 			task := map[string]any{"title": "Fix the build", "prompt": "Fix the build", "machine": "box", "cwd": "/code/app",
 				"permission": "bypassPermissions", "why": "the code is on box"}
 			if c.policy {

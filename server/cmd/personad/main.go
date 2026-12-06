@@ -21,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/nodecmd"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/outboxcli"
 	"github.com/nwverse/persona/server/internal/recordingcli"
@@ -68,6 +67,9 @@ var usage = `usage:
                            read the interruption and availability north star from the databases, read-only
   personad assistant search-reindex  empty the built-in manager's chat search index: it reads its chats again from
                            the start (personad manager search-reindex for a manager made in the app)
+  personad assistant owner-utterances backfill --since RFC3339 --until RFC3339 [--dry-run] [--sample N]
+                           fill the queue of the owner's own words for a window from what the manager stores;
+                           --dry-run: read-only, print the counts (docs/assistant/owner-utterances.md)
   personad manager join|run|install|uninstall|status|search-reindex
                            another manager made in the app: trade its install code, run it, install it as a service
                            (docs/assistant/managers.md; personad manager for the details)
@@ -94,6 +96,7 @@ var usage = `usage:
                            the publisher's release manifest and checks (scripts/release/publish.sh, docs/operations/hub-update.md "Public publishing")
   personad update-watch <pending>
                            the watchdog the hub starts over its own update (docs/operations/hub-update.md "Updating")
+  personad upgrade check   check this build against the local Hub databases (read only)
   personad version [-v]     the version; -v adds the channel and build number`
 
 // usageText is usage with the lines of the built-in modules' programs this build has (internal/builtinext), before
@@ -134,6 +137,10 @@ func main() {
 		stop()
 		os.Exit(sandbox.Run(os.Args[2:], os.Stderr))
 	}
+	if os.Args[1] == "upgrade" { // a read-only command must also stay clear of the profile writer
+		finish(hubcli.Upgrade(ctx, os.Args[2:], os.Stdout))
+		return
+	}
 	selfprofile.Start(os.Args[1]) // only with PERSONA_PROFILE_DIR (docs/operations/profiling.md)
 	var err error
 	if handled, nerr := nodecmd.Run(ctx, stop, os.Args[1:], nodecmd.Build{Version: version, Program: nodeproto.ProgramPersonad, Edition: update.ThisEdition}); handled {
@@ -141,8 +148,6 @@ func main() {
 		return
 	}
 	switch os.Args[1] {
-	case "runner":
-		err = noderunner.Command(ctx, os.Args[2:], version)
 	case "version", "--version", "-v":
 		versionUsage := "usage: " + commandName() + " version [-v]"
 		if os.Args[1] == "version" && len(os.Args) == 3 && isHelpArg(os.Args[2]) {
@@ -230,7 +235,7 @@ func main() {
 
 // finish reports how a command ended: a usage mistake with exit 2, -h with 0, any other error fatally.
 func finish(err error) {
-	if errors.Is(err, agentsend.ErrUnconfirmed) {
+	if errors.Is(err, agentsend.ErrUnconfirmed) || errors.Is(err, hubcli.ErrUpgradeCheck) {
 		os.Exit(1) // the command already printed its result
 	}
 	var ue usageError

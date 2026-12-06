@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -9,19 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A waiting ask_user lets go of its turn when a message from elsewhere waits for its conversation (#7392,
 // ask_release.go). All ids are placeholders.
-
-func releaseAfter(t *testing.T, d time.Duration) {
-	t.Helper()
-	old := askReleaseAfter
-	askReleaseAfter = d
-	t.Cleanup(func() { askReleaseAfter = old })
-}
 
 // askHeld has c1x1x1 ask with ask_user (waiting, the default) while its turn runs, and returns the card and where the
 // call's result comes.
@@ -330,23 +324,6 @@ func pushesUnderWay() func() int {
 	}
 }
 
-// goroutineStacks is every goroutine's stack (runtime.Stack), the calling goroutine's first.
-func goroutineStacks() []string {
-	buf := make([]byte, 1<<16)
-	for {
-		if n := runtime.Stack(buf, true); n < len(buf) {
-			return strings.Split(string(buf[:n]), "\n\n")
-		}
-		buf = make([]byte, 2*len(buf))
-	}
-}
-
-// goroutineID is the id a goroutine's stack starts with ("goroutine 7 [running]:").
-func goroutineID(stack string) string {
-	id, _, _ := strings.Cut(strings.TrimPrefix(stack, "goroutine "), " ")
-	return id
-}
-
 // askLaterSpokeOrKept: a record of question id is kept among the questions asked without waiting (ask_later.go).
 func (s *Service) askLaterSpokeOrKept(id string) bool {
 	b := &s.askLaters
@@ -358,8 +335,4 @@ func (s *Service) askLaterSpokeOrKept(id string) bool {
 		}
 	}
 	return false
-}
-
-func TestGoldenAskRelease(t *testing.T) {
-	golden(t, "ask_release.tool_result", prompts.RenderQuestionReleased(prompts.QuestionAskedLater{ID: "ix_0a1b2c", Until: "11-08 17:04"}))
 }

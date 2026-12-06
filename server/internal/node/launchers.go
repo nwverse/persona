@@ -50,10 +50,38 @@ var launcherCache struct {
 	codex map[string][]string
 	// codexAliases distinguishes configured aliases from the plain PATH/bundled launchers, even when their argv matches.
 	codexAliases map[string]bool
-	// settings: the --settings a claude alias brings itself, as its words give it (launcher_settings.go).
+	// settings: the --settings a Claude alias or wrapper script supplies (launcher_settings.go).
 	settings map[string]string
 	// scripts: where each wrapper script on PATH is (pathlaunchers.go).
 	scripts map[string]string
+	// agyEnvs: static literal env overrides of discovered Antigravity wrappers eligible for isolated ACP channels.
+	agyEnvs map[string]map[string]string
+}
+
+func discoveredAgyWrapperEnv(name string) (map[string]string, bool) {
+	if name == "" || name == agyAgent {
+		return nil, false
+	}
+	launcherCache.Lock()
+	env, ok := launcherCache.agyEnvs[name]
+	if ok {
+		env = mapsClone(env)
+	}
+	launcherCache.Unlock()
+	if !ok || len(env) == 0 {
+		return nil, false
+	}
+	return env, true
+}
+
+func hasDiscoveredAgyWrapperEnv(name string) bool {
+	if name == "" || name == agyAgent {
+		return false
+	}
+	launcherCache.Lock()
+	env, ok := launcherCache.agyEnvs[name]
+	launcherCache.Unlock()
+	return ok && len(env) > 0
 }
 
 // invalidateLauncherCache clears cached shell/PATH launcher discovery after local environment
@@ -181,7 +209,7 @@ func (n *Node) launchers(ctx context.Context, refresh ...bool) ([]proto.Launcher
 		if err != nil {
 			return nil, err
 		}
-		list, codex, settings, scripts := mergeLaunchers(string(out))
+		list, codex, settings, scripts, agyEnvs := mergeLaunchersWithAgyEnv(string(out))
 		aliases := codexAliasNames(string(out))
 		launcherCache.Lock()
 		if launcherCache.invalidated == inv {
@@ -190,6 +218,7 @@ func (n *Node) launchers(ctx context.Context, refresh ...bool) ([]proto.Launcher
 			launcherCache.rcAt, launcherCache.rcChecked = launcherCache.at, launcherCache.at
 			launcherCache.codexAliases = aliases
 			launcherCache.scripts = scripts
+			launcherCache.agyEnvs = agyEnvs
 			launcherCache.generation++
 			current = discovery{
 				list:        list,
@@ -338,8 +367,13 @@ func launcherRCStamp() string {
 // they are on the PATH, then pi, the Cursor CLI, the Antigravity CLI and its aliases (workagent.go).
 // settings holds the Claude aliases' and scripts' own --settings by name (launcher_settings.go).
 // The shell runs an alias even when the helper lists that name too.
-// scripts: where each PATH launcher is. A helper row can learn its config directory from an unshadowed PATH file.
+// scripts: where each standalone PATH launcher is. The probe resolves helper names through the shell.
 func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]string, settings, scripts map[string]string) {
+	list, codex, settings, scripts, _ = mergeLaunchersWithAgyEnv(out)
+	return list, codex, settings, scripts
+}
+
+func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[string][]string, settings, scripts map[string]string, agyEnvs map[string]map[string]string) {
 	body, _ := launcherOutput(out)
 	helper, rest, _ := strings.Cut(body, "\x1d")
 	aliases, rest, _ := strings.Cut(rest, "\x1d")
@@ -382,14 +416,14 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 			taken[name] = true
 		}
 	}
-	pathList, pathSettings, scripts := pathLaunchers(pathVar, taken)
+	pathList, pathSettings, scripts, agyEnvs := pathLaunchersWithAgyEnv(pathVar, taken)
 	for _, l := range pathList {
 		if i, listed := helperRows[l.Name]; listed {
-			// A name printed by the helper can still resolve to the file on PATH.
+			// Keep the helper's public identity for saved opt-ins. The PATH file can still supply its settings.
 			list[i].ConfigDir = l.ConfigDir
 			list[i].QuotaScope = l.QuotaScope
-			delete(pathSettings, l.Name)
 			delete(scripts, l.Name)
+			delete(agyEnvs, l.Name)
 			continue
 		}
 		l.Path = scriptShown(scripts[l.Name], userHome())
@@ -419,7 +453,7 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 		}
 	}
 	if _, listed := helperRows[traexAgent]; strings.TrimSpace(traexPath) != "" && !listed && codex[traexAgent] == nil {
-		list = append(list, proto.Launcher{Name: traexAgent, Agent: traexAgent, Source: "zshrc", DisplayName: "TRAE CLI"})
+		list = append(list, proto.Launcher{Name: traexAgent, Agent: traexAgent, Source: "zshrc", DisplayName: "TRAE CLI", Assistant: true})
 	}
 	if _, listed := helperRows["omp"]; strings.TrimSpace(ompPath) != "" && !listed && codex["omp"] == nil {
 		list = append(list, proto.Launcher{Name: "omp", Agent: "omp", Source: "zshrc", DisplayName: "Oh My Pi"})
@@ -434,12 +468,27 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 				DisplayName: bin.displayName, RuntimeFallback: bin.agent == agyAgent && !taken[bin.name]})
 		}
 	}
-	for _, l := range parseAgyAliases(aliases) {
+	agyAliases, agyAliasEnvs := parseAgyAliases(aliases)
+	for _, l := range agyAliases {
 		if !slices.ContainsFunc(list, func(existing proto.Launcher) bool { return existing.Name == l.Name }) {
 			list = append(list, l)
+			if env, ok := agyAliasEnvs[l.Name]; ok && !taken[agyAgent] {
+				agyEnvs[l.Name] = env
+			}
 		}
 	}
-	return list, codex, settings, scripts
+	// The same agy, its conversations on remote agents, in a pane only (agyRemoteCLILauncher): listed last, so any
+	// launcher of the user's own with that name (a function, an alias, a script) keeps it, and never a runtime fallback.
+	// Only beside the built-in agy row, and only when agy is no function or alias of the user's (taken), whatever agent
+	// it starts: an interactive pane would run `agy --remote-agent` through it.
+	if !taken[agyAgent] &&
+		slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == agyAgent && l.Agent == agyAgent && l.Source == "zshrc" }) &&
+		codex[agyRemoteCLILauncher] == nil &&
+		!slices.ContainsFunc(list, func(existing proto.Launcher) bool { return existing.Name == agyRemoteCLILauncher }) {
+		list = append(list, proto.Launcher{Name: agyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc",
+			DisplayName: agyRemoteCLIDisplayName, RemoteAgent: true})
+	}
+	return list, codex, settings, scripts, agyEnvs
 }
 
 // codexAliasNames keeps the provenance mergeLaunchers' argv map alone cannot carry:
@@ -462,6 +511,11 @@ func codexAliasNames(out string) map[string]bool {
 // cachedLaunchers never waits for the login shell: it returns the last list (possibly stale, nil before the first
 // one) and starts a refresh in the background when the list is missing or old.
 func (n *Node) cachedLaunchers() []proto.Launcher {
+	list, _ := n.cachedLaunchersWithSettings()
+	return list
+}
+
+func (n *Node) cachedLaunchersWithSettings() ([]proto.Launcher, map[string]string) {
 	launcherCache.Lock()
 	defer launcherCache.Unlock()
 	if (launcherCache.list == nil || !launcherListFreshLocked(time.Now())) && !launcherCache.fetching {
@@ -473,18 +527,23 @@ func (n *Node) cachedLaunchers() []proto.Launcher {
 			launcherCache.Unlock()
 		}()
 	}
-	return launcherCache.list
+	return launcherCache.list, maps.Clone(launcherCache.settings)
 }
 
-// inferLauncher names the launcher of a claude Persona did not start (typed in a terminal), from the
-// endpoint and model the scan saw in its environment. The config directory breaks ties only after neither
-// launcher list yields a match by endpoint and model. It returns "" when the launcher is unknown.
+// inferLauncher names the launcher of a claude Persona did not start (typed in a terminal), from its canonical
+// --settings file path (when uniquely matched to a discovered wrapper launcher) or from the endpoint, model, and
+// config directory the scan saw in its environment. It returns "" when the launcher is unknown or ambiguous.
 func (n *Node) inferLauncher(id string) string {
 	env, ok := n.sessionEnv(id)
 	if !ok {
 		return ""
 	}
-	cached := n.cachedLaunchers()
+	cached, cachedSettings := n.cachedLaunchersWithSettings()
+	if env.Settings != "" {
+		if name := matchLauncherBySettings(cached, cachedSettings, env.Settings, n.home); name != "" {
+			return name
+		}
+	}
 	if name := matchLauncher(cached, env.BaseURL, env.Model); name != "" {
 		return name
 	}
@@ -579,6 +638,55 @@ func normalizeConfigDir(dir, home string) string {
 		return real
 	}
 	return dir
+}
+
+// canonicalSettingsPath canonicalizes a Claude --settings file path for comparison: trims whitespace, ignores inline
+// JSON objects, expands leading ~ / $HOME, cleans the path, and resolves symlinks on a best-effort basis without
+// reading file contents.
+func canonicalSettingsPath(p, home string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || strings.HasPrefix(p, "{") {
+		return ""
+	}
+	if home == "" {
+		home = userHome()
+	}
+	p = shellPath(p, home)
+	if p == "" {
+		return ""
+	}
+	p = filepath.Clean(p)
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	return p
+}
+
+// matchLauncherBySettings picks the unique discovered Claude launcher whose configured --settings path canonicalizes
+// to the same path as procSettings. Returns "" when zero or multiple launchers match.
+func matchLauncherBySettings(list []proto.Launcher, settings map[string]string, procSettings, home string) string {
+	want := canonicalSettingsPath(procSettings, home)
+	if want == "" || len(settings) == 0 {
+		return ""
+	}
+	var matched string
+	for _, l := range list {
+		if l.Agent != "" && l.Agent != "claude" {
+			continue
+		}
+		raw := settings[l.Name]
+		if raw == "" {
+			continue
+		}
+		if canonicalSettingsPath(raw, home) != want {
+			continue
+		}
+		if matched != "" && matched != l.Name {
+			return "" // ambiguous: multiple launchers share the same --settings profile
+		}
+		matched = l.Name
+	}
+	return matched
 }
 
 // matchLauncher picks the launcher that exports this base URL and model (and optional CLAUDE_CONFIG_DIR).
@@ -696,45 +804,60 @@ func parseCodexAliases(out string) ([]proto.Launcher, map[string][]string) {
 }
 
 // parseAgyAliases lists aliases that expand to an interactive agy command, optionally preceded by exports.
-func parseAgyAliases(out string) []proto.Launcher {
+func parseAgyAliases(out string) ([]proto.Launcher, map[string]map[string]string) {
 	var list []proto.Launcher
+	envs := map[string]map[string]string{}
 	for _, rec := range strings.Split(out, "\x1e") {
 		fields := strings.Split(rec, "\x1f")
 		name := fields[0]
 		if len(fields) < 2 || name == agyAgent || !shellcmd.NameRe.MatchString(name) {
 			continue
 		}
-		args, ok := agyAliasArgs(fields[1 : len(fields)-1])
+		args, env, envUnknown, ok := agyAliasArgs(fields[1 : len(fields)-1])
 		if ok {
-			w := wrapper{agent: agyAgent, args: args}
-			list = append(list, proto.Launcher{Name: name, Agent: agyAgent, Model: w.model(), Source: "zshrc"})
+			w := wrapper{agent: agyAgent, env: env, args: args, envUnknown: envUnknown}
+			list = append(list, proto.Launcher{Name: name, Agent: agyAgent, Model: w.model(), Source: "zshrc",
+				RemoteAgent: slices.Contains(args, agyRemoteAgentFlag)})
+			if chEnv, ok := agyWrapperChannelEnv(w); ok {
+				envs[name] = chEnv
+			}
 		}
 	}
 	slices.SortFunc(list, func(a, b proto.Launcher) int { return strings.Compare(a.Name, b.Name) })
-	return list
+	return list, envs
 }
 
 // agyAliasArgs accepts exports followed by a single agy command so arguments appended to the alias reach agy.
-func agyAliasArgs(words []string) ([]string, bool) {
+func agyAliasArgs(words []string) ([]string, map[string]string, bool, bool) {
+	env := map[string]string{}
+	envUnknown := false
 	for len(words) > 0 && words[0] == "export" {
 		end := slices.Index(words, ";")
 		if end < 2 || slices.ContainsFunc(words[1:end], func(w string) bool {
 			return !shellcmd.AssignRe.MatchString(w) && !shellcmd.NameRe.MatchString(w)
 		}) {
-			return nil, false
+			return nil, nil, false, false
+		}
+		for _, w := range words[1:end] {
+			if k, v, ok := strings.Cut(w, "="); ok {
+				env[k] = v
+			} else {
+				envUnknown = true
+			}
 		}
 		words = words[end+1:]
 	}
 	if slices.ContainsFunc(words, func(w string) bool {
 		return slices.Contains([]string{";", "&&", "||", "|", "|&", "&"}, w)
 	}) {
-		return nil, false
+		return nil, nil, false, false
 	}
-	i := shellcmd.CommandIndex(normalizeWrapperEnv(words), map[string]string{})
+	words = normalizeWrapperEnv(words)
+	i, reset := shellcmd.CommandEnvironment(words, env)
 	if i < 0 || filepath.Base(words[i]) != agyAgent || !fixedAgyArgs(words[i+1:], false) {
-		return nil, false
+		return nil, nil, false, false
 	}
-	return words[i+1:], true
+	return words[i+1:], env, envUnknown || reset || envOptions(words[:i]), true
 }
 
 // codexAliasArgv reads an alias's words as one codex command; ok false when it is anything else.

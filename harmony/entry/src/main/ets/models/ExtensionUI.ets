@@ -1,4 +1,6 @@
 import { healthIntakePageId, inboxSourcesLink, subscriptionsPageId, subscriptionsPageUI } from '../core/WireCompatibility';
+import type { ExtensionOpenTarget } from '../core/ExtensionLinks';
+import { parseExtensionComposeLink, parseExtensionOpenTarget } from '../core/ExtensionLinks';
 import type { ExtensionUIStreamSnapshot, ExtensionViewRecord } from '../core/ExtensionViewTree';
 import { url, util } from '@kit.ArkTS';
 import { ClientModel } from './ClientModel';
@@ -18,6 +20,9 @@ export interface ExtensionUINavigationEffect {
   state: string;
   title: string;
   context: ExtensionViewRecord;
+  openTarget?: ExtensionOpenTarget;
+  composePromptId?: string;
+  composeText?: string;
 }
 
 const STREAM_FEATURE: string = 'extension_ui_stream_v1';
@@ -242,8 +247,11 @@ export class ExtensionUIModel implements ExtensionPresentation {
     return !!client && !this.disposed && client.profile.id === this.profileId && client.profile.manager === this.managerId && client.owns(this.generation, this.scope);
   }
   private pageByKey(key: string): ExtensionUIPageState | undefined { return this.stack.find((page: ExtensionUIPageState) => page.key === key); }
+  static readonly ASSISTANT_CARD_UI_VERSION: number = 14;
+  static readonly STREAM_UI_VERSION: number = 14;
+  static readonly STREAM_PROTOCOL_V2: number = 2;
   private contextForStream(): ExtensionViewRecord {
-    const context = cloneRecord(this.baseContext); context['ui_version'] = 7;
+    const context = cloneRecord(this.baseContext); context['ui_version'] = ExtensionUIModel.STREAM_UI_VERSION;
     const stream: ExtensionViewRecord = { protocol: 1, components: ExtensionUIModel.streamComponents() };
     context['stream'] = stream;
     return context;
@@ -251,7 +259,19 @@ export class ExtensionUIModel implements ExtensionPresentation {
   static streamComponents(): string[] {
     return ['text', 'metric', 'progress', 'row', 'button', 'link', 'field', 'divider', 'chart', 'stat_grid', 'segmented',
       'markdown', 'table', 'empty', 'loading', 'header', 'breadcrumb', 'file_tree', 'code', 'diff', 'comment_thread', 'composer',
-      'image', 'grid', 'carousel'];
+      'image', 'grid', 'carousel', 'cell_strip', 'matrix_grid', 'diagram', 'formula', 'control_bar'];
+  }
+  static assistantCardComponents(): string[] {
+    return ['text', 'metric', 'progress', 'row', 'button', 'link', 'field', 'divider', 'chart', 'stat_grid', 'segmented',
+      'markdown', 'table', 'empty', 'loading', 'html', 'header', 'breadcrumb', 'code', 'diff', 'image', 'grid', 'carousel',
+      'cell_strip', 'matrix_grid', 'diagram', 'formula', 'control_bar'];
+  }
+  static assistantCardCapabilities(): ExtensionViewRecord {
+    return {
+      ui_version: ExtensionUIModel.ASSISTANT_CARD_UI_VERSION,
+      stream_protocol: ExtensionUIModel.STREAM_PROTOCOL_V2,
+      components: ExtensionUIModel.assistantCardComponents()
+    };
   }
   private contextForLegacy(): ExtensionViewRecord {
     const context: ExtensionViewRecord = {};
@@ -265,7 +285,41 @@ export class ExtensionUIModel implements ExtensionPresentation {
     return '/api/v1/extensions/' + segment(this.extensionId) + '/-/ui/' + segment(ui);
   }
   private openPageLink(address: string): void {
+    const compose = parseExtensionComposeLink(address);
+    if (compose) {
+      if (this.active && this.ownerCurrent()) {
+        this.callbackNavigate?.({
+          kind: 'compose',
+          extensionId: this.extensionId,
+          uiId: this.currentUI(),
+          state: '',
+          title: '',
+          context: cloneRecord(this.baseContext),
+          composePromptId: compose.promptId,
+          composeText: compose.text
+        });
+      }
+      return;
+    }
+    const openTarget = parseExtensionOpenTarget(address);
+    if (openTarget) {
+      if (this.active && this.ownerCurrent()) {
+        this.callbackNavigate?.({
+          kind: 'open',
+          extensionId: this.extensionId,
+          uiId: this.currentUI(),
+          state: '',
+          title: '',
+          context: cloneRecord(this.baseContext),
+          openTarget: openTarget
+        });
+      }
+      return;
+    }
     if (secureWebURL(address) || (this.subscriptionsPage && inboxSourcesLink(address))) this.callbackLink(address);
+  }
+  handleLink(address: string): void {
+    this.openPageLink(address);
   }
   private async renderPage(page: ExtensionUIPageState, keep: boolean = false): Promise<void> {
     const client = this.client, generation = this.generation, scope = this.scope;
@@ -275,8 +329,9 @@ export class ExtensionUIModel implements ExtensionPresentation {
     const turn = ++this.operationSequence; this.loading = true; this.error = ''; this.phase = keep ? 'recovering' : 'opening';
     const context = this.contextForLegacy();
     const body: ExtensionViewRecord = requestBody(context, page.state);
+    const extraHeaders: Record<string, string> | undefined = this.managerId ? { 'X-Persona-Manager': this.managerId } : undefined;
     try {
-      const raw = await client.repo().transport.request(this.apiPath(page.ui), 'POST', JSON.stringify(body));
+      const raw = await client.repo().transport.request(this.apiPath(page.ui), 'POST', JSON.stringify(body), '', undefined, undefined, extraHeaders);
       if (turn !== this.operationSequence || !this.ownerCurrent() || generation !== client.connectionGeneration() || scope !== client.scope() || this.currentPage() !== page) return;
       const envelope = Wire.parse(raw), received = saveViewFromResponse(envelope);
       if (!Object.keys(received).length) throw new Error('extension_ui_invalid_view');
@@ -1022,8 +1077,28 @@ export class ExtensionUIModel implements ExtensionPresentation {
     if (!this.captureCurrent(capture) || !this.client) { this.error = 'request_updated'; return; }
     const page = this.currentPage(); if (!page) return;
     const action = this.actionFor(capture.key, capture.actionId, capture.event); if (!action) { this.error = 'extension_ui_action_stale'; return; }
-    const push = actionPush(action);
+    const openAddress = Wire.text(action, 'open');
     const submit = Wire.bool(action, 'submit');
+    if (openAddress) {
+      if (submit) this.clearSecrets();
+      const target = parseExtensionOpenTarget(openAddress);
+      if (!target) {
+        this.error = 'extension_ui_open_invalid';
+        return;
+      }
+      this.error = '';
+      this.callbackNavigate?.({
+        kind: 'open',
+        extensionId: this.extensionId,
+        uiId: page.ui,
+        state: '',
+        title: '',
+        context: cloneRecord(this.baseContext),
+        openTarget: target
+      });
+      return;
+    }
+    const push = actionPush(action);
     if (Object.keys(push).length) { if (submit) this.clearSecrets(); this.pushPage(Wire.text(push, 'ui', page.ui), Wire.text(push, 'state'), Wire.text(push, 'title')); return; }
     if (page.stream) { if (submit) this.clearSecrets(); this.sendStreamEvent(page, capture, action); return; }
     await this.sendLegacyAction(page, capture, action);
@@ -1035,9 +1110,10 @@ export class ExtensionUIModel implements ExtensionPresentation {
     const requestRevision = this.revision; this.busy = true; this.error = ''; this.notice = '';
     if (Wire.bool(action, 'submit')) this.clearSecrets();
     const admit = (): boolean => this.captureCurrent(capture) && this.revision === requestRevision && this.currentPage() === page;
+    const extraHeaders: Record<string, string> | undefined = this.managerId ? { 'X-Persona-Manager': this.managerId } : undefined;
     try {
       let result: ExtensionViewRecord;
-      try { result = await client.repo().call(this.apiPath(page.ui), 'POST', body, util.generateRandomUUID(), admit); }
+      try { result = await client.repo().call(this.apiPath(page.ui), 'POST', body, util.generateRandomUUID(), admit, false, undefined, false, undefined, extraHeaders); }
       catch (error) { if (admit()) this.error = this.safeError(error as Error); throw error as Error; }
       if (!this.ownerCurrent() || this.currentPage() !== page) return;
       if (!admit()) {

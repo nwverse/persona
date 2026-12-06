@@ -64,6 +64,9 @@ var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() 
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
 		switch pattern {
+		case assistantwire.RouteSettingsCopyPreview, assistantwire.RouteSettingsCopy:
+			api.HandleFunc(pattern, h.forwardSettingsCopy)
+			continue
 		case assistantwire.RouteTaskList:
 			api.HandleFunc(pattern, h.mergeTaskList)
 			continue
@@ -215,7 +218,7 @@ type assistantLink struct{ h *Hub }
 // "manager.json").
 func (l assistantLink) Hello(ctx context.Context) (assistantwire.Hello, error) {
 	out := l.helloBase()
-	out.QuietPush, out.PushGradingCards = l.h.pushGradingForHello(ctx, assistantwire.AssistantID)
+	out.QuietPush, out.PushGradingCards, out.PushGrading = l.h.pushGradingForHello(ctx, assistantwire.AssistantID)
 	return out, nil
 }
 
@@ -223,12 +226,16 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	h := l.h
 	// SecretHandoffGate: this hub checks who approves a hand-off card (secret_handoff.go). ArchivedApart: it takes a
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go).
-	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true}
+	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true,
+		WebBundleReviewSelection: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
 	if p, ok := h.pinsEvent(); ok { // the hub's pins, for Agents Highlights ranking (fleet_link.go)
 		out.Pins = p.Pins
+	}
+	if d, ok := h.deletedSessionsEvent(); ok { // the hub's session deletion notes (fleet_link.go, #21216)
+		out.DeletedSessions = d.Deleted
 	}
 	if h.cfg == nil {
 		return out
@@ -244,13 +251,13 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	return out
 }
 
-func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assistantwire.PushGradingCards) {
+func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assistantwire.PushGradingCards, *assistantwire.PushGradingSnapshot) {
 	if h == nil || h.push == nil {
-		return false, nil
+		return false, nil, nil
 	}
-	cfg, _ := h.push.effectiveGradingFor(ctx, id)
+	cfg, baseCfg := h.push.effectiveGradingFor(ctx, id)
 	if !cfg.Enabled {
-		return false, nil
+		return false, nil, nil
 	}
 	reasons := slices.Clone(cfg.Cards.EscalateReasons)
 	if reasons == nil {
@@ -263,6 +270,9 @@ func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assist
 		HoldAcceptance:  cfg.Cards.HoldAcceptance,
 		DecisionLevel:   cfg.Cards.DecisionLevel,
 		ReportLevel:     cfg.Cards.ReportLevel,
+	}, &assistantwire.PushGradingSnapshot{
+		Effective: wirePushGradingEffective(cfg),
+		Base:      wirePushGradingEffective(baseCfg),
 	}
 }
 
@@ -287,8 +297,10 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 					HomeReal: info.HomeReal, DataDir: info.DataDir, Online: online, Reachable: m.reachable(), Version: info.Version,
 					ModelConfiguration: info.ModelConfiguration, ClaudeVersion: info.ClaudeVersion, Engine: startEngine(info),
 					TaskInstructions:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TaskInstructions),
+					StartIdempotency:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.StartIdempotency),
 					ScratchWorkspace:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace),
-					ExternalInventory: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ExternalLauncherInventory)})
+					ExternalInventory: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ExternalLauncherInventory),
+					RepoAdapters:      online && info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.RepoAdapters)})
 			}
 			d := &h.devices
 			d.mu.Lock()
@@ -381,6 +393,13 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 		if json.Unmarshal(identity, &named) != nil || named.Plan.Source.Manager != from || named.Plan.Source.MachineID != p.Device {
 			return nil, &rpc.Error{Code: "invalid_params", Message: "workspace routing identity mismatch"}
 		}
+	}
+	if p.Method == "session.items" && isBackfillItemsParams(p.Params) {
+		release, err := h.acquireBackfillRead(ctx, m)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
 	var out json.RawMessage
 	if err := m.call(ctx, p.Method, p.Params, &out); err != nil {
@@ -548,10 +567,11 @@ func init() {
 	// ws.broadcast is relayBroadcastFrom's (bus_forward.go).
 }
 
-// notifyAnswer is notify.request's answer for a push that went where out says (nil: not reported). held/reason let
-// the assistant's notify_user tell the model the notice went to the briefing, not the phone; devices (always there when
-// out is) the devices it was handed to, and with none, reason "no_device" or "filtered" as POST /api/v1/notify; kept the
-// offline devices that get it when they connect again. A hub before devices answered only ok and held.
+// notifyAnswer is notify.request's answer for a push that went where out says (nil: not reported). held/reason mark
+// a grading, attention or structured-dedup hold. A mute or keyless cooldown has held=false with its own reason,
+// matching the delivery-drop distinction in POST /api/v1/notify. devices (always there when out is) counts selected
+// device routes, and with none, reason can also be "no_device" or "filtered"; kept counts offline devices that get it
+// on reconnect. A hub before devices answered only ok and held.
 func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
 	res := assistantwire.NotifyResult{OK: true}
 	if out == nil {
@@ -566,6 +586,8 @@ func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
 	case out.held != "":
 		res.Held = true
 		res.Reason = out.held
+	case out.dropped != "":
+		res.Reason = out.dropped
 	case out.devices == 0:
 		res.Reason = out.reason()
 	}
@@ -595,7 +617,7 @@ func busCodedError(err error) error {
 // managerHelloFor builds manager.hello's answer for manager id with its placement and per-manager effective push grading.
 func (h *Hub) managerHelloFor(ctx context.Context, id string) assistantwire.Hello {
 	hello := h.placedFor(assistantLink{h}.helloBase(), id)
-	hello.QuietPush, hello.PushGradingCards = h.pushGradingForHello(ctx, id)
+	hello.QuietPush, hello.PushGradingCards, hello.PushGrading = h.pushGradingForHello(ctx, id)
 	return hello
 }
 
@@ -604,6 +626,7 @@ func (h *Hub) assistantHelloFor(ctx context.Context, id string) assistantwire.He
 	hello := h.managerHelloFor(ctx, id)
 	hello.Mutes = h.mutesFor(id, assistantwire.FleetMutes{Mutes: hello.Mutes}).Mutes // its own machines' only, as fleet.mutes (fleet_link.go)
 	hello.Pins = h.pinsFor(id, assistantwire.FleetPins{Pins: hello.Pins}).Pins       // its own machines' only, as fleet.pins (fleet_link.go)
+	hello.DeletedSessions = h.deletedSessionsFor(id, assistantwire.FleetDeletedSessions{Deleted: hello.DeletedSessions}).Deleted
 	raw, _ := json.Marshal(updatedHello(hello))
 	a := h.assistantOf(id)
 	a.helloMu.Lock()
@@ -711,6 +734,7 @@ func (h *Hub) managerUpdated(id string) {
 func updatedHello(hello assistantwire.Hello) assistantwire.Hello {
 	hello.Mutes = nil
 	hello.Pins = nil
+	hello.DeletedSessions = nil
 	return hello
 }
 

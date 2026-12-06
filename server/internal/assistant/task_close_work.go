@@ -64,8 +64,8 @@ func (s *Service) taskCloseWorkSnapshot(t Todo, now time.Time) *taskCloseWork {
 		if monitor {
 			items = append(items, "monitor")
 		}
-		if c.Work != nil && c.Work.WakeAt != nil && c.Work.WakeAt.After(now) ||
-			reported.WakeAt != nil && reported.WakeAt.After(now) && sameTurn(c, reported.TurnAt) {
+		if c.Work != nil && !c.Work.WakeAt.IsZero() && c.Work.WakeAt.After(now) ||
+			!reported.WakeAt.IsZero() && reported.WakeAt.After(now) && sameTurn(c, reported.TurnAt) {
 			items = append(items, "scheduled wake")
 		}
 		if len(items) != 0 {
@@ -195,9 +195,9 @@ func (s *Service) confirmOwnerTaskClose(ctx context.Context, t Todo, work *taskC
 	}
 	v := s.settings(ctx)
 	args := i18n.Args{"title": clip(t.Title, 80), "agent": clip(work.title, 80)}
-	summary := i18n.T(s.requestCtxLang(ctx), key, args)
+	summary := i18n.T(s.models().RequestCtxLang(ctx), key, args)
 	if work.quote != "" {
-		summary += "\n" + i18n.T(s.requestCtxLang(ctx), "assistant-todos.latest_agent_message", i18n.Args{"message": work.quote})
+		summary += "\n" + i18n.T(s.models().RequestCtxLang(ctx), "assistant-todos.latest_agent_message", i18n.Args{"message": work.quote})
 	}
 	payload, _ := json.Marshal(map[string]string{"id": t.ID})
 	now := time.Now().UTC()

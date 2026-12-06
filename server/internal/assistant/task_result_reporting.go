@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -147,11 +148,17 @@ func (s *Service) taskResultReport(ctx context.Context, t Todo) *taskResultRepor
 	loaded := s.turnsReadLocked(ctx)
 	e := b.doc.Turns[t.ID]
 	b.mu.Unlock()
+	if !loaded {
+		rejectTodoListCache(ctx)
+	}
 	if !loaded || !s.taskResultStillCurrent(t, e) || !s.supervisionAllowed(ctx, superviseSignal{Kind: sigReview}) ||
 		s.reporterStopped(ctx, t.Origin) {
 		return nil
 	}
-	if current, _ := s.taskResultRunCurrent(ctx, t.ID, e); !current {
+	if current, err := s.taskResultRunCurrent(ctx, t.ID, e); !current {
+		if err != nil {
+			rejectTodoListCache(ctx)
+		}
 		return nil
 	}
 	return s.resultReport(ctx, e)
@@ -245,7 +252,7 @@ func (s *Service) resumeDeferredTaskAction(ctx context.Context, t Todo, expected
 	if d.Close {
 		reason := c.Reason
 		if reason == "" {
-			reason = mc(s.lang(ctx), doneReasonFallback)
+			reason = models.Mc(s.lang(ctx), doneReasonFallback)
 		}
 		closed, err := s.autoDoneTodo(ctx, t.ID, reason, e.Work, c.run)
 		if closed {

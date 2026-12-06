@@ -24,6 +24,7 @@ import { hasStepDetail, showsResult } from "./step-detail-kind";
 import { lazyPage } from "../../lib/lazy-page";
 import { useReveal } from "./search-reveal";
 import { Thumb } from "./Steps";
+import { turnCapsule } from "./TurnStatusCapsule";
 import { t } from "../../i18n";
 
 // A plan or questions are drawn only once their step is opened (step-detail-kind.ts says which steps have one), so the
@@ -38,10 +39,10 @@ const StepTelemetry = lazy(() => import("./StepTelemetry").then((m) => ({ defaul
 export const ROW_CHROME = "flex w-full min-w-0 gap-1.5 rounded-[8px] px-2 py-[3px] [@media(pointer:coarse)]:min-h-10 text-left";
 export const ROW_HOVER = "group select-none transition-colors duration-150 hover:bg-tool-hover motion-reduce:transition-none";
 const ROW = `${ROW_CHROME} items-center ${ROW_HOVER}`;
-export const CHEVRON_SLOT = "ml-auto flex size-[18px] shrink-0 items-center justify-center rounded-[8px] text-tool-ink transition-colors duration-150 group-hover:bg-hover-2 motion-reduce:transition-none";
-export const STATUS_SLOT = "inline-flex h-[18px] w-4 shrink-0 items-center justify-center text-tool-ink";
+export const CHEVRON_SLOT = "ml-auto flex size-[18px] shrink-0 items-center justify-center rounded-[8px] text-ink-3 transition-colors duration-150 group-hover:bg-hover-2 motion-reduce:transition-none";
+export const STATUS_SLOT = "inline-flex h-[18px] w-4 shrink-0 items-center justify-center text-ink-3";
 
-const COMMAND_TOOLS = new Set(["Bash", "exec_command", "shell", "PowerShell"]);
+const COMMAND_TOOLS = new Set(["Bash", "exec_command", "Shell", "shell", "PowerShell", "run_command"]);
 const FILE_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"]);
 export const DIFF_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
@@ -108,10 +109,10 @@ const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 const commandOf = (inp: Record<string, unknown>) => (Array.isArray(inp.command) ? (inp.command as unknown[]).join(" ") : str(inp.command) || str(inp.cmd));
 
 export interface ActionPresentation {
-  /** Localized action verb, except for commands which lead directly with their command. */
+  /** Localized action verb. */
   verb?: string;
   param?: { text: string; title?: string };
-  /** A file the call worked on: drawn as a chip with its name. */
+  /** The path of the file the call worked on. */
   file?: string;
 }
 
@@ -121,8 +122,9 @@ export function presentAction(use: Item): ActionPresentation {
   const inp = (use.tool_input ?? {}) as Record<string, unknown>;
   if (COMMAND_TOOLS.has(name)) {
     const cmd = commandOf(inp);
-    const desc = str(inp.description);
-    return { param: { text: cmd || desc || t("chat-actionrow.verb_run_command"), title: desc || cmd || undefined } };
+    return cmd
+      ? { verb: VERB[name] ?? t("chat-actionrow.verb_run"), param: { text: cmd, title: cmd } }
+      : { verb: t("chat-actionrow.verb_run_command") };
   }
   if (FILE_TOOLS.has(name)) {
     const path = toolFile(name, inp)?.path ?? "";
@@ -207,7 +209,11 @@ export function inlineInput(use: Item): string {
   const name = use.tool_name ?? "";
   const inp = (use.tool_input ?? {}) as Record<string, unknown>;
   if (COMMAND_TOOLS.has(name)) {
-    return [commandOf(inp), str(inp.cwd) && `cwd: ${str(inp.cwd)}`].filter(Boolean).join("\n");
+    const { command, cmd, toolSummary, description, ...args } = inp;
+    if (Array.isArray(command)) args.command = command;
+    if (command && cmd) args.cmd = cmd;
+    if (toolSummary && description !== toolSummary) args.description = description;
+    return [commandOf(inp), argumentLines(args)].filter(Boolean).join("\n");
   }
   if (name === "Grep") return [`pattern: ${str(inp.pattern)}`, ...["path", "glob", "type", "output_mode"].filter((k) => str(inp[k])).map((k) => `${k}: ${str(inp[k])}`)].join("\n");
   if (name === "Glob") return str(inp.path) ? `${str(inp.pattern)}\nin: ${str(inp.path)}` : str(inp.pattern);
@@ -226,7 +232,7 @@ export function argumentLines(inp: Record<string, unknown>): string {
     if (v === null) return "null";
     if (Array.isArray(v) && v.every((x) => x === null || typeof x !== "object")) return v.map(String).join(", ");
     if (typeof v === "object") return Object.keys(v as object).length ? JSON.stringify(v) : "";
-    return String(v);
+    return v === undefined ? "" : String(v);
   };
   return keys.flatMap((k) => (shown(inp[k]) ? [`${k}: ${shown(inp[k])}`] : [])).join("\n");
 }
@@ -451,9 +457,17 @@ function ActionRowView({
   const name = use.tool_name ?? "";
   const narrow = useMedia(NARROW);
   const p = useMemo(() => presentAction(use), [use]);
+  const args = (use.tool_input ?? {}) as Record<string, unknown>;
+  const command = COMMAND_TOOLS.has(name);
+  const rawSummary = str(args.toolSummary);
+  const summary = rawSummary || (command ? str(args.description) : "");
+  const fileDetails = FILE_TOOLS.has(name) && Boolean(rawSummary) && !trace;
+  const summarized = Boolean(running && (rawSummary || str(args.description)));
+  const liveTools = turnCapsule.useModule(summarized);
+  const liveLabel = summarized ? liveTools?.liveToolLabel(use) ?? t("chat-actionrow.status_running") : undefined;
   const diffs = useMemo(() => (DIFF_TOOLS.has(name) ? editDiffs(use) : null), [name, use]);
   const stats = diffs ? diffStats(diffs) : null;
-  const inPlace = trace || (readOnly && Boolean(diffs)) || !FILE_TOOLS.has(name);
+  const inPlace = trace || fileDetails || (readOnly && Boolean(diffs)) || !FILE_TOOLS.has(name);
   const call = use.tool_use_id;
   const bg =
     controlledBadge !== undefined
@@ -475,43 +489,38 @@ function ActionRowView({
     if (onOpenPanel) onOpenPanel(panel);
     else openPanel(panel);
   };
-  const activate = () => {
-    if (trace) return onToggle();
-    if (diffs) {
-      if (readOnly) return onToggle();
+  const openFile = () => {
+    if (diffs && !readOnly) {
       const path = p.file ?? "";
       const resolvedCwd = resolveCwd();
       return openActionPanel({ kind: "changes", mid, sid, at: { path: path ? changePath(path, resolvedCwd) : "", call } });
     }
-    if (inPlace) return onToggle();
     const f = toolFile(name, use.tool_input);
     if (f) openActionPanel({ kind: "file", mid, path: f.path, cwd: resolveCwd(), line: f.line, ...(readOnly ? { readOnly: true } : {}) });
   };
   const ids = useMemo(() => [use.id, ...(result ? [result.id] : [])], [use.id, result]);
-  const label = [p.verb, p.param?.text].filter(Boolean).join(" ");
+  const label = liveLabel ?? [p.verb, p.param?.text].filter(Boolean).join(" ");
   // on a compact layout the duration stays in the hover title, not in the crowded row
-  const rowTitle = [p.param?.title, narrow && duration].filter(Boolean).join(" · ") || undefined;
+  const rowTitle = [liveLabel ?? p.param?.title, narrow && duration].filter(Boolean).join(" · ") || undefined;
   // A supervision trace is historical: show the original parameters/result, never today's file in the side panel.
   const structured = !trace && hasStepDetail(use);
   const detail = open && structured;
-  const input = open && !detail ? trace ? JSON.stringify(use.tool_input ?? {}, null, 2) : inlineInput(use) : "";
+  const input = open && (!detail || rawSummary)
+    ? trace || (rawSummary && !command) ? JSON.stringify(use.tool_input ?? {}, null, 2) : inlineInput(use)
+    : "";
   const output = result && (trace || showsResult(name, result)) ? fullText : "";
   return (
     <div className="flex min-w-0 flex-col" data-action-row={name} data-tool-use={call} data-items={ids.join(" ")}>
-      <button type="button" onClick={activate} onPointerEnter={structured ? preloadStepDetail : undefined} onFocus={structured ? preloadStepDetail : undefined} aria-expanded={inPlace ? open : undefined} aria-label={label || name} title={rowTitle} className={ROW}>
+      <button type="button" onClick={inPlace ? onToggle : openFile} onPointerEnter={structured ? preloadStepDetail : undefined} onFocus={structured ? preloadStepDetail : undefined} aria-expanded={inPlace ? open : undefined} aria-label={label || name} title={rowTitle} className={ROW}>
         <span role="img" aria-label={running ? t("chat-actionrow.status_running") : error ? t("chat-actionrow.status_error") : t("chat-actionrow.status_done")} className={cx(STATUS_SLOT, error && "text-red")}>
           {running ? <Spinner size={13} /> : <Icon name={error ? "x" : "check"} size={13} />}
         </span>
-        {p.verb && <span className="shrink-0 text-[length:var(--chat-secondary)] whitespace-nowrap text-tool-ink">{p.verb}</span>}
-        {p.param &&
-          (p.file ? (
-            <span className="inline-flex max-w-full min-w-0 items-center gap-[3px] rounded-[4px] border border-line bg-field px-[5px] py-[0.5px] font-mono text-meta leading-[1.385] whitespace-nowrap text-ink-2 transition-colors group-hover:bg-hover-2" data-file-chip>
-              <Icon name="read" size={12} className="shrink-0 text-ink-3" />
-              <span className="truncate">{p.param.text}</span>
-            </span>
-          ) : (
-            <span className="min-w-0 truncate text-[length:var(--chat-secondary)] font-medium text-tool-ink">{p.param.text}</span>
-          ))}
+        {!liveLabel && p.verb && <span className="shrink-0 text-[length:var(--chat-secondary)] whitespace-nowrap text-ink-3">{p.verb}</span>}
+        {liveLabel ? <span className="min-w-0 truncate text-[length:var(--chat-secondary)] font-medium text-tool-ink">{liveLabel}</span> : p.param && (
+          <span className="min-w-0 truncate font-mono text-meta font-normal text-ink-2" data-file-chip={p.file ? "" : undefined}>
+            {p.param.text}
+          </span>
+        )}
         <span className="flex-1" />
         {stats && (stats.add > 0 || stats.del > 0) && (
           <span className="flex shrink-0 gap-1 font-mono text-meta font-medium tabular-nums">
@@ -557,8 +566,10 @@ function ActionRowView({
               </Suspense>
             </div>
           )}
-          {COMMAND_TOOLS.has(name) && str((use.tool_input as Record<string, unknown> | undefined)?.description) && <div className="mb-2 font-sans">{str((use.tool_input as Record<string, unknown>).description)}</div>}
-          {readOnly && diffs ? <DiffBlocks diffs={diffs} /> : input && <pre className="m-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{input}</pre>}
+          {summary && !trace && <div className="mb-2 font-sans whitespace-pre-wrap [overflow-wrap:anywhere]">{summary}</div>}
+          {fileDetails && p.file && <button type="button" onClick={openFile} className="touch-hit mb-2 text-accent-ink hover:underline">{p.param?.text}</button>}
+          {input && (!(readOnly && diffs) || rawSummary) && <pre className="m-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{input}</pre>}
+          {readOnly && diffs && <DiffBlocks diffs={diffs} />}
           {output && (
             <>
               {(input || detail || (readOnly && diffs)) && <div className="my-2 h-px bg-tool-ink/20" />}

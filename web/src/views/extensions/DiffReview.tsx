@@ -15,13 +15,12 @@ import {
   type Comment, type DiffRow, type Hunk, type Thread, type Token,
 } from "../../lib/code-view";
 import { toneOf, type UIAction, type UIItem, type UIView } from "../../lib/extension-ui";
-import { ago } from "../../lib/format";
+import { When } from "../../ui/When";
 import { useMedia } from "../../lib/viewport";
 import { t } from "../../i18n";
-import { Button, cx, Dialog, Spinner } from "../../ui/atoms";
+import { Button, cx, Dialog, Pill, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { scrollBehavior } from "../../ui/stream/motion";
-import { Pill } from "../settings/SettingsParts";
 import { Avatar, Box, card, LH, LoadLine, MARK, PILL, whenDone, type CodeHandlers } from "./CodeViews";
 import { ViewMarkdown } from "./ViewBody";
 import { ReviewContext, useReview, type ReviewApi } from "./review-context";
@@ -55,6 +54,8 @@ export function ReviewProvider({ view, page, fetch, children, local, nativeCache
   const [over, setOver] = useState<Map<string, boolean>>(() => new Map());
   const [nativeOver, setNativeOver] = useNativeState<Record<string, boolean>>(local, "viewed", {});
   const [here, setHere] = useState<Set<string>>(viewedHere);
+  const transientValues = useRef<Map<string, unknown>>(new Map());
+  const [transientState, setTransientState] = useState<Map<string, unknown>>(() => new Map());
   const [whitespace, setWs] = useNativeState(local, "whitespace", () => {
     try {
       return localStorage.getItem(WS_KEY) === "1";
@@ -69,8 +70,21 @@ export function ReviewProvider({ view, page, fetch, children, local, nativeCache
     setOver(new Map());
     cache.current = new Map();
     marking.current.latest = new Map();
+    transientValues.current = new Map();
+    setTransientState(new Map());
   }, [page]);
   const index = useMemo(() => indexOf(view), [view]);
+  const transient = useMemo(
+    () => ({
+      get: <T,>(name: string): T | undefined => transientValues.current.get(name) as T | undefined,
+      set: <T,>(name: string, value: T) => {
+        // Read-through-ref keeps two updates in one event from overwriting each other before React rerenders.
+        transientValues.current = new Map(transientValues.current).set(name, value);
+        setTransientState(new Map(transientValues.current));
+      },
+    }),
+    [transientState],
+  );
   const fetchRef = useRef(fetch);
   fetchRef.current = fetch;
   const api = useMemo<ReviewApi>(() => {
@@ -123,8 +137,9 @@ export function ReviewProvider({ view, page, fetch, children, local, nativeCache
         return caches.get(key)!;
       },
       drafts: view?.review?.count ?? 0,
+      transient,
     };
-  }, [over, here, index, whitespace, view?.review?.count, local, nativeOver, nativeCaches]);
+  }, [over, here, index, whitespace, view?.review?.count, local, nativeOver, nativeCaches, transient]);
   return <ReviewContext.Provider value={api}>{children}</ReviewContext.Provider>;
 }
 
@@ -335,27 +350,47 @@ function ReviewForm({ view, act, busy, done }: { view: UIView; done?: () => void
   );
 }
 
+export interface ReviewBarFileNav {
+  index: number;
+  total: number;
+  onStep: (direction: -1 | 1) => void;
+}
+
 /**
  * At the foot of a page of diffs: the pending review (how many drafts; opened, its summary and buttons) and, narrow,
  * the file at the top of the screen with the one before and after.
  */
-export function ReviewBar({ view, act, busy }: { view: UIView } & Pick<CodeHandlers, "act" | "busy">) {
+export function ReviewBar({ view, act, busy, fileNav }: { view: UIView; fileNav?: ReviewBarFileNav } & Pick<CodeHandlers, "act" | "busy">) {
   const wide = useMedia("(min-width: 1024px)");
   const files = useMemo(() => view.sections.flatMap((s) => s.items).filter((it) => it.type === "diff").length, [view]);
-  const at = useCurrentFile(files);
+  const at = useCurrentFile(fileNav ? 0 : files);
   const [open, setOpen] = useState(false);
   const r = view.review;
   const drafts = r?.count ?? 0;
-  if (!(r && (drafts > 0 || open)) && (wide || files < 2)) return null;
-  const nav = !wide && files > 1 && (
-    <div className="flex items-center gap-0.5">
-      <button type="button" aria-label={t("extensions-review.prev_file")} onClick={() => goTo(step("[data-diff-path]", false))} className="flex size-8 items-center justify-center rounded-[8px] text-ink-2 transition-colors hover:bg-hover">
+  const total = fileNav ? fileNav.total : files;
+  const index = fileNav ? fileNav.index : at;
+  if (!(r && (drafts > 0 || open)) && (wide || total < 2)) return null;
+  const nav = !wide && total > 1 && (
+    <div className="flex items-center gap-0.5" data-review-bar-nav="">
+      <button
+        type="button"
+        aria-label={t("extensions-review.prev_file")}
+        disabled={fileNav ? index <= 0 : undefined}
+        onClick={() => (fileNav ? fileNav.onStep(-1) : goTo(step("[data-diff-path]", false)))}
+        className="flex size-8 items-center justify-center rounded-[8px] text-ink-2 transition-colors enabled:hover:bg-hover disabled:text-ink-3"
+      >
         <Icon name="chevronLeft" size={14} stroke={2.2} />
       </button>
       <span className="min-w-[4.5ch] text-center text-[12.5px] text-ink-2 tabular-nums">
-        {at + 1} / {files}
+        {Math.max(0, index + 1)} / {total}
       </span>
-      <button type="button" aria-label={t("extensions-review.next_file")} onClick={() => goTo(step("[data-diff-path]", true))} className="flex size-8 items-center justify-center rounded-[8px] text-ink-2 transition-colors hover:bg-hover">
+      <button
+        type="button"
+        aria-label={t("extensions-review.next_file")}
+        disabled={fileNav ? index < 0 || index >= total - 1 : undefined}
+        onClick={() => (fileNav ? fileNav.onStep(1) : goTo(step("[data-diff-path]", true)))}
+        className="flex size-8 items-center justify-center rounded-[8px] text-ink-2 transition-colors enabled:hover:bg-hover disabled:text-ink-3"
+      >
         <Icon name="chevronRight" size={14} stroke={2.2} />
       </button>
     </div>
@@ -569,7 +604,7 @@ function ReviewComment({ c, original }: { c: Comment; original: string[] }) {
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-center gap-2 whitespace-nowrap">
           <span className="truncate text-[12.5px] font-semibold text-ink">{c.author}</span>
-          {c.at && <time dateTime={c.at} title={new Date(c.at).toLocaleString()} className="shrink-0 text-[11.5px] text-ink-3 tabular-nums">{ago(c.at)}</time>}
+          <When at={c.at} className="shrink-0 text-[11.5px] text-ink-3" />
           {c.badge?.text && <Pill tone={PILL[toneOf(c.badge.tone)]}>{c.badge.text}</Pill>}
         </div>
         {c.body && (
@@ -751,8 +786,10 @@ function GapBar({ hidden, first, last, header, loading, onShow }: { hidden: numb
 const FOLD_NOTE: Record<string, string> = { generated: "extensions-review.folded_generated", big: "extensions-review.folded_big", viewed: "extensions-review.folded_viewed" };
 
 /** One file's diff. */
-export function DiffView({ item, act, busy, local, fetch, canFetch, note, room, askToLoad }: {
+export function DiffView({ item, act, busy, local, stateStore, fetch, canFetch, note, room, askToLoad }: {
   item: UIItem;
+  /** Optional state backing that survives a conditional unmount without changing the action semantics of `local`. */
+  stateStore?: NativeLocal;
   /** A session review's (#151): said in place of "no changes" for a diff with no lines (a file it does not show). */
   note?: string;
   /** The widest a comment box or thread may be: the page's by default, a side panel's own width there. */
@@ -762,6 +799,7 @@ export function DiffView({ item, act, busy, local, fetch, canFetch, note, room, 
 } & CodeHandlers) {
   const sharedReview = useReview();
   const review = fetch ? { ...sharedReview, fetch } : sharedReview;
+  const persisted = stateStore ?? local;
   const path = item.path ?? "";
   const raw = useMemo(() => item.hunks ?? [], [item.hunks]);
   const [mode, setMode] = useDiffMode();
@@ -770,7 +808,7 @@ export function DiffView({ item, act, busy, local, fetch, canFetch, note, room, 
   const split = mode === "split" && roomy;
   const viewed = review.viewed(path);
   const [reason] = useState(() => foldedAtFirst({ ...item, viewed }));
-  const [open, setOpen] = useNativeState(local, "open", !reason);
+  const [open, setOpen] = useNativeState(persisted, "open", !reason);
   const root = useRef<HTMLDivElement>(null);
   // a diff that came without its lines opens once they come
   const had = useRef(raw.length > 0);
@@ -783,7 +821,7 @@ export function DiffView({ item, act, busy, local, fetch, canFetch, note, room, 
 
   // hidden lines: what is shown of each gap, and the file's lines as they come
   const cache = review.lines(path);
-  const [shown, setShown] = useNativeState<Record<number, Shown>>(local, "shown", {});
+  const [shown, setShown] = useNativeState<Record<number, Shown>>(persisted, "shown", {});
   const [gapBusy, setGapBusy] = useState<number | null>(null);
   // a new file is all in its diff: nothing hidden
   const gapList = useMemo(() => (item.context && item.status !== "added" ? gaps(raw, cache.total) : []), [item.context, item.status, raw, cache.total, shown]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -872,9 +910,9 @@ export function DiffView({ item, act, busy, local, fetch, canFetch, note, room, 
 
   // picking lines for a comment: press a number, drag over others or shift-press one; on a touch screen press another
   const canComment = !!(item.comment || item.draft);
-  const [pick, setPick] = useNativeState<LinePick | null>(local, "pick", null);
-  const [box, setBox] = useNativeState<LinePick | null>(local, "box", null);
-  const [draftBody, setDraftBody] = useNativeState(local, "draft", "");
+  const [pick, setPick] = useNativeState<LinePick | null>(persisted, "pick", null);
+  const [box, setBox] = useNativeState<LinePick | null>(persisted, "box", null);
+  const [draftBody, setDraftBody] = useNativeState(persisted, "draft", "");
   const anchor = useRef<Spot | null>(null);
   const dragging = useRef(false);
   const pickRef = useRef<LinePick | null>(null);
@@ -909,7 +947,7 @@ export function DiffView({ item, act, busy, local, fetch, canFetch, note, room, 
         setBox(pickRef.current);
       },
     }),
-    [canComment, coarse, local],
+    [canComment, coarse, persisted],
   );
   useEffect(() => {
     const up = () => picker.up();
@@ -919,7 +957,7 @@ export function DiffView({ item, act, busy, local, fetch, canFetch, note, room, 
   const closeBox = useCallback(() => {
     setBox(null);
     setPick(null);
-  }, [local]);
+  }, [persisted]);
 
   // keys sent to this diff (useReviewKeys): viewed, fold, comment on the first changed line in view
   const setViewed = (v: boolean) => {
@@ -959,7 +997,7 @@ export function DiffView({ item, act, busy, local, fetch, canFetch, note, room, 
   }, []);
 
   // a diff given without its lines loads them when it comes near (not a generated one: pressed for)
-  const [loadState, setLoadState] = useNativeState<"" | "loading" | "failed" | "asked">(local, `load/${JSON.stringify(item.load)}`, "");
+  const [loadState, setLoadState] = useNativeState<"" | "loading" | "failed" | "asked">(persisted, `load/${JSON.stringify(item.load)}`, "");
   const autoLoad = !raw.length && !!item.load && !item.binary && reason !== "generated" && !askToLoad;
   useEffect(() => {
     const el = root.current;

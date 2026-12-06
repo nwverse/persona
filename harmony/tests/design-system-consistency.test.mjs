@@ -126,8 +126,13 @@ test('normalized surfaces and PhoneStyle contain zero hardcoded hex color litera
     'components/PushInterceptsSheet.ets',
     'components/OwnerApprovalSheet.ets',
     'components/StorageUsageSheet.ets',
+    'components/MachineLimitSheet.ets',
     'components/ConnectorThreadSheet.ets',
     'components/FileInfoSheet.ets',
+    'components/FileEditSheet.ets',
+    'components/TerminalsSheet.ets',
+    'components/KBCorrectionsViews.ets',
+    'components/InboxActionsViews.ets',
     'components/SessionComposerModeChip.ets',
     'components/ComposerTalkCapsule.ets',
     'components/ConversationTopicsSection.ets',
@@ -137,11 +142,18 @@ test('normalized surfaces and PhoneStyle contain zero hardcoded hex color litera
     'platform/NativeFormSync.ets',
     'platform/NativeHealthSync.ets',
     'components/NativeImageInspectorSheet.ets',
+    'components/OfflineQueueBanner.ets',
     'platform/NativeShortcutsSync.ets',
     'platform/NativeReadAloud.ets',
     'platform/NativeHarmonyShare.ets',
     'platform/NativeVisionTools.ets',
-    'platform/NativeHandPreference.ets'
+    'platform/NativeHandPreference.ets',
+    'pages/ShareSheetPage.ets',
+    'pages/AgentCardPage.ets',
+    'pages/LiveViewLockScreenPage.ets',
+    'pages/LiveFormCardPage.ets',
+    'liveview/PersonaLiveViewLockScreenAbility.ets',
+    'formability/PersonaLiveFormExtensionAbility.ets'
   ];
 
   for (const file of guardedFiles) {
@@ -520,7 +532,8 @@ test('Wave 15: primary slab-phone interactive Buttons meet >=44vp height or decl
     'components/PhonePairingForm.ets',
     'components/LiveViewSettingsCard.ets',
     'components/ComposerTalkCapsule.ets',
-    'components/ConversationTopicsSection.ets'
+    'components/ConversationTopicsSection.ets',
+    'pages/ShareSheetPage.ets'
   ];
   for (const rel of guarded) {
     const lines = readEts(rel).split('\n');
@@ -1248,4 +1261,34 @@ test('Wave 22 hotfix guard: AttributeModifier implementations avoid SDK-unsuppor
   const selectStylesBody = controlsSrc.slice(selectStylesOpen, selectStylesClose + 1);
   assert.match(selectStylesBody, /Tokens\.cappedFontVp\(\s*'bodyUi'/);
   assert.match(selectStylesBody, /SelectStyles\.inlineFor\(\s*nativeEnvironment\.fontScale\s*,\s*nativeEnvironment\.isCompactSlab\s*\)/);
+});
+
+test('Wave 24A typography guard: migrated #18211/#18212 components use zero fp lineHeights and zero legacy Tokens.{toolLabel,toolMeta,progressBody,toolDetailTitle}', () => {
+  const migratedFiles = [
+    'components/AgentFamilyLine.ets',
+    'components/SessionLinks.ets',
+    'components/ConversationWork.ets',
+    'components/ConversationPlanCard.ets',
+    'components/ConversationCode.ets',
+    'components/ConversationPhotoViewer.ets',
+    'components/AgentEventLine.ets',
+    'components/ToolDetailContent.ets',
+    'components/ToolDetailSheet.ets',
+    'components/RunningToolTitle.ets',
+    'components/NextStepCard.ets'
+  ];
+
+  const violations = [];
+  for (const file of migratedFiles) {
+    const src = maskCommentsOnly(readEts(file));
+    for (const m of src.matchAll(/\.lineHeight\s*\(\s*(['"][^'"]*fp['"])\s*\)/g)) {
+      const line = src.slice(0, m.index).split('\n').length;
+      violations.push(`${file}:${line} .lineHeight(${m[1]})`);
+    }
+    for (const m of src.matchAll(/\bTokens\.(toolLabel|toolMeta|progressBody|toolDetailTitle)\b/g)) {
+      const line = src.slice(0, m.index).split('\n').length;
+      violations.push(`${file}:${line} ${m[0]}`);
+    }
+  }
+  assert.deepEqual(violations, [], `Wave 24A migrated component violations: ${violations.join('; ')}`);
 });

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -31,6 +33,7 @@ var listedDrops = map[string]string{
 	"triage_rev":              "bookkeeping: the tier criteria's revision it was sorted under",
 	"rule_of":                 "bookkeeping: Last when the rules gave the tier",
 	"settled_of":              "bookkeeping: the evidence it was filed on as handled elsewhere",
+	"owner_response":          "bookkeeping: the owner's reply or reaction a connector reported, waiting for the settle pass",
 	"replied_of":              "bookkeeping: Last when a state report recorded the owner's reply",
 	"arrived_of":              "bookkeeping: what ArrivedAt stamps",
 	"arrived_at":              "bookkeeping: when it first held Last",

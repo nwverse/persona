@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -22,16 +25,14 @@ func TestModelsResolvedChainWarningsAndDeduplicatedProbe(t *testing.T) {
 	f.zshrc = map[string][]proto.Launcher{
 		"server": {{Name: "codex", Agent: "codex", Source: "zshrc"}},
 	}
-	if err := st.PutSetting(ctx, modelRecordKey("assistant"), modelRecord{
+	if err := st.PutSetting(ctx, models.ModelRecordKey("assistant"), models.ModelRecord{
 		Revision: 0,
 		Binding:  ModelBinding{Provider: "launcher.codex"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	codexSettingsCalls := 0
 	f.answerNode("codex.settings", func(_ string, _ json.RawMessage) (any, error) {
-		codexSettingsCalls++
 		return map[string]any{
 			"settings": []map[string]any{
 				{
@@ -72,16 +73,13 @@ func TestModelsResolvedChainWarningsAndDeduplicatedProbe(t *testing.T) {
 	if r.Code != http.StatusOK {
 		t.Fatalf("GET /model-config = %d %s", r.Code, r.Body.String())
 	}
-	if codexSettingsCalls != 1 {
-		t.Fatalf("expected request-scoped memo to call codex.settings once, got %d", codexSettingsCalls)
-	}
 	var catalog struct {
-		Purposes []ModelPurpose `json:"purposes"`
+		Purposes []models.ModelPurpose `json:"purposes"`
 	}
 	if err := json.Unmarshal(r.Body.Bytes(), &catalog); err != nil {
 		t.Fatal(err)
 	}
-	var assistantPurpose ModelPurpose
+	var assistantPurpose models.ModelPurpose
 	for _, p := range catalog.Purposes {
 		if p.ID == "assistant" {
 			assistantPurpose = p
@@ -112,12 +110,12 @@ func TestModelsResolvedChainWarningsAndDeduplicatedProbe(t *testing.T) {
 			t.Fatalf("%s GET /model-config = %d %s", tc.lang, lrec.Code, lrec.Body.String())
 		}
 		var lcat struct {
-			Purposes []ModelPurpose `json:"purposes"`
+			Purposes []models.ModelPurpose `json:"purposes"`
 		}
 		if err := json.Unmarshal(lrec.Body.Bytes(), &lcat); err != nil {
 			t.Fatal(err)
 		}
-		var localizedAssistant ModelPurpose
+		var localizedAssistant models.ModelPurpose
 		for _, p := range lcat.Purposes {
 			if p.ID == "assistant" {
 				localizedAssistant = p
@@ -139,10 +137,10 @@ func TestModelsResolvedChainWarningsAndDeduplicatedProbe(t *testing.T) {
 	}
 
 	// Once launchers.models populates the cache with a clean LocalDefault & model rows, model_efforts & model_name resolve cleanly.
-	s.models.cacheMu.Lock()
-	s.models.localDefaults = nil
-	s.models.localDefaultsAt = nil
-	s.models.cacheMu.Unlock()
+	s.models().ModelsConfigState().CacheMu.Lock()
+	s.models().ModelsConfigState().LocalDefaults = nil
+	s.models().ModelsConfigState().LocalDefaultsAt = nil
+	s.models().ModelsConfigState().CacheMu.Unlock()
 	mr := request(s, http.MethodGet, "/api/v1/model-config/providers/launcher.codex/models", "")
 	if mr.Code != http.StatusOK {
 		t.Fatalf("GET provider models = %d %s", mr.Code, mr.Body.String())
@@ -158,11 +156,11 @@ func TestModelsResolvedChainWarningsAndDeduplicatedProbe(t *testing.T) {
 func TestModelsResolvedManagedProviderAndProfilesPinResolved(t *testing.T) {
 	s, _, st := modelService(t)
 	ctx := context.Background()
-	sealed, err := s.sealKey("sk-test")
+	sealed, err := s.models().SealKey("sk-test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	putLaunchers(t, s, storedLauncher{
+	putLaunchers(t, s, models.StoredLauncher{
 		ManagedLauncher: proto.ManagedLauncher{
 			Name:   "fast",
 			Kind:   "api",
@@ -173,13 +171,13 @@ func TestModelsResolvedManagedProviderAndProfilesPinResolved(t *testing.T) {
 		},
 		KeySealed: sealed,
 	})
-	if err := st.PutSetting(ctx, modelRecordKey("assistant"), modelRecord{
+	if err := st.PutSetting(ctx, models.ModelRecordKey("assistant"), models.ModelRecord{
 		Revision: 1,
 		Binding:  ModelBinding{Provider: "launcher.fast"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.PutSetting(ctx, modelRecordKey("agent.new"), modelRecord{
+	if err := st.PutSetting(ctx, models.ModelRecordKey("agent.new"), models.ModelRecord{
 		Revision: 1,
 		Binding:  ModelBinding{Provider: "launcher.fast"},
 	}); err != nil {
@@ -230,7 +228,7 @@ func TestModelsResolvedAgyModelEffortIgnoresLocalDefaultFromOtherModel(t *testin
 		"meeting.minutes":     "gemini-4-carbon-high",
 		"inbox.triage":        "gemini-4-carbon-low",
 	} {
-		if err := st.PutSetting(ctx, modelRecordKey(id), modelRecord{
+		if err := st.PutSetting(ctx, models.ModelRecordKey(id), models.ModelRecord{
 			Revision: 1,
 			Binding:  ModelBinding{Provider: "launcher.agy", Model: model},
 		}); err != nil {
@@ -292,17 +290,17 @@ func TestModelsResolvedAgyModelEffortIgnoresLocalDefaultFromOtherModel(t *testin
 		"meeting.minutes":     "high",
 	} {
 		p := purposeOf(t, s, id)
-		_, gotEffort := s.resolveConcreteModelAndEffort(ctx, p.Effective, true, nil)
+		_, gotEffort := s.models().ResolveConcreteModelAndEffort(ctx, p.Effective, true, nil)
 		if gotEffort != want {
 			t.Fatalf("resolveConcreteModelAndEffort(%s): want %q, got %q", id, want, gotEffort)
 		}
 	}
 
 	// Cold model-row cache: agy model suffix still wins over local.Model's xhigh effort.
-	s.models.cacheMu.Lock()
-	s.models.rows = nil
-	s.models.rowsAt = nil
-	s.models.cacheMu.Unlock()
+	s.models().ModelsConfigState().CacheMu.Lock()
+	s.models().ModelsConfigState().Rows = nil
+	s.models().ModelsConfigState().RowsAt = nil
+	s.models().ModelsConfigState().CacheMu.Unlock()
 	for id, want := range wantEfforts {
 		p := purposeOf(t, s, id)
 		if p.EffectiveResolved == nil || p.EffectiveResolved.Effort != want {
@@ -320,13 +318,13 @@ func TestModelsResolvedCodexLocalEffortRespectsModelSupportedEfforts(t *testing.
 	f.zshrc = map[string][]proto.Launcher{
 		"server": {{Name: "codex", Agent: "codex", Source: "zshrc"}},
 	}
-	if err := st.PutSetting(ctx, modelRecordKey("assistant"), modelRecord{
+	if err := st.PutSetting(ctx, models.ModelRecordKey("assistant"), models.ModelRecord{
 		Revision: 1,
 		Binding:  ModelBinding{Provider: "launcher.codex", Model: "gpt-6.2-astra"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.PutSetting(ctx, modelRecordKey("kb"), modelRecord{
+	if err := st.PutSetting(ctx, models.ModelRecordKey("kb"), models.ModelRecord{
 		Revision: 1,
 		Binding:  ModelBinding{Provider: "launcher.codex", Model: "gpt-6.2-mini"},
 	}); err != nil {

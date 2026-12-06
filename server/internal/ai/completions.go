@@ -27,6 +27,9 @@ func (c *Client) chatCompletions(ctx context.Context, hc *http.Client, key strin
 		body["max_tokens"] = r.MaxTokens
 	}
 	effort := effortForRequest(c.cfg.ReasoningEffort, r)
+	if c.cfg.ModelNoEffort {
+		effort = ""
+	}
 	ApplyReasoningEffort(body, "chat", c.cfg.Model, effort)
 	droppedEffort := OmitChatEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort)
 	if droppedEffort {

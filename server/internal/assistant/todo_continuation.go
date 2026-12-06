@@ -8,8 +8,12 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type ownerTodoHandoffPlan struct {
@@ -42,7 +46,7 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 	if !m.Reachable {
 		return ownerTodoHandoffPlan{}, http.StatusConflict, "machine_offline", machineOffline(m.Name)
 	}
-	if err := s.launcherScopeErr(ctx, m.ID, req.Launcher); err != nil {
+	if err := s.models().LauncherScopeErr(ctx, m.ID, req.Launcher); err != nil {
 		return ownerTodoHandoffPlan{}, http.StatusConflict, "launcher_out_of_scope", err
 	}
 
@@ -74,34 +78,39 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 		targetCwd = ws.Cwd
 	}
 
-	// Verify target launcher existence, readonly compatibility, requested modes/effort, and health before
-	// stopping or unlinking the predecessor.
-	fitParams := map[string]any{
-		"launcher": req.Launcher,
-		"model":    req.Model,
-		"effort":   req.Effort,
+	// Resolve via DraftFromHandoff -> launch.Resolve before stopping or unlinking the predecessor.
+	var prevDefs *assistantwire.LaunchDefaultsInput
+	if prev, ok := s.resolvedLaunchFor(ctx, pred.agent.MachineID, pred.agent.SessionID); ok {
+		d := prev.DefaultsInput()
+		prevDefs = &d
 	}
-	own, err := s.resolveStart(ctx, fitParams, false)
+	resolved, _, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
+		Draft: assistantwire.LaunchDraftInput{
+			Machine: m.ID, Workdir: targetCwd, Launcher: req.Launcher,
+			Model: req.Model, Effort: req.Effort,
+			LegacyPermissionMode: effectivePerm, ReadonlyWork: effectivePerm == "plan", Todo: todo.ID,
+		},
+		DraftFn:       launchadapt.DraftFromHandoff,
+		SpaceDefaults: prevDefs,
+		Caller:        assistantwire.LaunchCallerInput{Ceiling: effectivePerm, Outbound: "allowed"},
+	})
 	if err != nil {
-		return ownerTodoHandoffPlan{}, http.StatusBadRequest, "invalid_launcher", err
-	}
-	_, fit, err := s.fitNewLauncher(ctx, m, own, fitParams)
-	if err != nil {
-		return ownerTodoHandoffPlan{}, http.StatusConflict, "launcher_unavailable", err
-	}
-	if _, bare := bareModelFamily(req.Model); bare {
-		req.Model, _ = fitParams["model"].(string) // the launcher's model of that family, or "" for its default
-	}
-	targetAgent := cmp.Or(fit.agent, s.launcherAgent(ctx, m.ID, req.Launcher))
-	if effectivePerm == "plan" {
-		if err := s.readonlyLauncherRefusal(ctx, m, fitParams, fit); err != nil {
+		var re *rpc.Error
+		if errors.As(err, &re) && re.Code == "readonly_unsupported" {
 			return ownerTodoHandoffPlan{}, http.StatusConflict, "readonly_unsupported", err
 		}
+		var lr *assistantwire.LaunchRefusalError
+		if errors.As(err, &lr) && (lr.Code == assistantwire.LaunchFailEffortUnsupported || lr.Code == assistantwire.LaunchFailSpeedUnsupported || lr.Code == assistantwire.LaunchFailInvalid) {
+			return ownerTodoHandoffPlan{}, http.StatusBadRequest, "unsupported_launch_modes", err
+		}
+		return ownerTodoHandoffPlan{}, http.StatusConflict, "launcher_unavailable", err
 	}
-	if err := startModesRefused(req.Launcher, targetAgent, req.Permission, req.Effort); err != nil {
+	req.Model = resolved.EffectiveModel()
+	targetAgent := cmp.Or(resolved.Runtime, s.models().LauncherAgent(ctx, m.ID, req.Launcher))
+	if err := models.StartModesRefused(req.Launcher, targetAgent, req.Permission, req.Effort); err != nil {
 		return ownerTodoHandoffPlan{}, http.StatusBadRequest, "unsupported_launch_modes", err
 	}
-	if r, bad := s.launcherUnusableNow(ctx, m.ID, req.Launcher); bad {
+	if r, bad := s.models().LauncherUnusableNow(ctx, m.ID, req.Launcher); bad {
 		return ownerTodoHandoffPlan{}, http.StatusConflict, "launcher_unhealthy", i18n.Err("assistant-tasks.fixed_launcher_unhealthy", i18n.Args{
 			"machine": m.ID, "launcher": req.Launcher, "reason": r.Error,
 		})
@@ -115,13 +124,15 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 	if prompt == "" {
 		prompt = fmt.Sprintf("Continue to-do %s (%s) from the recorded handoff context above.", todo.ID, todo.Title)
 	}
+	resolvedCopy := resolved
 	return ownerTodoHandoffPlan{
 		pred: pred, targetAgent: targetAgent,
 		task: PlanTask{
 			Title: todo.Title, Prompt: prompt, Machine: m.ID, MachinePolicy: machineFixed, Cwd: targetCwd,
-			Launcher: req.Launcher, Model: req.Model, Effort: req.Effort, Permission: effectivePerm,
+			Launcher: req.Launcher, Runtime: resolved.Runtime, Channel: resolved.Channel,
+			Model: req.Model, Effort: resolved.Effort, Permission: effectivePerm,
 			Readonly: effectivePerm == "plan", Continues: todo.ID, ReuseTodo: todo.ID, TodoID: todo.ID,
-			OwnerStarted: true, HandoffOperationID: opID, preservePermission: true,
+			OwnerStarted: true, HandoffOperationID: opID, preservePermission: true, Resolved: &resolvedCopy,
 		},
 	}, 0, "", nil
 }
@@ -135,9 +146,6 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 	req.Prompt, req.Permission = strings.TrimSpace(req.Prompt), strings.TrimSpace(req.Permission)
 	if req.Launcher == "" && req.expectedSource.SessionID == "" {
 		return nil, http.StatusBadRequest, "invalid_request", errors.New("launcher is required")
-	}
-	if req.Model != "" && !proto.ValidModelID(req.Model) {
-		return nil, http.StatusBadRequest, "invalid_model", fmt.Errorf("invalid model %q", req.Model)
 	}
 	if len(req.OperationID) > 128 {
 		return nil, http.StatusBadRequest, "invalid_operation_id", errors.New("operation_id must be at most 128 characters")
@@ -311,13 +319,12 @@ func (s *Service) prepareContinuationHandoff(ctx context.Context, task *PlanTask
 	}
 	launcher := strings.TrimSpace(task.Launcher)
 	if launcher == "" && task.Tier != "" {
-		preview := *task
-		if s.applyTaskTier(ctx, &preview) == nil {
-			launcher = preview.Launcher
+		if pick, err := s.models().PickTierCandidate(ctx, task.Tier, models.TierFacts{Machine: task.Machine, Model: task.Model}); err == nil && !pick.Bypass {
+			launcher = pick.Tier.Launcher
 		}
 	}
-	launcher = s.startLauncher(ctx, launcher)
-	agent := s.launcherAgent(ctx, task.Machine, launcher)
+	launcher = s.models().StartLauncher(ctx, launcher)
+	agent := s.models().LauncherAgent(ctx, task.Machine, launcher)
 	if task.HandoffOperationID == "" {
 		if !pred.switchTo(task.Machine, launcher, agent).any() {
 			return nil, nil
@@ -383,7 +390,7 @@ func (s *Service) recheckContinuationSnapshot(ctx context.Context, task *PlanTas
 	}
 	pred, ok := s.todoPredecessor(ctx, todo)
 	if !ok || pred.agent.MachineID != snapshot.SourceMachine || pred.agent.SessionID != snapshot.SourceSession {
-		return Todo{}, handoffBlockerError{"source_changed", i18n.Err("assistant-machine_handoff.agent_changed").Error()}
+		return Todo{}, handoffBlockerError{code: "source_changed", msg: i18n.Err("assistant-machine_handoff.agent_changed").Error()}
 	}
 	if err := s.checkContinuationScope(task); err != nil {
 		return Todo{}, err

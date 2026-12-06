@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -129,7 +132,7 @@ func TestProviderTestClassifiesSyntheticGatewayFailures(t *testing.T) {
 			}))
 			t.Cleanup(gw.Close)
 			s, _ := launcherTestService(t)
-			out := s.providerTest(i18n.With(context.Background(), i18n.En), probeInput{BaseURL: gw.URL, APIKey: fakeKey, Model: "synthetic-model"})
+			out := s.models().ProviderTest(i18n.With(context.Background(), i18n.En), models.ProbeInput{BaseURL: gw.URL, APIKey: fakeKey, Model: "synthetic-model"})
 			code, _ := out["code"].(string)
 			msg, _ := out["error"].(string)
 			if out["ok"] != false || code != tc.wantCode || !strings.Contains(msg, tc.wantHead) || !strings.Contains(msg, tc.wantDetail) {
@@ -152,7 +155,7 @@ func TestProviderDiscoverKeepsMissingEndpointClassification(t *testing.T) {
 	}))
 	t.Cleanup(gw.Close)
 	s, _ := launcherTestService(t)
-	out := s.providerDiscover(i18n.With(context.Background(), i18n.En), probeInput{BaseURL: gw.URL, APIKey: fakeKey})
+	out := s.models().ProviderDiscover(i18n.With(context.Background(), i18n.En), models.ProbeInput{BaseURL: gw.URL, APIKey: fakeKey})
 	msg, _ := out["error"].(string)
 	if out["code"] != "not_found" || !strings.Contains(msg, "Model-list endpoint not found (404)") || strings.Contains(msg, "synthetic model missing") {
 		t.Fatalf("providerDiscover() = %v, want the established missing model-list endpoint result", out)
@@ -161,7 +164,7 @@ func TestProviderDiscoverKeepsMissingEndpointClassification(t *testing.T) {
 
 func syntheticModelCall(ctx context.Context, s *Service) error {
 	raw, _ := json.Marshal(assistantwire.ExtensionComplete{Extension: "kb-curator", Params: json.RawMessage(`{"messages":[{"role":"user","content":"x"}]}`)})
-	_, ok, err := s.modelsRequest(ctx, assistantwire.MethodModelsExtensionComplete, raw)
+	_, ok, err := s.models().ModelsRequest(ctx, assistantwire.MethodModelsExtensionComplete, raw)
 	if !ok {
 		return errors.New("model call not answered")
 	}
@@ -262,14 +265,14 @@ func TestManagerDirectCallKeepsPauseAndRefusalMappings(t *testing.T) {
 
 func TestModelCallErrorKeepsNotConfiguredAndTimeoutMappings(t *testing.T) {
 	_, notConfigured := ai.New(ai.Config{}).Chat(context.Background(), ai.Request{})
-	err := modelCallError(context.Background(), i18n.En, notConfigured)
+	err := models.ModelCallError(context.Background(), i18n.En, notConfigured)
 	var re *rpc.Error
 	if !errors.As(err, &re) || re.Code != assistantwire.CodeModelUnavailable || re.Message != "model.complete: "+notConfigured.Error() {
 		t.Fatalf("not-configured error = %v, want its established code and text", err)
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	err = modelCallError(ctx, i18n.En, errors.New("synthetic upstream failure"))
+	err = models.ModelCallError(ctx, i18n.En, errors.New("synthetic upstream failure"))
 	if !errors.As(err, &re) || re.Code != assistantwire.CodeModelTimeout || re.Message != "model.complete: timed out" {
 		t.Fatalf("timeout error = %v, want its established code and text", err)
 	}
@@ -320,107 +323,54 @@ func TestSavedDirectAPICheckExplainsClassifiedFailure(t *testing.T) {
 	}
 }
 
-func TestChatProbeTokenCompatibilityRequestAllowedWithNoRetryHeader(t *testing.T) {
-	calls := 0
-	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		if calls == 1 {
-			if body["max_tokens"] != float64(256) || body["max_completion_tokens"] != nil {
-				t.Errorf("initial payload: %v", body)
-			}
-			w.Header().Set("X-Should-Retry", "false")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":{"message":"max_tokens is not supported; use max_completion_tokens"}}`))
-			return
-		}
-		if body["max_completion_tokens"] != float64(256) || body["max_tokens"] != nil {
-			t.Errorf("corrected payload: %v", body)
-		}
-		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"pong\"},\"finish_reason\":\"stop\"}]}\n\n"))
-	}))
-	t.Cleanup(gw.Close)
-	s, _ := launcherTestService(t)
-	out := s.providerTest(i18n.With(context.Background(), i18n.En), probeInput{BaseURL: gw.URL, Model: "synthetic-model", API: "chat"})
-	if calls != 2 || out["ok"] != true || out["error"] != nil {
-		t.Fatalf("calls = %d, providerTest() = %v, want the corrected second request to succeed", calls, out)
-	}
-}
-
-func TestChatProbeReasoningCompatibilityRequestAllowedWithNoRetryHeader(t *testing.T) {
-	calls := 0
-	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		if calls == 1 {
-			if body["reasoning_effort"] != "high" {
-				t.Errorf("initial payload: %v", body)
-			}
-			w.Header().Set("X-Should-Retry", "false")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":{"message":"Unsupported parameter: 'reasoning_effort' is not supported with this model."}}`))
-			return
-		}
-		if _, present := body["reasoning_effort"]; present {
-			t.Errorf("corrected payload kept the rejected field: %v", body)
-		}
-		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"pong\"},\"finish_reason\":\"stop\"}]}\n\n"))
-	}))
-	t.Cleanup(gw.Close)
-	s, _ := launcherTestService(t)
+// A chat probe the gateway refuses for one request field (max_tokens, reasoning_effort), with X-Should-Retry: false,
+// is sent again once without that field and succeeds; a dropped effort is reported as none.
+func TestChatProbeCompatibilityRequestAllowedWithNoRetryHeader(t *testing.T) {
 	effort := "high"
-	out := s.providerTest(i18n.With(context.Background(), i18n.En), probeInput{BaseURL: gw.URL, Model: "synthetic-model", API: "chat", Effort: &effort})
-	if calls != 2 || out["ok"] != true || out["error"] != nil || out["effort"] != "" {
-		t.Fatalf("calls = %d, providerTest() = %v, want a successful degraded second request", calls, out)
-	}
-}
-
-func TestGatewayMessagePrecedenceAndBoundedFallback(t *testing.T) {
 	for _, tc := range []struct {
-		name, raw, want string
+		name, refusal  string
+		effort         *string
+		first, second  func(body map[string]any) bool
+		wantEffortNone bool
 	}{
-		{
-			name: "deeper message wins",
-			raw:  `{"message":"top-level","error":{"message":"nested","error":{"message":"deeper"}}}`,
-			want: "deeper",
-		},
-		{
-			name: "deeper string error wins",
-			raw:  `{"message":"top-level","error":{"code":"model_not_found","message":"nested","error":"model missing"}}`,
-			want: "model missing",
-		},
-		{
-			name: "nested message beats top-level",
-			raw:  `{"message":"top-level","error":{"message":"nested"}}`,
-			want: "nested",
-		},
-		{
-			name: "string error beats top-level",
-			raw:  `{"message":"top-level","error":"string error"}`,
-			want: "string error",
-		},
-		{name: "top-level message", raw: `{"message":"top-level"}`, want: "top-level"},
-		{name: "non-JSON fallback", raw: `<html>synthetic failure</html>`, want: `<html>synthetic failure</html>`},
-		{
-			name: "recognized JSON without message falls back",
-			raw:  `{"error":{"code":"future_code"}}`,
-			want: `{"error":{"code":"future_code"}}`,
-		},
-		{
-			name: "nesting is bounded",
-			raw:  `{"error":{"error":{"error":{"message":"too deep"}}}}`,
-			want: `{"error":{"error":{"error":{"message":"too deep"}}}}`,
-		},
+		{"max tokens", "max_tokens is not supported; use max_completion_tokens", nil,
+			func(b map[string]any) bool {
+				return b["max_tokens"] == float64(256) && b["max_completion_tokens"] == nil
+			},
+			func(b map[string]any) bool {
+				return b["max_completion_tokens"] == float64(256) && b["max_tokens"] == nil
+			}, false},
+		{"reasoning effort", "Unsupported parameter: 'reasoning_effort' is not supported with this model.", &effort,
+			func(b map[string]any) bool { return b["reasoning_effort"] == "high" },
+			func(b map[string]any) bool { _, present := b["reasoning_effort"]; return !present }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := gatewayMessage([]byte(tc.raw)); got != tc.want {
-				t.Fatalf("gatewayMessage() = %q, want %q", got, tc.want)
+			calls := 0
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if calls == 1 {
+					if !tc.first(body) {
+						t.Errorf("initial payload: %v", body)
+					}
+					w.Header().Set("X-Should-Retry", "false")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":{"message":"` + tc.refusal + `"}}`))
+					return
+				}
+				if !tc.second(body) {
+					t.Errorf("corrected payload: %v", body)
+				}
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"pong\"},\"finish_reason\":\"stop\"}]}\n\n"))
+			}))
+			t.Cleanup(gw.Close)
+			s, _ := launcherTestService(t)
+			out := s.models().ProviderTest(i18n.With(context.Background(), i18n.En), models.ProbeInput{BaseURL: gw.URL, Model: "synthetic-model", API: "chat", Effort: tc.effort})
+			if calls != 2 || out["ok"] != true || out["error"] != nil || tc.wantEffortNone && out["effort"] != "" {
+				t.Fatalf("calls = %d, providerTest() = %v, want the corrected second request to succeed", calls, out)
 			}
 		})
 	}

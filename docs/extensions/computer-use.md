@@ -299,6 +299,13 @@ Only through the hub tunnel, no new externally exposed port:
   - Tests: three FIPS-197 standard vectors and byte-for-byte comparison with WebCrypto.
   - HTTPS or localhost uses the browser's implementation, without the substitute.
 - **View**: Cua Driver operates in the background without taking focus, so the view is the real desktop. Its agent cursor is a topmost window and visible.
+- **Embedded in the Android headset app** (PICO Space Pro, #21529): `toApp` also posts each message as a JSON string to
+  `window.personaScreenAndroid.postMessage` (an Android JavaScript interface takes strings only), beside the Apple apps'
+  `webkit.messageHandlers.screen`. `window.personaScreen` gains three methods for an app whose own keyboard cannot reach
+  the page: `focus()` (noVNC's `focus`), `sendKeys(keysyms)` and `pressKey(keysym, modifiers)` (modifiers down in order,
+  the key, modifiers up in reverse). Both key methods do nothing while the page is View Only. The app sends keysyms only,
+  never text (`ScreenKeysyms` on Android, the same rule as `keysymsOf`), and treats a page without `sendKeys` as an older
+  hub ("Update the hub to type from the headset"). Tests: `screen.test.ts`, `ScreenView.keys.test.tsx`.
 
 #### Connection stats on the web (#6558)
 
@@ -1346,6 +1353,13 @@ pixel scrolling, clipboard extras or unlock).
   (`DesktopSection.entry`); no server gets a line on setting one up, unsupported sign-ins a line, an offline computer
   or a switched-off module nothing. VNC opens the same live screen with the reported port. The client now also speaks
   VNC Authentication (type 2, password only), after ARD and VeNCrypt, so a Mac signs in as before.
+- **Web.** The machine page follows the same rules (`web/src/lib/desktop.ts` `desktopEntry`, `DesktopSection.tsx`):
+  **Desktop** with **Open desktop**, and the top bar's **View screen**, for VNC that answered with a sign-in noVNC
+  can do (the first type noVNC knows in the server's order; XVP counts as unsupported, since noVNC also wants a
+  target the form does not ask for); the setup or unsupported line otherwise. `/screen/<mid>` asks the node again (`GET …/desktop`) and opens the
+  hub's port relay on the reported port (5900 only when none is reported) with the page's own token, drawn by noVNC
+  with no displays menu or video channel. A server that asks for a password only (VNC Authentication) gets no
+  account field; the account is guessed from `/home/<name>` when one is asked for.
 
 The node's report is a tested RFB handshake, not an authenticated session: whether the sign-in and the first frame
 work is only known once the live screen connects with the user's password.

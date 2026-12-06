@@ -31,6 +31,7 @@ type fakePort struct {
 	// The digests' reading: what each source holds (each call gives the window's), the calls, and the model's
 	// answers by system prompt kind ("digest", "narrative").
 	words      []modapi.WeeklyReviewWords
+	agentWords []modapi.WeeklyReviewAgentWords
 	agents     []modapi.WeeklyReviewAgentLine
 	chats      []modapi.WeeklyReviewChatDay
 	lines      []modapi.WeeklyReviewLogLine
@@ -178,16 +179,17 @@ func (h *fakeHost) AddBackgroundJob(name string, _ func(context.Context) error) 
 	h.jobs = append(h.jobs, name)
 	return nil
 }
-func (h *fakeHost) Tasks() modapi.TaskPort                { return nil }
-func (h *fakeHost) Todos() modapi.TodoPort                { return nil }
-func (h *fakeHost) Inbox() modapi.InboxPort               { return nil }
-func (h *fakeHost) Later() modapi.LaterPort               { return nil }
-func (h *fakeHost) Schedule() modapi.SchedulePort         { return nil }
-func (h *fakeHost) Feed() modapi.FeedPort                 { return nil }
-func (h *fakeHost) Delivery() modapi.DeliveryPort         { return nil }
-func (h *fakeHost) DayRecap() modapi.DayRecapPort         { return nil }
-func (h *fakeHost) Prompts() modapi.PromptPort            { return nil }
-func (h *fakeHost) WeeklyReview() modapi.WeeklyReviewPort { return h.port }
+func (h *fakeHost) Tasks() modapi.TaskPort                     { return nil }
+func (h *fakeHost) Todos() modapi.TodoPort                     { return nil }
+func (h *fakeHost) Inbox() modapi.InboxPort                    { return nil }
+func (h *fakeHost) Later() modapi.LaterPort                    { return nil }
+func (h *fakeHost) Schedule() modapi.SchedulePort              { return nil }
+func (h *fakeHost) Feed() modapi.FeedPort                      { return nil }
+func (h *fakeHost) Delivery() modapi.DeliveryPort              { return nil }
+func (h *fakeHost) DayRecap() modapi.DayRecapPort              { return nil }
+func (h *fakeHost) Prompts() modapi.PromptPort                 { return nil }
+func (h *fakeHost) WeeklyReview() modapi.WeeklyReviewPort      { return h.port }
+func (h *fakeHost) OwnerUtterances() modapi.OwnerUtterancePort { return nil }
 
 func (p *fakePort) read() error {
 	p.mu.Lock()
@@ -209,6 +211,10 @@ func within[T any](items []T, at func(T) time.Time, from, to time.Time) []T {
 
 func (p *fakePort) OwnerWords(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewWords, error) {
 	return within(p.words, func(w modapi.WeeklyReviewWords) time.Time { return w.At }, from, to), p.read()
+}
+
+func (p *fakePort) OwnerAgentWords(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewAgentWords, error) {
+	return within(p.agentWords, func(w modapi.WeeklyReviewAgentWords) time.Time { return w.At }, from, to), p.read()
 }
 
 func (p *fakePort) AgentLines(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewAgentLine, error) {

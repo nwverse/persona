@@ -11,6 +11,35 @@ SCRIPT = Path(__file__).with_name("transcript_stats.py")
 
 
 class TranscriptStatsTests(unittest.TestCase):
+    def test_rejects_missing_or_nondirectory_explicit_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            projects = root / "projects"
+            projects.mkdir()
+            transcript = projects / "session.jsonl"
+            transcript.write_text('{"type":"user"}\n')
+            baseline = root / "before.json"
+            command = [sys.executable, "-B", str(SCRIPT)]
+            baseline.write_text(subprocess.check_output(command + ["--json", str(projects)], text=True, timeout=10))
+            for args in (["--json"], ["--compare", str(baseline)]):
+                for invalid in (root / "missing", transcript):
+                    with self.subTest(args=args[0], invalid=invalid.name):
+                        result = subprocess.run(command + [*args, str(projects), str(invalid)],
+                                                capture_output=True, text=True, timeout=10)
+                        self.assertEqual(result.returncode, 2)
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn("not a transcript directory", result.stderr)
+                        self.assertIn(invalid.name, result.stderr)
+
+    def test_empty_explicit_directory_and_missing_defaults_are_valid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, "-B", str(SCRIPT), "--json"]
+            env = dict(os.environ, HOME=directory, CLAUDE_CONFIG_DIR=str(Path(directory) / "missing-profile"))
+            for args in ([], [directory]):
+                with self.subTest(args=args):
+                    snapshot = json.loads(subprocess.check_output(command + args, text=True, timeout=10, env=env))
+                    self.assertEqual((snapshot["files"], snapshot["lines"]), (0, 0))
+
     def test_scan_skips_nonfiles_but_keeps_transcripts_in_matching_directories(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -32,6 +32,16 @@ type TaskContinuation struct {
 
 func RenderTaskContinuation(t TaskContinuation) string { return render("agents/task_continuation", t) }
 
+// SentinelRecovery is the deterministic hub instruction sent to a supervised agent after its turn ended on the
+// runtime "No response requested." sentinel (#18675), telling it to inspect partial state and resume.
+type SentinelRecovery struct {
+	Marker  string
+	Attempt int
+	Cap     int
+}
+
+func RenderSentinelRecovery(r SentinelRecovery) string { return render("agents/sentinel_recovery", r) }
+
 // RenderPlanFirstTaskConstraint carries a task's self-planning requirement in its first prompt, for launches whose
 // thinking-effort setting the underlying model does not act on: the prompt is the only lever there.
 func RenderPlanFirstTaskConstraint() string { return render("agents/plan_first_task", nil) }
@@ -374,4 +384,24 @@ type AgentCloseoutBrief struct {
 
 func RenderAgentCloseoutBrief(c AgentCloseoutBrief) string {
 	return render("agents/closeout_brief", c)
+}
+
+// AgentWaitUnscheduled retains the Agent's report and asks its supervisor to own an unbound wait.
+type AgentWaitUnscheduled struct {
+	Lang string
+	Text string
+}
+
+func RenderAgentWaitUnscheduled(w AgentWaitUnscheduled) string {
+	return render("agents/wait_unscheduled", w)
+}
+
+// RenderPlaceholderReplyResume is what the manager sends a supervised task's agent whose turn ended with only a
+// runtime's whole-reply placeholder ("No response requested.") while its task is still open
+// (agents/placeholder_reply_resume, #18675): attempt of most bounded resumes before its supervisor is told.
+func RenderPlaceholderReplyResume(language string, attempt, most int) string {
+	return render("agents/placeholder_reply_resume", struct {
+		Language      string
+		Attempt, Most int
+	}{language, attempt, most})
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -289,25 +292,10 @@ func TestSupervisorRuns(t *testing.T) {
 	}
 }
 
-// planUpdateStore is planMemStore whose plans can also change state, so a task_plan starts on it.
-type planUpdateStore struct{ *planMemStore }
-
-func (m planUpdateStore) UpdateTaskPlan(_ context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	p, ok := m.plans[id]
-	if !ok || p.State != from {
-		return false, nil
-	}
-	p.State, p.Tasks, p.UpdatedAt = to, tasks, at
-	m.plans[id] = p
-	return true, nil
-}
-
 // superviseRun is main's task flow plus one legacy background supervisor's work on a fresh manager, with patch saved
 // for that background purpose first ("" for none). No background conversation is started for the new task (#5732).
 // models are the model, effort and launcher each legacy background message carried, including model_fingerprint.
-func superviseRun(t *testing.T, patch string) (run map[string]any, models []map[string]any) {
+func superviseRun(t *testing.T, patch string) (run map[string]any, modelList []map[string]any) {
 	t.Helper()
 	s, f, todo := newSupervisedServiceOn(t, planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}})
 	s.noBackground = false
@@ -316,7 +304,7 @@ func superviseRun(t *testing.T, patch string) (run map[string]any, models []map[
 	f.mu.Unlock()
 	ctx := context.Background()
 	if patch != "" {
-		if r := modelRequest(s, "PATCH", purposeSupervise, patch); r.Code != 200 {
+		if r := modelRequest(s, "PATCH", models.PurposeSupervise, patch); r.Code != 200 {
 			t.Fatalf("saving %s: %d %s", patch, r.Code, r.Body.String())
 		}
 	}
@@ -369,7 +357,7 @@ func superviseRun(t *testing.T, patch string) (run map[string]any, models []map[
 				delete(a, k)
 			}
 		}
-		models = append(models, m)
+		modelList = append(modelList, m)
 		if id, _ := a["once_id"].(string); strings.HasPrefix(id, "relay-") {
 			a["once_id"] = "<relay id>" // made from the message, its time too: each run's own (relay_once.go)
 		}
@@ -408,7 +396,7 @@ func superviseRun(t *testing.T, patch string) (run map[string]any, models []map[
 		}
 	}
 	run["events"] = reviewed
-	return run, models
+	return run, modelList
 }
 
 // PRINCIPLES 5: giving the background supervisor another model changes the model it runs on and nothing else: it is
@@ -452,11 +440,11 @@ func TestSwitchingTheSuperviseModelChangesOnlyTheModel(t *testing.T) {
 	}
 }
 
-// The main chat's rule for a task's model (#5086) picks a preset by the kind of work, not by strength (#14700), names
-// no provider's model, and says what to do when no preset fits.
+// The main chat's rule for a task's model (#5086) treats tier as a preset shortcut by kind of work (#14700),
+// passes explicit user-requested models verbatim without naming any provider's model, and says what to do when no preset fits.
 func TestTaskModelRuleNamesNoModel(t *testing.T) {
 	md := prompts.RenderAssistantClaudeMD(prompts.AssistantClaudeMD{})
-	_, rest, ok := strings.Cut(md, "任务用哪个 Agent 预设")
+	_, rest, ok := strings.Cut(md, "`tier` 是按活类型挑的预设快捷方式")
 	if !ok {
 		t.Fatal("CLAUDE.md has no rule for a task's model")
 	}
@@ -464,7 +452,7 @@ func TestTaskModelRuleNamesNoModel(t *testing.T) {
 	if !ok {
 		t.Fatal("the rule does not end with stating the choice in why")
 	}
-	for _, want := range []string{"按活的类型来选", "不按强弱排档", "`medium`", "先提高 `effort`", "`effort` 留空", "`tier`、`model`、`effort` 都留空", "而不是「模型设置」里 Agents 的默认", "永远优先"} {
+	for _, want := range []string{"不按强弱排档", "`medium`", "先提高 `effort`", "`effort` 留空", "无合适预设则留空走默认", "照原话写进 `model`", "不换模型"} {
 		if !strings.Contains(rule, want) {
 			t.Errorf("the rule lacks %q", want)
 		}
@@ -483,7 +471,7 @@ func TestModelPurposesDescribeThemselves(t *testing.T) {
 	for _, c := range []struct{ lang, supervise string }{
 		{"", "跟进并验收"}, {"en", "Follows up and reviews"}, {"ja", "フォローして検収"},
 	} {
-		for _, p := range modelPurposes {
+		for _, p := range models.ModelPurposes {
 			h := map[string][]string{}
 			if c.lang != "" {
 				h["Accept-Language"] = []string{c.lang}
@@ -493,7 +481,7 @@ func TestModelPurposesDescribeThemselves(t *testing.T) {
 				t.Fatalf("%s %q: %d %v", p.ID, c.lang, res.Status, err)
 			}
 			var out struct {
-				Purpose ModelPurpose `json:"purpose"`
+				Purpose models.ModelPurpose `json:"purpose"`
 			}
 			if err := json.Unmarshal(res.Body, &out); err != nil {
 				t.Fatal(err)
@@ -502,7 +490,7 @@ func TestModelPurposesDescribeThemselves(t *testing.T) {
 			if d == "" || strings.HasPrefix(d, "assistant-models.") {
 				t.Errorf("%s %q has no description: %q", p.ID, c.lang, d)
 			}
-			if p.ID == purposeSupervise && !strings.Contains(d, c.supervise) {
+			if p.ID == models.PurposeSupervise && !strings.Contains(d, c.supervise) {
 				t.Errorf("%q: the background supervisor's: %q", c.lang, d)
 			}
 			// Claude Code is a launcher, not a model: the In-meeting conversation says it runs only there (#7980).
@@ -517,9 +505,9 @@ func TestModelPurposesDescribeThemselves(t *testing.T) {
 	// The catalog carries it too, and the sentence is wording only: no binding moved.
 	r := modelRequest(s, "GET", "", "")
 	var out struct {
-		Purposes []ModelPurpose `json:"purposes"`
+		Purposes []models.ModelPurpose `json:"purposes"`
 	}
-	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil || len(out.Purposes) != len(modelConfigIDs) {
+	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil || len(out.Purposes) != len(models.ModelConfigIDs) {
 		t.Fatalf("catalog: %v %s", err, r.Body.String())
 	}
 	for _, p := range out.Purposes {

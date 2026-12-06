@@ -13,12 +13,30 @@
 // with no hole before; a hole (the hub's `ready.gaps`, or what a reconnect after a long outage skips) goes up over
 // `PUT …/audio`; at the end what is kept goes up before the complete upload. A meeting this browser did not finish (a
 // tab closed, a crash, the hub out of reach at the end) is finished the next time this code loads (`finishKeptMeetings`).
+//
+// Any of the owner's devices or tabs can end it through the hub (#22551, POST …/stop; #22594): the socket's `stop`, its
+// fatal `recording_stopped` (the hub ended it) and an upload's `"stop": true` end it here as the page's End does, and the
+// ended card says it was ended elsewhere. While it records, a new web build does not reload the page by itself
+// (lib/new-version.ts holdReload): the reload would cut the meeting short.
+//
+// The hub reminds while it records (#22603): the socket's `reminder` (nobody has spoken for a while, or it has run
+// long) shows on the page and the shell's panel with End and Keep Recording; Keep Recording tells the hub (POST
+// …/keep), which silences that reminder for an hour.
+import { t } from "../../../i18n";
 import { api, getToken } from "../../../lib/api";
 import { BASE } from "../../../lib/base";
-import { browserKeptSound, finishKept, RATE, sendKept, uploadBody, type FinishOutcome, type KeptMeeting, type KeptSound } from "./kept-sound";
+import { setDesktopRecording } from "../../../lib/desktop-live";
+import { holdReload } from "../../../lib/new-version";
+import { browserKeptSound, finalRefusal, finishKept, RATE, sendKept, uploadBody, type FinishOutcome, type KeptMeeting, type KeptSound } from "./kept-sound";
+import { MEETINGS_CHANNEL, meetingLockName } from "./meeting-parts";
 import { openMeetingAudio, type MeetingAudio, type MeetingSource } from "./recorder-audio";
+import {
+  DeviceMeetingController,
+  type DeviceLiveResponse, type LiveSegment, type MeetingTranscriptionMode,
+} from "./device-recorder";
 
 export type { MeetingSource } from "./recorder-audio";
+export { desktopMeetingTranscriptionSupported, type MeetingTranscriptionMode } from "./device-recorder";
 
 export type RecorderPhase = "starting" | "recording" | "paused" | "ending" | "ended" | "failed";
 
@@ -34,6 +52,8 @@ export interface Recording {
   id: string;
   title: string;
   source: MeetingSource;
+  /** Which side transcribes this meeting ("hub" by default, "device" for macOS on-device transcription). */
+  transcription?: MeetingTranscriptionMode;
   /** The shared tab's or screen's sound is recorded too. */
   shared: boolean;
   /** A tab or the screen is shared: its picture can be taken as a meeting photo. */
@@ -53,6 +73,17 @@ export interface Recording {
   /** Why it failed or why transcription stopped for this meeting (a fatal `error` code, or the start's refusal). */
   error: string | null;
   bookmarks: number[];
+  /** Ended from another device or tab through the hub (#22551), not by this page's End. */
+  endedElsewhere?: boolean;
+  /** The hub's reminder standing now (#22603): nobody has spoken for `minutes` (quiet), or it has recorded `minutes`
+   *  (long). */
+  reminder?: MeetingReminder | null;
+}
+
+/** A reminder of the hub's while the meeting records (#22603). */
+export interface MeetingReminder {
+  reason: "quiet" | "long";
+  minutes: number;
 }
 
 interface Socket {
@@ -71,7 +102,12 @@ export interface RecorderDeps {
   openAudio: (source: MeetingSource) => Promise<MeetingAudio>;
   socketURL: (id: string) => string;
   openSocket: (url: string) => Socket;
-  upload: (id: string, body: Record<string, unknown>, opts?: { keepalive?: boolean }) => Promise<{ transcription?: string; transcription_problem?: string }>;
+  /** `stop`: the hub ended this meeting (#22551): it ends here too. */
+  upload: (id: string, body: Record<string, unknown>, opts?: { keepalive?: boolean }) => Promise<{ transcription?: string; transcription_problem?: string; stop?: boolean }>;
+  /** `POST /api/v1/recordings/{id}/keep`: Keep Recording after a reminder (#22603). */
+  keep: (id: string, reason: string) => Promise<unknown>;
+  /** `POST /api/v1/recordings/{id}/live`: device-mode finalized sentences. */
+  postLive: (id: string, body: { from: number; segments: LiveSegment[] }) => Promise<DeviceLiveResponse>;
   now: () => number;
   uuid: () => string;
   setTimer: (f: () => void, ms: number) => unknown;
@@ -100,6 +136,8 @@ const browserDeps: RecorderDeps = {
   socketURL: (id) => socketURL(id),
   openSocket: (url) => new WebSocket(url) as unknown as Socket,
   upload: (id, body, opts) => api(`/recordings/${id}`, { method: "PUT", json: body, keepalive: opts?.keepalive }),
+  postLive: (id, body) => api(`/recordings/${id}/live`, { method: "POST", json: body }),
+  keep: (id, reason) => api(`/recordings/${id}/keep`, { method: "POST", json: { reason } }),
   now: () => Date.now(),
   uuid: () => crypto.randomUUID(),
   setTimer: (f, ms) => setTimeout(f, ms),
@@ -110,7 +148,6 @@ const browserDeps: RecorderDeps = {
   locks: typeof navigator !== "undefined" && navigator.locks ? navigator.locks : null,
 };
 
-const lockName = (id: string) => `persona-meeting-${id}`;
 
 function socketURL(id: string): string {
   const token = getToken();
@@ -138,6 +175,32 @@ export function subscribeRecording(l: () => void): () => void {
   return () => void listeners.delete(l);
 }
 
+// A new web build waits while a meeting records here (lib/new-version.ts): reloading would end it. Held from the start to
+// the end, the update toast says why.
+let releaseReload: (() => void) | null = null;
+listeners.add(() => {
+  const r = current;
+  const live = Boolean(r && (r.phase === "starting" || r.phase === "recording" || r.phase === "paused" || r.phase === "ending"));
+  if (live && !releaseReload) releaseReload = holdReload(() => t("recording.meet_update_waits"));
+  else if (!live && releaseReload) {
+    releaseReload();
+    releaseReload = null;
+  }
+});
+
+// The desktop app's tray (#21379, lib/desktop-live.ts): the meeting being recorded, named as the meeting page names it,
+// and Stop Recording, once it records (stopRecording, like the page's Stop, does nothing while it is still starting);
+// nothing once it is ending, over or failed. Sent only on a change.
+listeners.add(() => {
+  const r = current;
+  const live = r && (r.phase === "recording" || r.phase === "paused");
+  setDesktopRecording(live ? { name: r.title || t("recording.meet_meeting_now"), paused: r.phase === "paused" } : null, {
+    "stop-recording": () => void stopRecording(),
+    "pause-recording": () => pauseRecording(true), // the island's Pause and Resume (#21418)
+    "resume-recording": () => pauseRecording(false),
+  });
+});
+
 /** Tests: other ways to hear, talk to the hub, and tell time. */
 export function setRecorderDeps(d: Partial<RecorderDeps> | null): void {
   deps = d ? { ...browserDeps, ...d } : browserDeps;
@@ -147,6 +210,7 @@ export function setRecorderDeps(d: Partial<RecorderDeps> | null): void {
 
 let audio: MeetingAudio | null = null;
 let socket: Socket | null = null;
+let deviceController: DeviceMeetingController | null = null;
 let ready = false;
 let started = "";
 let revision = 0;
@@ -249,7 +313,7 @@ async function fillHoles() {
 function scheduleUpload() {
   uploadTimer = deps.setTimer(() => {
     if (!current || ending) return;
-    void deps.upload(current.id, body(false)).catch(() => {});
+    void deps.upload(current.id, body(false)).then((r) => r?.stop && endedElsewhere(), () => {});
     const m = snapshot();
     void keep(() => deps.kept.save(m));
     scheduleUpload();
@@ -347,11 +411,19 @@ function onMessage(ws: Socket, m: Record<string, unknown>) {
     case "problem":
       set({ problem: typeof m.code === "string" ? m.code : null });
       return;
+    case "stop": // the owner ended it from another device or tab (#22551)
+      endedElsewhere();
+      return;
+    case "reminder": // nobody has spoken for a while, or it has run long (#22603)
+      if (m.reason === "quiet" || m.reason === "long") set({ reminder: { reason: m.reason, minutes: Number(m.minutes) || 0 } });
+      return;
     case "error":
       if (m.fatal) {
-        set({ error: String(m.code ?? "failed"), link: "down" });
         socket = null;
         ws.close();
+        // the hub ended it (its recorder was away or did not end when told): it ends here too
+        if (m.code === "recording_stopped") return endedElsewhere();
+        set({ error: String(m.code ?? "failed"), link: "down" });
       }
       return;
   }
@@ -381,10 +453,40 @@ function withCaption(lines: Caption[], c: Caption): Caption[] {
   return [...lines, c].slice(-200);
 }
 
-/** Starts a meeting from `source`, named `title` ("" for the hub's own name). Call it inside the click: the share is
- *  asked for before anything is awaited. Settles once it records, or with the reason it could not. */
-export async function startRecording(source: MeetingSource, title: string): Promise<void> {
+/** Starts a meeting from `source`, named `title` ("" for the hub's own name), transcribed on the hub (default) or on
+ *  this Mac (`mode === "device"`). Call it inside the click: the share is asked for before anything is awaited. */
+export async function startRecording(source: MeetingSource, title: string, mode: MeetingTranscriptionMode = "hub"): Promise<void> {
   if (current && (current.phase === "recording" || current.phase === "paused" || current.phase === "starting" || current.phase === "ending")) return;
+  deviceController?.dispose();
+  deviceController = null;
+  if (mode === "device") {
+    const controller = new DeviceMeetingController(
+      {
+        setInitial: (rec) => {
+          current = rec;
+          listeners.forEach((l) => l());
+        },
+        patch: (p) => set(p),
+        meter: (rms) => {
+          meterLevel.current = rms;
+        },
+        state: () => current,
+        guard,
+        endedElsewhere: () => endedElsewhere(),
+      },
+      {
+        upload: deps.upload,
+        postLive: deps.postLive,
+        now: deps.now,
+        uuid: deps.uuid,
+        setTimer: deps.setTimer,
+        clearTimer: deps.clearTimer,
+      },
+    );
+    deviceController = controller;
+    await controller.start(title);
+    return;
+  }
   const opening = deps.openAudio(source);
   const id = deps.uuid();
   current = {
@@ -435,6 +537,10 @@ export async function startRecording(source: MeetingSource, title: string): Prom
 }
 
 export function pauseRecording(on: boolean): void {
+  if (deviceController) {
+    deviceController.pause(on);
+    return;
+  }
   if (!current || (current.phase !== "recording" && current.phase !== "paused")) return;
   audio?.pause(on);
   if (on) meterLevel.current = 0;
@@ -448,6 +554,10 @@ export function grabShared(): Promise<ImageBitmap | null> {
 
 /** A bookmark at the recording's current second. */
 export function bookmark(): void {
+  if (deviceController) {
+    deviceController.bookmark();
+    return;
+  }
   if (current && (current.phase === "recording" || current.phase === "paused")) {
     set({ bookmarks: [...current.bookmarks, current.seconds] });
     const m = snapshot();
@@ -458,11 +568,15 @@ export function bookmark(): void {
 /** Holds the meeting's lock while this tab records it: another tab's finishKeptMeetings leaves it alone. */
 function hold(id: string) {
   unlock = () => {};
-  deps.locks?.request(lockName(id), () => new Promise<void>((release) => (unlock = release))).catch(() => {});
+  deps.locks?.request(meetingLockName(id), () => new Promise<void>((release) => (unlock = release))).catch(() => {});
 }
 
 /** Ends the meeting: the socket's end, the complete upload, and the hub writes the minutes. */
 export async function stopRecording(): Promise<void> {
+  if (deviceController) {
+    await deviceController.stop();
+    return;
+  }
   if (!current || (current.phase !== "recording" && current.phase !== "paused")) return;
   ending = true;
   guard(false);
@@ -471,7 +585,7 @@ export async function stopRecording(): Promise<void> {
   deps.clearTimer(uploadTimer);
   deps.clearTimer(retryTimer);
   meterLevel.current = 0;
-  set({ phase: "ending" });
+  set({ phase: "ending", reminder: null });
   keepChunk();
   const m = snapshot(true);
   void keep(() => deps.kept.save(m));
@@ -482,13 +596,15 @@ export async function stopRecording(): Promise<void> {
     await keep(() => Promise.resolve());
     await sendKept(deps, m.id);
     sent = true;
-  } catch {
-    // kept for later: finishKeptMeetings sends it and the complete upload again
+  } catch (e) {
+    // kept for later: finishKeptMeetings sends it and the complete upload again; a refusal no try changes (the hub
+    // ended it, or it is gone) leaves nothing to send
+    sent = finalRefusal(e);
   }
   try {
     await deps.upload(m.id, body(true));
-  } catch {
-    sent = false;
+  } catch (e) {
+    if (!finalRefusal(e)) sent = false;
   }
   if (sent) await keep(() => deps.kept.forget(m.id));
   else noteFinishing(m, "waiting");
@@ -496,9 +612,33 @@ export async function stopRecording(): Promise<void> {
   set({ phase: "ended", interim: null });
 }
 
+/** The hub says the owner ended this meeting elsewhere (the socket's `stop` or `recording_stopped`, an upload's `stop`):
+ *  it ends as after the page's End, and the ended card says so. */
+function endedElsewhere(): void {
+  if (!current || (current.phase !== "recording" && current.phase !== "paused")) return;
+  set({ endedElsewhere: true });
+  void stopRecording();
+}
+
+/** Keep Recording after the hub's reminder (#22603): the reminder goes at once, and the hub silences it for an hour. */
+export function keepRecording(): void {
+  const r = current;
+  if (!r?.reminder || (r.phase !== "recording" && r.phase !== "paused")) return;
+  const reason = r.reminder.reason;
+  set({ reminder: null });
+  void deps.keep(r.id, reason).catch(() => {});
+}
+
+/** Cancels a device meeting still in its starting phase (first-run asset download / engine setup). */
+export function cancelStartingRecording(): void {
+  deviceController?.cancel();
+}
+
 /** Forgets an ended or failed recording (the page's "Start another"). */
 export function clearRecording(): void {
   if (current && (current.phase === "ended" || current.phase === "failed")) {
+    deviceController?.dispose();
+    deviceController = null;
     socket?.close();
     socket = null;
     current = null;
@@ -540,7 +680,7 @@ export function dismissFinishing(id: string): void {
  *  was written lately. */
 async function unlessRecording(m: KeptMeeting, work: () => Promise<void>): Promise<void> {
   if (deps.locks) {
-    await deps.locks.request(lockName(m.id), { ifAvailable: true }, async (lock) => {
+    await deps.locks.request(meetingLockName(m.id), { ifAvailable: true }, async (lock) => {
       if (lock) await work();
     });
     return;
@@ -571,6 +711,10 @@ export function finishKeptMeetings(): Promise<void> {
  *  waits for finishKeptMeetings, and the hub waits for it too (12 hours for a meeting that never completes, against 30
  *  minutes once complete, or none when it knows of no gap: a tail it never got is none). */
 export function leaveRecording(): void {
+  if (deviceController) {
+    deviceController.leave();
+    return;
+  }
   if (!current || (current.phase !== "recording" && current.phase !== "paused")) return;
   ending = true;
   guard(false);
@@ -590,6 +734,17 @@ export function leaveRecording(): void {
     void keep(() => deps.kept.save(m));
   }
   unlock();
+}
+
+// Another tab of this browser asks to end the meeting this tab records (Elsewhere.tsx, askTabToEnd): it ends as when the
+// hub says so. Unref'd where the runtime has it (tests in Node), so the channel never keeps the process alive.
+if (typeof BroadcastChannel !== "undefined") {
+  const channel = new BroadcastChannel(MEETINGS_CHANNEL);
+  (channel as { unref?: () => void }).unref?.();
+  channel.onmessage = (e: MessageEvent) => {
+    const m = e.data as { type?: unknown; id?: unknown } | null;
+    if (m?.type === "end" && typeof m.id === "string" && m.id === current?.id) endedElsewhere();
+  };
 }
 
 if (typeof window !== "undefined") {

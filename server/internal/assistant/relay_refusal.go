@@ -265,6 +265,9 @@ func (s *Service) relayRefused(machine, to string, msg relayMsg, err error) (sta
 	case msg.Tool == noticeTool && (msg.State == "needs" || msg.State == "failed"):
 		what = "the push it stood for goes out"
 		return false, func(ctx context.Context) { s.quietNoticeRefused(ctx, msg) }
+	case msg.Tool == pushDeliveryFailedTool:
+		what = "it leaves the queue; push delivery failure already recorded"
+		return false, nil
 	case msg.Tool == chatReplyTool:
 		// The chat's later batches wait the gap as after one that went in, and the owner is pushed once for this
 		// conversation until a chat reply goes into it again (chatReplyRefused).
@@ -289,6 +292,7 @@ func (s *Service) moveRelay(to string, msg relayMsg) bool {
 		return false
 	}
 	msg.TriedAt, msg.Looks, msg.LookAfter = time.Time{}, 0, time.Time{} // no try of it went to to
+	msg.DoubtedAt, msg.ConfirmFails, msg.DeliveryQueued = time.Time{}, 0, false
 	id := relayMsgID(to, msg)
 	q := b.st.Queue[to]
 	if slices.ContainsFunc(q, func(m relayMsg) bool { return relayMsgID(to, m) == id }) {

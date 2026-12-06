@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -23,8 +26,9 @@ func (p *testTaskPort) FleetReady() bool { return p.ready }
 
 type testTodoPort struct {
 	modapi.TodoPort
-	loaded bool
-	board  func(modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error)
+	loaded  bool
+	board   func(modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error)
+	history func(modapi.WorkspaceHistoryQuery) (modapi.WorkspaceHistoryPage, bool, error)
 }
 
 func (p *testTodoPort) InventoryLoaded() bool { return p.loaded }
@@ -40,12 +44,60 @@ func (p *testTodoPort) WorkspaceGovernance() modapi.WorkspaceGovernancePort {
 func (p *testTodoPort) WorkspaceBoard(_ context.Context, q modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error) {
 	return p.board(q)
 }
+func (p *testTodoPort) WorkspaceHistory(_ context.Context, q modapi.WorkspaceHistoryQuery) (modapi.WorkspaceHistoryPage, bool, error) {
+	return p.history(q)
+}
 
 type testHost struct {
 	modapi.Host
-	mux   *http.ServeMux
-	tasks testTaskPort
-	todos testTodoPort
+	mux      *http.ServeMux
+	tasks    testTaskPort
+	todos    testTodoPort
+	words    modapi.OwnerUtterancePort
+	jobs     map[string]func(context.Context) error
+	settings []modapi.Setting
+	tools    []modapi.MCPTool
+}
+
+func (h *testHost) AddSetting(s modapi.Setting) error {
+	h.settings = append(h.settings, s)
+	return nil
+}
+
+func (h *testHost) AddMCPTool(t modapi.MCPTool) error {
+	h.tools = append(h.tools, t)
+	return nil
+}
+
+func (*testHost) Prompts() modapi.PromptPort { return testPrompts{} }
+
+// testPrompts names each tool's description after it, with an empty schema.
+type testPrompts struct{ modapi.PromptPort }
+
+// Translate echoes what the module asks the host's catalog for: the language, the key and the arguments in key order.
+func (testPrompts) Translate(lang, key string, args map[string]any) string {
+	var parts []string
+	for _, k := range slices.Sorted(maps.Keys(args)) {
+		parts = append(parts, k+"="+fmt.Sprint(args[k]))
+	}
+	if len(parts) == 0 {
+		return lang + ":" + key
+	}
+	return lang + ":" + key + "{" + strings.Join(parts, ",") + "}"
+}
+
+func (testPrompts) ToolPrompt(name string) (string, modapi.ToolSchema) {
+	return "the " + name + " tool", modapi.ToolSchema(`{"type":"object"}`)
+}
+
+func (h *testHost) OwnerUtterances() modapi.OwnerUtterancePort { return h.words }
+
+func (h *testHost) AddBackgroundJob(name string, run func(context.Context) error) error {
+	if h.jobs == nil {
+		h.jobs = map[string]func(context.Context) error{}
+	}
+	h.jobs[name] = run
+	return nil
 }
 
 func (h *testHost) AddHubRoute(pattern string, handler http.HandlerFunc) error {
@@ -70,7 +122,21 @@ func TestTaskWorkspaceBoardQuery(t *testing.T) {
 	}{
 		{name: "unfiltered", status: http.StatusOK},
 		{name: "filters", params: "?direction=dir_release&repository=repo_web&stale=true",
-			query: modapi.WorkspaceBoardQuery{Direction: "dir_release", Repository: "repo_web", StaleAfter: 72 * time.Hour}, status: http.StatusOK},
+			query: modapi.WorkspaceBoardQuery{Direction: "dir_release", Repository: "repo_web",
+				Repositories: []modapi.WorkspaceRepositoryID{"repo_web"}, StaleAfter: 72 * time.Hour}, status: http.StatusOK},
+		{name: "repeated repositories", params: "?repository=repo_web&repository=repo_api",
+			query: modapi.WorkspaceBoardQuery{Repositories: []modapi.WorkspaceRepositoryID{"repo_web", "repo_api"}}, status: http.StatusOK},
+		{name: "comma-separated repositories", params: "?repository=repo_web,repo_api",
+			query: modapi.WorkspaceBoardQuery{Repositories: []modapi.WorkspaceRepositoryID{"repo_web", "repo_api"}}, status: http.StatusOK},
+		{name: "mixed repositories with spaces and duplicates", params: "?repository=&repository=+repo_api+,%20,,repo_web&repository=repo_api,repo_docs&repository=repo_web",
+			query: modapi.WorkspaceBoardQuery{Repositories: []modapi.WorkspaceRepositoryID{"repo_api", "repo_web", "repo_docs"}}, status: http.StatusOK},
+		{name: "deduplicated single repository", params: "?repository=+repo_web+,&repository=repo_web",
+			query: modapi.WorkspaceBoardQuery{Repository: "repo_web", Repositories: []modapi.WorkspaceRepositoryID{"repo_web"}}, status: http.StatusOK},
+		{name: "blank repositories", params: "?repository=+,,&repository=%20", status: http.StatusOK},
+		{name: "direction tree", params: "?direction=dir_release&include_open_children=true",
+			query: modapi.WorkspaceBoardQuery{Direction: "dir_release", IncludeOpenChildren: true}, status: http.StatusOK},
+		{name: "default folding", params: "?include_open_children=false", status: http.StatusOK},
+		{name: "invalid child option", params: "?include_open_children=perhaps", status: http.StatusBadRequest},
 		{name: "custom age in hours", params: "?stale_hours=0.5",
 			query: modapi.WorkspaceBoardQuery{StaleAfter: 30 * time.Minute}, status: http.StatusOK},
 		{name: "explicitly include fresh work", params: "?stale=false&stale_hours=12", status: http.StatusOK},
@@ -83,7 +149,7 @@ func TestTaskWorkspaceBoardQuery(t *testing.T) {
 			called := false
 			h.todos.board = func(query modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error) {
 				called = true
-				if query != tc.query {
+				if !reflect.DeepEqual(query, tc.query) {
 					t.Errorf("query = %+v, want %+v", query, tc.query)
 				}
 				return &modapi.WorkspaceBoard{}, tc.readErr
@@ -145,5 +211,89 @@ func TestTaskWorkspaceProbes(t *testing.T) {
 		if w := get(modapi.TaskWorkspacePath+"/health", "full"); w.Code != tc.status {
 			t.Errorf("health with fleet ready = %v, inventory loaded = %v: got %d, want %d", tc.fleetReady, tc.inventoryLoaded, w.Code, tc.status)
 		}
+	}
+}
+
+// testWords is the owner-words port as the module uses it: it counts the triage loops the module's job runs, and its
+// progress records what the module hands it.
+type testWords struct {
+	modapi.OwnerUtterancePort
+	runs     int
+	progress testProgress
+}
+
+func (w *testWords) RunOwnerUtteranceTriage(context.Context) error {
+	w.runs++
+	return nil
+}
+
+func (w *testWords) OwnerWordsProgress() modapi.OwnerWordsProgressPort { return &w.progress }
+
+// testProgress is the progress as the module uses it: the away threshold its loop was handed for the stored settings
+// a test asks about, how often a run was asked for, and what the run's tools passed on.
+type testProgress struct {
+	modapi.OwnerWordsProgressPort
+	away     func(json.RawMessage) time.Duration
+	starts   int
+	running  bool
+	written  []modapi.OwnerWordsProgressWrite
+	read     []modapi.OwnerWordsProgressRead
+	finished []string
+	callers  []modapi.ToolCall
+}
+
+func (p *testProgress) Run(_ context.Context, away func(json.RawMessage) time.Duration) error {
+	p.away = away
+	return nil
+}
+
+func (p *testProgress) Start(context.Context) (modapi.OwnerWordsProgressStart, error) {
+	p.starts++
+	if p.running {
+		return modapi.OwnerWordsProgressStart{Tasks: 3, Waiting: 1}, nil
+	}
+	return modapi.OwnerWordsProgressStart{Started: true}, nil
+}
+
+func (p *testProgress) Read(_ context.Context, call modapi.ToolCall, r modapi.OwnerWordsProgressRead) (string, error) {
+	p.callers, p.read = append(p.callers, call), append(p.read, r)
+	return "read", nil
+}
+
+func (p *testProgress) Write(_ context.Context, call modapi.ToolCall, w modapi.OwnerWordsProgressWrite) (string, error) {
+	p.callers, p.written = append(p.callers, call), append(p.written, w)
+	return "written", nil
+}
+
+func (p *testProgress) Finish(_ context.Context, call modapi.ToolCall, note string) (string, error) {
+	p.callers, p.finished = append(p.callers, call), append(p.finished, note)
+	return "done", nil
+}
+
+// The module is what runs the triage of the owner's words: it adds the job its manifest declares, and the job runs the
+// port's triage loop; a host with no port (registration-only) gets no job.
+func TestTaskWorkspaceRunsTheOwnerWordsTriage(t *testing.T) {
+	words := &testWords{}
+	h := &testHost{mux: http.NewServeMux(), words: words}
+	if err := (Module{}).Register(h); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains((Module{}).Info().BackgroundJobs, ownerWordsTriageJob) {
+		t.Fatalf("the manifest's background_jobs %v lack %q", (Module{}).Info().BackgroundJobs, ownerWordsTriageJob)
+	}
+	key := modapi.OwnerWordsTriageEnabledKey
+	if !slices.Contains((Module{}).Info().Settings, key) || !slices.ContainsFunc(h.settings, func(s modapi.Setting) bool { return s.Key == key }) {
+		t.Fatalf("the module did not declare and register %s", key)
+	}
+	run, ok := h.jobs[ownerWordsTriageJob]
+	if !ok || len(h.jobs) != 2 {
+		t.Fatalf("jobs = %v, want %q and %q", slices.Collect(maps.Keys(h.jobs)), ownerWordsTriageJob, ownerWordsProgressJob)
+	}
+	if err := run(t.Context()); err != nil || words.runs != 1 {
+		t.Fatalf("the job ran the triage %d times (err %v), want once", words.runs, err)
+	}
+	bare := &testHost{mux: http.NewServeMux()}
+	if err := (Module{}).Register(bare); err != nil || len(bare.jobs) != 0 {
+		t.Fatalf("without a port: err %v, jobs %d, want none", err, len(bare.jobs))
 	}
 }

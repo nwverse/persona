@@ -11,6 +11,8 @@
 @media (width >= 64rem) {
   [data-app-shell] {
     --panel-gap: 6px;
+    /* a side panel floats in it while it opens or closes (ui/panel-motion.ts) */
+    position: relative;
     background: var(--canvas);
     padding-right: var(--panel-gap);
   }
@@ -90,14 +92,24 @@
   mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
 }
 
-/* Assistant trays (#4656): an open one lets the dock (ChatView's DOCK_MAX) take most of what is visible, the chat above
-   giving up the room, and fills only what it needs; expanded, it fills the chat column and the chat steps aside. Count
-   meters use the small line token. */
+/* Under a conversation's pinned card (#23000, views/chat/PinnedCard.tsx) the conversation shows nothing drawn in part
+   at its top: while it scrolls its top edge fades over CONVERSATION_FADE, clear for its first 8 px; once it rests,
+   PinnedCard.tsx hides what crosses the edge down to the gap under it (`--pinned-cover`, `--pinned-fade` 0). */
+:has(> [data-pinned-card]) [data-chat-scroll] {
+  -webkit-mask-image: linear-gradient(to bottom, transparent var(--pinned-cover, 8px), #000 calc(var(--pinned-cover, 8px) + var(--pinned-fade, 16px)));
+  mask-image: linear-gradient(to bottom, transparent var(--pinned-cover, 8px), #000 calc(var(--pinned-cover, 8px) + var(--pinned-fade, 16px)));
+}
+
+/* The open pinned card's own scroll rests at its start, a section's or a row's, never with a line cut under its count
+   row, once a hand scrolls it; PinnedCard.tsx leaves blank room under its end so the last stop shows the end
+   (`endRoom`). */
+[data-pinned-scroll] { scroll-snap-type: y mandatory; }
+[data-pinned-scroll] > div,
+[data-pinned-scroll] section,
+[data-pinned-scroll] [data-pinned-break] { scroll-snap-align: start; }
+
+/* An open Assistant tray and the composer share at most half the visible viewport. */
 [data-chat-dock]:has(.assistant-action-tray) { max-height: var(--assistant-dock-open-max); }
-[data-chat-dock]:has(.assistant-action-tray[data-expanded]) { height: var(--kb-h); max-height: none; min-height: 0; }
-[data-chat-dock]:has(.assistant-action-tray[data-expanded]) > [data-chat-dock-above],
-[data-assistant-actionbar]:has(> .assistant-action-tray[data-expanded]),
-.assistant-action-tray[data-expanded] { flex-grow: 1; }
 /* a plan card's Start row, stuck to the tray's bottom edge, keeps a hairline over what scrolls under it */
 .assistant-action-tray [data-plan-actions] { box-shadow: 0 -1px 0 var(--line); }
 .task-count-meter { height: var(--task-count-meter-height); }
@@ -110,7 +122,7 @@
    down (`data-kb`, lib/viewport.ts) or the focus is elsewhere: DOCK_MAX again. Taller than the room, it shrinks to it
    (min-height) and the card scrolls in its box, the composer kept on screen. */
 @media (max-width: 1023px) and (pointer: coarse) {
-  :root[data-kb] [data-chat-dock]:has([data-chat-dock-above] [data-pending-card] :is(input, textarea):focus) { max-height: var(--kb-h); min-height: 0; }
+  :root[data-kb] [data-chat-dock]:has([data-chat-dock-above] [data-pending-card] :is(input, textarea):focus) { max-height: 80%; min-height: 0; }
 }
 
 /* Design tokens, keyframes and component grammar from Beautiful UI (https://www.beautifului.dev/, MIT,
@@ -120,7 +132,7 @@
  * (lib/terminal-appearance.ts). It goes before the page's selector, which the token readers (page-tokens.ts, the
  * contrast tests) find by a regular expression that ends at the opening brace. */
 [data-terminal-scheme="light"], :root {
-  --assistant-dock-open-max: calc(var(--kb-h) * 0.82);
+  --assistant-dock-open-max: min(calc(var(--kb-h) * 0.5), 65%);
   --task-count-meter-height: 0.25rem;
   --page: #f7f7f9;
   --canvas: #f1f1f4;
@@ -151,6 +163,9 @@
   --red: #b42b33;
   --red-tint: #f5f5f7;
   --attention: #855500;
+  /* Needs-you mirrors StatusPalette.needsYou: a dot and a separate, readable text ink. */
+  --status-needs: #007aff;
+  --status-needs-ink: #0057a2;
   --danger-fill: #bd3038;
   /* The AI role (iOS Theme.ai): what the AI runs on its own, such as ultracode's workflow icon (#3428) and a
      workflow run (#3434). */
@@ -225,6 +240,8 @@
   --red: #ff929a;
   --red-tint: #101012;
   --attention: #f2bb6b;
+  --status-needs: #0a84ff;
+  --status-needs-ink: #63adff;
   --danger-fill: #bd3038;
   --ai: #a39aff;
   --ai-tint: #9c94ff24;
@@ -266,6 +283,20 @@
     @apply max-w-full truncate font-medium text-accent-ink;
     font-size: var(--chat-secondary);
   }
+  /* #23779: the @conversation title is also the button that opens the relay's source conversation; keep the label's
+     look and add the usual hover/focus affordance without a button chrome. */
+  .chat-source-label-button {
+    @apply cursor-pointer rounded-control border-0 bg-transparent p-0 text-left;
+    max-width: 100%;
+  }
+  .chat-source-label-button:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .chat-source-label-button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
   .chat-source-body {
     @apply min-w-0 w-full;
     font-size: var(--chat-secondary);
@@ -277,14 +308,6 @@
   }
   .chat-source-body .prose-j > :first-child { margin-top: 0; }
   .chat-source-body .prose-j > :last-child { margin-bottom: 0; }
-  .chat-source-folded {
-    max-height: 3lh;
-    overflow: hidden;
-  }
-  .chat-source-toggle {
-    @apply rounded-control font-medium whitespace-nowrap text-ink-3 hover:text-ink-2;
-    font-size: var(--chat-secondary);
-  }
 }
 
 /* Expose the tokens as Tailwind utilities. */
@@ -319,6 +342,8 @@
   --color-red-tint: var(--red-tint);
   --color-danger-wash: var(--danger-wash);
   --color-attention: var(--attention);
+  --color-status-needs: var(--status-needs);
+  --color-status-needs-ink: var(--status-needs-ink);
   --color-danger-fill: var(--danger-fill);
   --color-ai: var(--ai);
   --color-ai-tint: var(--ai-tint);
@@ -385,7 +410,7 @@ body {
 .card-interactive:active { transform: scale(.994); }
 
 /* ── Persona additions ──────────────────────────────────── */
-[data-terminal-scheme="light"], :root { --status-needs: var(--attention); --status-working: var(--orange); --status-waiting: color-mix(in srgb, var(--status-working) 55%, var(--ink-3)); --status-unread: var(--green); --status-idle: var(--ink-3); --user-bubble: #dceaff; --neutral-bubble: #e8e8ed; --term-magenta: #a347ba; --term-cyan: #0f8a9c; --term-bg: #1b1c1f; --term-fg: #e6e7e9; }
+[data-terminal-scheme="light"], :root { --status-working: var(--orange); --status-waiting: color-mix(in srgb, var(--status-working) 55%, var(--ink-3)); --status-unread: var(--green); --status-idle: var(--ink-3); --user-bubble: #dceaff; --neutral-bubble: #e8e8ed; --term-magenta: #a347ba; --term-cyan: #0f8a9c; --term-bg: #1b1c1f; --term-fg: #e6e7e9; }
 [data-terminal-scheme="dark"], .dark { --user-bubble: #1d3557; --neutral-bubble: #222226; --term-magenta: #c678dd; --term-cyan: #4fb6c4; --term-bg: #141517; --term-fg: #e6e7e9; }
 
 /* Tones (#19395, src/ui/tone.ts): each scheme's neutral palette, chosen separately for light and dark. They apply to the
@@ -590,7 +615,8 @@ body {
    text, diff counts and the running status bar's accent. */
 :root { --tool-ink: #525252; --tool-rail: #ddd6cb; --thinking-ink: #a3a3a3; --diff-add-fg: #22863a; --diff-del-fg: #b31d28; --diff-add-bg: #e6ffec; --diff-del-bg: #ffebe9; --diff-add-word: #abf2bc; --diff-del-word: #ffcecb; --tool-hover: #ececec; }
 .dark { --tool-ink: #a3a3a3; --tool-rail: #404040; --thinking-ink: #737373; --diff-add-fg: #7ee787; --diff-del-fg: #ff7b72; --diff-add-bg: #2ea04326; --diff-del-bg: #f8514926; --diff-add-word: #2ea04366; --diff-del-word: #f8514966; --tool-hover: #333436; }
-@theme inline { --color-tool-ink: var(--tool-ink); --color-tool-rail: var(--tool-rail); --color-thinking-ink: var(--thinking-ink); --color-diff-add-fg: var(--diff-add-fg); --color-diff-del-fg: var(--diff-del-fg); --color-diff-add-bg: var(--diff-add-bg); --color-diff-del-bg: var(--diff-del-bg); --color-diff-add-word: var(--diff-add-word); --color-diff-del-word: var(--diff-del-word); --color-tool-hover: var(--tool-hover); }
+:root, .dark { --work-step-ink: color-mix(in srgb, var(--ink) 74%, var(--ink-2)); }
+@theme inline { --color-tool-ink: var(--tool-ink); --color-work-step-ink: var(--work-step-ink); --color-tool-rail: var(--tool-rail); --color-thinking-ink: var(--thinking-ink); --color-diff-add-fg: var(--diff-add-fg); --color-diff-del-fg: var(--diff-del-fg); --color-diff-add-bg: var(--diff-add-bg); --color-diff-del-bg: var(--diff-del-bg); --color-diff-add-word: var(--diff-add-word); --color-diff-del-word: var(--diff-del-word); --color-tool-hover: var(--tool-hover); }
 /* The least a sidebar agent row's title keeps behind a tab's or an agent's name (Sidebar ROW_TITLE_MIN): about 4.5
    characters of its 13px text, at the page's text size. */
 :root { --row-title-min: calc(13px * 4.5 * var(--text-scale, 1)); }
@@ -626,7 +652,6 @@ body {
 @theme inline { --color-user-bubble: var(--user-bubble); --color-neutral-bubble: var(--neutral-bubble); --color-status-waiting: var(--status-waiting); }
 @keyframes breathe{0%,to{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
 @keyframes slide-up{0%{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
-@keyframes slide-in-right{0%{opacity:0;transform:translateX(14px)}to{opacity:1;transform:none}}
 /* a Feishu message a Pin jumped to: lit, then gone */
 @keyframes pin-flash{0%,35%{opacity:.9}to{opacity:0}}
 /* a chat row an in-conversation search went to (ChatView, Android ChatSearchHighlight): ringed, then gone */
@@ -652,11 +677,6 @@ body {
     -webkit-text-fill-color: transparent;
     animation: shimmer-text 2.2s linear infinite;
   }
-}
-/* Smooth bottom fade on folded long user prompts. */
-.user-bubble-fade {
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 1.75rem), transparent);
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 1.75rem), transparent);
 }
 html, body, #root { height: 100%; }
 /* Pulling down at the top of a scroller must not reload the app. Vertical only: the drawer's sideways drags are unaffected. */
@@ -713,6 +733,10 @@ button:disabled { cursor: default; }
 
 /* Assistant prose (react-markdown): reading first, no bubble. */
 .prose-j { font-size: 14px; line-height: 1.7; color: var(--ink); overflow-wrap: anywhere; }
+[data-work-detail] [data-answer] .prose-j { color: var(--ink-3); }
+[data-work-detail] [data-answer] .prose-j code { color: var(--ink-2); }
+[data-work-detail] [data-answer] .prose-j :is(a, pre) code { color: inherit; }
+[data-work-detail] [data-work-group]:not(:first-child) { margin-top: 0.375rem; }
 .prose-j > :first-child { margin-top: 0; }
 .prose-j > :last-child { margin-bottom: 0; }
 .prose-j p { margin: .55em 0; }
@@ -751,6 +775,13 @@ button:disabled { cursor: default; }
 .prose-j code[data-gap*=e] { margin-right: .12em; }
 .prose-j code[data-copy-code] { cursor: pointer; }
 .prose-j code[data-copy-code]:hover { background: var(--hover-2); }
+/* Keep inline code in narration at regular weight. The low specificity preserves the copy hover wash. */
+:where([data-work-detail] [data-answer]) .prose-j code:not(:where(pre code)) {
+  font-weight: 400;
+  background: var(--field);
+  padding: .08em .35em;
+  border-radius: var(--radius-chip);
+}
 .prose-j table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: separate; border-spacing: 0; margin: .8em 0; font-size: 13px; border-radius: 10px; box-shadow: var(--shadow-hairline); }
 /* The copy button's wrap is what the edge rule above sees, so pass that rule through to the table. The wrap
    adds no margin, padding or border; the table keeps its own box, scroll and margin collapse. */
@@ -792,11 +823,11 @@ button:disabled { cursor: default; }
 :root {
   --mochi-disc-top: #f4eadf; --mochi-disc-bottom: #e7d7c4; --mochi-body-top: #fff; --mochi-body-bottom: #e9e3de;
   --mochi-ink: #1d1816; --mochi-outline: #1d1816; --mochi-motion: #1d1816; --mochi-cheek: #f2703c; --mochi-shadow: rgb(0 0 0 / .14);
-  --mochi-sleep-top: #d9d4d0; --mochi-sleep-bottom: #bdb6b1; --mochi-sleep-ink: #6e6763; --mochi-sleep-cheek: #a59d98; --mochi-needs-you: var(--attention);
+  --mochi-sleep-top: #d9d4d0; --mochi-sleep-bottom: #bdb6b1; --mochi-sleep-ink: #6e6763; --mochi-sleep-cheek: #a59d98; --mochi-needs-you: var(--status-needs);
   --mochi-sleep-outline: #6e6763; --mochi-sleep-shadow: rgb(0 0 0 / .14);
 }
 .dark {
-  --mochi-disc-top: #332a26; --mochi-disc-bottom: #1d1816; --mochi-outline: #0e0b0a; --mochi-motion: #d6d1cd; --mochi-shadow: rgb(0 0 0 / .45); --mochi-needs-you: var(--attention);
+  --mochi-disc-top: #332a26; --mochi-disc-bottom: #1d1816; --mochi-outline: #0e0b0a; --mochi-motion: #d6d1cd; --mochi-shadow: rgb(0 0 0 / .45); --mochi-needs-you: var(--status-needs);
   --mochi-sleep-top: #e2ddd9; --mochi-sleep-bottom: #c8c1bc; --mochi-sleep-outline: #0e0b0a; --mochi-sleep-shadow: rgb(0 0 0 / .3);
 }
 /* The faces' loops (.mochi-blink / -spin / -rock / -pulse) run as Web Animations (views/assistant/face-motion.ts): as CSS
@@ -809,6 +840,10 @@ button:disabled { cursor: default; }
  * Checked as a set (adjacent pairs, light and dark) with the dataviz palette validator. */
 :root { --series-1: #0285ff; --series-2: #1baf7a; --series-3: #6250d6; --series-4: #e87ba4; }
 .dark { --series-1: #3987e5; --series-2: #199e70; --series-3: #9085e9; --series-4: #d55181; }
+/* By model's fifth color on the Resources page (lib/usage-projects.ts MODEL_COLORS; #23284): an amber after the series,
+ * checked with them as one set, light and dark, with the dataviz palette validator. */
+:root { --model-5: #b57a00; }
+.dark { --model-5: #d28e05; }
 /* Extensions' named colors (UI version 6, schema Color): on badges, icons, tiles, chart series and sparks, never on text.
  * Each reads on the surface in its theme (3:1 at least, as an icon); a tile that is on lays it at 14% under the ink. */
 :root { --hue-red: #e3474c; --hue-orange: #d25d04; --hue-amber: #b57a00; --hue-yellow: #9c8500; --hue-green: #189a4d; --hue-teal: #0f8a9c; --hue-blue: #0285ff; --hue-indigo: #5b5bd6; --hue-purple: #9a4fd0; --hue-pink: #d6407f; --hue-gray: #7c8087; }
@@ -953,9 +988,6 @@ select:not([multiple], [size], .appearance-none) {
 /* ── macOS unified titlebar + 44 px co-linear Apple G2 control bay (#16607) ────────────────────────────────── */
 /* Hub Admin's sidebar under the same titlebar takes the expanded sidebar's inset and drag strip (#16992). */
 @media (width >= 64rem) {
-  [data-app-shell][data-mac-chrome="windowed"] {
-    position: relative;
-  }
   [data-app-shell] [data-mac-bay-tools],
   [data-app-shell] [data-mac-bay-tools] * {
     -webkit-app-region: no-drag;

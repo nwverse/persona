@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -45,7 +47,7 @@ func TestTaskInputContextUsesDraftExecutionWithoutSaving(t *testing.T) {
 	if len(s.tasksView(context.Background(), nil)) != 0 {
 		t.Fatal("discovery saved a task")
 	}
-	b, _ := s.modelRecord(context.Background(), "task.__input_draft")
+	b, _ := s.models().ModelRecord(context.Background(), "task.__input_draft")
 	if b.Revision != 0 {
 		t.Fatal("discovery saved a model override")
 	}
@@ -338,7 +340,7 @@ func TestTaskInputSaveReopenAndBothRunPaths(t *testing.T) {
 		t.Fatalf("resume lost refs: %v", got)
 	}
 	f.answerNode("assistant.content", func(string, json.RawMessage) (any, error) { return nil, errors.New("reference changed") })
-	before, err := s.modelRecord(t.Context(), "task."+reply.Task.ID)
+	before, err := s.models().ModelRecord(t.Context(), "task."+reply.Task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +350,7 @@ func TestTaskInputSaveReopenAndBothRunPaths(t *testing.T) {
 		t.Fatal("stale reference accepted")
 	}
 	kept, _ := taskByID(s, reply.Task.ID)
-	after, err := s.modelRecord(t.Context(), "task."+reply.Task.ID)
+	after, err := s.models().ModelRecord(t.Context(), "task."+reply.Task.ID)
 	if err != nil || before != after || kept.Prompt != prompt || kept.Title != "Review" {
 		t.Fatal("failed save changed task")
 	}
@@ -399,8 +401,9 @@ func TestTaskInputLiteralPromptsStayLiteral(t *testing.T) {
 	if got.Code != 200 {
 		t.Fatal(got.Body.String())
 	}
-	routine, _ := json.Marshal(map[string]any{"title": "Routine", "prompt": prompt, "time": "12:00"})
-	if _, err := s.toolScheduleRoutine(t.Context(), "server", "", routine); err != nil {
+	attestScheduleOwner(t, s, "server", "source")
+	routine, _ := json.Marshal(map[string]any{"title": "Routine", "prompt": prompt, "time": "12:00", "user_requested": true})
+	if _, err := s.toolScheduleRoutine(t.Context(), "server", "source", routine); err != nil {
 		t.Fatal(err)
 	}
 	followup, _ := json.Marshal(map[string]any{"prompt": prompt, "at": "30m"})
@@ -507,12 +510,16 @@ func TestTaskInputToolPromptEditsAreLiteral(t *testing.T) {
 
 			if tool == "followup" {
 				args, _ := json.Marshal(map[string]any{"at": "30m", "prompt": rendered})
-				if _, err := s.toolScheduleFollowup(t.Context(), "server", "run", args); err != nil {
+				if _, err := withConsentApproved(t, s, func() (string, error) {
+					return s.toolScheduleFollowup(t.Context(), "server", "run", args)
+				}); err != nil {
 					t.Fatal(err)
 				}
 			} else {
 				args, _ := json.Marshal(map[string]any{"id": task.ID, "prompt": task.Prompt})
-				if _, err := s.toolScheduleRoutine(t.Context(), "server", "run", args); err != nil {
+				if _, err := withConsentApproved(t, s, func() (string, error) {
+					return s.toolScheduleRoutine(t.Context(), "server", "run", args)
+				}); err != nil {
 					t.Fatal(err)
 				}
 			}

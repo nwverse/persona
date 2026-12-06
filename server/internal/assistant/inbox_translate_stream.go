@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -99,6 +101,9 @@ type replyTranslation struct {
 	polling int           // polls waiting now
 	idle    *time.Timer   // cancels the job when nobody asked for translateIdle
 	created time.Time
+	first   time.Time // when the first translated text was added (zero: none yet)
+	blocks  int       // the reply's blocks, and how many of them the cache had (set before it runs)
+	cached  int
 }
 
 // replyTranslations are the manager's running and recently ended translations.
@@ -114,6 +119,9 @@ func (j *replyTranslation) add(ev translateEvent) {
 		return
 	}
 	j.events = append(j.events, ev)
+	if j.first.IsZero() && (ev.Type == "delta" || ev.Type == "end" && ev.Text != "") {
+		j.first = time.Now()
+	}
 	j.ended = ev.Type == "done" || ev.Type == "error"
 	close(j.wake)
 	j.wake = make(chan struct{})
@@ -241,9 +249,10 @@ func (s *Service) startTranslation(w http.ResponseWriter, r *http.Request, in tr
 	}
 	j.add(start)
 	todo := s.cachedSegments(j, reply.blocks, fingerprint, in.Target)
+	j.blocks, j.cached = len(reply.blocks), len(reply.blocks)-len(todo)
 	s.replyTranslations.put(j)
 	if len(todo) == 0 {
-		j.add(translateEvent{Type: "done"})
+		s.finishTranslation(j, translateEvent{Type: "done"})
 		s.endTranslation(j)
 	} else {
 		go s.runTranslation(ctx, j, todo, fingerprint, in.Target, lang, answerLanguage(s.hello(r.Context()).Locale))
@@ -295,6 +304,30 @@ func (s *Service) pollTranslation(w http.ResponseWriter, r *http.Request, in tra
 		events, next, _, _ = j.after(in.After)
 	}
 	apierr.WriteJSON(w, translatePoll{ID: j.id, Events: events, Next: next})
+}
+
+// finishTranslation ends j with its last event (done or error), first logging how long the reader waited for the
+// first translated text and for the whole (#21767), never any of the reply's text. The line comes before the event, so
+// a client that has seen the end finds it in the log.
+func (s *Service) finishTranslation(j *replyTranslation, last translateEvent) {
+	s.logf("translate: message: %s", j.timing(last, time.Now()))
+	j.add(last)
+}
+
+// timing is how j ended (done, or the error's code) after how long, when its first text came, and its blocks.
+func (j *replyTranslation) timing(last translateEvent, now time.Time) string {
+	j.mu.Lock()
+	first := j.first
+	j.mu.Unlock()
+	how := last.Type
+	if how == "error" {
+		how = cmp.Or(last.Code, how)
+	}
+	firstText := "no text"
+	if !first.IsZero() {
+		firstText = fmt.Sprintf("first text after %d ms", first.Sub(j.created).Milliseconds())
+	}
+	return fmt.Sprintf("%s in %d ms, %s; %d blocks, %d from the cache", how, now.Sub(j.created).Milliseconds(), firstText, j.blocks, j.cached)
 }
 
 // endTranslation lets an ended translation go after translateKeep.
@@ -362,7 +395,7 @@ func (s *Service) runTranslation(ctx context.Context, j *replyTranslation, todo 
 			j.add(translateEvent{Type: "end", ID: b.id, Kept: true})
 		}
 	}
-	j.add(translateEvent{Type: "done"})
+	s.finishTranslation(j, translateEvent{Type: "done"})
 }
 
 // segBatches splits blocks into model calls of at most translateBatchRunes characters (a longer block alone).
@@ -434,9 +467,11 @@ func (s *Service) translateBatch(ctx context.Context, j *replyTranslation, block
 			s.inbox.translations.put(segmentKey(fingerprint, target, b), finished)
 			j.add(segEnd(b, finished))
 		})
-		reply, err := s.purposeModel(purposeTranslate).Chat(ctx, ai.Request{System: system,
+		// The effort is the Translation row's, as text and mail translation send it (#21578): thinking is off only
+		// where that row says so (a Claude Messages connection's Haiku, translateBaseline).
+		reply, err := s.models().PurposeModel(models.PurposeTranslate).Chat(ctx, ai.Request{System: system,
 			Messages: []ai.Message{{Role: ai.RoleUser, Content: input}}, MaxTokens: min(4000+total*3, 32000),
-			DisableThinking: true, OnText: func(piece string) { told = true; p.feed(piece) }})
+			OnText: func(piece string) { told = true; p.feed(piece) }})
 		if err == nil && !told { // a whole answer (a launcher's CLI): its segments at once
 			told = reply.Text != ""
 			p.feed(reply.Text)
@@ -480,7 +515,7 @@ func (s *Service) translateBatch(ctx context.Context, j *replyTranslation, block
 func (s *Service) failTranslation(ctx context.Context, j *replyTranslation, err error) {
 	if ctx.Err() != nil {
 		s.logf("translate: message: stopped: %v", context.Cause(ctx))
-		j.add(translateEvent{Type: "error", Code: "cancelled"})
+		s.finishTranslation(j, translateEvent{Type: "error", Code: "cancelled"})
 		return
 	}
 	f := translateFailureOf(err)
@@ -488,7 +523,7 @@ func (s *Service) failTranslation(ctx context.Context, j *replyTranslation, err 
 	s.logf("translate: message: %s: %v", code, err)
 	ev := translateEvent{Type: "error", Code: code, RetryAfter: f.retryAfter}
 	ev.Error, _ = apierr.LocalizedBody(f.status, f.code, f.words, i18n.From(ctx))["error"].(string)
-	j.add(ev)
+	s.finishTranslation(j, ev)
 }
 
 // segStream reads the model's answer as it comes: <seg id="N">…</seg> after <seg id="N">…</seg>, anything outside
@@ -601,7 +636,7 @@ func translateFailureOf(err error) translateFailure {
 		Code() string
 		HTTPStatus() int
 	}
-	var quota *modelQuotaError
+	var quota *models.ModelQuotaError
 	paused, pausedQuota := modelPaused(err)
 	busy := busyPause(err)
 	switch {

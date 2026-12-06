@@ -247,7 +247,7 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 		// botmux's sessions are answered in Feishu, as its Claude Code ones: their screens are botmux's.
 		if (a.Agent == "codex" || a.Agent == traexAgent) && a.PaneID != "" && host.ParsePane(a.PaneID).Kind != host.Botmux &&
 			(only == "" || id == only) {
-			agents[id] = codexAgent{kind: a.Agent, pane: a.PaneID, cwd: a.Cwd, status: a.AgentStatus}
+			agents[id] = codexAgent{kind: a.Agent, pane: a.PaneID, cwd: a.Cwd, readDialog: codexDialogDue(a)}
 		}
 	}
 	n.mu.Unlock()
@@ -278,12 +278,14 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 			waiting = waiting || !ask.Async
 			ix := askCard(id, a, title, ask)
 			ix.CanQueueAnswer = ask.Async && a.kind == "codex"
+			ix.CanAnswerWorking = ix.CanQueueAnswer
+			ix.CanInterruptAnswer = ix.CanQueueAnswer
 			out = append(out, codexCard{ix: ix, pane: a.pane, ask: &ask})
 		}
-		if waiting || a.joined || a.status != proto.StatusBlocked {
+		if waiting || a.joined || !a.readDialog {
 			// Only clear the cached approval bit without reading the screen when the host is no longer blocked or
 			// the thread is joined on its app-server; an open rollout question alone must not drop a visible TUI approval.
-			if only == "" && (a.joined || a.status != proto.StatusBlocked) {
+			if only == "" && (a.joined || !a.readDialog) {
 				n.cx.setApproval(id, false)
 			}
 			continue
@@ -340,8 +342,9 @@ func (n *Node) desktopCodexAskSources(only string) map[string]codexSource {
 }
 
 type codexAgent struct {
-	kind, pane, cwd, status string
-	joined                  bool // on its app-server (codex_daemon.go)
+	kind, pane, cwd string
+	readDialog      bool
+	joined          bool // on its app-server (codex_daemon.go)
 }
 
 // codexJoined: Persona has joined the session's thread on the app-server that runs it (codex_remote.go,
@@ -765,6 +768,10 @@ func (n *Node) codexAnswerAt(ctx context.Context, session, id string, createdAt 
 }
 
 func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, createdAt time.Time, r proto.Resolution, waitUntilIdle bool) error {
+	return n.codexAnswerAtDelivery(ctx, session, id, createdAt, r, waitUntilIdle, false)
+}
+
+func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, createdAt time.Time, r proto.Resolution, waitUntilIdle, allowNative bool) error {
 	if strings.HasPrefix(id, outsideAskPrefix) {
 		if !createdAt.IsZero() {
 			found := false
@@ -777,6 +784,9 @@ func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, create
 			if !found {
 				return refusal(screen.PromptChanged, "Codex 已经不在等这个回答了（可能在电脑上答过了，或者这一轮被中断了），这次什么都没输入。", nil)
 			}
+		}
+		if waitUntilIdle && allowNative && !r.Dismiss && !r.Cancel && r.Action != "interrupt_and_deliver" {
+			return codexAnswerWaiting("This Claude question has no confirmed hook response channel; sending through its inbox would interrupt the turn.", "claude_hook_unavailable")
 		}
 		return n.outsideAnswer(ctx, session, id, r) // a Claude session's question outside Persona's terminals
 	}
@@ -792,7 +802,7 @@ func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, create
 	if waitUntilIdle {
 		unlock, ok := n.typing.tryLock(session)
 		if !ok {
-			return refusal(proto.CodexAnswerBusy, "The Agent is busy.", nil)
+			return codexAnswerWaiting("Another delivery is using this Agent.", "delivery_busy")
 		}
 		defer unlock()
 	} else {
@@ -843,7 +853,7 @@ func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, create
 		}
 		err = n.codexReplyDesktop(ctx, session, card, r)
 	case card.ix.CanQueueAnswer && waitUntilIdle:
-		err = n.deliverCodexQuestion(ctx, session, card, r)
+		err = n.deliverCodexQuestion(ctx, session, card, r, allowNative)
 	case card.ask.Async && n.codexJoined(session):
 		err = n.codexReplyRemote(ctx, session, card, r)
 	case card.ask.Async:

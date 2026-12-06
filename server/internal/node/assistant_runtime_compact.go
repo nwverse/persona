@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -75,28 +77,120 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
+	var st sessionState
+	if n.state != nil {
+		st, _ = n.state.get(id)
+	}
+	resolvedCwd := st.Cwd
+	if resolvedCwd == "" && id != "" {
+		if row, _, ok := n.runtimes.rowOf(id); ok && row.Cwd != "" {
+			resolvedCwd = row.Cwd
+		}
+	}
+	stGuestKind := strings.TrimSpace(st.GuestKind)
+	isRoom := n.roomState(st) || (stGuestKind == "" && n.roomCwd(resolvedCwd))
+	guestKind := stGuestKind
+	if isRoom && guestKind == "" {
+		guestKind = guestMeeting
+	}
+	guestTools := canonicalGuestTools(st.Guest)
+	isGuest := st.Guest != nil || guestKind != "" || isRoom
+	if isGuest {
+		if host != nil && !n.runtimeSupportsGuest(host) {
+			return nil, errGuestAgent
+		}
+		if checkGuestTools(guestTools) != nil || (isRoom && guestKind != guestMeeting) || (guestKind != "" && !guestToolName.MatchString(guestKind)) {
+			if isRoom {
+				return nil, errRoomRecord
+			}
+			return nil, errGuestAgent
+		}
+		if resolvedCwd == "" || (isRoom && identity.IsAssistantDir(resolvedCwd)) {
+			if isRoom {
+				return nil, errRoomRecord
+			}
+			return nil, errGuestAgent
+		}
+	}
+	var cwd string
+	if isGuest {
+		cwd = resolvedCwd
+	} else {
+		cwd = n.runtimeAssistantCwd(id, "", st)
+	}
+	isInbox := n.assistantOrigin(id) == originInbox && !isGuest
+	if isInbox && host != nil && !n.runtimeSupportsInbox(host) {
+		return nil, refusal(
+			proto.CodeLauncherIncompatible,
+			i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
+			map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
+		)
+	}
+	var agyChannel *agyChannelSpec
+	if host != nil && host.agent() == agyAgent && st.Launcher != "" {
+		var err error
+		agyChannel, err = n.agyChannelForRuntime(ctx, host, st.Launcher)
+		if err != nil {
+			return nil, err
+		}
+	}
+	callCtx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(host))
 	defer cancel()
 	compaction, err := n.runtimes.beginCompaction(ctx, host, id, silent, onlyRunning)
 	if err != nil {
 		return nil, err
 	}
 	var agyCompaction *agyCompactionCursor
-	if isAssistant && localAgyCompactionRuntime(host) {
+	if (isAssistant || isInbox) && !isGuest && localAgyCompactionRuntime(host) {
 		agyCompaction = n.observeAgyCompactionsLocked(id, false)
 		defer n.observeAgyCompactionsLocked(id, false)
 	}
 	n.publishSessionsSoon()
 	params := map[string]any{"session_id": id, "text": "/compact"}
-	if isAssistant {
+	if isGuest {
 		params["assistant"] = true
-		var st sessionState
-		if n.state != nil {
-			st, _ = n.state.get(id)
-		}
-		if env := n.assistantEnvForRuntime(host, n.runtimeAssistantCwd(id, "", st), id); env != nil {
+		if env := n.guestEnvForRuntime(host); env != nil {
 			params["env"] = env
 		}
+	} else if isAssistant || isInbox {
+		params["assistant"] = true
+		if env := n.assistantEnvForRuntime(host, cwd, id); env != nil {
+			params["env"] = env
+		}
+	}
+	if agyChannel != nil {
+		params["channel"] = agyChannel
+	}
+	var compactToken string
+	if isInbox {
+		compactToken = randHex(16)
+		n.runtimes.beginOriginStart(host, compactToken, originInbox, st.Launcher, cwd, id)
+		defer func() {
+			if compactToken != "" {
+				n.runtimes.endOriginStart(compactToken)
+			}
+		}()
+		params["origin"] = originInbox
+		params["origin_token"] = compactToken
+		params["inbox_policy"] = n.inboxRuntimePolicy(cwd)
+	}
+	var compactGuestToken string
+	if isGuest {
+		compactGuestToken = randHex(16)
+		n.runtimes.beginGuestStart(host, compactGuestToken, guestKind, guestTools, st.Launcher, cwd, st.GuestRoomID, id)
+		defer func() {
+			if compactGuestToken != "" {
+				n.runtimes.endGuestStart(compactGuestToken)
+			}
+		}()
+		params["guest_policy"] = guestRuntimePolicy{
+			Kind:              guestKind,
+			Tools:             slices.Clone(guestTools),
+			Cwd:               cwd,
+			StripBuiltinTools: true,
+			IsolateOwnerSetup: true,
+		}
+		params["guest_token"] = compactGuestToken
 	}
 	var reply struct {
 		Queued bool `json:"queued"`
@@ -105,14 +199,23 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	finishAgy := n.runtimes.agyWorkBegin(host, "session.send", id)
 	err = host.peer.Call(callCtx, "session.send", params, &reply)
 	finishAgy(err, false)
+	if compactToken != "" {
+		n.runtimes.releaseOriginStartForCall(compactToken, reply.Queued, err)
+		compactToken = ""
+	}
+	if compactGuestToken != "" {
+		n.runtimes.releaseGuestStartForCall(compactGuestToken, reply.Queued, err)
+		compactGuestToken = ""
+	}
 	if err != nil {
+		n.logRuntimeSendErr(host, "session.send", id, err)
 		n.finishRuntimeCompaction(id, compaction, err.Error())
 		return nil, err
 	}
 	if host.agent() == agyAgent && n.clearAgyStopped(id, sentAt) {
 		n.publishSessionsSoon()
 	}
-	if isAssistant {
+	if (isAssistant || isInbox) && !isGuest {
 		n.explicitRuntimeContextCompacted(id, agyCompaction)
 	}
 	if reply.Queued {
@@ -316,7 +419,7 @@ func (n *Node) agyRuntimeHandoffSummary(host *runtimeConn, id string, items []pr
 	return clipHandoffUTF8Bytes(h.checkpointSummary, handoffSummaryMaxBytes), after
 }
 
-func (n *Node) assistantHandoffRuntime(ctx context.Context, id string) (Handoff, error) {
+func (n *Node) assistantHandoffRuntime(ctx context.Context, id string, skipBackground bool) (Handoff, error) {
 	ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
 	host, err := n.runtimeFor(ctx, "session.items", id)
@@ -334,5 +437,5 @@ func (n *Node) assistantHandoffRuntime(ctx context.Context, id string) (Handoff,
 		return Handoff{}, err
 	}
 	summary, after := n.agyRuntimeHandoffSummary(host, id, page.Items)
-	return Handoff{Summary: summary, Recent: recentTurns(page.Items, after)}, nil
+	return Handoff{Summary: summary, Recent: recentTurns(page.Items, after, skipBackground)}, nil
 }

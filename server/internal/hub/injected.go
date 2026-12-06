@@ -12,7 +12,8 @@ import (
 // scheduled run, a wake-up…): the apps show one line instead of a bubble with the model's instructions in it
 // (docs/protocol/protocol.md "Messages injected by Persona"). Read off the text so old lines get it too.
 // App delivery IDs keep their messages user-authored. Internal logical supervision IDs can carry provenance.
-// A task notice is tied to its task when the assistant's report names one open task by that title.
+// A task notice is tied to its task when the assistant's report names one open task by that title. A reply's language
+// (text_lang) comes from the node with the item and passes through unchanged.
 func (h *Hub) withInjected(items []proto.Item) []proto.Item {
 	for i := range items {
 		it := &items[i]
@@ -34,7 +35,11 @@ func (h *Hub) withInjected(items []proto.Item) []proto.Item {
 		}
 		in.Line = injectedLine(h.userLang(), in)
 		it.Injected = in
-		it.Source = prompts.ItemSource(*it)
+		if in.Kind == proto.InjectedSystem && in.State == "supervise" && it.Source != nil && it.Source.Kind == proto.SourceNotice {
+			it.Source = &proto.MessageSource{Kind: proto.SourceSupervision}
+		} else {
+			it.Source = prompts.ItemSource(*it)
+		}
 	}
 	return items
 }
@@ -97,6 +102,10 @@ func injectedLine(l i18n.Lang, in *proto.Injected) string {
 		}
 	case proto.InjectedSystem:
 		switch in.State {
+		case "supervise":
+			if prompts.IsRoutedCardInjected(in) {
+				return i18n.T(l, "injected.internal_card_review")
+			}
 		case "answer_again":
 			return i18n.T(l, "injected.answer_again")
 		case "inbox":

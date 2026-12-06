@@ -340,18 +340,23 @@ cd server && GATEWAYLIVE=1 go test -tags gatewaylive -run TestGatewayToolSearchL
 
 An Agent Persona starts has Persona's MCP tools (`~/.persona/mcp.json`) and, in Claude Code's default mode, would ask
 before each call. Its own tools run without asking (#4966): `report_to_supervisor`, `todo_decisions`,
-`todo_decision_add`, `todo_bind_thread`, and a task leader's `task_plan` and `task_review`
+`todo_decision_add`, `todo_bind_thread`, `todo_visual` (only its currently assigned todo), and a task leader's `task_plan` and `task_review`
 (`assistantwire.AgentOwnTools`). They act only inside Persona and for the Agent calling them (the node names the session
 of its pane, `callerTools`), the manager bounds them (a report is rate limited; a leader's `task_plan` adds workers only
 below its own task, its `task_review` reaches only its direct workers), and a card for each one would ask the user about
 the Agent's own bookkeeping.
 
 - **How**: the start and herdr's resume command of every Claude Agent Persona starts carry `--allowedTools` with exactly
-  these tools under both names `mcp.json` registers (`node/agentplugin.go` `agentAllowedTools`, beside the office
-  skill's rule). It is Claude Code's own rule for that process only: nothing is written to the machine's Claude settings
-  or to the files every session shares, so Claude sessions the user starts themselves ask as before, and a deny rule
-  of the user's still wins. The Paseo bridge is given the same names (`--allow-tools`) and answers them itself for the
-  Agents it created, whatever their provider (#8141, `docs/integrations/paseo.md` "Mapping"); an agent made in Paseo's own
+  these tools under the namespace(s) the shared `~/.persona/mcp.json` registers for the current hub negotiation
+  (`node/agentplugin.go` `agentAllowedToolsWith`, beside the office skill's rule). The Agent and the headless
+  assistant share one rule: when the hub announces `persona_contracts_v1`, the start boundary rewrites the shared
+  `mcp.json` to the single `persona` server and the allow list names only `mcp__persona__<tool>`; with an old or
+  unknown hub, or before the capabilities arrive, both the `persona` and the pre-rename namespace (`compat.MCPServer`) stay registered and
+  both spellings are allowed, preserving rolling-upgrade compatibility. The file path is unchanged, so OffLauncher
+  detection and automatic resumes are unaffected. The `--allowedTools` list is Claude Code's own rule for that process only: it is not written to the machine's Claude settings, so Claude sessions the user starts themselves ask as before, and a deny rule
+  of the user's still wins. The Paseo bridge is given the Agent's own tool names (`--allow-tools`) and answers them itself for the
+  Agents it created, whatever their provider (#8141, `docs/integrations/paseo.md` "Mapping"); it reads the same
+  shared `mcp.json`, and its allow list keeps both spellings, which is inert when only `persona` is registered; an agent made in Paseo's own
   app still asks.
 - **Still asked**: the phone's tools (`phone_*`) and the connectors' (mail and others), which act outside Persona, and
   `dispatch_start` / `dispatch_read`, which start an Agent on another computer on its model and read that computer's
@@ -421,7 +426,11 @@ running Agent to another provider".
   and herdr reports the agent blocked. A launcher switch about to be carried out (a message with `apply_switch` or
   `switch_now`, or `session.switch`) answers it with the first choice when that one is selected, waits up to 10 s for the
   question to go and the agent to be idle, and goes on; it never picks the credits or the wait in the terminal. Any other
-  dialog, or the question with another choice selected, still makes the switch wait (`switch_busy`).
+  dialog, or the question with another choice selected, still makes the switch wait (`switch_busy`). The assistant
+  makes a screen card of the question; its approval guard on `agent_switch` and `agents_switch` (queued switches
+  included) lets the switch through to the node only when that card, with stop and wait selected, is all the agent
+  waits on, and it is then switched with `agents/limit_continue` (#21797). Any other card, alone or beside it, still
+  refuses the switch. Node and assistant read the screen with the same matcher (`screen.LimitQuestionStopSelected`).
 - **Many at once** (`agents_switch`, #6008): when the user asks, the assistant moves a list of agents, or every running
   Claude Code agent on a computer and/or launcher, with one confirmation. One a usage limit stopped is switched with the
   continuation (`switch_now`); an idle one is switched with no message (node `session.switch`, capability
@@ -994,13 +1003,15 @@ The `claude-desktop` launcher is offered when the desktop session index and a us
 
 Model configuration › Agents can run on it, so a person's New Agent opens in the app without picking it; computers without the app and the starts Persona makes itself use another launcher (`docs/assistant/model-config.md`, "Claude's desktop app as Agents' launcher (#13117)").
 
-For a directory-based start, the node writes a new transcript with the local-only command `claude -p --session-id <new id> "/rename <title>"`, imports it with `claude://resume?session=<id>`, waits for the desktop index, then sends the first message through the owning session's peer inbox. The seed command makes no model request. A supplied folder must exist or be a new final child of an existing folder; leaving it blank uses the desktop temporary-session folder. Workflow board keeps its project title in Persona and uses the folder for session grouping. Importing a session does not create a native saved environment with that title or synchronize a native sidebar project name.
+For a directory-based start, the node writes a new transcript with the local-only command `claude -p --session-id <new id> "/rename <title>"`, imports it with `claude://resume?session=<id>`, waits for the desktop index, then sends the first message through the owning session's peer inbox. The seed command makes no model request, and its title is a placeholder, the folder's name (see "Session title" below). A supplied folder must exist or be a new final child of an existing folder; leaving it blank uses the desktop temporary-session folder. Workflow board keeps its project title in Persona and uses the folder for session grouping. Importing a session does not create a native saved environment with that title or synchronize a native sidebar project name.
 
 The start's permission mode is stamped on the transcript's user lines (`stampDesktopMode`, #9350). The app imports the mode of the last user line that names one, else its settings' default. It lowers imported `bypassPermissions` to `acceptEdits` but keeps `auto` unless device policy withholds it, so a start with no mode or `bypassPermissions` uses `auto`; `default`, `acceptEdits` and `auto` are kept as asked (`desktopStartMode`). Claude Code's local seed command writes no mode itself, whatever its command-line option. If stamping fails, import uses the app's own choice and the node logs the failure.
 
 Explicit model and effort choices are validated and queued for Persona's Claude Code plugin, then applied when the imported session loads. With neither selected the app keeps its defaults. The launcher model catalog uses the configured model source rather than a locked, empty list; later model and effort controls depend on the loaded session's plugin capabilities. The session continues on the app's provider.
 
-The app's new-session links only fill its composer, so they cannot replace this import route. The seed process removes inherited Agent variables and `CLAUDE_CONFIG_DIR` so the transcript is written where the app reads it; the local rename command needs no CLI model sign-in. The title uses the first line of the first message or `name_hint`, spaces folded and limited to 40 characters, falling back to the folder name. The node waits up to 15 seconds for the imported index entry. Without a folder, it uses `临时会话` beside the largest group of existing session folders, falling back to `~/Documents` or home. Relative paths, files and missing parents are refused. A first-message slash command (`peer_command`) and `secret_ticket` (`secret_env_agent`) are also refused before seeding.
+The app's new-session links only fill its composer, so they cannot replace this import route. The seed process removes inherited Agent variables and `CLAUDE_CONFIG_DIR` so the transcript is written where the app reads it; the local rename command needs no CLI model sign-in. The node waits up to 15 seconds for the imported index entry. Without a folder, it uses `临时会话` beside the largest group of existing session folders, falling back to `~/Documents` or home. Relative paths, files and missing parents are refused. A first-message slash command (`peer_command`) and `secret_ticket` (`secret_env_agent`) are also refused before seeding.
+
+**Session title (#13728).** The seed's title is the folder's name (`desktopPlaceholderTitle`), never the first message or `name_hint`: a pasted instruction made an unreadable title that said nothing of the task. Once the start has been answered, the hub's `session.start_ended` carries the new session (`started: {session_id, title, name_from}`, only for a session the node reports with source `claude_desktop`, `name_from` cut to 2,000 characters); a start the manager sends itself (`agent_start`, `dispatch_start` and the others) is caught at its own `session.start` answer instead. The machine's manager names it in the background from the first message (or `name_hint`) with the automatic Agent naming prompt, model and check (`assistant/desktop_start_naming.go`; `docs/assistant/agent-work.md`, "Automatic session names (#4812)"). The name is an automatic one in the manager's ledger, shown over the placeholder in Persona's lists with `title_source: "auto"`; nothing is typed into the session, so Claude's own sidebar keeps the folder name. A rename in Persona or in Claude wins. Neither the node nor the hub waits for the model; the start also no longer waits for a tab name, since a desktop session has no tab. With automatic naming switched off, or when the model is not set up, fails, times out or returns no usable title, the folder name stays, the reason is logged and kept in the ledger's `last_failure`, and **Auto Rename** can name the session later.
 
 iOS, the Mac app that shares its New Agent, and the web send no folder when none is picked for this launcher, browse from the folder holding the app's projects, and offer a new folder there. Android currently requires a picked folder. See `docs/apple/ios.md` ("New Agent in Claude's desktop app") and `docs/web/web.md`.
 
@@ -1041,6 +1052,14 @@ Some computers run automation scripts launching Claude with a separate `CLAUDE_C
 - Not the same as hidden Agent folders, the parallel per-computer list that matches a session's working directory for every runtime and only hides it, collection untouched (`docs/protocol/protocol.md`, "Agent directory visibility"). Both share the pattern syntax and matcher (`proto.DirPatternMatchedBy`).
 - UI: Settings › Claude Code (iOS `ClaudeDirsSection`, web `settings/ClaudeDirs.tsx`), Blocked Configuration Directories. One row per directory with Block / Unblock. Glob-blocked rows say “Blocked by Rule …”; unblocking deletes the rule and restores all directories it covers. Manual rule entry below. Assistant uses `persona_settings` `agents.blocked_claude_dirs` get / add / remove, with phone confirmation before changes.
 - Why no Block This Directory on individual Agents list sessions: Session lacks config-directory data (would need `proto.Session` and every client changed); users usually block the source of a whole batch, clearer in directory settings with counts / running status. A later session-menu entry can reuse the API.
+
+### Another Persona on the same computer (#22961)
+
+A second Persona stack under the same OS user (a development hub, a test, another account's hub) has its own data directory, with an assistant directory of the same shape (`<its home>/.persona/assistant`) and private Claude Code profiles (`<its data directory>/profiles/<launcher>`). Its node lists those conversations to its own hub. This node leaves them out (`node/foreign_persona.go`):
+
+- **Profiles:** the process scan doesn't adopt another data directory's private profile, and discovery skips one the hub still remembers. It is neither looked in nor reported. A profiles directory belongs to another Persona when its parent is a state directory (`.persona` or the former name) or holds a node's `machine-uid`, and it isn't under this node's own data directory.
+- **The assistant's projects:** only this node's own projects folders count as the assistant's (the 100-conversation cut, `isAssistantSession`). That means its data directory (`PERSONA_HOME` or `~/.persona`), and `~/.persona` and the former state directory of its own home, each also through a symlinked home (#1423). It no longer matches any name ending in `--persona-assistant`.
+- **Rows:** a row with no terminal pane is dropped before it is counted when its directory is an assistant, health, track, space or meeting-room directory outside this node's data directory, and this node keeps no record of it. The managers take any such directory for an assistant conversation (`identity.IsAssistantDir`), since they don't know a computer's home. A terminal the user opens there stays listed.
 
 ## Hooks (injected only into Persona-started sessions)
 
@@ -1097,10 +1116,15 @@ Test results:
 
 Hooks, MCP, and skill-plugin files are generated at node startup; damage gives no warning (hook cannot connect to node and falls back to TUI; see the deleted `node.sock` entry in `docs/lessons/server.md`).
 
-The generated `mcp.json` retains both built-in compatibility namespaces: ordinary Agent starts and resumes share this
-file, and generation precedes the hub handshake. Doctor checks and repairs that same configuration. The
-`persona_contracts_v1` optimization applies to per-process assistant configurations instead ("Headless assistant"
-below; [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md), "MCP namespace / tools").
+The generated `mcp.json` is the shared `~/.persona/mcp.json` that every Claude Agent start and herdr resume loads.
+It follows the same `persona_contracts_v1` negotiation as the headless assistant's per-process configuration: a
+Claude Agent start rewrites this file from the node's current hub-capability snapshot and builds `--allowedTools`
+from the same selection, so a hub that announced the capability yields one `persona` namespace while an old or
+unknown hub keeps both `persona` and the pre-rename namespace. Node startup writes the dual file before the hub
+handshake. The in-node doctor check and `--fix` use the live snapshot. Standalone `personad node doctor` accepts
+either generated form byte for byte. Its `--fix` writes the dual form when `mcp.json` is missing or matches neither.
+The namespace rule is
+documented in [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md), "MCP namespace / tools".
 
 `personad node doctor [--json] [--fix]` performs read-only checks on this computer (`node/doctor.go`). It prints one line per check in the terminal's language (`i18n.Terminal`), with the report's order and layout unchanged; the zh-Hans labels remain `正常` / `注意` / `有问题` (“OK” / “Attention” / “Problem”) and correspond to JSON `ok` / `warn` / `fail`. Any fail yields a nonzero exit code (hub doctor has no `--json` and does not use exit status):
 
@@ -1117,8 +1141,8 @@ below; [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibil
 | `launchd-process-type` (Mac only) | The resident node's installed LaunchAgent in `~/Library/LaunchAgents` has `ProcessType=Interactive`, and launchd runs it that way (`launchctl print`: `spawn type = interactive`). When both supported definitions exist, inspect the one launchd has loaded (docs/server/server.md "Scheduling and privacy on the Mac") | Missing / other value / loaded from an older plist: warn; no agent: ok |
 | `path-access` (not on Windows) | Reads what a claude start reads (Claude Code's directory, `settings.json`, `settings.local.json`, `CLAUDE.md`, the symlinks in `skills`, `commands`, `agents`; each working directory and its `.claude/` ones) in a child that is killed after a 3 s stall (a whole run: at most 15 s); asked of the running node when there is one | Blocked in Claude Code's directory: fail; only in a working directory: warn |
 
-- Comparison and `--fix` share `generatedFiles`; startup `writeClaudeConfig` and fix use `writeGeneratedConfig`, so current means what node restart would write. `agent-plugin` comparison lives in `assistantskills.PluginIssues`, which compares against the store of extension skills for Agents too, so `--fix` rebuilds the version with them rather than with the built-ins alone; `WritePlugin` now skips only when no differences are reported (previous stamp-only check never repaired deleted files if the stamp remained).
-- Fix rewrites only Persona-generated files, only when stale / missing, and reports fixed. On a Mac, the command line's `--fix` also writes `ProcessType=Interactive` into the resident node's LaunchAgent and reloads it (the node restarts; the checks after it wait up to 15 s for the node's sockets to answer again); `node.doctor.fix` and a doctor running under that agent leave it alone and say so (docs/server/server.md "Scheduling and privacy on the Mac"). Does not touch global user settings or rebuild node sockets; restart node for that. **Use the binary actually running node**: generated files contain the current binary path; another binary's fix redirects hooks to itself.
+- Comparison, `--fix` and startup `writeClaudeConfig` share `generatedFiles`. `agent-plugin` comparison lives in `assistantskills.PluginIssues`, which compares against the store of extension skills for Agents too, so `--fix` rebuilds the version with them rather than with the built-ins alone; `WritePlugin` now skips only when no differences are reported (previous stamp-only check never repaired deleted files if the stamp remained).
+- Fix regenerates Persona's files when checks find stale or missing ones and reports the repaired checks. On a Mac, the command line's `--fix` also writes `ProcessType=Interactive` into the resident node's LaunchAgent and reloads it (the node restarts; the checks after it wait up to 15 s for the node's sockets to answer again); `node.doctor.fix` and a doctor running under that agent leave it alone and say so (docs/server/server.md "Scheduling and privacy on the Mac"). Does not touch global user settings or rebuild node sockets; restart node for that. **Use the binary actually running node**: generated files contain the current binary path; another binary's fix redirects hooks to itself.
 - JSON: `{"ok", "dir", "checks": [{"name", "status", "state", "detail", "hint", "items"}], "fixed": []}`. Fields always present, lists never null, check names and order fixed (`TestDoctorJSONIsStable`). `personad node doctor --json` is machine output and keeps the original zh-Hans human fields byte for byte under every terminal language.
 - Web machine page “What This Computer Can Do” (#2429) receives the same report shape via `node.doctor` / `node.doctor.fix` (`node/doctor_rpc.go`), full-role devices only. The RPC's optional `locale` words the human fields for a current page; without it the report remains canonical zh-Hans for old hubs, old readers and readiness. The hub forwards only an explicit `Accept-Language`, and an old node's report passes through unchanged. Capability grouping rules: `docs/server/machines.md` (“Doctor: what this computer can do”).
 - Hub doctor covers hub configuration / network, not these files. Node checks live in node doctor, not hub doctor.
@@ -1317,7 +1341,7 @@ Assistant does not enter herdr: node directly launches `zsh -ic 'CLAUDE_CONFIG_D
   A new explicit choice does not end the old hold or marker until its input is actually delivered, so preflight rejection leaves the old chain intact. Each busy process also retains its own chain when a newer request cancels or replaces the conversation-map entry: an explicit pick gets its first same-model retry, while an older `from` or `to` turn keeps its original used and retry budgets, including when newer input joins the busy process. Completing or exhausting the old chain releases that per-process ownership before a queued turn can inherit it. Returning, reset and probe return rules stay unchanged, and releasing unavailable-model evidence is scoped to the recovery's launcher.
 - Hooks trigger normally, but **AskUserQuestion is unavailable in -p mode** (No such tool available … nobody in this session can answer it; PreToolUse cannot run). Assistant uses MCP `ask_user` (`docs/assistant/assistant.md`).
 - Per-process inline MCP JSON (`--mcp-config '{…}'`), carrying `PERSONA_ASSISTANT=1` and PERSONA_SESSION_ID. `personad mcp` marks the Persona tools the manager did not defer `_meta: {"anthropic/alwaysLoad": true}` for assistant processes, so they load up front while the rarely used ones (all but `coreTools`, `assistant/tool_loading.go`; none while `assistant.load_all_tools` is on) and other MCP servers keep normal ToolSearch deferral (#5838, #7317); `ToolSearch` is in the built-in `--tools` list, which filters it too, so those deferred tools can still be loaded (#5839); the process carries `ENABLE_TOOL_SEARCH=true` on Anthropic's own API, which lifts Claude Code's hold-off for a conversation that ran without ToolSearch, `false` behind a gateway, where `true` would lift Claude Code's own rule that keeps tool search off there, and nothing where the start cannot tell ([Tool search behind a gateway](#tool-search-behind-a-gateway-10365)); `--append-system-prompt` is hub's live snapshot.
-- New assistant and guest sessions register only the `persona` MCP namespace when the hub advertises `persona_contracts_v1`; old or unknown hubs and resumed sessions keep both compatibility namespaces. The allow list uses the same selection. Historical tool-name readers continue accepting both names ([rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md), "MCP namespace / tools").
+- New assistant and guest sessions register only the `persona` MCP namespace when the hub advertises `persona_contracts_v1`; old or unknown hubs and resumed sessions keep both compatibility namespaces. The allow list uses the same selection. Claude Code Agents share the identical negotiation for the shared `~/.persona/mcp.json` and their `--allowedTools` (see "Persona tools Agents call without a card" and the doctor self-check above; ST3a, #23568). Historical tool-name readers continue accepting both names ([rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md), "MCP namespace / tools").
 - Spare: Claude waits on stdin for first message, so can launch ahead; new chats use its session ID.
 - Launcher change kills process and resumes with new launcher. Idle 20-minute processes are reclaimed; next message resumes automatically.
 - Interrupt: no stdin interrupt in -p; terminate process, resume next message.
@@ -1595,3 +1619,18 @@ Claude Code has Allow All (`bypassPermissions`) in its Shift+Tab cycle only when
   (herdr), on a launcher Persona can tell, in a folder it can tell. Runtimes, Antigravity, Codex and sessions outside
   Persona's terminals keep the refusal. The restart is kept in the node's memory (shared by a resident node's Nodes), so
   a node restart forgets it rather than restarting the agent later without the user knowing.
+
+## Follow-ups inside a running terminal turn (#19397)
+
+Persona reuses Claude Code's native Send now for a message just submitted to a working terminal Agent. It presses
+only a verified native binding (`ctrl+enter` or `ctrl+x ctrl+s`) that the current screen advertises, and only when the transcript queue contains exactly that one message. A fresh colored screen must show that message and an empty input box; drafts and dialogs refuse automatic keys.
+It never uses the peer inbox's `priority: now`, Escape, a new prompt or a custom hook injection to force delivery.
+
+Success requires the exact message's `queue-operation remove` with `reason: "absorbed_mid_turn"`, not just a missing
+screen hint. Unknown hints, another queued message or missing identity keep the normal queue; an uncertain key/write
+is never replayed. Native AskUserQuestion cards still answer the original waiting PermissionRequest hook directly.
+
+Measured on Claude Code2.1.332 in an isolated terminal: ctrl+enter absorbed the follow-up mid-turn while the original
+60-second foreground command continued in the background and completed normally. Model consumption is separate from
+queue acceptance and is verified with an explicit marker before that original command finishes. The peer inbox's
+`next` can also be absorbed at a later tool boundary; its `now` cuts the current turn and is not equivalent to TUI Send now.

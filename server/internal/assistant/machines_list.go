@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -58,6 +59,8 @@ type machineFacts struct {
 	WorkingAgents        machineFact  `json:"working_agents"`
 	FailingLaunchers     machineFact  `json:"failing_launchers"`
 	NodeOutdated         machineFact  `json:"node_outdated"`
+	// SecretFill: whether browser_run / computer_run may fill secrets there (secretFillFact), and if not, why.
+	SecretFill machineFact `json:"secret_fill"`
 }
 
 // connectionReason follows the same categories as the machine page; unknown errors are not guessed.
@@ -168,7 +171,7 @@ func (s *Service) collectMachineSnapshots(ctx context.Context, excludeSpaceSessi
 			MemoryAvailableBytes: unknown("sample_not_reported"), Swap: unknown("sample_not_reported"), DiskFreeBytes: unknown("sample_not_reported"),
 			RxBytesPerSec: unknown("sample_not_reported"), TxBytesPerSec: unknown("sample_not_reported"),
 			SampleAgeSeconds: unknown("sample_not_reported"), WorkingAgents: unknown("connection_not_available"),
-			FailingLaunchers: unknown("health_not_available"), NodeOutdated: unknown("connection_not_available")}
+			FailingLaunchers: unknown("health_not_available"), NodeOutdated: unknown("connection_not_available"), SecretFill: s.secretFillFact(d)}
 		sum := assistantwire.MachineResourceSummary{
 			ID:    wireids.MachineID(d.ID),
 			Name:  d.Name,
@@ -311,15 +314,13 @@ func (s *Service) collectMachineSnapshots(ctx context.Context, excludeSpaceSessi
 				sum.WorkingAgents = &count
 			}
 		}
-		recs := s.healthRecords(ctx, "", d.ID)
-		s.health.mu.Lock()
-		loaded := s.health.loaded
-		s.health.mu.Unlock()
+		recs := s.models().HealthRecords(ctx, "", d.ID)
+		loaded := s.models().HealthLoaded()
 		if loaded {
-			failed := make([]LauncherHealth, 0)
+			failed := make([]models.LauncherHealth, 0)
 			names := make([]string, 0)
 			for _, r := range recs {
-				if r.failing() {
+				if r.Failing() {
 					failed = append(failed, r)
 					if name := strings.TrimSpace(r.Launcher); name != "" && !slices.Contains(names, name) {
 						names = append(names, name)

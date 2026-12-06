@@ -18,11 +18,13 @@ import { WORK_DIMENSIONS, WORK_SESSION_DIMENSIONS_FEATURE, WORK_SORTS, workSessi
 import { defaultWorkSessionView, readWorkSessionView, writeWorkSessionView, type WorkSessionView } from "../../lib/work-session-preferences";
 import { SessionMark } from "../../ui/AgentMark";
 import { Button, cx, useNow } from "../../ui/atoms";
+import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { SESSION_LIST_METRICS } from "../../ui/list-metrics";
 import { SearchField } from "../../ui/SearchField";
 import { StatusMark } from "../../ui/StatusMark";
 import { PagedSessionList, scrollParent } from "./PagedSessionList";
+import { ListLoading } from "../../ui/ListError";
 
 export interface WorkSessionBrowserProps {
   activeSession?: { machineId: string; sessionId: string };
@@ -72,12 +74,15 @@ function useScopedCounts(path: string | null) {
 }
 
 function Panel({ label, children, onToggle }: { label: string; children: ReactNode; onToggle?: (open: boolean) => void }) {
-  return <details onToggle={onToggle ? (event) => onToggle(event.currentTarget.open) : undefined} className="group min-w-0 rounded-control bg-inset open:basis-full">
-    <summary className={cx(chip, "cursor-pointer select-none list-none shadow-none")}>
-      {label}<Icon name="chevron" size={12} className="group-open:rotate-180" />
-    </summary>
-    <div className="space-y-2 px-2 pb-2">{children}</div>
-  </details>;
+  const [open, setOpen] = useState(false);
+  const toggle = () => {
+    setOpen(!open);
+    onToggle?.(!open);
+  };
+  return <div className={cx("min-w-0 rounded-control bg-inset", open && "basis-full")}>
+    <DisclosureHeader open={open} onToggle={toggle} chevron="end" className={cx(chip, "select-none shadow-none")}>{label}</DisclosureHeader>
+    <DisclosureBody open={open} className="space-y-2 px-2 pb-2">{children}</DisclosureBody>
+  </div>;
 }
 
 function ViewControls({ view, change }: { view: WorkSessionView; change: (next: WorkSessionView) => void }) {
@@ -152,7 +157,7 @@ function DimensionChoices({ dimension, options, selected, toggle, loading }: {
           {!loading && <span className="tabular-nums text-ink-3">{choice.count}</span>}
         </label>
       ))}
-      {!choices.length && <p className="py-1 text-xs text-ink-3">{loading ? t("sidebar.loading") : copy("no_options")}</p>}
+      {!choices.length && (loading ? <ListLoading /> : <p className="py-1 text-xs text-ink-3">{copy("no_options")}</p>)}
     </div>
   </fieldset>;
 }
@@ -213,7 +218,7 @@ export function WorkSessionBrowser(props: WorkSessionBrowserProps) {
   const machines = useStore((s) => s.machines);
   if (features.includes(WORK_SESSION_DIMENSIONS_FEATURE)) return <DimensionsBrowser {...props} machines={machines} />;
   if (!features.includes(SESSIONS_LIST_FEATURE) && conn === "connecting") {
-    return <p role="status" className="px-2 py-2 text-xs text-ink-3">{t("sidebar.loading")}</p>;
+    return <ListLoading />;
   }
   return <LegacyBrowser {...props} machines={machines} />;
 }
@@ -367,7 +372,7 @@ function DimensionsBrowser({ activeSession, onSelect, machines }: WorkSessionBro
         </div>;
       })}
     </div>
-    {page.loading && <p role="status" className="px-2 py-2 text-xs text-ink-3">{t("sidebar.loading")}</p>}
+    {page.loading && <ListLoading />}
     {page.error && <div className="px-2 py-2"><p role="alert" className="text-xs text-red">{page.error}</p>
       <Button onClick={() => void list.retry().catch(() => {})}>{t("sidebar.retry")}</Button></div>}
     {page.loaded && !page.loading && !page.error && !page.rows.length &&

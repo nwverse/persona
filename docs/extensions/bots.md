@@ -193,43 +193,45 @@ missing a scope marks only that binding, and the others and the chat bot carry o
 
 Each enabled binding runs once a day, at `schedule_hour` local time (default 3) plus a minute of its own, or at once with
 **Sync now** (`POST /api/v1/bots/feishu/sync/bindings/{key}/run`). The first run reads the last 30 days of chats; later runs read what
-changed since the cursors, with a few minutes of overlap. Drive and every personal or private wiki space are read in full, however old (tenant-wide public team wiki spaces, where
-`space_type` is `team` and `visibility` is `public`, are skipped during full-tree walks so company-wide wikis do not
-flood the knowledge base or exhaust the run budget; individual public wiki pages explicitly linked in messages still sync
-on demand via `get_node`): until a walk with no time floor has completed once (`drive:full`, `wiki:<space_id>:full` in
+changed since the cursors, with a few minutes of overlap. Drive and personal wiki spaces (`my_library` / `person`) are read in full, however old (team wiki spaces — where
+`space_type` is `team`, whether `public` or `private` — are never full-tree or incrementally walked so company-wide
+policies, handbooks and org wikis do not flood the knowledge base or exhaust the run budget; existing `wiki:<space_id>`
+and `wiki:<space_id>:full` cursors for team spaces stay frozen without advancing; individual team wiki pages still enter
+through document search when the owner opens or edits them, or on demand via `get_node` when linked in messages or
+external knowledge-base stubs): until a walk with no time floor has completed once (`drive:full`, `wiki:<space_id>:full` in
 `lark_sync_cursors`), each run walks the whole tree, and only a complete walk moves the cursor and sets the mark, so a
 binding whose first run read only 30 days (hubs before #18432) catches up on its next runs. Documents the dedup index already holds at their revision cost
 only the index's answer, and the per-walk cap (2000) counts documents read, not documents listed.
 
-Drive lists only the owner's own space, so **document search** (`POST /open-apis/search/v2/doc_wiki/search`, an empty
-query with filters, `search:docs:read`) finds everything the owner can read, documents shared with them included:
-the first pass searches each kind on its own (docx, doc, sheet, base, mind note, slides, file, folder, wiki) through to
-the end across runs (its progress is the `docs_search` cursor), and later passes read the newest edits until they reach
-what the last pass saw. Wiki hits resolve to their `obj_token`; folder hits are walked. Each hit records `doc_search` in
+Drive lists only the owner's own space, so **document search** (`POST /open-apis/search/v2/doc_wiki/search`, `search:docs:read`) finds shared documents and team wiki pages outside Drive by slicing both `doc_filter` and `wiki_filter` into bounded time windows (ordered by `EDIT_TIME`), running two deduplicated phases per window: `open_time` (documents and team wiki pages the owner opened, edited, or commented on) and, when the owner's `open_id` is known, `creator_ids` + `create_time` (catching owner-created documents and wiki pages whose `last_open_time` is still 0, such as API-created pages):
+the first pass walks backward in 30-day windows across runs (widening to a 180-day probe after an empty window, and stopping after 2 consecutive empty windows — 7 months of silence — or 3 years; its progress is the `docs_search` cursor), and later passes query the incremental window since the previous watermark less an hour. Using bounded `open_time` and `creator_ids` + `create_time` avoids unfiltered empty-query search returning 0 or truncating on enterprise tenants while excluding tenant-wide public documents the owner never touched. Wiki hits resolve to their `obj_token`; folder hits are walked. Each hit records `doc_search` in
 `sources[]`, and one already in the knowledge base (through a message link, Drive or the wiki) at the same revision only
 gains that source. **Minutes** are listed too (`POST /open-apis/minutes/v1/minutes/search`,
-`minutes:minutes.search:read`): the ones the owner owns and the ones they took part in, all of them on the first pass,
-then those made since the last pass began less a day (`minutes_search` cursor, source `minute_search`). A minute that
+`minutes:minutes.search:read`) in bounded `create_time` windows across three deduplicated phases per window — the time window alone (catching accessible minutes shared with the owner beyond strict owner/participant attribution), `owner_ids`, and `participant_ids` — walking backward in 30-day windows on the first pass (widening to 180 days after an empty window and stopping after 2 consecutive empty windows or 3 years), then querying `[since - 24h, now]` incrementally (`minutes_search` cursor, source `minute_search`). Both search cursors record `last_run_at`, `last_hits`, `windows_checked`, and `zero_runs`, and 0-hit or failed passes are logged explicitly (failures also surface in binding health) rather than disappearing silently. A minute that
 cannot be read (no permission on it, a transcript that cannot be exported) is kept as its link or title and the reason
-in `Note` at revision 0, tried again when it is seen next, and named in the hub's log; it is never skipped silently. A run has a 20-minute budget; what is left is read next time.
+in `Note` at revision 0, tried again when it is seen next, and named in the hub's log; it is never skipped silently. A run has a 20-minute budget; in full mode, wiki walks, document search, and minutes search each take at most half of the remaining budget (and wiki walks prioritize unfinished and oldest-cursor spaces first) so a large personal wiki cannot starve search or linked-document backfill; what is left is read next time.
 For bindings that include chat history (`full_with_im`), a lightweight incremental chat sync also runs every 15 minutes
 (5-minute budget) after the first full run: it reads only new messages since each chat's cursor, discovers newly started
 single chats (`chat_type: "p2p_chat"`), and follows any newly linked cloud documents and meeting minutes without walking
 Drive or Wiki. It shares the binding's rate limiter and running lock with the daily full sync (never overlapping it) and
 can be turned off in Settings (`PUT /api/v1/bots/feishu/sync` with `im_poll: false`), leaving the daily full run unchanged.
 
-Synced messages are scanned for Feishu / Lark cloud document and wiki links (`/docx/`, `/docs/`, `/sheets/`, `/base/`,
+Synced messages — and, on both `docs_standard` and `full_with_im` full runs, bodyless Feishu / Lark document, wiki, and
+minutes stubs recorded in the knowledge base by other connectors (queried via the internal `kb.bodyless_items` read) —
+are fed into `links_queue` (`/docx/`, `/docs/`, `/sheets/`, `/base/`,
 `/bitable/`, `/file/`, `/wiki/`, `/minutes/`), including documents shared with the owner outside their My Space root.
 Wiki links resolve via `GET /open-apis/wiki/v2/spaces/get_node`, metadata is batch-queried via
 `POST /open-apis/drive/v1/metas/batch_query`, `docx` / `sheet` / `bitable` convert to Markdown with the existing readers,
+minutes links fetch metadata and transcripts via `minutes/v1`,
 readable text files (`.md`, `.txt`, `.csv`, `.json`, `.yaml`, etc.) download via
 `GET /open-apis/drive/v1/files/{file_token}/download` using the user token, and non-text files keep metadata only. Every
-linked document deduplicates by `obj_token` + revision and records `message_link` in `sources[]`; unfetched links when a
+linked document or minute deduplicates by `obj_token` / token + revision, preserves canonical ID/alias merging with
+existing knowledge-base items, and records `message_link` in `sources[]`; unfetched links when a
 run hits its budget or rate limit are persisted per binding in `lark_sync_cursors` (`links_queue`, deduplicated by
-`obj_token`) and drained on subsequent runs (including 15-minute `ModeIM` runs) with recent live links prioritized ahead
-of historical backfill links. Unreadable documents (403, missing scope, export disabled, oversized file) record the
+`obj_token` and resolved wiki alias) and drained on subsequent runs (including 15-minute `ModeIM` runs) with recent live links prioritized ahead
+of historical backfill links. Unreadable documents and minutes (403, missing scope, export disabled, oversized file) record the
 reason in `Note` at revision 0 without blocking the run, and 403 / `scope_missing` links remain queued for automatic
-retry once permissions recover. The scope packs and all three manual setup guides include the API permissions below.
+retry once permissions recover. Synced documents also populate native `kbwire.Item.Signals` (`authored` for personal Drive, personal wiki spaces, `creator_ids` search hits, and owner-owned search or linked documents; `mentions` for `links_queue` message and external knowledge-base link backfills; `viewed` for non-owner `open_time` search hits, merged as a union across phases and runs) so `settings.kb.selection.docs` filtering and per-signal retention apply natively (meetings/minutes carry no document signals). The scope packs and all three manual setup guides include the API permissions below.
 
 #### Sync API scope audit
 
@@ -796,8 +798,9 @@ An extension can run other Lark bots for the owner (an Inbox bot, a notification
 With a scheduled task's `facts` setting on, its run has a part Persona fixes and computes, and the model only writes a sentence or two on top. It is on for the default morning and evening routines of a new hub; on a hub set up before it is turned on only for a routine that still holds an earlier default prompt, which is replaced by the current one (`upgradeDefaultRoutines`). A routine whose prompt was edited keeps `facts` off and behaves as before. The setting is the task's `facts` field (`PUT /api/v1/assistant/tasks/{id}` sets it only when the body has it, so an app that does not know it leaves it as it is). Code: `server/internal/assistant/briefing.go`, `server/internal/modules/briefing/card.go`.
 
 - **Computed once, when the run starts.** The card, the push and the facts the model is given (they head the message that starts the run) all come from that one computation, so their numbers agree. Right after a restart the cards waiting for an answer are not read yet: the run waits up to 20 seconds for them, and if they still are not there the briefing says so instead of saying nothing waits. The routine's own earlier failed attempt (this run is its retry) is not listed. The card is made only for the turn the run started and only when it ended normally; a message the owner sends into the routine's conversation later, or a turn that stopped on an error, is mirrored as any other answer.
+- **Quiet days.** When Persona can confirm there is nothing to report, a scheduled morning brief or evening review with its original instructions skips the model and sends no notification. Its run history says “No new updates. Skipped this run.” After three consecutive quiet skips on scheduled weekdays in the owner's time zone, that routine runs at its next scheduled time. It also runs as usual if its facts are unavailable or a connected calendar or other source can have updates that Persona cannot check here. “Run now” and routines with a pre-run command follow their normal behavior.
 - **Waiting for you.** The standing board's rows that hold an Agent up, as `boardRows` gives them: how long, who asked, a link, and "nudged" for a card the bot nudged under.
-- **Last 12 hours.** What did not go through is listed before what finished, so a long list of finished to-dos does not push it out. To-dos closed in the 12 hours before the run (those still waiting to be verified are listed only as such), and what did not go through: to-dos whose Agent did not start, and scheduled runs that failed or were skipped (`todayFailures`, the same data as the Today card).
+- **Last 12 hours.** What did not go through is listed before what finished, so a long list of finished to-dos does not push it out. To-dos closed in the 12 hours before the run (those still waiting to be verified are listed only as such), and what did not go through: to-dos whose Agent did not start, and scheduled runs that failed or were skipped because of an execution problem (`todayFailures`, the same data as the Today card).
 - **To verify.** The board's "Please verify" rows and conclusions waiting for the owner, each with its verdict line (word for word as its own card), what changed (deployed work) or the recommended option (a decision), and a button: **Accept** for deployed work, **Got it** for a conclusion, **Take the recommendation** for a decision (none when nothing is recommended). A decision its supervisor marked `can_wait` got no push and no card when it was raised and is first put to the owner here; a card that has no room for its row leaves it held (`docs/assistant/todos.md`, "Decisions that can wait").
 - **Can wait.** The questions Agents left for a briefing (see "Questions that can wait" below), the oldest first, at most 10 and the rest counted, each with what was asked, who asked, how long ago, a link to the Agent's chat and a **Handled** button. After "To verify" and before "In progress"; left out when the queue is empty.
 - **In progress.** The open to-dos whose Agents are working, the longest open first, each with its stage bar (plan → develop → review → merge → deploy → verify) and a link; at most 8, the rest counted. It comes last and is left out when nothing is running.

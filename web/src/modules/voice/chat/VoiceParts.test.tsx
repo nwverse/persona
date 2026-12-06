@@ -6,6 +6,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../../i18n";
+import type { LiveCall } from "../../../lib/live-calls-wire";
 import type { Session } from "../../../lib/types";
 import type { VoiceProbe } from "../support";
 import { voiceCalls } from "../calls";
@@ -17,6 +19,12 @@ const probe: VoiceProbe = {
   info: { kind: "info", info: { protocol: 2, features: ["target", "runs", "meeting"], setup: [] } },
 };
 vi.mock("../support", async (orig) => ({ ...(await orig<typeof import("../support")>()), useVoiceProbe: () => probe }));
+const away = vi.hoisted(() => ({ calls: [] as LiveCall[], ended: [] as string[] }));
+vi.mock("../elsewhere", () => ({
+  callsElsewhere: () => away.calls,
+  deviceLabel: (c: LiveCall) => c.device.name ?? "your phone",
+  endCallElsewhere: async (c: LiveCall) => void away.ended.push(c.id),
+}));
 const loaded = vi.hoisted(() => vi.fn());
 vi.mock("./VoiceCall", async (original) => {
   loaded();
@@ -43,6 +51,8 @@ beforeEach(() => {
   vi.stubGlobal("AudioWorkletNode", function AudioWorkletNode() {});
   Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia: async () => ({}) } });
   offered = "unset";
+  away.calls = [];
+  away.ended = [];
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -109,6 +119,25 @@ describe("the composer's voice entry", () => {
     start.mockRestore();
   });
 
+  it("asks before calling while another device is on a call (#21320), then calls here and asks that one to hang up", async () => {
+    const start = vi.spyOn(voiceCalls, "start").mockResolvedValue(null);
+    away.calls = [{ id: "voice-1", kind: "voice", device: { id: "dev_phone", name: "iPhone", kind: "phone" }, machine_id: "server", session_id: "main1", started_at: "2026-12-03T09:00:00Z" } as unknown as LiveCall];
+    act(() => root.render(<Entry session={chat()} />));
+    act(() => (offered as VoiceOffer).onClick());
+    expect(start).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="voice-replace"]')).not.toBeNull());
+    expect(document.body.querySelector('[data-testid="voice-replace"]')!.textContent).toBe(t("voice.elsewhere_question", { device: "iPhone" }));
+    const buttons = [...document.body.querySelectorAll("button")].filter((b) => b.closest('[role="dialog"]'));
+    act(() => buttons.at(-1)!.click());
+    expect(start).toHaveBeenCalledTimes(1); // inside the click
+    expect(away.ended).toEqual(["voice-1"]);
+    // one already being ended asks nothing
+    away.calls = [{ ...away.calls[0]!, ending: true }];
+    act(() => (offered as VoiceOffer).onClick());
+    expect(start).toHaveBeenCalledTimes(2);
+    start.mockRestore();
+  });
+
   // #20818: an urgent call answered, or a missed one called back, asks for a call in its conversation from outside
   it("starts a call asked for from outside the page, once, in its own conversation only", () => {
     const start = vi.spyOn(voiceCalls, "start").mockResolvedValue(null);
@@ -122,5 +151,20 @@ describe("the composer's voice entry", () => {
     act(() => root.render(<Entry session={chat({ title: "again" })} />));
     expect(start).toHaveBeenCalledTimes(1);
     start.mockRestore();
+  });
+
+  it("passes the picked voice extension's non-default manager to voiceCalls.start", () => {
+    const prev = probe.extensions;
+    probe.extensions = [{ id: "voice", name: "Voice", kind: "voice", status: "running", manager: "m-work" }];
+    const start = vi.spyOn(voiceCalls, "start").mockResolvedValue(null);
+    try {
+      act(() => root.render(<Entry session={chat()} />));
+      act(() => (offered as VoiceOffer).onClick());
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(start.mock.calls[0][0]).toMatchObject({ extensionID: "voice", manager: "m-work" });
+    } finally {
+      start.mockRestore();
+      probe.extensions = prev;
+    }
   });
 });
