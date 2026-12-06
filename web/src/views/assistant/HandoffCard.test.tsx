@@ -31,6 +31,7 @@ vi.mock("../../lib/inbox", async (load) => {
 import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
 
 import { HandoffCard, WrapUpChips } from "./HandoffCard";
+import { t } from "../../i18n";
 
 const feed: FeedItem = {
   id: "f1", conversation: "m1", at: "2026-11-13T09:00:00Z", kind: "inbox_suggestion", ref: "lark:f1:100",
@@ -65,6 +66,19 @@ afterEach(() => {
 const draw = (node: React.ReactNode) => act(() => root.render(node));
 
 describe("the hand-off card", () => {
+  it("distinguishes same-title handoffs and collapses repeated copies of one item", () => {
+    const first = open({ where: "Release operations" });
+    const second = open({ id: "lark:f2:100", where: "CLI support" });
+    box.items = [first, { ...first }, second];
+    box.history = [{ ...second }];
+    draw(<WrapUpChips conversation="m1" />);
+    const chips = [...host.querySelectorAll('[data-testid="wrap-up-chip"]')];
+    expect(chips).toHaveLength(2);
+    expect(chips[0].textContent).toContain("#1 · Release operations");
+    expect(chips[1].textContent).toContain("#2 · CLI support");
+    expect(chips[0].parentElement?.classList.contains("px-1")).toBe(true);
+  });
+
   it("recovers the card and wrap-up chip by id if an older hub omits a folded hand-off", () => {
     const view = (key: string) => <div key={key}><HandoffCard item={feed} /><WrapUpChips conversation="m1" /></div>;
     draw(view("loading"));
@@ -100,6 +114,19 @@ describe("the hand-off card", () => {
     expect(box.acted).toHaveLength(1);
     expect(box.acted[0][1]).toBe("confirm");
     expect(box.acted[0][2]).toBe("周五上午发你报价");
+  });
+
+  it("offers Later as the suggestion lists it once the hub declares the card, and always before (#24222)", () => {
+    const more = () => host.querySelector(`button[aria-label="${t("assistant-task-actions.more_actions")}"]`);
+    box.items = [open({ suggestion: { version: 2, kind: "reply", text: "周五上午给你", conversation: { machine_id: "server", session_id: "m1" }, actions: ["confirm", "edit", "reject"] } })];
+    draw(<HandoffCard item={feed} />);
+    expect(more(), "a manager before #24104 lists no later, and the card keeps it").not.toBeNull();
+    const declared: FeedItem = { ...feed, body: { ...feed.body, card: { card_class: "confirm_send" } } };
+    draw(<HandoffCard item={declared} />);
+    expect(more()).toBeNull();
+    box.items = [open({ suggestion: { version: 2, kind: "reply", text: "周五上午给你", conversation: { machine_id: "server", session_id: "m1" }, actions: ["confirm", "edit", "reject", "later"] } })];
+    draw(<HandoffCard item={{ ...declared }} />); // a new item: the card is memoised and the test's inbox does not notify it
+    expect(more()).not.toBeNull();
   });
 
   it("says what went out, without Send, once the reply was sent", () => {

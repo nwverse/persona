@@ -17,7 +17,7 @@
 | 标识 | 旧名／字节 | 新名／字节 | 新服务端接旧端 | 新端接旧服务端 |
 | --- | --- | --- | --- | --- |
 | 能力 | 无 | `persona_contracts_v1` | 缺失时旧默认 | 双读，缺失时发旧默认 |
-| admin CSRF／cookie | `X-Jarvis-CSRF`, `jarvis_admin` | `X-Persona-CSRF`, `persona_admin` | 请求头双读；登录 cookie 双发，读新优先，退出清两套 | 新网页双发相同 CSRF，旧 cookie 仍认证；不放宽来源／会话校验 |
+| admin CSRF / cookie | `X-Jarvis-CSRF`, `jarvis_admin`, `persona_admin_tls` | `X-Persona-CSRF`, `__Host-persona_admin` (TLS) / `persona_admin` (HTTP) | Dual-read CSRF headers; write canonical cookie only, read legacy names only when canonical is absent, fail closed on duplicate same-name cookies, clear canonical + legacy on sign-out | Web sends both CSRF headers; existing signed-in cookies keep working across upgrade without relaxing origin/session checks |
 | HTTP 客户端与幂等头 | `X-Jarvis-Client`, `X-Jarvis-Op-Id` | `X-Persona-Client`, `X-Persona-Op-Id` | 双读、同值可共存、幂等冲突拒绝 | 双发相同值 |
 | hub mesh 转发头 | `X-Jarvis-Peer-{Ttl,Source,Node,From}` | `X-Persona-Peer-{Ttl,Source,Node,From}` | 双读且保留认证／TTL／来源检查 | 双发相同值 |
 | mesh node Upgrade | `jarvis-node` | `persona-node` | 接受两者 | 未协商时使用旧 Upgrade |
@@ -306,6 +306,21 @@ field, so it cannot authorize replacement until it is updated. Ordinary inspecti
 | Node rolled back after a workspace operation was saved | A retry keeps the saved operation and computer. If the peer cannot read the selected source, the operation can continue after the node is updated. The manager does not replay the start through the engine. |
 | Older client and new manager | Optional `system_defaults` and `branch_sources` can be ignored. The naming-plan digest and fields for existing remote plans are unchanged. |
 
+### Why an idle task is idle (#24266)
+
+Core Task summaries (`GET /api/v1/tasks`, and the detail's task, which embeds the summary) add an optional
+`idle: {reason, since?}` on an idle task: `not_started`, `queued`, `start_failed`, `finished`, `stopped` or
+`computer_offline` (`schema/wire/task-core.schema.json`, `CoreTaskIdle`). The to-dos' `orphaned.since` now comes from
+stored facts (the gone Agents' last recorded activity, a queue's start) and is left out when none says; before, it was
+when the manager first saw the orphan, reset by a restart.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager, new client | The Tasks list, detail and workspace rail name the reason ("Nobody is working on this", "Didn't start", "Queued", "Follow-up", "Computer offline"); a task nobody has started keeps the plain idle label. |
+| New manager, older client | `idle` is an unknown optional key and is ignored: the client shows the phase alone (idle, "Open"), as before. A reason this build does not know decodes to its unknown and shows the phase alone. `orphaned.since` is optional on every client (web ignores it; iOS and Android decode it as optional). |
+| Older manager, new client | No `idle` arrives: the phase alone, as before. |
+| Manager restart | `idle.since` and `orphaned.since` are read from stored facts, so a restart does not move them; what nothing stored says stays absent. |
+
 ### Assistant conversations on the CLI only (#9799)
 
 Every assistant conversation on Claude Code (the main chat, side chats, scheduled tasks, guests and meeting rooms) runs
@@ -556,6 +571,19 @@ column or capability.
 | --- | --- |
 | Any client, new hub and managers | No client reads `card` yet: each draws its secondary actions by its own rules, as before. The web client reads `suggestion.actions` only for `edit`, and the iPhone client does not read it, so `later` there changes nothing. |
 | A client that reads `card`, older hub or manager | No `card`, or a card made before it (a stored reply draft): the client keeps its own rules. A `card_class` or action key it does not know is treated as absent. |
+
+### `ask_user` visual evidence
+
+`context_view` is an additive, optional JSON object on the manager's `ask_user` input and on the `Interaction` it creates. A new manager accepts a complete, read-only UI v14 View of up to 32 KiB with a required plain-text fallback of up to 2,000 characters. That byte limit applies to tool input. Persistence and transport may reformat the JSON. Questions, their options, and their answers retain their existing wire format. The field adds no route or database column.
+
+| Pair | What happens |
+| --- | --- |
+| Older client, new manager | The client ignores `context_view` and shows the ordinary question and options. The question should carry the facts needed to answer. The new server disables one-tap answers, and fallback text is available in Lark question cards and expired to-do notes. |
+| Older hub, new manager | The hub omits `context_view_push` from the manager handshake. While the same question is pending and unexpired, the manager uses the hub's existing reply reminder with no one-tap decision options. This also applies on reconnect. The hub applies its usual reply-reminder priority. A tap opens the conversation, where the ordinary question keeps its options. |
+| New client, older manager or stored legacy question | The field is absent, so the ordinary question and existing answer flow apply. Models should use the parameter only when the current tool catalog lists it. |
+| Any node or runtime, new manager | The manager discards a node-supplied attachment. A new node also strips it from runtime-originated interactions. |
+
+See [Decision questions and their evidence](../assistant/assistant-views.md#decision-questions-and-their-evidence) for the display subset and the boundary between `ask_user` and chat cards.
 
 ### A live card pinned to the top of its conversation (#23000)
 

@@ -503,11 +503,23 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		s.todoRowSet(ctx, doneKeys)
 		if cur.failedStart() && !out.failedStart() {
 			s.republishTodoPlan(ctx, cur)
+			if row.DoneAt != nil {
+				s.evaluateParentCloseoutForChild(ctx, id)
+			}
 		}
 	}
 	if cur.DoneAt == nil && row.DoneAt != nil {
 		// Done by the user: what the task came to goes in its decisions and its projects' timelines (#2820). cur
 		// still has the agents that were working on it.
+		var runningReviewID string
+		if out.Supervision != nil && out.Supervision.AutoReview != nil && out.Supervision.AutoReview.State == autoRunning {
+			runningReviewID = out.Supervision.AutoReview.ID
+		} else if cur.Supervision != nil && cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == autoRunning {
+			runningReviewID = cur.Supervision.AutoReview.ID
+		}
+		if runningReviewID != "" {
+			go s.endAutoReview(context.WithoutCancel(ctx), id, runningReviewID, reviewEnd{cancelled: whyTodoDone})
+		}
 		s.goRecordTaskOutcome(cur, *row.DoneAt)
 		s.todoPushOver(id)
 		s.clearDriftCheck(id)
@@ -517,8 +529,8 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		s.onTodoWorkspaceReleased(ctx, cur, maySatisfyAfter)
 		if maySatisfyAfter {
 			s.evaluateTodoAfterDependents(ctx, id)
-			s.evaluateParentCloseoutForChild(ctx, id)
 		}
+		s.evaluateParentCloseoutForChild(ctx, id)
 	}
 	if reopening && row.DoneAt == nil && (cur.DoneAt != nil || e.RestartWorkAt != nil ||
 		row.ReopenedAt != nil && (cur.ReopenedAt == nil || !row.ReopenedAt.Equal(*cur.ReopenedAt))) {

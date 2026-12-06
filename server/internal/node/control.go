@@ -106,6 +106,25 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if execution.SecretTicket != "" && resume != "" { // a hand-off goes only to a new start (secretenv.go)
 		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
 	}
+	if resume != "" || newID != "" {
+		if err := n.awaitStateLoaded(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if isGuest, isRoom, _, _, _ := n.guestSessionInfo(resume, cwd); isGuest {
+		if isRoom {
+			return nil, errRoomRecord
+		}
+		return nil, errGuestAgent
+	}
+	if newID != "" {
+		if isGuest, isRoom, _, _, _ := n.guestSessionInfo(newID, cwd); isGuest {
+			if isRoom {
+				return nil, errRoomRecord
+			}
+			return nil, errGuestAgent
+		}
+	}
 	if resume != "" && validID(resume) && n.codexPath(resume) != "" && !n.isAssistantSession(resume) {
 		if _, live := n.agent(resume); !live { // a Codex thread nothing runs (codex_resume.go)
 			return n.resumeCodexSession(ctx, resume, launcher, prompt, mode)
@@ -277,10 +296,18 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		}
 	}
 
+	// New sessions start in the host the start named, else the default host.
+	if launch == nil {
+		launch, err = n.launcherFor(n.startKind(ctx))
+		if err != nil {
+			return nil, err
+		}
+	}
 	var instructionFile, instructionChannel string
 	if execution.TaskInstructions != "" {
 		switch {
-		case codex && kind != traexAgent && n.taskCodexChannel(ctx, launcher, cwd, argv) && len(codexTaskConfig(execution.TaskInstructions)) < maxResumeArgv-2048:
+		case codex && kind != traexAgent && len(codexTaskConfig(execution.TaskInstructions)) < maxResumeArgv-2048 &&
+			n.taskCodexChannel(ctx, launcher, cwd, argv, codexPaneEnv(launch)):
 			instructionChannel = "codex"
 			argv = codexTaskArgs(argv, execution.TaskInstructions)
 		case !codex && kind == "claude" && n.taskClaudeChannel(ctx, launcher):
@@ -301,13 +328,6 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	prompt = taskFallback(prompt, execution.TaskAttachments)
 
-	// New sessions start in the host the start named, else the default host.
-	if launch == nil {
-		launch, err = n.launcherFor(n.startKind(ctx))
-		if err != nil {
-			return nil, err
-		}
-	}
 	ws, err := n.tabSpace(ctx, launch, cwd, workspaceID)
 	if err != nil {
 		return nil, err
