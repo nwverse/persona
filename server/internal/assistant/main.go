@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -394,10 +395,12 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	var bh *BusHub
 	var svc *Service
 	var ext *extmgr.Manager
+	machineAliases := loadMachineAliases(o.ConfigFile, logf)
 	// ConfigFile: its usage section (the account-pool gateways and their keys) is the devices', read and written there.
 	devs := devices.New(devices.Options{Edition: build.Edition, PackageHub: func() *bus.Client { return bh.Client() }, Store: database, ConfigFile: o.ConfigFile, TailcatKey: o.TailcatKey, ManagerID: o.ID,
-		Logf:         log.New(stderr, "devices: ", log.LstdFlags).Printf,
-		ProjectState: func(st devicewire.States) devicewire.States { return svc.logicalProjectStates(st) },
+		MachineAliases: machineAliases,
+		Logf:           log.New(stderr, "devices: ", log.LstdFlags).Printf,
+		ProjectState:   func(st devicewire.States) devicewire.States { return svc.logicalProjectStates(st) },
 		Answer: func(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
 			if !waitsOnPerson(method) && method != "mcp.tools" { // discovery watches reconnect after restart; actual tool calls hold idle
 				svc.nodeAnswering.Add(1)
@@ -473,10 +476,15 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	assistantStore := repositorystore.New(database)
 	modulesOff := ReadModuleSwitch(ctx, assistantStore, logf)
 	// The assistant's pages (Dashboards, #15017) are the built-in manager's: the hub relays the extensions' routes to
-	// the default manager, and no other has pages (pages_ui.go).
+	// the default manager, and no other has pages (views/pages_ui.go).
 	var pages extmgr.Pages
 	if o.ID == assistantwire.AssistantID {
-		pages = pagesHook{svc: func() *Service { return svc }}
+		pages = views.PagesHook(func() *views.Component {
+			if svc == nil {
+				return nil
+			}
+			return svc.viewsComp()
+		})
 	}
 	// The extensions, connectors and bots (internal/extmgr): the data directory here, its own sections in manager.json
 	// (as moveConfig read and checked them) and its own secret.key.

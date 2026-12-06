@@ -108,6 +108,7 @@ type Settings struct {
 	// dispatched supervised task sessions (agent_start / task_plan) are treated as digested by their supervisor and
 	// stay out of Unread and finished-turn pushes unless escalated (needs_you) or replied to directly by the owner.
 	SupervisedTasksQuietUnread *bool `json:"supervised_tasks_quiet_unread,omitempty"`
+	PromptWorkerSlim           *bool `json:"prompt_worker_slim,omitempty"`
 	// ApprovalMirrorMain shows eligible non-main assistant permission cards in Main too. Nil is on;
 	// changing it applies to new cards, and every existing copy still resolves with its authoritative card.
 	ApprovalMirrorMain   *bool `json:"approval_mirror_main,omitempty"`
@@ -183,8 +184,8 @@ type Settings struct {
 	MinutesDays *int `json:"minutes_days,omitempty"`
 	// KBTopics: the knowledge base organizes knowledge points by topic (#3783, kb/topics.go). nil is on (the default).
 	KBTopics *bool `json:"kb_topics,omitempty"`
-	// Dashboards: conversations may draft pages the owner keeps in the sidebar (#15017, pages_ui.go). nil is off (the
-	// default); only the owner changes it (a device with full access).
+	// Dashboards: conversations may draft pages the owner keeps in the sidebar (#15017, views/pages_ui.go). nil is off
+	// (the default); only the owner changes it (a device with full access).
 	Dashboards *bool `json:"dashboards,omitempty"`
 	// MainBackgroundFolded: the apps fold the main conversation's background rounds (another conversation's message,
 	// a scheduled task or follow-up) into one line that opens on request (#4314). nil is on (the default).
@@ -207,6 +208,8 @@ type Settings struct {
 	ConversationTagFilters []string `json:"conversation_tag_filters"`
 	// WorkGuide enables the on-demand work guide and tools. Nil defaults to on.
 	WorkGuide *bool `json:"work_guide,omitempty"`
+	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off.
+	PromptRuntimeSlim *bool `json:"prompt_runtime_slim,omitempty"`
 	// TasksKernel opts this assistant into the Task Kernel experiment (#19908). The default is off.
 	TasksKernel labsPreference `json:"tasks_kernel,omitzero"`
 	// SettingsV2 opts this assistant into the Settings v2 experiment (#23334). The default is off.
@@ -409,6 +412,8 @@ type Settings struct {
 	AutoSupervisionMode string `json:"auto_supervision_mode,omitempty"`
 	// SupervisionTriage is opt-in: eligible routine signals use the Sorting model before waking a supervisor.
 	SupervisionTriage *bool `json:"supervision_triage,omitempty"`
+	// PromptContextDedup enables grouped supervision entries and omits the About Me notes from compaction recovery.
+	PromptContextDedup *bool `json:"prompt_context_dedup,omitempty"`
 	// SupervisionBatchMinutes independently batches routine supervision per final recipient, anchored at its first
 	// routine signal. Nil or 0 preserves the legacy shared gather and spacing. Immediate signals bypass the batch.
 	SupervisionBatchMinutes *int `json:"supervision_batch_minutes,omitempty"`
@@ -603,6 +608,10 @@ func (s *Service) memoryExtensionStandingBytes(ctx context.Context) int {
 func (v Settings) workGuideOn() bool   { return v.WorkGuide == nil || *v.WorkGuide }
 func (v Settings) todosV2On() bool     { return v.TodosV2 == nil || *v.TodosV2 }
 func (v Settings) tasksKernelOn() bool { return v.TasksKernel.enabled() }
+
+func (v Settings) promptContextDedupOn() bool {
+	return v.PromptContextDedup != nil && *v.PromptContextDedup
+}
 
 // SettingsV2Enabled reports the assistant's effective Labs preference.
 func (s *Service) SettingsV2Enabled(ctx context.Context) bool {
@@ -1166,6 +1175,7 @@ type assistantView struct {
 	MainTasksQuiet             bool               `json:"main_tasks_quiet"` // in effect (the setting's own is left out while unset)
 	SupervisedTasksQuietUnread bool               `json:"supervised_tasks_quiet_unread"`
 	ApprovalPlainExplain       bool               `json:"approval_plain_explain"`
+	PromptWorkerSlim           bool               `json:"prompt_worker_slim"`
 	ApprovalMirrorMain         bool               `json:"approval_mirror_main"`
 	ApprovalMirrorTools        []string           `json:"approval_mirror_tools"`
 	IdleAutoCompact            bool               `json:"idle_auto_compact"`
@@ -1210,6 +1220,7 @@ type assistantView struct {
 	// RecentTaskChats is in effect, like DoneNeedsDelivery.
 	RecentTaskChats              bool     `json:"recent_task_chats"`
 	WorkGuide                    bool     `json:"work_guide"`
+	PromptRuntimeSlim            bool     `json:"prompt_runtime_slim"`
 	TasksKernel                  bool     `json:"tasks_kernel"`
 	SettingsV2                   bool     `json:"settings_v2"`
 	TodosV2                      bool     `json:"todos_v2"`
@@ -1289,6 +1300,7 @@ type assistantView struct {
 	// AutoSupervisionMode is in effect: all, outcomes or off.
 	AutoSupervisionMode string `json:"auto_supervision_mode"`
 	SupervisionTriage   bool   `json:"supervision_triage"`
+	PromptContextDedup  bool   `json:"prompt_context_dedup"`
 }
 
 // view is GET /api/v1/assistant; withArchived lists archived conversations too (flagged `archived`). It lists the
@@ -1328,6 +1340,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
 		TodoReadMetadata:     todoReadMetadataOf(v),
 		ApprovalPlainExplain: v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
+		PromptWorkerSlim:     settings.BoolOn(v.PromptWorkerSlim),
 		ApprovalMirrorMain:   quietOn(v.ApprovalMirrorMain),
 		ApprovalMirrorTools:  approvalMirrorToolNames(v),
 		StartRequestedTasks:  quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
@@ -1352,6 +1365,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MainBackgroundFolded:            quietOn(v.MainBackgroundFolded),
 		FoldRoutineRelayReplies:         v.foldRoutineRelayReplies(),
 		WorkGuide:                       v.workGuideOn(),
+		PromptRuntimeSlim:               settings.BoolOn(v.PromptRuntimeSlim),
 		TasksKernel:                     v.tasksKernelOn(),
 		SettingsV2:                      v.SettingsV2.enabled(),
 		TodosV2:                         v.todosV2On(),
@@ -1397,6 +1411,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AutoSupervisionMessages:      autoSupervisionOf(v),
 		AutoSupervisionMode:          supervisionModeOf(v),
 		SupervisionTriage:            v.supervisionTriageOn(),
+		PromptContextDedup:           v.promptContextDedupOn(),
 		NextSuggestions:              v.NextSuggestions != nil && *v.NextSuggestions}
 	if d, ok := s.device(ctx, v.MachineID); ok {
 		out.Cwd = s.spaceCwd(ctx, d, sp)

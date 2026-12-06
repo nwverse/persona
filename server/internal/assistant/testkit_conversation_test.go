@@ -1919,7 +1919,7 @@ func newOwnerStyleHub(t *testing.T) (*inboxHub, *kb.Engine, *ownerStyleMemLedger
 	in.svc = s
 	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
 	h := &inboxHub{Service: s, f: f, in: in, st: mem}
-	h.inbox.init()
+	h.Service.inbox.init()
 	e := kbEng(t, s)
 	return h, e, ledger
 }
@@ -1998,17 +1998,6 @@ func (d *dispatchPolicyHarness) send(t *testing.T, from, to, args string) string
 		t.Fatalf("conversation_send %s → %s: %s", from, to, res.Content[0].Text)
 	}
 	return res.Content[0].Text
-}
-
-// handoverLogs are the log lines about hand-over id.
-func (d *dispatchPolicyHarness) handoverLogs(id string) []string {
-	var out []string
-	for _, line := range strings.Split(d.log(), "\n") {
-		if strings.HasPrefix(line, "hand-over "+id+" ") {
-			out = append(out, line)
-		}
-	}
-	return out
 }
 
 // relayTries records the once_id of every assistant.send try into conversation to.
@@ -2472,6 +2461,10 @@ func serveJSON(t *testing.T, s *Service, method, path, lang, body string) (int, 
 // own agy launcher (source agy) beside Claude Code's.
 func companionLaunchers() []proto.Launcher {
 	return []proto.Launcher{{Name: "claude", Agent: "claude"}, {Name: "agy", Agent: "agy", Source: "agy", BuiltinCompanion: true}}
+}
+
+func agyWrapperLaunchers(source string) []proto.Launcher {
+	return append(companionLaunchers(), proto.Launcher{Name: "agy-wrapper", Agent: "agy", Source: source, Assistant: true})
 }
 
 // paneLaunchers is the same computer with its companion away: agy is the login shell's CLI, which runs in a pane.

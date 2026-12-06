@@ -140,8 +140,11 @@ input, never a rule.
   `server/internal/prompts/assistant/owner_words_triage.md` (English, its reasons and titles in the owner's language);
   the user message is JSON data (`prompts.OwnerWordsTriageInput`): the lines oldest first with their time, channel,
   tab, directory, conversation and words (cut to 1,500 characters), for a Persona conversation's line the turn before
-  and after it from the chat search index, for a line sent to an Agent its lane, and where its session's lines of the
-  last day went; the 40 most recently updated open tasks (`todos` of item type `task`, not done) with their notes, project,
+  it and its reply from the chat search index (`db.SearchTurnReply`, #24292: the assistant's last two items before the
+  owner's next message, each up to 800 characters, then that message; a line about an open task is attached even when
+  its reply finished it, and only a line no open task fits is `not_task` when its reply finished it, a new task when
+  work is left), for a line sent to an Agent its lane, and where
+  its session's lines of the last day went; the 40 most recently updated open tasks (`todos` of item type `task`, not done) with their notes, project,
   latest three lines and Agents' sessions; their projects; the lanes; and the owner's ten latest corrections.
 - **The answer**: one row per line, `{"id", "outcome": "attach" | "new" | "not_task" | "unsure", "task", "title",
   "project", "lane", "reason"}`; an attach names an open task, or `new:<line>` to join the new task another line of the
@@ -149,7 +152,9 @@ input, never a rule.
   when its outcome is known, its parts are values (a reason, a one-line title of at most 120 characters, a task id) and
   it names only what the batch offered. A line with no row, two rows, a row that does not hold, a field the row should
   not have, or a whole answer that is not that object, is not sure, with the reason in the owner's language
-  (`assistant-owner_words`); never dropped. A failed call (no answer) leaves the batch pending for the next round.
+  (`assistant-owner_words`); never dropped. A call that fails as the same call may not (`ai.Transient`: a stream that
+  stopped partway, a reset connection, an upstream's 5xx) is made again, three times at most, 5 and then 10 seconds
+  apart (#24292). A failed call (no answer) leaves the batch pending for the next round.
 - **What it writes**, one transaction per line (`db.SortOwnerUtteranceInto`): the verdict on the line (`task:<id>`,
   `new:<id>`, `not_task`, `unsure`) with the reason, the model and `PromptVersion`; and in the Task Workspace's tables
   (`server/internal/db/migrations/manager/20261204152717_task_workspace_owner_words.sql`, keyed by the Task Kernel's
@@ -178,7 +183,8 @@ task, not sure and how many of those because the answer did not hold, left unsor
 and with `--rows` one JSON line per line for a hand check (its words, masked, cut to 300 characters). Without
 `--dry-run` the same command asks the running manager to sort the window for real ("Sorting a past window"). The dry
 run cannot see what the live triage would: the open tasks are those open now, not when each line arrived.
-`--concurrency N` (1 to 8, default 1) sorts N batches at once, for a run that must finish sooner; each batch then sees
+`--without-opened` leaves out the tasks the triage opened itself (`task_workspace_tasks`), so a window can be measured
+again after a real run as if that run had opened none (#24292). `--concurrency N` (1 to 8, default 1) sorts N batches at once, for a run that must finish sooner; each batch then sees
 only what the database holds, so a matter spanning two batches opens two tasks and the session hints start empty.
 
 A command cannot resolve the manager's own model (its keys are sealed for the running manager), so `--model-file`
@@ -273,8 +279,9 @@ client already draws.
 **The rule**: code only collects, stores, keeps cursors, triggers, delivers and checks who calls. Whether a line was
 answered, how far a task got, whether it is done, stuck or waiting is a model's judgment from the original text: there
 is no rule such as "a finished turn means answered" or "quiet for a while means done". A response's `kind` and a task's
-state are the model's words, used only to order the card. Supervision stays as it is: a run reads supervision's
-conclusions (`todo_get`) and does not review acceptance again.
+state are the model's words: they order the card's lines and say what each row is about, but a task's row goes where
+the hub's own to-do view puts the task (#23246), never where the model's word would. Supervision stays as it is: a run
+reads supervision's conclusions (`todo_get`) and does not review acceptance again.
 
 - **Where it runs**: `server/internal/assistant/ownerwords/progress` (application), reached through
   `modapi.OwnerUtterancePort.OwnerWordsProgress()` (`modapi.OwnerWordsProgressPort`). Its only loop is the
@@ -321,15 +328,35 @@ conclusions (`todo_get`) and does not review acceptance again.
   through the guards every unattended assistant conversation has: sending to other people, deleting, spending,
   merging and deploying are asked first.
 - **The card** ("While you were away", or "How your matters stand" when asked for; key `view_progress_<run>`) is drawn
-  by code from what is stored, in this order: a status line; waiting for your decision (the run's decisions, each row
-  the question itself with its options under it, opening its conversation; lines an Agent waits on the owner for; tasks
-  waiting on them); your messages with no answer; done, waiting for you to look; in progress (working and stuck, one
-  line each, a stuck one under a Stuck badge in the caution tone); new tasks (each under a New task badge) and unsure
-  sorting. At most 5 rows a section, the rest on a page of their own. Each section has its icon and named color (blue
-  your call, orange no answer, green done, gray in progress, purple to sort), and the card carries its counts
-  (`View.counts`, #23000): Your call, No reply, Done and To sort, each with its section's color and only when not zero,
-  in the owner's language. In progress is not counted: it asks nothing of the owner, and the main chat's chips count it
-  by another rule (#23240). The last section's "Review and confirm" opens a form: keep a task the
+  by code from what is stored, in this order: a status line; waiting for your decision; your messages with no answer;
+  done, waiting for you to look; in progress; new tasks (each under a New task badge) and unsure sorting. A task's row
+  goes where its **to-do view** puts it (#23246; the host's `TaskViews`, the views the To-dos list has now, with the
+  to-dos they read), so the card counts the tasks the list and the main chat's chips count: waiting for your decision
+  while the view's section is `needs_you` (a quiet task left out, as the list's counts leave it out); in progress while
+  it is `working` or `waiting` (the counts' `in_progress`); done while its phase is `ready` (finished, nobody ticked it);
+  anywhere else (not started, put off, can wait) the task has no row but on the confirm page. The run's words stay as
+  each row's line. Under waiting for your decision come the run's decisions on those tasks (each row the question
+  itself with its options under it, opening its conversation), the lines an Agent waits on the owner for, and a row for
+  a task neither speaks for; a decision or line on a task that no longer needs the owner is handled and leaves the
+  card. In progress has one line a task, a stuck one (the run's word) under a Stuck badge in the caution tone. At most 5
+  rows a section, the rest on a page of their own. Each section has its icon and named color (blue your call, orange no
+  answer, green done, gray in progress, purple to sort), and the card carries its counts (`View.counts`, #23000): Your
+  call (by task), No reply, Done and To sort, each with its section's color and only when not zero, in the owner's
+  language. In progress is not counted: it asks nothing of the owner, and the main chat's chips count it with the
+  To-dos list's rule (#23240).
+- **Whether it still needs the owner's look** (`View.needs_look`, #23246) is the hub's, one answer on every device: true
+  while a counted row (Your call, No reply, Done, To sort) is on the card that was not on it when an app of theirs last
+  opened it, false once one does or when no counted row is left. A row is known by its section, words and link (a row
+  whose words changed is a new one); the state note keeps the counted rows as last drawn and as last opened. An app
+  that opens the card sends the card action `opened` (`POST /api/v1/assistant/conversations/{id}/views/{key}/actions`
+  with `{"action":"opened","client_msg_id":…}`, served by the component like Apply; `409 view_changed` for a card that is
+  no longer the newest); the card is drawn again without it. Clients only read the field.
+- **Kept current between runs**: on the loop's minute tick, while no run is under way and an app of the owner's is
+  online, the component draws the newest card again from what is stored and the tasks' views, and writes it only when
+  it reads differently (a digest of the drawn card in the state note). That is at most one card a minute: the reads of
+  a drawing (the open tasks, at most 300, their lines from the last 7 days, the rows to confirm, and the to-do views of
+  those tasks with the to-dos they read), and a write only on a change. So a decision answered elsewhere leaves the
+  card, and needs_look follows. The last section's "Review and confirm" opens a form: keep a task the
   triage opened, or say it is not a task (its lines are corrected so and the task is closed); put an unsure line on one
   of the latest open tasks, make it a new task, or call it not a task. **Apply** is served by the component, not the
   chat (`postViewAction` hands it the card's key), at once and without any model, through the queue's correction and
@@ -345,7 +372,8 @@ conclusions (`todo_get`) and does not review acceptance again.
   (`server/internal/db/migrations/manager/20261204172000_owner_words_progress.sql`); a task the triage only attached
   lines to gets a row too, so `opened_by_words_at` may now be empty. The state note is the setting
   `assistant.owner_words_progress`: when the owner was last present, the read cursor per session, the last run, the
-  card (what its form offers and the rows settled) and the last run's note.
+  card (what its form offers, the rows settled, its counted rows as last drawn and as last opened, and a digest of its
+  last drawing) and the last run's note.
 
 ## Rolling upgrade
 

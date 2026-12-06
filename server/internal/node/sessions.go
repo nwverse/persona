@@ -82,6 +82,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 
 	// Hand the row agents to the pass so per-row transcript lookup can skip the TRAE probe for non-TRAE rows.
 	if pass != nil {
+		if n.codices != nil {
+			pass.index = &n.codices.index
+		}
 		pass.agentKinds = make(map[string]string, len(agents))
 		for id, a := range agents {
 			pass.agentKinds[id] = a.Agent
@@ -794,7 +797,7 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 		if st.InheritedTitle != "" && !s.TitleManual && s.TitleSource != proto.TitleSourceManual {
 			s.Title, s.TitleManual, s.TitleSource = st.InheritedTitle, true, proto.TitleSourceManual
 		}
-		s.SetCreationID(st.CreationID)
+		s.SetCreationID(cmp.Or(st.TodoCreationID, legacyTodoCreationID(st.CreationID)))
 		s.OffLauncher = n.offLauncher(s.SessionID) // its claude not started by Persona's command (offlauncher.go)
 		if st.TaskExecution {
 			classifyTaskTurnFailure(s)
@@ -819,6 +822,16 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 		}
 	}
 	return st, ok
+}
+
+// legacyTodoCreationID keeps to-do auto-linking working on pre-upgrade records
+// where agent_start stored the todo_ ID in CreationID, while preventing opaque
+// sharing creation IDs from leaking onto proto.Session.Hierarchy.CreationID.
+func legacyTodoCreationID(id string) string {
+	if strings.HasPrefix(id, "todo_") {
+		return id
+	}
+	return ""
 }
 
 func (n *Node) applySubagentState(s *proto.Session, parentSID, parentMID, origin string) {

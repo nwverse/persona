@@ -235,12 +235,12 @@ func (r *reading) closedWork() (placement, bool) {
 func (r *reading) outcome() (assistantwire.TodoReason, *assistantwire.TodoLine) {
 	f := r.f
 	cancelled := f.CancelledAt != nil || f.DoneBy == doneByCancelled ||
-		f.DoneBy == doneByReview && f.Supervision != nil && f.Supervision.State == reviewCancelled
+		f.DoneBy == doneByReview && f.Supervision != nil && f.Supervision.State == reviewCancelled || f.cancelledStart()
 	switch {
-	case f.StartError != "": // only a superseded failed start is closed with its error
-		return assistantwire.TodoReasonSuperseded, line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
-	case cancelled:
+	case cancelled: // a cancellation wins over everything else, a superseded failed start's too (SOP rule 0)
 		return assistantwire.TodoReasonCanceled, line(assistantwire.TodoLineKeyCanceled, "reason", cancelNote(f))
+	case f.StartError != "": // the other failed start closed with its error is a superseded one
+		return assistantwire.TodoReasonSuperseded, line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
 	case f.DoneBy == doneByReported:
 		return assistantwire.TodoReasonReported, line(assistantwire.TodoLineKeyReported)
 	}
@@ -662,6 +662,7 @@ func (r *reading) working() (placement, bool) {
 	}
 	if r.pendingReviewWaiting() {
 		p := r.at(assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking)
+		p.boardSection = string(assistantwire.TodoBoardSectionKeyPendingReview)
 		p.Line, p.Since = line(assistantwire.TodoLineKeyPersonaWorking), utc(pendingReviewSince(r.f))
 		return p, true
 	}
@@ -1062,13 +1063,17 @@ func nextChange(f *Facts, now time.Time, v assistantwire.TodoSummary) time.Time 
 	return time.Time{}
 }
 
-// NextReadBoundary also includes time changes that affect wait details without changing the summary.
+// NextReadBoundary also includes time changes that affect wait details without changing the summary, and the start
+// of a due day, when the board's due buckets move the to-do from later into today (DueMoments).
 func NextReadBoundary(facts *Facts, now time.Time) time.Time {
 	var next time.Time
 	if supervision := facts.Supervision; supervision != nil {
 		if parked := supervision.Parked; parked != nil && parked.FollowUpAt.After(now) {
 			next = parked.FollowUpAt
 		}
+	}
+	if _, day, _, ok := DueMoments(facts); ok && day.After(now) && (next.IsZero() || day.Before(next)) {
+		next = day
 	}
 	for _, at := range moments(facts, now) {
 		if next.IsZero() || at.Before(next) {

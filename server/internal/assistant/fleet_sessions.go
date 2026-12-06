@@ -13,9 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -41,10 +43,10 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 	reconnected := len(before) > 0 && !connected.Equal(beforeConn)
 	var unsure []proto.Session
 	var inlineUpdates []SessionRef
-	var workingInlineUpdates []workingInlineUpdate
+	var workingInlineUpdates []views.WorkingInlineUpdate
 	var a2aIdleRefs []a2aRef
 	fm, hasMachine := s.fleetMachine(machine)
-	_, hasInlineStore := s.store().(inlineViewStore)
+	_, hasInlineStore := s.store().(views.InlineViewStore)
 	now := time.Now()
 	for i := range list {
 		list[i].MachineID = machine
@@ -54,8 +56,8 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 	for _, sess := range list {
 		// Any agent (herdr or headless, started by Persona or not) finishing a turn may notify the phone.
 		was, key := before[sess.SessionID], machine+"/"+sess.SessionID
-		s.noteUpstreamRow(machine, sess, now) // consecutive upstream 5xx / pool-exhaustion turns (fleet_upstream.go)
-		s.availSeen(machine, &sess, was, now) // the owner's wait for a reply (availability.go)
+		s.noteUpstreamRow(machine, sess, now)                                     // consecutive upstream 5xx / pool-exhaustion turns (fleet_upstream.go)
+		s.availability().AvailSeen(machine, &sess, was.Status, was.LastText, now) // the owner's wait for a reply (availability/availability.go)
 		prev := was.Status
 		s.projectReviewSession(s.runCtx(), sess, prev)
 		wasWorking := prev == proto.StatusWorking || was.WorkingBeforeUnknown
@@ -125,9 +127,9 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 			} else if sess.Status == proto.StatusWorking &&
 				(wasWorking || prev == proto.StatusDone || prev == proto.StatusIdle) &&
 				(sess.Rev != was.Rev || sess.LastText != was.LastText || !sess.UpdatedAt.Equal(was.UpdatedAt) || (sess.WokeByTask && !was.WokeByTask)) {
-				workingInlineUpdates = append(workingInlineUpdates, workingInlineUpdate{
-					ref: SessionRef{MachineID: machine, SessionID: sess.SessionID},
-					agy: isAntigravityInlineSession(sess.SessionID, sess),
+				workingInlineUpdates = append(workingInlineUpdates, views.WorkingInlineUpdate{
+					Ref: SessionRef{MachineID: machine, SessionID: sess.SessionID},
+					Agy: views.IsAntigravityInlineSession(sess.SessionID, sess),
 				})
 			}
 		}
@@ -144,15 +146,15 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 				s.clearAutopullReplenishTurn(machine, sess.SessionID)
 			}
 			if id := sess.SessionID; prev == proto.StatusWorking { // by id: a closure over sess would put every row on the heap
-				s.inOrder(func() { s.availStopped(machine, id, now) }) // its round is over (availability.go)
+				s.inOrder(func() { s.availability().AvailStopped(machine, id, now) }) // its round is over (availability/availability.go)
 			}
 		}
 		if sess.Status == proto.StatusWorking && backgroundRunning(sess) && !s.meetingTurnNow(machine, sess.SessionID) {
 			s.turnsBook().sawBackground(key, now)
 		}
 	}
-	s.availSweep(machine, list, now) // the waits of conversations no longer listed (availability.go)
-	s.pruneGoneQuiet(machine)        // the verdicts and Stops of task Agents no longer listed (silent_turns.go)
+	s.availability().AvailSweep(machine, list, now) // the waits of conversations no longer listed (availability/availability.go)
+	s.pruneGoneQuiet(machine)                       // the verdicts and Stops of task Agents no longer listed (silent_turns.go)
 	s.pruneGoneUpstream(machine, list)
 	s.pruneAutopullGoneTurns(machine, list)
 	s.observeIdleSessions(machine, list, connected)
@@ -169,10 +171,10 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		go s.recheckMissingReplies(context.Background(), machine, list)
 	}
 	for _, ref := range inlineUpdates {
-		s.inOrder(func() { go s.registerInlineTurn(context.Background(), ref) })
+		s.inOrder(func() { go s.viewsComp().RegisterInlineTurn(context.Background(), ref) })
 	}
 	for _, u := range workingInlineUpdates {
-		s.inOrder(func() { s.reconcileWorkingInlineTurn(s.runCtx(), u.ref, u.agy) })
+		s.inOrder(func() { s.viewsComp().ReconcileWorkingInlineTurn(s.runCtx(), u.Ref, u.Agy) })
 	}
 	for _, sess := range unsure {
 		go s.reconnectedTurnEnd(machine, sess, now)
@@ -710,12 +712,14 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 				kept := slices.Clone(u) // the owner's messages that could not go in (undelivered.go, #10194)
 				list[i].Undelivered = &kept
 			}
+			clearStoppedAgentFromAssistant(&list[i])
 			s.applyAssistantRewindSwitch(context.Background(), &list[i])
 		} else if u := held[list[i].SessionID]; len(u) > 0 {
 			kept := u // an Agent's, fresh from HeldMessages; its own variable, so only a row with some is allocated
 			list[i].Undelivered = &kept
 		}
 		list[i].SeenAt = seen[list[i].SessionID]
+		logicalrow.ApplySeenFallback(&list[i])
 		localizeSession(lang, &list[i]) // the node's Chinese activity line… (fleet_text.go)
 		if list[i].StartErrorCode != "" {
 			list[i].StartError = startErrorText(lang, cmp.Or(m.Name, machine), list[i])
@@ -757,7 +761,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	s.decorateSubagents(context.Background(), machine, list)
 	s.decorateTodos(machine, list)
 	s.applySupervisedQuietUnread(machine, list)
-	s.applyQuietRunUnread(list) // a scheduled run with nothing to report (schedule_quiet.go)
+	s.schedule().ApplyQuietRunUnread(list) // a scheduled run with nothing to report (schedule_quiet.go)
 	for i := range list {
 		if list[i].ForegroundStalledSince != 0 && taskprojection.ForegroundStallSince(&list[i], time.Now()).IsZero() {
 			list[i].ForegroundStalledSince = 0
@@ -916,6 +920,30 @@ func (s *Service) supervisedSessionDigested(machine, session string) bool {
 		return false
 	}
 	return true
+}
+
+// clearStoppedAgentFromAssistant strips terminal stopped-agent read-only capabilities that an older node
+// mistakenly applied to a non-default manager's offline assistant conversation (when the node's
+// ownPersona.assistantProject did not recognize assistant-m-<hex> / health-m-<hex> directories).
+func clearStoppedAgentFromAssistant(row *proto.Session) {
+	if row == nil || !row.Assistant || row.LogicalPlaceholder || row.PaneID != "" || row.SourceKind != "" {
+		return
+	}
+	if row.Status != proto.StatusOffline && row.Status != proto.StatusInterrupted {
+		return
+	}
+	c := row.Capabilities
+	if c == nil || !c.Read || c.Send || !c.Terminal {
+		return
+	}
+	caps := *c
+	caps.Send = true
+	caps.Interrupt = true
+	caps.Approve = true
+	caps.Terminal = false
+	caps.StopCause = ""
+	row.Capabilities = &caps
+	row.ReadOnlyReason = ""
 }
 
 // applySupervisedQuietUnread keeps opt-in supervisor-digested task sessions out of Unread while preserving

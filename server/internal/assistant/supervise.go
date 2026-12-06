@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -88,6 +89,8 @@ type Supervision struct {
 	Reviews             []TaskReview `json:"reviews"`
 	// AutoReview is the latest independent review of its change (supervise_autoreview.go, #2173); nil when none ran.
 	AutoReview *AutoReview `json:"auto_review,omitempty"`
+	// AutoReviewRunning is a wire-only projection derived from AutoReview.State == "running" (never persisted separately).
+	AutoReviewRunning bool `json:"auto_review_running,omitempty"`
 	// Waits: the done judge found the latest stretch of work stopped on a decision only the owner can make (verdict
 	// needs_user, #1277). While it holds, task_review accepted is refused: closing the task would lose the decision.
 	// Its agent working again, or any review, clears it. nil when the last judgment said otherwise.
@@ -156,8 +159,9 @@ type TaskReview struct {
 	Note                string           `json:"note,omitempty"`
 	// UserCheck: an accepted review that still wants the owner to look themselves (task_review user_check): its
 	// "Please verify" waits for them instead of being passed by the supervisor (acceptance_supervisor.go, #3240).
-	UserCheck bool   `json:"user_check,omitempty"`
-	Link      string `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
+	UserCheck bool         `json:"user_check,omitempty"`
+	Links     []visualLink `json:"links,omitempty"`
+	Link      string       `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
 	// VerifiedDelivery keeps the checked delivery when acceptance is deferred to the owner's Pass.
 	VerifiedDelivery *reviewDelivery `json:"verified_delivery,omitempty"`
 	// UnconfirmedOwnerInstructions records the number of linked sessions with an owner instruction outside the last assignment.
@@ -325,6 +329,7 @@ func (v *Supervision) clone() *Supervision {
 		a.OtherRepos = slices.Clone(v.AutoReview.OtherRepos)
 		out.AutoReview = &a
 	}
+	out.AutoReviewRunning = out.AutoReview != nil && out.AutoReview.State == autoRunning
 	if v.Waits != nil {
 		w := *v.Waits
 		if v.Waits.NotifiedAt != nil {
@@ -370,6 +375,29 @@ func (v *Supervision) state(t Todo) string {
 		return ""
 	}
 	return v.State
+}
+
+// reviewerReworkRounds counts reviewer-triggered blocking rework rounds in the current task cycle (stopping at a
+// prior non-user-check acceptance, cancellation, or reopen timestamp). Never reset by substantive_new and independent
+// of assistant.max_rework_rounds so the hard 2-round automatic rework cap cannot be bypassed.
+func (v *Supervision) reviewerReworkRounds(reopenedAt *time.Time) int {
+	if v == nil {
+		return 0
+	}
+	n := 0
+	for i := len(v.Reviews) - 1; i >= 0; i-- {
+		r := v.Reviews[i]
+		if reopenedAt != nil && r.At.Before(*reopenedAt) {
+			break
+		}
+		if (r.Verdict == reviewAccepted && !r.UserCheck) || r.Verdict == reviewCancelled {
+			break
+		}
+		if r.By == reviewerBy && r.Verdict == reviewRework {
+			n++
+		}
+	}
+	return n
 }
 
 // resetReopenedUserCheck mirrors the store's reopen and also reads rows written before the ledger reset was atomic.
@@ -917,7 +945,7 @@ func taskHealth(t Todo, agents []proto.Session, now time.Time) (string, int) {
 	for _, c := range agents {
 		if c.State == proto.StateNeedsYou || c.PendingInteractions > 0 {
 			if wait := now.Sub(cmp.Or(c.StateSince, c.UpdatedAt)); wait >= time.Minute {
-				return "等回答 " + humanDuration(wait), 0
+				return "等回答 " + schedule.HumanDuration(wait), 0
 			}
 			return "等回答", 0
 		}
@@ -928,7 +956,7 @@ func taskHealth(t Todo, agents []proto.Session, now time.Time) (string, int) {
 		}
 		moved := taskprojection.LastSessionProgress(c)
 		if still := now.Sub(moved); !moved.IsZero() && still >= stallAfter(v.ExpectMinutes) {
-			return "卡住 " + humanDuration(still), 2
+			return "卡住 " + schedule.HumanDuration(still), 2
 		}
 	}
 	if v.state(t) == reviewRework {

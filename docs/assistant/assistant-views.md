@@ -8,7 +8,11 @@ Confirmed product decision: cards, HTML cards included, are always on, with no s
 
 When comparisons, choices, input, or progress monitoring are needed, the assistant decides to draw a card. Cards and extensions share `schema/extension/view.schema.json`, generated types, and component renderers. One-off cards in the body are saved with the transcript; cards that keep updating are handed to the hub through tools for storage.
 
-Conclusions and key numbers still belong in the body. Every card requires a plain-text `fallback` for Watch, notifications, summaries, and unsupported clients. The resident assistant instructions retain these principles and the tool entry points; the embedded `persona-views` built-in skill (`server/internal/assistantskills/builtin/persona-views/SKILL.md`) carries the complete construction example and free-form HTML procedure on demand. During rolling upgrades, `claude_md` retains that complete procedure for older nodes; a new node selects the compact `views_guide_md` only after both managed skill copies are ready, and preserves a local same-name skill with the complete fallback. An in-directory ownership marker must be the same inode as its separate ownership file, so a copied and edited personal replacement is not adopted. The node saves the complete instructions before selecting compact text; a later per-send sync that finds a user or cached-extension replacement restores that complete form until the next verified prepare. The legacy shared inventory deliberately omits this always-on guide so a node downgrade cannot delete it before the next prepare (docs/protocol/rolling-upgrade-compatibility.md, "On-demand assistant skills"). Legacy `persona-card` continues to convert to View through `sdk/go/wire/personacard.go`, without a separate rendering implementation. Paseo's ```paseo-ui blocks reach the apps as `persona-view`, written by the hub (`docs/integrations/paseo.md`, "Mapping").
+Conclusions and key numbers still belong in the body. Every card requires a plain-text `fallback` for Watch, notifications, summaries, and unsupported clients. The resident assistant instructions retain these principles and the tool entry points. The embedded `persona-views` built-in skill (`server/internal/assistantskills/builtin/persona-views/SKILL.md`) routes the assistant to one-hop references with construction examples and the HTML sandbox procedure.
+
+During rolling upgrades, `claude_md` retains the complete procedure for older nodes. A new node selects the compact `views_guide_md` only after both managed skill copies are ready, and preserves a local same-name skill with the complete fallback. An in-directory ownership marker must be the same inode as its separate ownership file, so a copied and edited personal replacement is not adopted. The node saves the complete instructions before selecting compact text. A later per-send sync that finds a user or cached-extension replacement restores that complete form until the next verified prepare. The hub re-prepares when a node reports a different build, so the node can refresh its embedded skill even when the hub's instructions match. The legacy shared inventory deliberately omits this always-on guide so a node downgrade cannot delete it before the next prepare (docs/protocol/rolling-upgrade-compatibility.md, "On-demand assistant skills").
+
+Legacy `persona-card` continues to convert to View through `sdk/go/wire/personacard.go`, sharing the rendering implementation. Paseo's ```paseo-ui blocks reach the apps as `persona-view`, written by the hub (`docs/integrations/paseo.md`, "Mapping").
 
 ```persona-view
 {
@@ -110,7 +114,7 @@ Descriptions and parameter documentation live in `server/internal/prompts/mcp/as
 
 Postgres `assistant_views` stores content, ownership, version, and timestamps; creation and the feed view entry happen in one transaction. Updates add no feed entries and redraw in the original position. Submitted results survive updates, and the assistant cannot reopen an answered card.
 
-Broadcast `assistant_view` with payload `{conversation, view: {id, version, view, updated_at}}`, using existing event_seq replay. The feed returns a `views` snapshot for recovery after disconnect or restart; clients discard old updates by version. The hub builds the snapshot from a per-process cache of each card's encoded JSON (`server/internal/assistant/views.go`): every request first reads the cards' version and row version (`xmin`) from Postgres and reads again only the cards that changed, so a card written by another hub process is never served stale. The cache holds at most 4 MiB of encoded cards and drops the least recently read conversations first. Preserve editing and navigation state for component keys that still exist, but submitted values are server-authoritative.
+Broadcast `assistant_view` with payload `{conversation, view: {id, version, view, updated_at}}`, using existing event_seq replay. The feed returns a `views` snapshot for recovery after disconnect or restart; clients discard old updates by version. The hub builds the snapshot from a per-process cache of each card's encoded JSON (`server/internal/assistant/views/views.go`): every request first reads the cards' version and row version (`xmin`) from Postgres and reads again only the cards that changed, so a card written by another hub process is never served stale. The cache holds at most 4 MiB of encoded cards and drops the least recently read conversations first. Preserve editing and navigation state for component keys that still exist, but submitted values are server-authoritative.
 
 At most 64 KB per card, 200 cards per chat. Persist content first; push events are limited to once per second per card. Coalesce only notifications, never merely queue unsaved content in memory. Creation and updates do not send separate notifications; the assistant uses notify_user when the user needs reminding.
 
@@ -123,7 +127,9 @@ its other pages keep their titles. No client counts the card's rows or reads its
 conversation's ([owner-utterances.md](owner-utterances.md) "Progress"); the model's `view_show` and `view_update` neither set
 nor keep it, and `view_update` refuses the progress card. A conversation has at most one pinned card
 (`assistant_views_one_pin`): a newer one takes the pin from the one before in the same write. A client without the
-bar draws the card where it was shown.
+bar draws the card where it was shown. Whether the pinned card still needs the owner's look is the card's own
+`View.needs_look` (#23246, the card's root only): the hub's answer, the same on every device; an app sends the card's
+action `opened` when the owner opens it and only reads the field ([owner-utterances.md](owner-utterances.md) "Progress").
 
 A live card is for this conversation: its progress, a choice, a form. What the owner comes back to over days (a streak, a reading list, a weekly watch) is a dashboard instead: the `page` tool drafts a page with the same View, offered on a preview card made through `view_show`'s path, and kept in the sidebar once the owner taps Keep on it ([dashboards.md](dashboards.md)). That preview card is the hub's: `view_update` refuses it, and `page update` redraws it while the page is a draft.
 
@@ -194,6 +200,12 @@ The assistant is always taught persona-view and the card tools (`view_show`, `vi
 Rolling upgrades: the hub still sends `persona_view: true` and `html_views: true` in the assistant's hello, so a manager from before keeps drawing cards; a current manager reads neither, so an older hub with its switches off changes nothing there (that hub's own features and checks still follow its switches until it is updated). Health conversations keep their own persona-card charts (`health_claude_md.md`).
 
 Prompts explain component selection: options for decisions, table for comparisons, metric / chart for numbers, progress live cards for processes, forms for information gathering; if one sentence suffices, do not draw. Each card fits one phone screen, with details in named pages or the body; at most 3 cards, fallback required, conclusions still in the body. Decisions that require waiting for the user's answer and authorization for dangerous operations still use ask_user; cards cannot bypass tool approval.
+
+From `server/`, `go test ./internal/assistant/modeleval -run VisualAnswers` checks the synthetic visual-answer cases
+and their reference cards offline. Set `PERSONA_LIVE_AI` to a Messages API configuration, as for the supervision
+evaluation, and add `-v -count=1` to measure model behavior. The live run reports when the model uses cards, how
+often its first pass parses, whether sensitive cases stay declarative, and how closely its cards follow style and
+state initialization rules. It sends only synthetic inputs and serves skill files and tool results from fixtures.
 
 The admin UI describes client support and previews static examples. Previews do not connect to real chats or send actions; describe actual client support. The hello feature `assistant_views` means APIs and events are available; each client still chooses renderer or fallback according to its actual capabilities.
 

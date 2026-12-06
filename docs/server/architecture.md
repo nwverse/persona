@@ -1342,7 +1342,7 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   - the top-level declarations of `prompts/assistant.go`, a method as `Type.Method`;
   - the `proto.Features` literal, by each entry's source text (`"locale"`, `FeatureTodoSendState`);
   - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`);
-  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `pageToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the knowledge-history module's `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
+  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `views.PageToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the knowledge-history module's `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
 
   Each later seam's PR adds its own list's row. That PR shows a planted entry failing and a registered one passing.
 - **Pending names**: `python3 scripts/test/name_freezes.py pending` lists the names that open PRs add, read from their
@@ -1410,6 +1410,65 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   tests of those clusters that need no root production code are internal tests of the component, so a change to it
   runs them without compiling the root package; the key rotation's take their own database (`dbtest`) in the
   component's own `TestMain`.
+- **The views component** is `assistant/views` (#23800): the conversation cards (the view tools, their stored cards
+  and the feed snapshot's memo, the card actions and their delivery, the inline views a reply carries), the pages
+  (Dashboards: the page tool, their drawing, events, taps, alerts, Overview cards, history and refresh) and the
+  timeline's highlights and importance judge, moved with the same codemod
+  (`server/scripts/assistant_extract/views.map` has the replay command). Its state (the pages' events, taps and
+  refreshes, the card notifications and memo, the card actions waiting for their conversation, the inline views'
+  books, the importance judge's workers) is the component's; the root reaches it through `s.viewsComp()`
+  (`views_wire.go`, with its `Host`; `Service.views` is the managed rulebooks' copies). The root keeps the pages'
+  routines (`pages_routine.go`), which are the schedule's, and answers what the views ask of its settings, fleet, task
+  plans and conversation history in `views_wire.go`, so the views name none of the root's types. Two neighbours in the
+  `cards_views` test shard are not views and stay in the root too: the approval cards' routing (`card_*.go`, who answers
+  an agent's permission card through custody, ask ladders, delegation and the to-dos' supervisors) and the information
+  categories (`info_*.go`, the exit and privacy policy that 29 other root source files ask; the views ask it only for a
+  failure's wording, through their `Host`). With the card routing, the codemod's report gives the component's `Host` 128
+  of the Service's methods instead of 53, with the root's relay messages, tasks, to-dos and A2A tasks in their
+  signatures, and three methods the card files declare on the root's relay message would first have to become functions.
+  The root's integration tests of the views stay in the root while they build a `Service`, reading the views' state
+  through its `hooks.go`; the 19 tests that need no root code (the page events' budget, the page preview, the watch
+  fixture's draws, the view replies' checks, the importance judge's payload, answers and evaluation, offline and live
+  under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`.
+- **The schedule component** is `assistant/schedule` (#23799): the scheduler, its tasks, routines, follow-ups and runs,
+  the delayed waits that outlive a restart, a task's execution, delivery, grant and consent, quiet runs, streaks and
+  failure notices, the `run_if` checks, the wake-ons and the linked to-do's assessment, 27 files moved with the same
+  codemod (`server/scripts/assistant_extract/schedule.map` has the replay command): 26 of its issue's list, and
+  `schedule_cas.go`, which the preparation split from `state_cas.go`. Its state (the schedule, the delayed waits'
+  recovery, the routine checks' cards, the wake-ons, the quiet runs, and the two clocks and the turn poll tests set) is
+  the component's; the root reaches it through `s.schedule()` (`schedule_wire.go`, with its `Host`), which makes it on
+  first use like `s.models()`. Its `Host` hands it two sibling components whole, `Models()` and `Knowledge()`, so it is
+  the one component that imports others (`assistant/models`, `assistant/knowledge`): it calls 30 of the models' methods
+  (a task's model record, launchers and tiers) and holds the models' lock (`LockModels`) around a task's model edit, as
+  it did before the move, and asks the knowledge base for its `Dir` and `Get`. What the scheduler reads of the rest of
+  the root stays there behind the `Host`: the linked to-do's own reads (`schedule_todo_evidence.go`), the direction
+  to-dos, the readiness and the round overlap, and a run's facts (`routine_contributions.go`, the briefing's). The
+  root's one device-call path (`callDevice`) stays there too; the component only waits out a task execution's
+  compatibility refusals (`WaitTaskExecution`). The briefing (`briefing.go`, `briefing_waits.go`, `later.go`,
+  `today.go`), the north-star readout (`north_star.go`) and the health files (`health.go`, `health_tell.go`,
+  `workouts.go`) stay in the root for moves of their own: each is a cluster of its own that reads the schedule or
+  answers its `Host`, and moving it with the schedule would widen the `Host` (`schedule.map` lists them with the
+  numbers); the availability metrics, which name nothing of the schedule, moved next (below). The root's integration tests
+  seed and read the schedule's state through its `hooks.go`; its tests that need no root production code are internal
+  tests of the component.
+- **The availability component** is `assistant/availability` (#24055): the owner's wait for an assistant
+  conversation's reply, what its rounds are spent on, how long system messages wait in its queue, who answers the
+  cards, and what supervision costs per accepted task, two files moved with the same codemod
+  (`server/scripts/assistant_extract/availability.map` has the replay command). Its state (the conversations an input
+  was noted for, the inputs, the owner's messages still without a reply and the ids of those seen sent) is the
+  component's; the root reaches it through `s.availability()` (`availability_wire.go`, with its `Host`), which makes
+  it on first use like `s.schedule()`. What the metrics read of the rest of the root stays there behind the `Host`:
+  the acceptance book's answered task cards, the open to-dos, the conversations with system messages waiting, the
+  window's work events and the machine a conversation runs on. The rounds the manager saw stay in the root too
+  (`availBook`, `availRound`), with the four methods the component reaches them through, because
+  `supervise_background_test.go` seeds a round through the `Service` and reads its source back and #19908's lane owns
+  that file; the same reason keeps five one-line forwarders in `availability_wire.go` (`availStartedBy` and the
+  constants `roundEvent`, `roundOther`, `askByOwner`, `taskReviewedEvent`) and the answered task cards' shim
+  `acceptedAsk` / `availabilityAsks` (`supervise_withdraw_needs_user_test.go` reads the cards by those names). All of
+  them go once those files can name the component, and with them the two comments there that still give the old paths
+  (`supervise_background.go`, `supervise_review.go`). The root's integration tests of the metrics stay in the root
+  while they build a `Service`, reading the waits through its `hooks.go`; the two tests that need no root production
+  code (the availability and the supervision read over a window of work events) are the component's own.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
