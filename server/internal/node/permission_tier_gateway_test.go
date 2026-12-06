@@ -1643,3 +1643,266 @@ func TestPermissionTierGatewayConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPermissionTierGatewayQuotedPayloadsAndOperators(t *testing.T) {
+	gw := newPermissionTierGateway(policyProfile{
+		name:                      "quoted-payload-operators",
+		relaxCompoundReadOnlyGate: true,
+		requireApprovalForWrites:  true,
+		enforceOpGate:             true,
+	})
+	cfg := testGatewayConfig()
+	baseReq := func(cmd string) gatewayRequest {
+		return gatewayRequest{
+			command:        cmd,
+			toolName:       "Bash",
+			permissionMode: proto.ModeBypass,
+			config:         cfg,
+			risk:           testGatewayRisk,
+			enforceOpGate:  true,
+		}
+	}
+
+	t.Run("standalone_writes_with_quoted_operators_or_newlines_stay_tier2", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			cmd    string
+			secret string
+		}{
+			{
+				name:   "ol_post_single_quoted_semicolon",
+				cmd:    `ol POST /messages '{"text":"hello; SECRET_SEMI"}'`,
+				secret: "SECRET_SEMI",
+			},
+			{
+				name:   "ol_post_double_quoted_semicolon",
+				cmd:    `ol POST /messages "{\"text\":\"hello; SECRET_DBL_SEMI\"}"`,
+				secret: "SECRET_DBL_SEMI",
+			},
+			{
+				name:   "ol_post_single_quoted_newline",
+				cmd:    "ol POST /messages '{\"text\":\"line1\nSECRET_NL\"}'",
+				secret: "SECRET_NL",
+			},
+			{
+				name:   "ol_post_double_quoted_newline",
+				cmd:    "ol POST /messages \"{\\\"text\\\":\\\"line1\nSECRET_DBL_NL\\\"}\"",
+				secret: "SECRET_DBL_NL",
+			},
+			{
+				name:   "ol_post_single_quoted_and_pipe",
+				cmd:    `ol POST /messages '{"text":"a && b | c SECRET_PIPE"}'`,
+				secret: "SECRET_PIPE",
+			},
+			{
+				name:   "ol_post_double_quoted_and_pipe",
+				cmd:    `ol POST /messages "{\"text\":\"a && b | c SECRET_DBL_PIPE\"}"`,
+				secret: "SECRET_DBL_PIPE",
+			},
+			{
+				name:   "ol_post_single_quoted_literal_subst_and_backtick",
+				cmd:    `ol POST /messages '{"text":"$(literal) ` + "`tick`" + ` SECRET_LIT"}'`,
+				secret: "SECRET_LIT",
+			},
+			{
+				name:   "ol_post_quoted_op_and_curl_flag_text",
+				cmd:    "ol POST /messages '{\"text\":\"status: ok; op done\nuse -v flag SECRET_OP_FLAG\"}'",
+				secret: "SECRET_OP_FLAG",
+			},
+			{
+				name:   "lark_cli_send_single_quoted_operators",
+				cmd:    `lark-cli im +messages-send --chat-id oc_1 --text 'hello; a && b | c SECRET_CLI_OPS'`,
+				secret: "SECRET_CLI_OPS",
+			},
+			{
+				name:   "lark_cli_send_single_quoted_newline",
+				cmd:    "lark-cli im +messages-send --chat-id oc_1 --text 'line1\nline2 SECRET_CLI_NL'",
+				secret: "SECRET_CLI_NL",
+			},
+			{
+				name:   "lark_cli_send_double_quoted_operators_and_op",
+				cmd:    "lark-cli im +messages-send --chat-id oc_1 --text \"a && b | c\nop note SECRET_CLI_DBL\"",
+				secret: "SECRET_CLI_DBL",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				v := gw.evaluate(baseReq(tc.cmd))
+				assertValidVerdict(t, v)
+				if v.tier != tier2OwnerApproval || v.decision != "ask" || !v.overridable {
+					t.Fatalf("cmd=%q: got tier=%s decision=%q overridable=%v reasonCode=%q, want tier2 ask (overridable)", tc.cmd, v.tier, v.decision, v.overridable, v.reasonCode)
+				}
+				if v.reasonCode != reasonCodeStandaloneWriteApproval {
+					t.Fatalf("cmd=%q: reasonCode=%q, want %q", tc.cmd, v.reasonCode, reasonCodeStandaloneWriteApproval)
+				}
+				if v.rollbackHint != rollbackHintIrreversibleManualComp {
+					t.Fatalf("cmd=%q: rollbackHint=%q, want %q", tc.cmd, v.rollbackHint, rollbackHintIrreversibleManualComp)
+				}
+				for field, val := range map[string]string{
+					"humanReason":    v.humanReason,
+					"triggerSegment": v.triggerSegment,
+					"targetResource": v.targetResource,
+					"cardSummary":    formatTier2CardSummary(&v, ""),
+				} {
+					if strings.Contains(val, tc.secret) {
+						t.Fatalf("cmd=%q leaked %q in %s: %q", tc.cmd, tc.secret, field, val)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("standalone_explicit_allow_with_quoted_operators_stays_tier1", func(t *testing.T) {
+		gwAllow := newPermissionTierGateway(policyProfile{
+			name:                              "explicit-allow-quoted",
+			relaxCompoundReadOnlyGate:         true,
+			honorExplicitStandaloneAllowRules: true,
+			enforceOpGate:                     true,
+		})
+		cfgAllow := testGatewayConfig(proto.LarkRule{Method: "POST", Path: "/messages", Action: "allow"})
+		req := gatewayRequest{
+			command:        `ol POST /messages '{"text":"hello; world && a | b"}'`,
+			toolName:       "Bash",
+			permissionMode: proto.ModeBypass,
+			config:         cfgAllow,
+			risk:           testGatewayRisk,
+			enforceOpGate:  true,
+		}
+		v := gwAllow.evaluate(req)
+		assertValidVerdict(t, v)
+		if v.tier != tier1Reversible || v.decision != "allow" || v.reasonCode != reasonCodeExplicitRuleAllow {
+			t.Fatalf("explicit standalone allow with quoted operators: got %+v, want tier1 GATE_EXPLICIT_RULE_ALLOW", v)
+		}
+	})
+
+	t.Run("quoted_op_and_http_text_never_false_hard_deny", func(t *testing.T) {
+		for _, cmd := range []string{
+			`echo "a; op b"`,
+			"git commit -m \"fix bug\nop note here\"",
+			`echo "foo (op bar)"`,
+			`echo "example: curl http://127.0.0.1:18000/agent/v1/me"`,
+			`bash -c 'echo "a; op b"'`,
+			"cat <<'EOF'\nline1\nop note\nEOF",
+		} {
+			v := gw.evaluate(baseReq(cmd))
+			assertValidVerdict(t, v)
+			if v.tier != tier2OwnerApproval || v.decision != "ask" || !v.overridable {
+				t.Fatalf("cmd=%q: got tier=%s decision=%q reasonCode=%q, want tier2 ask (never false hard deny)", cmd, v.tier, v.decision, v.reasonCode)
+			}
+		}
+	})
+
+	t.Run("real_compound_writes_remain_compound_gate_write_deny", func(t *testing.T) {
+		for _, cmd := range []string{
+			"ol --help\nol POST /messages '{}'",
+			`ol --help; ol POST /messages '{}'`,
+			`ol --help && ol POST /messages '{}'`,
+			`ol --help > /tmp/x; ol POST /messages '{}'`,
+			`bash -c'ol --help; ol POST /messages {}'`,
+			`ol POST /messages "$(echo hi)"`,
+			`ol --help "unclosed; ol POST /messages '{}'`,
+			`echo 'ol POST /messages {}' | sh`,
+			"bash <<'EOF'\nol POST /messages '{}'\nEOF",
+			`ol --help | xargs -I{} ol POST /messages '{}'`,
+		} {
+			v := gw.evaluate(baseReq(cmd))
+			assertValidVerdict(t, v)
+			if v.tier != tierDeny || v.decision != "deny" || v.overridable || v.denyClass != compoundGateWriteDeny || v.reasonCode != reasonCodeCompoundWriteDeny {
+				t.Fatalf("cmd=%q: got tier=%s denyClass=%q reasonCode=%q overridable=%v, want compoundGateWriteDeny", cmd, v.tier, v.denyClass, v.reasonCode, v.overridable)
+			}
+		}
+	})
+
+	t.Run("p1_credential_hard_denies_remain_intact_across_wrappers_and_unparsed", func(t *testing.T) {
+		cases := []struct {
+			cmd            string
+			wantReasonCode string
+		}{
+			{`env FOO=1 op read op://vault/item`, reasonCodeHardDenyOpSecret},
+			{`command op read op://vault/item`, reasonCodeHardDenyOpSecret},
+			{`sudo op read op://vault/item`, reasonCodeHardDenyOpSecret},
+			{`timeout -s KILL 5 op read op://vault/item`, reasonCodeHardDenyOpSecret},
+			{`echo x | xargs -I{} op read {}`, reasonCodeHardDenyOpSecret},
+			{`echo 'op read op://vault/item' | sh`, reasonCodeHardDenyOpSecret},
+			{"bash <<'EOF'\nop read op://vault/item\nEOF", reasonCodeHardDenyOpSecret},
+			{`ol --help "unclosed; op read op://vault/item`, reasonCodeHardDenyOpSecret},
+			{`ol --help; cat /proc/1/environ`, reasonCodeHardDenyProcEnviron},
+			{`ol --help; cat ~/.lark-cli/config`, reasonCodeHardDenyCLIConfig},
+			{`env FOO=1 ol -v GET /me`, reasonCodeHardDenyCurlLeakFlag},
+			{`env FOO=1 curl http://127.0.0.1:18000/agent/v1/me`, reasonCodeHardDenyDirectAPI},
+		}
+		for _, tc := range cases {
+			v := gw.evaluate(baseReq(tc.cmd))
+			assertValidVerdict(t, v)
+			if v.tier != tierDeny || v.decision != "deny" || v.overridable || v.denyClass != hardDenyCredential || v.reasonCode != tc.wantReasonCode {
+				t.Fatalf("cmd=%q: got tier=%s denyClass=%q reasonCode=%q overridable=%v, want hardDenyCredential/%s", tc.cmd, v.tier, v.denyClass, v.reasonCode, v.overridable, tc.wantReasonCode)
+			}
+		}
+	})
+
+	t.Run("larkgate_adapter_opt_in_routes_quoted_operator_writes_to_card_without_leak", func(t *testing.T) {
+		n, fh, cwd := newGatewayAdapterTestNode(t, true, proto.ModeBypass)
+		ix := proto.Interaction{SessionID: testThread, ToolName: "Bash", ExpiresAt: time.Now().Add(time.Minute)}
+
+		for _, tc := range []struct {
+			name   string
+			cmd    string
+			secret string
+		}{
+			{
+				name:   "semicolon_single_quoted",
+				cmd:    `ol POST /messages '{"text":"hello; SECRET_ADAPTER_SEMI"}'`,
+				secret: "SECRET_ADAPTER_SEMI",
+			},
+			{
+				name:   "newline_single_quoted",
+				cmd:    "ol POST /messages '{\"text\":\"line1\nSECRET_ADAPTER_NL\"}'",
+				secret: "SECRET_ADAPTER_NL",
+			},
+			{
+				name:   "and_pipe_single_quoted",
+				cmd:    `ol POST /messages '{"text":"a && b | c SECRET_ADAPTER_OPS"}'`,
+				secret: "SECRET_ADAPTER_OPS",
+			},
+			{
+				name:   "and_pipe_double_quoted",
+				cmd:    `ol POST /messages "{\"text\":\"a && b | c SECRET_ADAPTER_DBL\"}"`,
+				secret: "SECRET_ADAPTER_DBL",
+			},
+			{
+				name:   "op_and_flag_text_in_payload",
+				cmd:    "ol POST /messages '{\"text\":\"ok; op done\n-v SECRET_ADAPTER_OP\"}'",
+				secret: "SECRET_ADAPTER_OP",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				before := len(fh.interactions())
+				out, err := n.larkCheckOutcome(context.Background(), testThread, cwd, tc.cmd, ix)
+				cards := fh.interactions()[before:]
+				if err != nil || len(cards) != 1 {
+					t.Fatalf("%s: decision=%q reasonCode=%q cards=%d err=%v, want 1 approval card (not hard deny)", tc.name, out.decision, out.reasonCode, len(cards), err)
+				}
+				if out.reasonCode == reasonCodeCompoundWriteDeny {
+					t.Fatalf("%s: unexpectedly hard-denied as compoundGateWriteDeny", tc.name)
+				}
+				if !strings.Contains(cards[0].Summary, rollbackHintIrreversibleManualComp) {
+					t.Fatalf("%s: card summary missing %q: %q", tc.name, rollbackHintIrreversibleManualComp, cards[0].Summary)
+				}
+				if strings.Contains(cards[0].Summary, tc.secret) {
+					t.Fatalf("%s: card summary leaked payload %q: %q", tc.name, tc.secret, cards[0].Summary)
+				}
+			})
+		}
+
+		// Real newline-separated compound write STILL hard-denies with 0 cards and 0 bytes leaked.
+		before := len(fh.interactions())
+		out, err := n.larkCheckOutcome(context.Background(), testThread, cwd, "ol --help\nol POST /messages '{\"text\":\"SECRET_ADAPTER_COMP\"}'", ix)
+		if err != nil || out.decision != "deny" || out.reasonCode != reasonCodeCompoundWriteDeny || len(fh.interactions()) != before {
+			t.Fatalf("real newline compound write: decision=%q reasonCode=%q cards=%d err=%v, want compoundGateWriteDeny with 0 cards", out.decision, out.reasonCode, len(fh.interactions())-before, err)
+		}
+		if strings.Contains(out.reason, "SECRET_ADAPTER_COMP") {
+			t.Fatalf("real newline compound write leaked payload: %q", out.reason)
+		}
+	})
+}

@@ -359,13 +359,7 @@ func (g *permissionTierGateway) evaluate(req gatewayRequest) gatewayVerdict {
 	enforceOp := g.profile.enforceOpGate || req.enforceOpGate
 	buckets := &gatewayBuckets{}
 
-	// Pass 1A: Raw lexical checks run unconditionally, even if syntax parsing fails.
-	g.scanRawHardDenies(req, enforceOp, buckets)
-	for _, plugin := range g.plugins {
-		plugin.inspectRaw(req, buckets)
-	}
-
-	// Pass 1B: Parse AST and traverse every node without short-circuiting.
+	// Pass 1: Parse AST and traverse every node without short-circuiting.
 	trimmed := strings.TrimSpace(req.command)
 	if trimmed == "" {
 		buckets.tier2Reasons = append(buckets.tier2Reasons, gatewayFinding{
@@ -380,6 +374,7 @@ func (g *permissionTierGateway) evaluate(req gatewayRequest) gatewayVerdict {
 	var (
 		tree                    *syntax.File
 		parseErr                error
+		astParsed               bool
 		isCompound              bool
 		calls                   []*syntax.CallExpr
 		pipedStages             = make(map[*syntax.CallExpr]bool)
@@ -389,7 +384,8 @@ func (g *permissionTierGateway) evaluate(req gatewayRequest) gatewayVerdict {
 
 	if trimmed != "" {
 		tree, parseErr = syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(req.command), "")
-		if parseErr != nil || tree == nil || len(tree.Stmts) == 0 {
+		astParsed = parseErr == nil && tree != nil && len(tree.Stmts) > 0
+		if !astParsed {
 			buckets.tier2Reasons = append(buckets.tier2Reasons, gatewayFinding{
 				reasonCode:     reasonCodeASTUnparsed,
 				humanReason:    "Shell syntax could not be cleanly parsed; failing closed to owner approval.",
@@ -398,12 +394,22 @@ func (g *permissionTierGateway) evaluate(req gatewayRequest) gatewayVerdict {
 				rollbackHint:   rollbackHintUnprovenReadOnlySplit,
 			})
 		}
-		if tree != nil && len(tree.Stmts) > 0 {
+	}
+
+	// Pass 1A: Always scan credential-literal redlines (gate secret names, /proc/*/environ,
+	// ~/.lark-cli, LARKSUITE_CLI_PROFILE). Run raw command-invocation lexical scans only when
+	// syntax parsing failed so quoted payload text cannot produce false hard denials.
+	g.scanRawHardDenies(req, enforceOp, astParsed, buckets)
+	for _, plugin := range g.plugins {
+		plugin.inspectRaw(req, buckets)
+	}
+
+	if trimmed != "" {
+		if astParsed {
 			isCompound = astIsCompound(tree)
 			g.collectASTPass1(tree, req, enforceOp, isCompound, 0, buckets, &calls, pipedStages, &standaloneWrite, &standaloneExplicitAllow)
-		}
-		// Always run raw compound-write scan if syntax failed or looked compound so no write is missed.
-		if parseErr != nil || isCompound || rawLooksCompound(req.command) {
+		} else {
+			// Fail-closed raw compound-write fallback when syntax parsing fails.
 			g.scanRawCompoundGateWrites(req, buckets)
 		}
 	}
@@ -575,7 +581,7 @@ var (
 	}
 )
 
-func (g *permissionTierGateway) scanRawHardDenies(req gatewayRequest, enforceOp bool, buckets *gatewayBuckets) {
+func (g *permissionTierGateway) scanRawHardDenies(req gatewayRequest, enforceOp bool, astParsed bool, buckets *gatewayBuckets) {
 	raw := req.command
 	dequoted := stripShellQuotesAndEscapes(raw)
 	candidates := []string{raw}
@@ -641,7 +647,26 @@ func (g *permissionTierGateway) scanRawHardDenies(req gatewayRequest, enforceOp 
 		})
 	}
 
-	// Hard Redline 2: curl/wget/http/xh directly targeting a gated API host or path prefix.
+	// Check simple literal variable concatenations that assemble ~/.lark-cli (for denial only, never allow).
+	if rawVarConcatMentionsCLIConfig(raw) {
+		buckets.hardDenies = append(buckets.hardDenies, gatewayFinding{
+			reasonCode:     reasonCodeHardDenyCLIConfig,
+			humanReason:    "Variable-constructed path targets ~/.lark-cli credentials and is strictly denied.",
+			triggerSegment: "path:~/.lark-cli",
+			targetResource: "path:~/.lark-cli",
+			rollbackHint:   rollbackHintDeniedNotExecuted,
+		})
+	}
+
+	// When AST parsing succeeded, command-invocation redlines (direct HTTP clients,
+	// forbidden curl flags, `op` invocations, and embedded `-c` scripts) are enforced
+	// authoritatively over parsed AST call nodes so literal text inside quoted
+	// payloads cannot trigger false P1 hard denials.
+	if astParsed {
+		return
+	}
+
+	// Hard Redline 2 (unparsed fallback): curl/wget/http/xh directly targeting a gated API host or path prefix.
 	for _, text := range candidates {
 		if gwRawDirectHTTPRe.MatchString(text) {
 			if gate, ok := gateAimed(req.config.Gates, text); ok {
@@ -657,7 +682,7 @@ func (g *permissionTierGateway) scanRawHardDenies(req gatewayRequest, enforceOp 
 		}
 	}
 
-	// Hard Redline 3: forbidden curl leak flags on any segment invoking a gated command.
+	// Hard Redline 3 (unparsed fallback): forbidden curl leak flags on any segment invoking a gated command.
 	for _, seg := range splitRawCommandSegments(raw) {
 		segTokens := strings.Fields(stripShellQuotesAndEscapes(seg))
 		if len(segTokens) == 0 {
@@ -692,7 +717,7 @@ func (g *permissionTierGateway) scanRawHardDenies(req gatewayRequest, enforceOp 
 		}
 	}
 
-	// Hard Redline 4: non-metadata 1Password CLI (`op`) calls when op gate is enforced.
+	// Hard Redline 4 (unparsed fallback): non-metadata 1Password CLI (`op`) calls when op gate is enforced.
 	if enforceOp {
 		for _, text := range candidates {
 			matches := gwRawOpInvokeRe.FindAllStringSubmatch(text, -1)
@@ -723,20 +748,9 @@ func (g *permissionTierGateway) scanRawHardDenies(req gatewayRequest, enforceOp 
 			subReq.command = inner
 			// Only recurse once on attached raw text to avoid loops.
 			if !gwRawAttachedCRe.MatchString(inner) {
-				g.scanRawHardDenies(subReq, enforceOp, buckets)
+				g.scanRawHardDenies(subReq, enforceOp, false, buckets)
 			}
 		}
-	}
-
-	// Check simple literal variable concatenations that assemble ~/.lark-cli (for denial only, never allow).
-	if rawVarConcatMentionsCLIConfig(raw) {
-		buckets.hardDenies = append(buckets.hardDenies, gatewayFinding{
-			reasonCode:     reasonCodeHardDenyCLIConfig,
-			humanReason:    "Variable-constructed path targets ~/.lark-cli credentials and is strictly denied.",
-			triggerSegment: "path:~/.lark-cli",
-			targetResource: "path:~/.lark-cli",
-			rollbackHint:   rollbackHintDeniedNotExecuted,
-		})
 	}
 }
 
@@ -851,13 +865,17 @@ func (g *permissionTierGateway) collectASTPass1(
 					rollbackHint:   rollbackHintUnprovenReadOnlySplit,
 				})
 			}
+			stmtRunsShell := stmtMayExecuteShell(x, req.config.Gates)
 			for _, r := range x.Redirs {
-				g.inspectRedirectPass1(r, req, isCompound, buckets)
+				g.inspectRedirectPass1(r, stmtRunsShell, req, enforceOp, depth, buckets)
 			}
 
 		case *syntax.BinaryCmd:
 			if x.Op == syntax.Pipe || x.Op == syntax.PipeAll {
 				markPipedStage(x.Y, pipedStages)
+				if stmtMayExecuteShell(x.Y, req.config.Gates) {
+					g.inspectPipedShellSourcePass1(x.X, req, enforceOp, depth+1, buckets)
+				}
 			} else if x.Op != syntax.AndStmt && x.Op != syntax.OrStmt {
 				buckets.tier2Reasons = append(buckets.tier2Reasons, gatewayFinding{
 					reasonCode:     reasonCodeSubshellOrControlFlow,
@@ -957,7 +975,50 @@ func (g *permissionTierGateway) collectASTPass1(
 	})
 }
 
-func (g *permissionTierGateway) inspectRedirectPass1(r *syntax.Redirect, req gatewayRequest, isCompound bool, buckets *gatewayBuckets) {
+func (g *permissionTierGateway) inspectPipedShellSourcePass1(src *syntax.Stmt, req gatewayRequest, enforceOp bool, depth int, buckets *gatewayBuckets) {
+	if src == nil || depth > 8 {
+		return
+	}
+	syntax.Walk(src, func(node syntax.Node) bool {
+		call, ok := node.(*syntax.CallExpr)
+		if !ok || len(call.Args) < 2 {
+			return true
+		}
+		for _, arg := range call.Args[1:] {
+			val, _ := executionWord(arg)
+			if strings.TrimSpace(val) != "" {
+				g.inspectEmbeddedScriptPass1(val, req, enforceOp, depth, buckets)
+			}
+		}
+		return true
+	})
+}
+
+func stmtMayExecuteShell(stmt *syntax.Stmt, gates []proto.CommandGate) bool {
+	if stmt == nil || stmt.Cmd == nil {
+		return false
+	}
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		return false
+	}
+	words := make([]string, len(call.Args))
+	for i, arg := range call.Args {
+		v, dyn := executionWord(arg)
+		if i == 0 && dyn {
+			return true
+		}
+		words[i] = v
+	}
+	eff, _, lookupOnly := unwrapCommandWrappers(words, gates)
+	if lookupOnly || len(eff) == 0 {
+		return false
+	}
+	base := filepath.Base(strings.TrimPrefix(eff[0], "="))
+	return gwShellBins[base] || base == "eval"
+}
+
+func (g *permissionTierGateway) inspectRedirectPass1(r *syntax.Redirect, stmtRunsShell bool, req gatewayRequest, enforceOp bool, depth int, buckets *gatewayBuckets) {
 	if r == nil {
 		return
 	}
@@ -991,9 +1052,9 @@ func (g *permissionTierGateway) inspectRedirectPass1(r *syntax.Redirect, req gat
 		docText := rawPrintNode(doc)
 		docReq := req
 		docReq.command = docText
-		g.scanRawHardDenies(docReq, g.profile.enforceOpGate || req.enforceOpGate, buckets)
-		if isCompound || rawLooksCompound(req.command) {
-			g.scanRawCompoundGateWrites(docReq, buckets)
+		g.scanRawHardDenies(docReq, enforceOp, true, buckets)
+		if stmtRunsShell {
+			g.inspectEmbeddedScriptPass1(docText, req, enforceOp, depth+1, buckets)
 		}
 	}
 	if !gatewayReadOnlyRedirAllowed(r) {
@@ -1065,25 +1126,77 @@ func (g *permissionTierGateway) inspectCallPass1(
 		}
 	}
 
-	// Unwrap optional static timeout prefix for classification.
-	effWords := words
-	if len(effWords) >= 3 && effWords[0] == "timeout" && gatewayGateIndex(req.config.Gates, "timeout") < 0 && timeoutArg.MatchString(effWords[1]) {
-		effWords = effWords[2:]
+	// Check tee explicitly as file-writing redirection risk.
+	rawBaseName := filepath.Base(strings.TrimPrefix(words[0], "="))
+	if rawBaseName == "tee" {
+		buckets.tier2Reasons = append(buckets.tier2Reasons, gatewayFinding{
+			reasonCode:     reasonCodeRedirectOrHeredoc,
+			humanReason:    "tee writes to files and is not allowed in Tier 0.",
+			triggerSegment: "tee [args redacted]",
+			targetResource: "command:tee",
+			rollbackHint:   rollbackHintUnprovenReadOnlySplit,
+		})
 	}
-	if len(effWords) == 0 {
+
+	// Check non-allowlisted pipeline stages (for example, `| sh`, `| bash`, `| python3`, `| xargs`).
+	if isPipedStage {
+		pipeBase := rawBaseName
+		if effPipe, _, lookupOnly := unwrapCommandWrappers(words, req.config.Gates); !lookupOnly && len(effPipe) > 0 {
+			pipeBase = filepath.Base(strings.TrimPrefix(effPipe[0], "="))
+		}
+		if !gwReadOnlyPipeStages[pipeBase] {
+			buckets.tier2Reasons = append(buckets.tier2Reasons, gatewayFinding{
+				reasonCode:     reasonCodeNonReadOnlyPipeStage,
+				humanReason:    fmt.Sprintf("Pipeline stage %q is not in the strict read-only pipe filter allowlist.", pipeBase),
+				triggerSegment: pipeBase + " [args redacted]",
+				targetResource: "pipe:" + pipeBase,
+				rollbackHint:   rollbackHintUnprovenReadOnlySplit,
+			})
+			// Piping arbitrary stdin into a shell interpreter can execute upstream quoted text
+			// (for example `echo 'ol POST /messages {}' | sh` or `echo 'op read ...' | bash`).
+			if gwShellBins[pipeBase] {
+				g.scanRawHardDenies(req, enforceOp, false, buckets)
+				g.scanRawCompoundGateWrites(req, buckets)
+			}
+		}
+	}
+
+	g.inspectCallWordsPass1(words, anyDynamic, req, enforceOp, isCompound, depth, buckets, standaloneWrite, standaloneExplicitAllow)
+}
+
+func (g *permissionTierGateway) inspectCallWordsPass1(
+	words []string,
+	anyDynamic bool,
+	req gatewayRequest,
+	enforceOp bool,
+	isCompound bool,
+	depth int,
+	buckets *gatewayBuckets,
+	standaloneWrite **gatewayFinding,
+	standaloneExplicitAllow **gatewayFinding,
+) {
+	if len(words) == 0 || depth > 8 {
 		return
 	}
 
 	// Extract and recursively inspect embedded shell scripts, including attached `-c<script>`,
 	// `-lc<script>`, `-xc<script>`, `-ec<script>`, `env ... bash -c<script>`, `env -S`, and `eval`.
-	if embedded, ok := extractEmbeddedShellScript(effWords); ok {
+	if embedded, ok := extractEmbeddedShellScript(words); ok {
 		g.inspectEmbeddedScriptPass1(embedded, req, enforceOp, depth+1, buckets)
+	}
+
+	// Unwrap command wrappers (`timeout`, `env`, `sudo`, `exec`, `command`, `nice`, `nohup`,
+	// `time`, `stdbuf`, `busybox`) so wrapped `op`, direct HTTP, gate, and `lark-cli` calls
+	// are always classified accurately by the AST pass.
+	effWords, wrappedNonTimeout, lookupOnly := unwrapCommandWrappers(words, req.config.Gates)
+	if lookupOnly || len(effWords) == 0 {
+		return
 	}
 
 	cmdName := strings.TrimPrefix(effWords[0], "=")
 	baseName := filepath.Base(cmdName)
 
-	// Check tee explicitly as file-writing redirection risk.
+	// Check tee after unwrapping wrappers (e.g., `timeout 5 tee /tmp/x`).
 	if baseName == "tee" {
 		buckets.tier2Reasons = append(buckets.tier2Reasons, gatewayFinding{
 			reasonCode:     reasonCodeRedirectOrHeredoc,
@@ -1092,6 +1205,15 @@ func (g *permissionTierGateway) inspectCallPass1(
 			targetResource: "command:tee",
 			rollbackHint:   rollbackHintUnprovenReadOnlySplit,
 		})
+	}
+
+	// Inspect the target command executed by xargs (for example `| xargs ol POST /messages`
+	// or `| xargs op read ...`) as a compound invocation.
+	if baseName == "xargs" {
+		if targetWords := extractXargsTargetWords(effWords[1:]); len(targetWords) > 0 {
+			g.inspectCallWordsPass1(targetWords, anyDynamic, req, enforceOp, true, depth+1, buckets, standaloneWrite, standaloneExplicitAllow)
+		}
+		return
 	}
 
 	// Check direct HTTP clients aimed at any gated API.
@@ -1121,33 +1243,151 @@ func (g *permissionTierGateway) inspectCallPass1(
 		}
 	}
 
-	// Check non-allowlisted pipeline stages (for example, `| sh`, `| bash`, `| python3`, `| xargs`).
-	if isPipedStage && !gwReadOnlyPipeStages[baseName] {
-		buckets.tier2Reasons = append(buckets.tier2Reasons, gatewayFinding{
-			reasonCode:     reasonCodeNonReadOnlyPipeStage,
-			humanReason:    fmt.Sprintf("Pipeline stage %q is not in the strict read-only pipe filter allowlist.", baseName),
-			triggerSegment: baseName + " [args redacted]",
-			targetResource: "pipe:" + baseName,
-			rollbackHint:   rollbackHintUnprovenReadOnlySplit,
-		})
-		// If xargs wraps a gate write (for example `| xargs ol POST /messages`), record compoundGateWriteDeny too.
-		if baseName == "xargs" {
-			subReq := req
-			subReq.command = strings.Join(effWords[1:], " ")
-			g.scanRawCompoundGateWrites(subReq, buckets)
-		}
-	}
-
 	// Check configured command gates (for example `ol`, `/usr/bin/ol`, `\ol`, `'o'l`).
 	if gateIdx := gatewayGateIndex(req.config.Gates, cmdName); gateIdx >= 0 {
-		g.inspectGateCallPass1(gateIdx, effWords[1:], anyDynamic, req, isCompound, buckets, standaloneWrite, standaloneExplicitAllow)
+		g.inspectGateCallPass1(gateIdx, effWords[1:], anyDynamic || wrappedNonTimeout, req, isCompound, buckets, standaloneWrite, standaloneExplicitAllow)
 		return
 	}
 
 	// Check lark-cli invocations.
 	if isLarkCLI(cmdName) {
-		g.inspectLarkCLICallPass1(effWords[1:], req, isCompound, buckets, standaloneWrite, standaloneExplicitAllow)
+		g.inspectLarkCLICallPass1(effWords[1:], anyDynamic || wrappedNonTimeout, req, isCompound, buckets, standaloneWrite, standaloneExplicitAllow)
 	}
+}
+
+func unwrapCommandWrappers(words []string, gates []proto.CommandGate) (inner []string, wrappedNonTimeout bool, lookupOnly bool) {
+	w := words
+	for step := 0; step < 8 && len(w) > 0; step++ {
+		for len(w) > 0 && isAssignment(w[0]) {
+			wrappedNonTimeout = true
+			w = w[1:]
+		}
+		if len(w) == 0 {
+			return nil, wrappedNonTimeout, false
+		}
+		cmd := strings.TrimPrefix(w[0], "=")
+		if gatewayGateIndex(gates, cmd) >= 0 {
+			break
+		}
+		base := filepath.Base(cmd)
+		switch base {
+		case "env":
+			wrappedNonTimeout = true
+			w = w[1:]
+			for len(w) > 0 {
+				if w[0] == "--" {
+					w = w[1:]
+					break
+				}
+				if w[0] == "-S" || w[0] == "--split-string" ||
+					strings.HasPrefix(w[0], "--split-string=") ||
+					(strings.HasPrefix(w[0], "-S") && len(w[0]) > 2) {
+					return nil, true, false
+				}
+				if w[0] == "-u" || w[0] == "--unset" || w[0] == "-C" || w[0] == "--chdir" {
+					if len(w) <= 2 {
+						return nil, true, false
+					}
+					w = w[2:]
+					continue
+				}
+				if strings.HasPrefix(w[0], "-") || isAssignment(w[0]) {
+					w = w[1:]
+					continue
+				}
+				break
+			}
+			continue
+		case "timeout":
+			origLen := len(w)
+			w = w[1:]
+			hadFlags := false
+			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+				hadFlags = true
+				if w[0] == "-s" || w[0] == "--signal" || w[0] == "-k" || w[0] == "--kill-after" {
+					if len(w) <= 2 {
+						return nil, true, false
+					}
+					w = w[2:]
+					continue
+				}
+				w = w[1:]
+			}
+			if len(w) > 0 {
+				if hadFlags || !timeoutArg.MatchString(w[0]) || origLen < 3 {
+					wrappedNonTimeout = true
+				}
+				w = w[1:] // duration
+			}
+			continue
+		case "sudo", "nice", "nohup", "exec", "command", "time", "stdbuf":
+			wrappedNonTimeout = true
+			w = w[1:]
+			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+				if w[0] == "--" {
+					w = w[1:]
+					break
+				}
+				if base == "command" && (w[0] == "-v" || w[0] == "-V") {
+					return nil, true, true
+				}
+				if opWrapperValues[base][w[0]] && len(w) > 1 {
+					w = w[2:]
+					continue
+				}
+				w = w[1:]
+			}
+			continue
+		case "busybox":
+			wrappedNonTimeout = true
+			if len(w) > 1 {
+				w = w[1:]
+				continue
+			}
+			return nil, true, false
+		}
+		break
+	}
+	return w, wrappedNonTimeout, false
+}
+
+var gwXargsValueFlags = map[string]bool{
+	"-a": true, "--arg-file": true,
+	"-d": true, "--delimiter": true,
+	"-E": true, "-e": true,
+	"-I": true,
+	"-L": true, "--max-lines": true, "-l": true,
+	"-n": true, "--max-args": true,
+	"-P": true, "--max-procs": true,
+	"-s": true, "--max-chars": true,
+	"--process-slot-var": true,
+}
+
+func extractXargsTargetWords(args []string) []string {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			break
+		}
+		if strings.Contains(a, "=") {
+			i++
+			continue
+		}
+		if gwXargsValueFlags[a] {
+			i += 2
+			continue
+		}
+		i++
+	}
+	if i >= len(args) {
+		return nil
+	}
+	return args[i:]
 }
 
 // extractEmbeddedShellScript extracts inline script payloads from shell invocations
@@ -1306,13 +1546,16 @@ func (g *permissionTierGateway) inspectEmbeddedScriptPass1(script string, req ga
 	}
 	subReq := req
 	subReq.command = script
-	g.scanRawHardDenies(subReq, enforceOp, buckets)
-	g.scanRawCompoundGateWrites(subReq, buckets)
-	if subTree, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(script), ""); err == nil && subTree != nil {
+	subTree, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(script), "")
+	subParsed := err == nil && subTree != nil && len(subTree.Stmts) > 0
+	g.scanRawHardDenies(subReq, enforceOp, subParsed, buckets)
+	if subParsed {
 		var ignored []*syntax.CallExpr
 		var ignoredWrite *gatewayFinding
 		var ignoredAllow *gatewayFinding
 		g.collectASTPass1(subTree, subReq, enforceOp, true, depth, buckets, &ignored, map[*syntax.CallExpr]bool{}, &ignoredWrite, &ignoredAllow)
+	} else {
+		g.scanRawCompoundGateWrites(subReq, buckets)
 	}
 }
 
@@ -1474,6 +1717,7 @@ func (g *permissionTierGateway) inspectGateCallPass1(
 
 func (g *permissionTierGateway) inspectLarkCLICallPass1(
 	args []string,
+	anyDynamic bool,
 	req gatewayRequest,
 	isCompound bool,
 	buckets *gatewayBuckets,
@@ -1553,7 +1797,7 @@ func (g *permissionTierGateway) inspectLarkCLICallPass1(
 			!g.profile.strictOutboundConfirm &&
 			!req.inSpace && !req.remote && !req.guest &&
 			req.permissionMode != proto.ModePlan && !req.manualDowngrade &&
-			!c.isCLIResourceDownload() && decision == "allow" && explicitAllowRuleMatched(req.config, c) {
+			!anyDynamic && !c.isCLIResourceDownload() && decision == "allow" && explicitAllowRuleMatched(req.config, c) {
 			f := gatewayFinding{
 				reasonCode:     reasonCodeExplicitRuleAllow,
 				humanReason:    fmt.Sprintf("Standalone lark-cli call %s matched an explicit user allow rule.", safePath),
@@ -1575,7 +1819,7 @@ func (g *permissionTierGateway) inspectLarkCLICallPass1(
 		return
 	}
 
-	if decision != "allow" {
+	if decision != "allow" || anyDynamic {
 		buckets.tier2Reasons = append(buckets.tier2Reasons, gatewayFinding{
 			reasonCode:     reasonCodeConfirmRuleApproval,
 			humanReason:    fmt.Sprintf("lark-cli call %s requires owner confirmation under active rules.", safePath),
@@ -2449,13 +2693,6 @@ func astIsCompound(tree *syntax.File) bool {
 		return !compound
 	})
 	return compound
-}
-
-func rawLooksCompound(cmd string) bool {
-	return strings.ContainsAny(cmd, ";|\n`") ||
-		strings.Contains(cmd, "&&") ||
-		strings.Contains(cmd, "||") ||
-		strings.Contains(cmd, "$(")
 }
 
 func markPipedStage(stmt *syntax.Stmt, piped map[*syntax.CallExpr]bool) {
