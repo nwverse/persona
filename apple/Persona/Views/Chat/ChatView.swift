@@ -7276,6 +7276,7 @@ struct Composer: View, Equatable {
                 ultracodeLost: showsUltracodeLost,
                 compaction: model.compactionNote(key) != nil,
                 pushHealth: isMain && PushHealthStore.shared.notice(group: key.group) != nil,
+                tabsMoved: isMain && TabBarNotice.waiting(shell: shell),
                 voiceEnded: showsVoiceEnded,
                 suggestion: activeSuggestion != nil
             )
@@ -7355,8 +7356,10 @@ struct Composer: View, Equatable {
                 ModelFallbackCard(key: key, session: s, working: status.isActive)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            if isMain, allowAdvisory(.pushHealth) {
+            if isMain, allowAdvisory(.tabsMoved) {
                 TabBarNotice() // the first time the places are along the foot (#24480)
+            }
+            if isMain, allowAdvisory(.pushHealth) {
                 PushHealthNotice(group: key.group)
             }
             if allowAdvisory(.compaction) {

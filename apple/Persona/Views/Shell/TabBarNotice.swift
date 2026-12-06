@@ -36,8 +36,14 @@ struct TabBarNotice: View {
     }
 
     /// Only where the layout is in effect because nothing was picked, and only on a tab's own root, where the bar is.
-    private var shows: Bool {
-        !seen && navigation.isEmpty && shell?.tabBar == true && shell?.atRoot == true
+    private var shows: Bool { Self.waiting(shell: shell) }
+
+    /// Whether the notice has something to say, for the composer's one advisory slot to arbitrate
+    /// (`ComposerBannerCoordinator`): nothing picked, the bar in front, and this device not told yet.
+    @MainActor static func waiting(shell: ShellState?) -> Bool {
+        guard shell?.tabBar == true, shell?.atRoot == true else { return false }
+        let d = UserDefaults.standard
+        return !d.bool(forKey: seenKey) && (d.string(forKey: NavigationLayout.key) ?? "").isEmpty
     }
 
     private func put(away: Bool) {

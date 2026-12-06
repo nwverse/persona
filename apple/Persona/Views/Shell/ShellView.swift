@@ -123,7 +123,9 @@ struct ShellView: View {
     /// keyboard is up, so the composer keeps its room. A page pushed over a tab (an Agent's chat, an Inbox item) has
     /// its own way back and no bar.
     @ViewBuilder private var footBar: some View {
-        if shell.tabBar, shell.atRoot, !KeyboardState.shared.isUp {
+        // More keeps the bar through its own stack (its pages are lists with a Back); the strip's places show it at
+        // their own root only, so an Agent's chat pushed over one takes it away.
+        if shell.tabBar, shell.moreShown || shell.atRoot, !KeyboardState.shared.isUp {
             ShellTabBar(items: tabBarItems, chosen: tabBarChosen, moreWaits: InboxStore.shared.unreadCount > 0) { item in
                 switch item {
                 case .agents: shell.leaveMore(); shell.select(1)
