@@ -1503,7 +1503,7 @@ A narrow shell can unmount its sidebar list and mount the same list in the Agent
 - The saved device-token id can outlive the credential it described: pasting a device token and falling back to an old hub do not replace that id. Bind cache identity to a credential fingerprint as well as the device id, and include the proxy prefix in hub identity. Clear cached pages on sign-out/account change and fence asynchronous writes across logout followed by the same login.
 - Keep the cached main reference outside the authoritative assistant store. The hub can change or remove it; apply `/assistant` independently of slow sidebar reads, discard superseded references, and remount the chat when its machine changes even if its session id stays the same.
 - Persist a separate latest-page snapshot. Saving the entire displayed transcript after pagination or fold expansion silently turns a first-screen cache into a history archive. Keep retries from resetting the visible cached items; reconcile matching ids, transcript rewrites, and pushes that arrived while HTTP was pending explicitly. Deleting a superseded cache alone does not fence a pending writer: check the current main conversation and manager immediately before every write, and invalidate rewritten transcript requests before React cleanup.
-- A screenshot of a warm chat does not prove startup caching. Warm the browser, hold API responses on reload, and capture the pending-response frame in both themes. Let the mock socket hello through so the app still initiates its startup requests.
+- A screenshot of a warm chat does not prove startup caching. Warm the browser, hold API responses on reload, and capture the pending-response frame in both themes. The `/assistant` and `/todos` startup reads begin while the socket connects (#24675). Let the mock socket deliver `hello` to trigger the remaining startup reads (`/sessions`, `/interactions`, and `/machines`) and allow the `loaded` gate to open.
 
 ## Third-party license list in the web build (#5840)
 
@@ -1981,3 +1981,17 @@ A transcript page can drop both the version group and its anchor while a histori
 selected group and the visible prefix at the time of the click. Commit the new snapshot when it arrives, and suppress
 live reply previews from the moment history opens. Version counts come from hub metadata even when the active
 message is outside the loaded page.
+
+## A Playwright click on a touch page turns it into a mouse page (#24422)
+
+`locator.click()` in a context with `hasTouch` still sends mouse pointer events (`pointerType: "mouse"`). The page takes
+the first one as a mouse plugged in (`lib/viewport.ts` `useFinePointer`, its one-time mouse promotion) and switches to
+its fine-pointer layout halfway through the test: on the Terminal page the bar under the terminal moved into the header,
+the key bar stopped being the way to saved commands, and a tap on the open tab no longer opened its menu, so the phone
+run tested the desktop. A touch run uses `locator.tap()` for every press, and a long press goes through CDP
+(`Input.dispatchTouchEvent` `touchStart`, wait for the menu, `touchEnd`), since Playwright has no touch hold
+(`web/e2e/shell-tabs.mjs`). A failed hub request whose code is `internal` is shown with the hub's generic words, not the
+node's, so an e2e check on a refusal matches the action's prefix ("Couldn't rename"), not the node's text. A touch
+target checked right after its popover opens is measured by layout (`offsetHeight`), as a fading-in block is (#23000): its
+box on screen (`getBoundingClientRect`) still has the `pop-in` animation's 0.96 scale, which Playwright's
+`reducedMotion: "reduce"` does not stop for an inline animation, so a 44 px row read 42.24 px.

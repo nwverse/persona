@@ -19,7 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [assistant-view-v15](#assistant-view-v15) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [assistant-view-v15](#assistant-view-v15) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [labeled-task-deliverables](#labeled-task-deliverables) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [settings-v2](#settings-v2) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `experiment` |
 | [tasks-kernel](#tasks-kernel) | `P1` | `api-migration` | `experiment` | `experiment` | `experiment` | `gap` | `experiment` |
@@ -58,9 +58,9 @@
 4. **Client status**:
    - **Server** (`shipped`): Validates the v15 contract, fits extension views to the negotiated version, and accepts static graphs as decision evidence.
    - **Web** (`shipped`): Advertises UI v15 and renders model-driven visibility, annotated graphs with local steps, sortable tables with source-row cell styles, and read-only decision evidence at the selected density. See `web/src/lib/extension-ui.ts`, `web/src/views/extensions/ViewBody.tsx`, `web/src/views/extensions/ViewBody10.tsx`, `web/src/views/extensions/ViewTable.tsx`, and `web/src/views/chat/Interactions.tsx`.
-   - **iOS** (`gap`): Generated Swift contract is available. Rendering and version advertisement are pending.
+   - **iOS** (`shipped`): Renders reactive visibility, annotated graph steps, and sortable styled tables. Advertises UI v15 and displays read-only question evidence, with plain-text fallback on Watch.
    - **Android** (`gap`): Generated Kotlin contract is available. Rendering and version advertisement are pending.
-   - **Harmony** (`gap`): Renderer support and version advertisement are pending.
+   - **Harmony** (`shipped`): Advertises UI v15 and renders bound visibility, styled sortable tables, native graphs, and read-only question context.
 5. **Exit bar**: Each renderer supports the optional fields and verifies the fallback with older hubs before advertising UI v15.
 6. **Evidence**:
    - Issues: [#24593](https://github.com/nwverse/persona/issues/24593)
@@ -502,18 +502,20 @@
    - Offer a Terminal entry where the hub has `pane_home_space` that opens a shell in the computer's home space (`POST /api/v1/machines/{mid}/panes` with `home` and `reuse`) and comes back to the last one.
    - Read the home space from the pane listing (`role` home, `abilities.home_space`), show it as My terminals and never by the node's own label, and list only its plain shells.
    - Say an older hub, an older node (409 `node_outdated`), an offline computer and one without a terminal app plainly instead of moving to another computer.
+   - Rename and close My terminals' tabs where the host does them (`abilities.rename`, `abilities.close_tab`; `tabs/rename`, `tabs/close`), ask before closing a tab where something other than a plain shell runs, and never ask for a new shell after a close.
+   - Offer saved commands on the page with every pointer, a shell's defaults until the user edits them, a pick typing the command without Return.
 2. **Impact**: People who want a shell on their own computer from a phone or another device have to pick a workspace of an Agent's repository first; the home space gives them their own shells, kept apart from Agents.
 3. **Rollout**: Additive hub feature `pane_home_space` and node capability; a hub or node without it keeps today's terminals, and clients offer no entry or say what to update.
 4. **Client status**:
    - **Server** (`shipped`): The node's `panes.home` (the home space labelled `Persona ~/`), the listing's role and ability, sessions' `space_role`, the catalog's space role, and the hub's `home` request (#24420).
-   - **Web** (`shipped`): `/shell` (`ShellPage.tsx`, `home-terminal.ts`): the sidebar row, Mod+Alt+`, ⌘K places and commands, the computer switcher, the My terminals strip, a phone bottom bar, and the sidebar shell listing's My terminals group (#24421).
+   - **Web** (`shipped`): `/shell` (`ShellPage.tsx`, `home-terminal.ts`): the sidebar row, Mod+Alt+`, ⌘K places and commands, the computer switcher, the My terminals strip, a phone bottom bar, and the sidebar shell listing's My terminals group (#24421); each tab's menu renames and closes it, and saved commands with a shell's defaults (browser-local) sit in the header or key bar (`ShellTabs.tsx`, `home-tabs.ts`, #24422).
    - **iOS** (`gap`): No Terminal page or My terminals yet; the native follow-up is
    - **Android** (`gap`): No Terminal page or My terminals yet; the native follow-up is
    - **Harmony** (`gap`): No Terminal page or My terminals yet; the native follow-up is
 5. **Exit bar**: Every client opens and comes back to a shell in the home space against the hub's `pane_home_space`, shows it as My terminals, and handles an older hub or node without asking it for a shell.
 6. **Evidence**:
-   - Issues: [#24419](https://github.com/nwverse/persona/issues/24419), [#24420](https://github.com/nwverse/persona/issues/24420), [#24421](https://github.com/nwverse/persona/issues/24421), [#24425](https://github.com/nwverse/persona/issues/24425)
-   - Paths: `web/src/lib/home-terminal.ts`, `web/src/views/terminal/ShellPage.tsx`, `web/e2e/home-terminal.mjs`, `scripts/mock/home_terminal_mock.py`, `docs/integrations/terminal.md`, `docs/web/web.md`
+   - Issues: [#24419](https://github.com/nwverse/persona/issues/24419), [#24420](https://github.com/nwverse/persona/issues/24420), [#24421](https://github.com/nwverse/persona/issues/24421), [#24422](https://github.com/nwverse/persona/issues/24422), [#24425](https://github.com/nwverse/persona/issues/24425)
+   - Paths: `web/src/lib/home-terminal.ts`, `web/src/lib/home-tabs.ts`, `web/src/views/terminal/ShellPage.tsx`, `web/src/views/terminal/ShellTabs.tsx`, `web/e2e/home-terminal.mjs`, `web/e2e/shell-tabs.mjs`, `scripts/mock/home_terminal_mock.py`, `docs/integrations/terminal.md`, `docs/web/web.md`
 
 ### withdrawn-messages
 
