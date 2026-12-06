@@ -299,6 +299,9 @@ type Node struct {
 	agyReadLocks        [32]sync.Mutex // per-conversation striped lock for agyRead (agypane.go), decoupled from pushLock
 	ttft                turnTTFTTracker
 	toolViews           toolViewTracker
+	// foldGrants is the process-memory "session × original tool name" grant table
+	// for ST3b folded meta-tool cards (#23568); see fold_grants.go.
+	foldGrants foldGrantTable
 	// profileSeedMu orders a new/empty assistant profile's hook seed across concurrent starts of one launcher.
 	profileSeedMu  sync.Mutex
 	hooks          *hookTurns  // per-session turn counters from Persona's hooks (hookturn.go)
@@ -626,6 +629,10 @@ func New(version string) (*Node, error) {
 		screens:  newScreenLogins(),
 	}
 	n.sessionScope = scope
+	// Seed the hub-capability snapshot from the node-local cache so a HUP/deploy
+	// process replacement's startup mcp.json write keeps the confirmed namespace
+	// policy instead of briefly rewriting the dual legacy registration (ST3c).
+	n.seedHubPersonaContracts()
 	if n.external, err = loadExternalAdapterRegistry(); err != nil {
 		n.logger.Printf("external adapter: configuration unavailable")
 	}
@@ -1888,8 +1895,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.applyHubModules(*c.HubFeatures) // Tern/Rex hosts follow the engines-extra switch at once (engine.go)
 		}
 		if c.HubFeatures != nil || c.MachineID != "" {
-			n.hubPersonaContracts.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.PersonaContracts))
+			contracts := c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.PersonaContracts)
+			n.hubPersonaContracts.Store(contracts)
 			n.hubMCPWait.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.MCPWait))
+			// Remember the confirmed snapshot for the next process replacement's startup
+			// mcp.json write (HUP boundary, ST3c); the cache only seeds New and this
+			// configure is the authoritative refresh, including an empty feature list.
+			n.persistHubPersonaContracts(contracts)
 			// Node startup wrote the dual legacy mcp.json before the handshake. Once the capability snapshot is
 			// known, narrow (or restore) just that shared file so a herdr resume or the Paseo bridge that reads it
 			// before the next startOnce sees the same namespace policy as the --allowedTools lists. A write
@@ -3599,6 +3611,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			WorkGuideFeatures nodeproto.WorkGuideFeatures `json:"work_guide_features"`
 			ViewsGuideMD      string                      `json:"views_guide_md"`
 			SettingsV2        bool                        `json:"settings_v2"`
+			// NonClaude carries runtime-neutral instructions on opt-in managers.
+			NonClaude nodeproto.AssistantInstructionVariants `json:"non_claude_instructions"`
 			// Connectors are the hub's signed in: the built-in skills that need one go in the directory (Requires).
 			Connectors []string `json:"connectors"`
 			// CLIs are their command lines (name → connector id), on the assistant's PATH (node/clicall.go).
@@ -3633,6 +3647,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		fullClaudeMD := a.ClaudeMD
+		nonClaudeMD := a.NonClaude.Full
 		compactViews := false
 		n.assistantSkillsMu.Lock()
 		defer n.assistantSkillsMu.Unlock()
@@ -3665,10 +3680,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			case a.ViewsGuideMD != "" && assistantskills.ViewsGuideReady(dir) && (a.WorkGuideMD == "" || workReady):
 				// This is the final compact form: if work guidance was requested, its skill is ready too.
 				a.ClaudeMD = a.ViewsGuideMD
+				nonClaudeMD = cmp.Or(a.NonClaude.Views, nonClaudeMD)
 				compactViews = true
 			case workReady:
 				// Keep the complete view procedure until its own managed skill is ready.
 				a.ClaudeMD = a.WorkGuideMD
+				nonClaudeMD = cmp.Or(a.NonClaude.WorkGuide, nonClaudeMD)
 			}
 		}
 		if a.Space != nil {
@@ -3693,11 +3710,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := writeIfChanged(filepath.Join(dir, assistantInstructionFallback), []byte(fullClaudeMD)); err != nil {
 			return nil, err
 		}
+		nonClaudeFallback := filepath.Join(dir, assistantNonClaudeFallback)
+		if a.NonClaude.Full != "" {
+			if err := writeIfChanged(nonClaudeFallback, []byte(a.NonClaude.Full)); err != nil {
+				return nil, err
+			}
+		} else if err := os.Remove(nonClaudeFallback); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
 		if err := writeIfChanged(filepath.Join(dir, assistantInstructionMode), []byte(mode)); err != nil {
 			return nil, err
 		}
-		// Bounded entry files and native rules preserve the same complete instructions for every launcher.
-		if err := writeAssistantInstructionFiles(dir, a.ClaudeMD); err != nil {
+		if err := writeAssistantInstructionFiles(dir, a.ClaudeMD, nonClaudeMD); err != nil {
 			return nil, err
 		}
 		return map[string]any{"cwd": dir, "plugin_skills_need": need}, nil

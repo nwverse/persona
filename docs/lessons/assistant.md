@@ -1416,3 +1416,11 @@ Owner verification freezes acceptance, not new supervisor instructions. Use the 
 An unanswered decision request may have no native question flag and never use the word "wait". Test the worker's actual request form, after a delivered reply notice and without a later task review. Enumerate every overdue worker before deduplicating: returning only the first can starve the rest even after that first wake was acknowledged. Keep follow-up receipts per worker and assignment, so identical wording under new work still wakes its supervisor after a restart.
 
 - A detached report retry must retain the original caller boundary, not just the target pane or thread. Capture OS process start identities before attempting the socket and reject replay from an Assistant lineage or with missing or recycled identities. Keep unverified records queued instead of granting a worker identity.
+
+## A lagging summary can hold a failed-start wake after the owner finishes (#24157)
+
+Antigravity can report an unknown session status while its summary catches up with the transcript. A gate that saw
+the owner's turn working otherwise waits for an explicit stop or its safety deadline. A failed-start digest can use
+the companion's non-steering send once that turn was seen working and its status becomes unknown. The companion
+starts an idle session or queues the input behind its active turn. New owner input and ordinary relays still use
+the owner-turn gate. Once a turn is known idle, failed-start recovery can proceed during the owner's presence window.

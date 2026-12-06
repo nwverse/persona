@@ -1751,10 +1751,11 @@ const (
 	HubCapabilityInboxGroupState = "inbox_group_state"
 	HubCapabilityToolImages      = "tool_images"
 	HubCapabilityToolViews       = "tool_views"
+	HubCapabilityReleaseEntities = "release_entities"
 )
 
 // HubCapabilities are the values of HubCapability, in order.
-var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views"}
+var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities"}
 
 // InitializeParams: what the hub sends first. The extension is under extension; hubs before the rename (#1844) send
 // it as plugin, newer hubs send both.
@@ -2663,6 +2664,11 @@ type View struct {
 	// (a pinned card's bar) shows them beside its title, and keeps them on top as the open card's index. Absent for
 	// none. The card's root only: a detail page carries none, and extension views leave it out.
 	Counts []ViewCount `json:"counts,omitempty"`
+	// An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the
+	// owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`) or
+	// nothing is left for them on it, so every device shows the same. Clients only read it. Absent for false. The card's
+	// root only: a detail page carries none, and extension views leave it out.
+	NeedsLook bool `json:"needs_look,omitempty"`
 }
 
 type Section struct {
@@ -6027,9 +6033,13 @@ type ConnectorInboxThing struct {
 	// An event's own state, kept and handed back by the hub as it is.
 	Meta          json.RawMessage         `json:"meta,omitempty"`
 	Parent        *ConnectorThingParent   `json:"parent,omitempty"`
-	OwnerPromise  *ConnectorOwnerPromise  `json:"owner_promise,omitempty"`
-	OwnerResponse *ConnectorOwnerResponse `json:"owner_response,omitempty"`
-	Channel       *ConnectorThingChannel  `json:"channel,omitempty"`
+	ReleaseEntity *ConnectorReleaseEntity `json:"release_entity,omitempty"`
+	// Previous threads of this same connector, explicitly migrated to this release entity without replaying delivery
+	// ledgers.
+	ReleaseLegacyThreads []string                `json:"release_legacy_threads,omitempty"`
+	OwnerPromise         *ConnectorOwnerPromise  `json:"owner_promise,omitempty"`
+	OwnerResponse        *ConnectorOwnerResponse `json:"owner_response,omitempty"`
+	Channel              *ConnectorThingChannel  `json:"channel,omitempty"`
 }
 
 // ConnectorChannelID: A connector's own id of one of its conversations: stable for it, compared only with ids of the
@@ -6184,6 +6194,22 @@ type ConnectorThingGroup struct {
 	New   []string `json:"new"`
 }
 
+// ConnectorReleaseID: the original provider release identifier, kept as a string: leading zeroes and values larger
+// than a JavaScript integer are preserved.
+type ConnectorReleaseID string
+
+// String returns the ID as it is on the wire.
+func (v ConnectorReleaseID) String() string { return string(v) }
+
+// ConnectorReleaseEntity: A verified release identity. All four nonempty strings participate in identity; scope is
+// the provider namespace, workspace or service. Omit when unverified or ambiguous. Older hosts ignore it.
+type ConnectorReleaseEntity struct {
+	Platform string             `json:"platform"`
+	Site     string             `json:"site"`
+	Scope    string             `json:"scope"`
+	ID       ConnectorReleaseID `json:"id"`
+}
+
 // ConnectorThingParent: what the thing grew out of: kind inbox (an item's id), todo (a todo's id), session (a coding
 // Agent's <machine>/<session>) or agent (a personal Agent's <source>:<sessionKey>).
 type ConnectorThingParent struct {
@@ -6332,9 +6358,14 @@ type ConnectorArchiveChat struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	// The selection's kind rules match dm, group, bot, official (an official or service account) and system (the
-	// service's own notices); a source may report other kinds (mail, issue, pr…), which match no kind rule.
-	Kind  string `json:"kind"`
-	Topic bool   `json:"topic,omitempty"`
+	// service's own notices). A chat source should report one of these five; an empty or unrecognized kind from a chat
+	// source is treated as group by the hub (fail closed). A non-chat source may report other kinds (mail, issue, pr,
+	// subscription…), which match no kind rule and keep the pre-selection full archive.
+	Kind string `json:"kind"`
+	// The other side is a bot, an app or an AI agent (a dm with a bot, or a group that is only bots), whatever kind
+	// says. The daily-batch counterpart of ConnectorHistoryChat.bot; a source that cannot tell leaves it out.
+	Bot   bool `json:"bot,omitempty"`
+	Topic bool `json:"topic,omitempty"`
 	// The owner muted it (a source's automatic muting of large groups included).
 	Muted bool `json:"muted,omitempty"`
 	// The owner folded it away (a chat box, folded groups).
@@ -12151,6 +12182,7 @@ var newDef = map[string]func() any{
 	"ConnectorTag":                   func() any { return new(ConnectorTag) },
 	"ConnectorThingExtra":            func() any { return new(ConnectorThingExtra) },
 	"ConnectorThingGroup":            func() any { return new(ConnectorThingGroup) },
+	"ConnectorReleaseEntity":         func() any { return new(ConnectorReleaseEntity) },
 	"ConnectorThingParent":           func() any { return new(ConnectorThingParent) },
 	"ConnectorInboxReply":            func() any { return new(ConnectorInboxReply) },
 	"ConnectorInboxMention":          func() any { return new(ConnectorInboxMention) },
