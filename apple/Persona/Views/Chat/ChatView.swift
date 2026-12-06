@@ -7356,6 +7356,7 @@ struct Composer: View, Equatable {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if isMain, allowAdvisory(.pushHealth) {
+                TabBarNotice() // the first time the places are along the foot (#24480)
                 PushHealthNotice(group: key.group)
             }
             if allowAdvisory(.compaction) {
