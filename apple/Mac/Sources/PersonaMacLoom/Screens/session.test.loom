@@ -46,6 +46,14 @@ test "permission cards that need input or a supervisor holds open the web page i
     expectCall("hub.post", count: 0)
 }
 
+test "reads the ordinary items page, not the CLI export's strict page" {
+    set(params: ["mid": "laptop", "sid": "s-1"])
+    handle("appear")
+    advance(20)
+    expectCall("hub.get", args: ["/api/v1/sessions/laptop/s-1/items?turns=2&limit=80&lazy_images=1&fold_work=1"], count: 1)
+    expectCall("hub.get", args: ["/api/v1/sessions/laptop/s-1/items?strict=1&limit=80"], count: 0)
+}
+
 test "watches the open session's live items" {
     set(params: ["mid": "laptop", "sid": "s-1"])
     handle("appear")

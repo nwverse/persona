@@ -53,9 +53,7 @@
                 "text": "Running the tests now."
               }
             ],
-            "strict_read": true,
-            "from_seq": 0,
-            "to_seq": 3
+            "has_more": false
           },
           "delayMs": 2
         },
@@ -170,9 +168,7 @@
         {
           "value": {
             "items": [],
-            "strict_read": true,
-            "from_seq": 0,
-            "to_seq": 3
+            "has_more": false
           },
           "delayMs": 2
         },

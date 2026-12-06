@@ -30,7 +30,7 @@ on appear() {
     // live items reach hubEvent only for the session this connection watches; leaving the screen stops it
     hub.watch(params.mid, params.sid)
     try {
-        let r = await all(hub.get(base() + "/info"), hub.get(base() + "/items?strict=1&limit=80"), hub.get("/api/v1/interactions"))
+        let r = await all(hub.get(base() + "/info"), hub.get(base() + "/items?turns=2&limit=80&lazy_images=1&fold_work=1"), hub.get("/api/v1/interactions"))
         info = r[0]
         items = filter(r[1].items ?? [], it => bubble(it))
         cards = filter(r[2].interactions ?? [], c => ownCard(c))

@@ -19,7 +19,7 @@ func itemText(item) = item.text ?? ""
 func mine(item) = item.role == "user"
 func bubble(item) = item.kind == "text" && (item.role == "user" || item.role == "assistant") && trim(item.text ?? "") != ""
 
-func itemsPath() = "/api/v1/sessions/\(selected.machine_id)/\(selected.session_id)/items?strict=1&limit=80"
+func itemsPath() = "/api/v1/sessions/\(selected.machine_id)/\(selected.session_id)/items?turns=2&limit=80&lazy_images=1&fold_work=1"
 
 on appear() {
     try {

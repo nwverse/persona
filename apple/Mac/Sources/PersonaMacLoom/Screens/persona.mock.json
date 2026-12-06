@@ -45,33 +45,24 @@
                 "text": "What is on today?"
               },
               {
-                "id": "i2",
+                "id": "fold:i2",
                 "seq": 2,
                 "ts": "2026-12-06T09:00:02Z",
                 "role": "assistant",
-                "kind": "thinking",
-                "text": "Check the calendar."
-              },
-              {
-                "id": "i3",
-                "seq": 3,
-                "ts": "2026-12-06T09:00:03Z",
-                "role": "assistant",
-                "kind": "tool_use",
-                "tool_use_id": "tu1",
-                "tool_name": "calendar_events",
-                "tool_input": {
-                  "days": 1
+                "kind": "fold",
+                "fold": {
+                  "items": 3,
+                  "tools": 1,
+                  "thoughts": 1,
+                  "errors": 0,
+                  "tool_names": [
+                    "calendar_events"
+                  ],
+                  "until": "2026-12-06T09:00:04Z",
+                  "through_seq": 4,
+                  "through_id": "i4",
+                  "changes": []
                 }
-              },
-              {
-                "id": "i4",
-                "seq": 4,
-                "ts": "2026-12-06T09:00:04Z",
-                "role": "user",
-                "kind": "tool_result",
-                "tool_use_id": "tu1",
-                "text": "2 events"
               },
               {
                 "id": "i5",
@@ -82,18 +73,14 @@
                 "text": "Two meetings and one task waiting for you."
               }
             ],
-            "strict_read": true,
-            "from_seq": 0,
-            "to_seq": 5
+            "has_more": false
           },
           "delayMs": 5
         },
         {
           "value": {
             "items": [],
-            "strict_read": true,
-            "from_seq": 0,
-            "to_seq": 5
+            "has_more": false
           },
           "delayMs": 5
         }
