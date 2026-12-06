@@ -202,6 +202,9 @@ type superviseSignal struct {
 	// a persisted relay payload: once admitted, the existing queue owns delivery.
 	batchTo    string
 	batchUntil time.Time
+	// digestUrgency is the in-memory fail-open urgency verdict for an optional digest Notice. Empty means not judged;
+	// routine permits the window, immediate releases at once. It is deliberately not persisted or sent to briefings.
+	digestUrgency string
 	// Breaker: why the background supervisor's circuit breaker handed this signal once to the main conversation;
 	// digestEntry puts it above the entry in the digest's language (breakerNote).
 	Breaker *breakerFallback `json:"breaker,omitempty"`
@@ -398,6 +401,12 @@ func (g superviseSignal) custodyClass() custody.Class {
 // and an optional per-recipient batch, and its recipient's whole digest goes with it.
 func (g superviseSignal) immediate() bool { return g.custodyClass().AtOnce() }
 
+// digestAtOnce also covers a high-priority to-do marked by the enabled digest policy. The verdict is empty on the legacy
+// path, where this is exactly immediate().
+func (g superviseSignal) digestAtOnce() bool {
+	return g.immediate() || g.digestUrgency == supervisionUrgencyImmediate
+}
+
 type superviseBook struct {
 	routingMu  sync.RWMutex // moves and card creation exclude routing/delivery; ordinary deliveries may run concurrently
 	mu         sync.Mutex
@@ -439,6 +448,7 @@ type superviseBook struct {
 	legacyBackground map[string]bool
 	batchInterval    time.Duration        // last scheduled optional interval, to release it when disabled
 	told             map[string]time.Time // conversation → last accepted supervision message
+	todoTold         map[string]time.Time // conversation + to-do → last wake carrying that to-do's routine news (digest on)
 	timer            *time.Timer
 	timerAt          time.Time
 	lastOutageSince  time.Time      // monotonic outage-episode anchor for distinct recovery digest keys (#13158)
@@ -491,6 +501,9 @@ func (b *superviseBook) init() {
 	}
 	if b.batch == nil {
 		b.batch = map[string]time.Time{}
+	}
+	if b.todoTold == nil {
+		b.todoTold = map[string]time.Time{}
 	}
 	if b.taken == nil {
 		b.taken = map[string]string{}
@@ -1102,12 +1115,12 @@ func digestWait(now, last time.Time, pending []superviseSignal, p superviseTimin
 		if g.NotBefore.After(at) {
 			at = g.NotBefore
 		}
-		if !last.IsZero() && !g.immediate() {
+		if !last.IsZero() && !g.digestAtOnce() {
 			if next := last.Add(p.every); next.After(at) {
 				at = next
 			}
 		}
-		if !g.immediate() && g.batchUntil.After(at) {
+		if !g.digestAtOnce() && g.batchUntil.After(at) {
 			at = g.batchUntil // held for its recipient's routine cooldown (gateDigestBatches)
 		}
 		if due.IsZero() || at.Before(due) {
@@ -1335,13 +1348,20 @@ func (s *Service) scheduleDigestLocked(now time.Time) {
 	if b.stopped || s.runCtx().Err() != nil || !s.autoSupervisionOn(context.Background()) {
 		return // stopping, or automatic supervision messages are off: no digest is scheduled
 	}
-	batch := s.supervisionBatchInterval(context.Background())
+	policy := s.supervisionDigestPolicy(context.Background())
+	batch := policy.Batch
 	b.syncBatchInterval(batch)
 	list := make([]superviseSignal, 0, len(b.pending))
 	for _, g := range b.pending {
 		list = append(list, g)
 	}
-	wait, ok := digestWaitWithBatch(now, b.last, list, s.superviseTimings(), batch)
+	var wait time.Duration
+	var ok bool
+	if policy.Enabled {
+		wait, ok = digestWaitForPolicy(now, list, s.superviseTimings())
+	} else {
+		wait, ok = digestWaitWithBatch(now, b.last, list, s.superviseTimings(), batch)
+	}
 	if !ok {
 		return
 	}

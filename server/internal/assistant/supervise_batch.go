@@ -64,7 +64,7 @@ func supervisionBatchMinutesOf(v Settings) int {
 }
 
 func (s *Service) supervisionBatchInterval(ctx context.Context) time.Duration {
-	return time.Duration(supervisionBatchMinutesOf(s.settings(ctx))) * time.Minute
+	return s.supervisionDigestPolicy(ctx).Batch
 }
 
 // digestWaitWithBatch is digestWait while optional batching is off. With it on, recipient batch deadlines replace the
@@ -80,7 +80,7 @@ func digestWaitWithBatch(now, last time.Time, pending []superviseSignal, p super
 		if g.NotBefore.After(at) {
 			at = g.NotBefore
 		}
-		if batch > 0 && !g.immediate() && g.batchUntil.After(at) {
+		if batch > 0 && !g.digestAtOnce() && g.batchUntil.After(at) {
 			at = g.batchUntil
 		}
 		if due.IsZero() || at.Before(due) {
@@ -95,7 +95,7 @@ func digestWaitWithBatch(now, last time.Time, pending []superviseSignal, p super
 
 // supervisionBatchDeferred reports whether g stays pending while another recipient or an immediate signal is delivered.
 func supervisionBatchDeferred(g superviseSignal, now time.Time) bool {
-	return !g.immediate() && g.batchUntil.After(now.Add(time.Second))
+	return !g.digestAtOnce() && g.batchUntil.After(now.Add(time.Second))
 }
 
 // gateDigestBatches holds routine groups until their own recipient's deadline: with a batch interval, that interval
@@ -103,7 +103,13 @@ func supervisionBatchDeferred(g superviseSignal, now time.Time) bool {
 // the recipient (none recently: no wait). An immediate group also releases that recipient's previously held routine
 // signals, so a mixed digest is delivered whole. Returned groups still use the existing deliverDigest path, including
 // its busy-recipient relay queue.
+// gateDigestBatches is the legacy entry used by the existing focused tests and by callers that do not carry the new
+// policy. Production sends through gateDigestBatchesForPolicy.
 func (s *Service) gateDigestBatches(order []string, groups map[string][]superviseSignal, now time.Time, interval, cooldown time.Duration) []string {
+	return s.gateDigestBatchesLegacy(order, groups, now, interval, cooldown)
+}
+
+func (s *Service) gateDigestBatchesLegacy(order []string, groups map[string][]superviseSignal, now time.Time, interval, cooldown time.Duration) []string {
 	if interval <= 0 && cooldown <= 0 {
 		return order
 	}
