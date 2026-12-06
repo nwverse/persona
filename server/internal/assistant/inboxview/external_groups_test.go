@@ -313,3 +313,147 @@ func TestInboxGroupsHTTPReadOnlyNoContextTruncationAndConcurrentRace(t *testing.
 		}
 	}
 }
+
+func TestInboxGroupsSuppressesLarkDuplicatesRace(t *testing.T) {
+	ctx := t.Context()
+	svc := assistant.New(assistant.Options{Hub: groupTestHub{}, Modules: []modapi.Module{}})
+
+	at := time.Now().UTC().Truncate(time.Minute)
+	const firstLine = "@Alex Could you review https://github.com/org/repo/pull/88 today?"
+	const secondLine = "The release branch depends on this fix."
+	cliThing := connector.InboxThing{
+		Thread:  "cli-topic",
+		Kind:    assistant.KindMention,
+		Title:   "Project group",
+		Sender:  "Jamie",
+		Last:    "om_test_dup",
+		Preview: firstLine,
+		Context: "Preamble\n\nCurrent messages (new activity):\n[" + at.Format(time.RFC3339) + "] Jamie（@了我）: " + // i18n-ignore: stored source marker
+			firstLine + "\n" + secondLine + "\n\nBackground history (context only, not new requests):\nEarlier activity.",
+		At:       at,
+		Tier:     connector.TierAction,
+		CanReply: true,
+		Tags: []connector.Tag{
+			{Key: connector.TagChat, Value: "oc_test", Name: "Project group"},
+			{Key: connector.TagSender, Value: "ou_test", Name: "Jamie"},
+		},
+	}
+	larkxThing := connector.InboxThing{
+		Thread:   "5678",
+		Kind:     assistant.KindMention,
+		Title:    "Project group",
+		Sender:   "Jamie",
+		Last:     "1234",
+		Preview:  firstLine + "\n" + secondLine,
+		Context:  "Jamie: " + firstLine + "\n" + secondLine,
+		At:       at.Add(20 * time.Second),
+		Tier:     connector.TierAction,
+		CanReply: true,
+		Tags: []connector.Tag{
+			{Key: connector.TagChat, Value: "5678", Name: "Project group"},
+			{Key: connector.TagSender, Value: "9012", Name: "Jamie"},
+		},
+	}
+
+	// Step 1: only the paired duplicate mention exists; default min_items=2 must return 0 groups,
+	// and min_items=1 must count it once (keeping larkx, suppressing larkcli).
+	if err := svc.InboxCollected(ctx, w.InboxRound{
+		Epoch: "ep-lark-dup",
+		Seq:   1,
+		Round: w.RoundFull,
+		Sources: []w.InboxSource{
+			{ID: "larkcli", Name: "Lark CLI", Things: []connector.InboxThing{cliThing}},
+			{ID: "larkx", Name: "Lark", Things: []connector.InboxThing{larkxThing}},
+		},
+	}); err != nil {
+		t.Fatalf("InboxCollected step 1: %v", err)
+	}
+
+	getGroups := func(path string) (w.InboxExternalGroupsReply, error) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set(assistant.RoleHeader, "full")
+		svc.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			return w.InboxExternalGroupsReply{}, fmt.Errorf("GET %s returned %d: %s", path, rec.Code, rec.Body.String())
+		}
+		var reply w.InboxExternalGroupsReply
+		if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil {
+			return w.InboxExternalGroupsReply{}, fmt.Errorf("decode %s: %w", path, err)
+		}
+		return reply, nil
+	}
+
+	reply, err := getGroups("/api/v1/inbox/groups?sources=all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reply.Groups) != 0 {
+		t.Fatalf("duplicate lark mention should not form a 2-member group: %+v", reply.Groups)
+	}
+	single, err := getGroups("/api/v1/inbox/groups?sources=all&ref=" + url.QueryEscape("https://github.com/org/repo/pull/88"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(single.Groups) != 1 || single.Groups[0].Count != 1 || single.Groups[0].OpenCount != 1 || len(single.Groups[0].Members) != 1 {
+		t.Fatalf("expected 1 deduplicated member, got %+v", single.Groups)
+	}
+	if single.Groups[0].Members[0].Source != "larkx" {
+		t.Fatalf("expected surviving member from larkx, got %+v", single.Groups[0].Members[0])
+	}
+
+	// Step 2: add a distinct GitHub row referencing the same PR; concurrent reads under -race
+	// must report exactly 2 members (github + larkx), never 3.
+	if err := svc.InboxCollected(ctx, w.InboxRound{
+		Epoch: "ep-lark-dup",
+		Seq:   2,
+		Round: w.RoundFull,
+		Sources: []w.InboxSource{
+			{ID: "larkcli", Name: "Lark CLI", Things: []connector.InboxThing{cliThing}},
+			{ID: "larkx", Name: "Lark", Things: []connector.InboxThing{larkxThing}},
+			{
+				ID: "github", Name: "GitHub",
+				Things: []connector.InboxThing{{
+					Thread:  "org/repo#88",
+					Kind:    assistant.KindBot,
+					Title:   "PR #88 review requested",
+					Sender:  "github",
+					Preview: "Review requested on PR #88",
+					URL:     "https://github.com/org/repo/pull/88",
+					Last:    "gh-88",
+					At:      at.Add(30 * time.Second),
+				}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("InboxCollected step 2: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			reply, err := getGroups("/api/v1/inbox/groups?sources=all")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if len(reply.Groups) != 1 {
+				t.Errorf("expected 1 group, got %+v", reply.Groups)
+				return
+			}
+			g := reply.Groups[0]
+			if g.ExternalRef != "https://github.com/org/repo/pull/88" || g.Count != 2 || g.OpenCount != 2 || len(g.Members) != 2 {
+				t.Errorf("expected count=2 open_count=2 (github+larkx), got %+v", g)
+				return
+			}
+			for _, m := range g.Members {
+				if m.Source == "larkcli" {
+					t.Errorf("suppressed larkcli duplicate leaked into group members: %+v", g.Members)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}

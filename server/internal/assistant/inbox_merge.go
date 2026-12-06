@@ -458,8 +458,9 @@ func (s *Service) inboxMergeRoutes() {
 		cutoff, b := now.Add(-inboxKeepDone), &s.inbox
 		var rows []inboxview.GroupRow
 		b.mu.Lock()
+		dups := b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, q.AllSources()), q.AllSources())
 		for _, it := range b.items {
-			if it == nil || it.MergedInto != "" || inboxVisibilityWithMembersExcludedLocked(b, it, fullCfg.Visibility) {
+			if it == nil || it.MergedInto != "" || dups.hidden[it.ID] || inboxVisibilityWithMembersExcludedLocked(b, it, fullCfg.Visibility) {
 				continue
 			}
 			if (!q.AllSources() && it.Connector != nil) || (!it.open() && (!q.IncludeDone() || it.DoneAt.Before(cutoff))) {
