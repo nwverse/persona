@@ -1420,14 +1420,16 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (`views_wire.go`, with its `Host`; `Service.views` is the managed rulebooks' copies). The root keeps the pages'
   routines (`pages_routine.go`), which are the schedule's, and answers what the views ask of its settings, fleet, task
   plans and conversation history in `views_wire.go`, so the views name none of the root's types. Two neighbours in the
-  `cards_views` test shard are not views and stay in the root too: the approval cards' routing (`card_*.go`, who
-  answers an agent's permission card through custody, ask ladders, delegation and the to-dos' supervisors, which stay
-  with the to-do and supervision code, #19908) and the information categories (`info_*.go`, the exit and privacy
-  policy that 29 other root source files ask). The root's integration tests of the views stay in the root while they
-  build a `Service`, reading the views' state through its `hooks.go`; the 18 tests that need no root code (the page
-  events' budget, the page preview, the watch fixture's draws, the view replies' checks, the importance judge's
-  payload, answers and offline evaluation, the feed snapshot's memo) are the component's own, on a
-  `platformtest.FakeBase`.
+  `cards_views` test shard are not views and stay in the root too: the approval cards' routing (`card_*.go`, who answers
+  an agent's permission card through custody, ask ladders, delegation and the to-dos' supervisors) and the information
+  categories (`info_*.go`, the exit and privacy policy that 29 other root source files ask; the views ask it only for a
+  failure's wording, through their `Host`). With the card routing, the codemod's report gives the component's `Host` 128
+  of the Service's methods instead of 53, with the root's relay messages, tasks, to-dos and A2A tasks in their
+  signatures, and three methods the card files declare on the root's relay message would first have to become functions.
+  The root's integration tests of the views stay in the root while they build a `Service`, reading the views' state
+  through its `hooks.go`; the 19 tests that need no root code (the page events' budget, the page preview, the watch
+  fixture's draws, the view replies' checks, the importance judge's payload, answers and evaluation, offline and live
+  under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
