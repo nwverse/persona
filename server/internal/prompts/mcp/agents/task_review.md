@@ -1,13 +1,31 @@
-Review done_when. accepted: gate/checks per criterion; user_check: owner Pass. uncovered scope: needs_user or deferred_scope+follow_up_todo_id. Confirm findings. needs_user: headline/recommend/why_owner/options/cost_of_waiting. parked: reason/waiting_on/evidence; queryable: prefer read-only evidence.watch (kind: watch), else short timer. Non-main: accept/cancel only. persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Review done_when; user_check: Pass. Confirm findings. Uncovered: needs_user/deferred_scope+follow_up_todo_id. Queryable waits: read-only evidence.watch; else short timer. Non-main: accept/cancel.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
   "required": ["todo_id", "verdict"],
   "properties": {
+    "links": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "required": [
+          "label",
+          "url"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "todo_id": {
-      "type": "string",
-      "description": "task todo id"
+      "type": "string"
     },
     "verdict": {
       "type": "string",

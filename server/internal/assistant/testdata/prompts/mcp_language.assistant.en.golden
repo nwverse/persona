@@ -135,7 +135,7 @@
   },
   {
     "name": "notify_user",
-    "description": "Send a push; tapping opens this chat. By default only owner decisions, owner-subscribed scheduled/watch tasks, owner-requested one-time notices (`owner_quote`), and P0 ring; others stay silent in the App notification list. Under push grading/attention modes, hold non-P0 notices: no re-push or briefing entry; treat the user as not alerted.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Send a push notification (tapping opens this chat). By default only owner decisions, owner-subscribed scheduled/watch tasks, one-time owner-requested notices (with `owner_quote`), and P0 ring the phone; other notices stay silent in the App notification list. Under push grading or attention modes, non-P0 notices are held without re-pushing or adding to briefings; when held, treat the user as not alerted.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -1368,13 +1368,36 @@
   },
   {
     "name": "ask_escalate",
-    "description": "Give routed cards to the user when only they can decide: forms or secrets, outward messages in their name, spending, deletion, or decisions that are irreversible, visible to others, change a goal or revisit a prior decision. Use interaction_answer within your authority. Pass exactly one ID. With todo_id, the supervisor or main sends the task's waiting cards together and answers become task decisions. Main hears of a leader's escalation. With interaction_id, the current reviewer returns one card without a task. Add your reason and recommendation; avoid asking the user twice.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Hand routed cards to the owner only for owner-only decisions (secrets, spending, deletion, outward messages, irreversible or goal changes); otherwise use interaction_answer. Exactly one ID: todo_id (supervisor/main, all waiting cards), or interaction_id (reviewer, taskless card). Give reason/recommend; do not ask twice.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
         "reason"
       ],
       "properties": {
+        "links": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "required": [
+              "label",
+              "url"
+            ],
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "link": {
+          "type": "string",
+          "description": "Legacy URL"
+        },
         "todo_id": {
           "type": "string",
           "description": "task ID from the supervision message"
@@ -3409,7 +3432,7 @@
   },
   {
     "name": "task_review",
-    "description": "Review done_when. accepted: gate/checks per criterion; user_check: owner Pass. uncovered scope: needs_user or deferred_scope+follow_up_todo_id. Confirm findings. needs_user: headline/recommend/why_owner/options/cost_of_waiting. parked: reason/waiting_on/evidence; queryable: prefer read-only evidence.watch (kind: watch), else short timer. Non-main: accept/cancel only. persona-work references/task-review.md. If the deliverable is a proposal or recommendation, create an implementation child to-do under this task, or ask the owner with a decision card whether to implement it.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Review done_when; user_check: Pass. Confirm findings. Uncovered: needs_user/deferred_scope+follow_up_todo_id. Queryable waits: read-only evidence.watch; else short timer. Non-main: accept/cancel. If the deliverable is a proposal or recommendation, create an implementation child to-do under this task, or ask the owner with a decision card whether to implement it.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3417,9 +3440,27 @@
         "verdict"
       ],
       "properties": {
+        "links": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "required": [
+              "label",
+              "url"
+            ],
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            }
+          }
+        },
         "todo_id": {
-          "type": "string",
-          "description": "task todo id"
+          "type": "string"
         },
         "verdict": {
           "type": "string",
