@@ -51,7 +51,7 @@ import { directionTreeAwaitsHello } from "./direction-tree";
 import { configureMessageFeedback, resetMessageFeedback } from "./message-send";
 import { afterEvent, afterHello, graceUntil, isResumed, NO_CURSOR, RESTART_FAST_MS, retryDelay, shownConn, wsQuery, type Drop, type EventCursor } from "./reconnect";
 import { currentCountsHub, parseCountsView, readCountsViews, reduceCountsViews, writeCountsViews, type CountsViewEvent, type KeptCountsViews } from "./counts-view";
-import { noteNodeVersions } from "./thumb-epoch";
+import { forgetNodeVersions, noteNodeVersions } from "./thumb-epoch";
 
 export type Conn = "connecting" | "online" | "offline";
 
@@ -2637,6 +2637,7 @@ export function reset() {
   clearTimeout(handoffTimer);
   handoffTimer = undefined;
   Object.values(state.launches).forEach((launch) => releaseAttachments(launch.attachments));
+  forgetNodeVersions();
   writeCountsViews({});
   set({
     machines: [],

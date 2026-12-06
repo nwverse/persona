@@ -39,9 +39,19 @@ export function noteNodeVersions(machines: readonly Pick<Machine, "id" | "node_v
   }
   nodeVersions = next;
   try {
-    const json = JSON.stringify(saved);
-    if (localStorage.getItem(storageKey) !== json) localStorage.setItem(storageKey, json);
+    const json = next.size ? JSON.stringify(saved) : null;
+    if (localStorage.getItem(storageKey) === json) return;
+    if (json === null) localStorage.removeItem(storageKey);
+    else localStorage.setItem(storageKey, json);
   } catch { /* The current page can still use the versions in memory. */ }
+}
+
+export function forgetNodeVersions() {
+  // Keep pinned versions so reset leaves this page's existing thumbnail URLs stable.
+  nodeVersions = new Map();
+  try {
+    localStorage.removeItem(storageKey);
+  } catch { /* The in-memory versions have already been cleared. */ }
 }
 
 export function thumbEpoch(mid: string, stable: boolean): string {
