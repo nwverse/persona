@@ -96,7 +96,7 @@ function startupPreload(): Plugin {
   const compact = async (script: string) => (await transformWithEsbuild(script, "startup-inline.js", { minify: true, target: "es2022" })).code.trim();
   let startup: string[] | undefined; // the first screen's files, set by transformIndexHtml for the client page
   let screens: [string, string[]][] = []; // each language's first screen of the App (not the live screen)
-  let earlyFiles: string[] = [];
+  let earlyFiles: string[] = []; // the main conversation's early entry chunks and their static dependencies, set by transformIndexHtml
   let earlyCatalogs: [string, string][] = [];
   const idle = new Set<string>(); // the modules lazyPage loads at idle, found by transform
   let idleFiles: string[] = []; // their files beyond the first screen's, set by transformIndexHtml
