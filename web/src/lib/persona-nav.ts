@@ -79,6 +79,9 @@ export function routeAfterSwitch(route: Route): Route | null {
       return { name: "persona" };
     case "machine":
       return { name: "machines" };
+    // a computer's shell: the Terminal page opens the last one this browser used among the new assistant's computers
+    case "shell":
+      return route.mid ? { name: "shell" } : null;
     case "inbox":
       return route.id ? { name: "inbox" } : null;
     case "kb":
