@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,13 +35,52 @@ func (r *assistantShareResponseRecorder) SetAssistantShareAuthority(a devicewire
 	r.assistantAuth = &a
 }
 
+// assistantShareTemplate names a database migrated once per test binary (db.AllSets) for openAssistantShareTestDB to copy.
+var assistantShareTemplate struct {
+	sync.Mutex
+	name string
+}
+
+// openAssistantShareTestDB opens a database of the test's own: a copy of a template migrated once per binary
+// (dbtest.Copy), handed back emptied when the test ends (dbtest.Return). The tests seed fixed machines, sessions,
+// snapshots and request ids, so in the binary's shared database a second run (-count) met the first run's rows.
 func openAssistantShareTestDB(t *testing.T) *db.DB {
 	t.Helper()
-	dsn := os.Getenv(dbtest.Env)
-	if dsn == "" {
+	base := os.Getenv(dbtest.Env)
+	if base == "" {
 		t.Skip("test database is required")
 	}
-	store, err := db.Open(context.Background(), dsn, db.AllSets)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	assistantShareTemplate.Lock()
+	if assistantShareTemplate.name == "" {
+		url, err := dbtest.Template(ctx, base)
+		if err == nil {
+			var migrated *db.DB
+			if migrated, err = db.Open(ctx, url, db.AllSets); err == nil {
+				migrated.Close()
+				assistantShareTemplate.name = db.DatabaseName(url)
+			}
+		}
+		if err != nil {
+			assistantShareTemplate.Unlock()
+			t.Fatal(err)
+		}
+	}
+	template := assistantShareTemplate.name
+	assistantShareTemplate.Unlock()
+	url, err := dbtest.Copy(ctx, base, template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := dbtest.Return(ctx, base, url); err != nil {
+			t.Logf("dbtest: database not reused: %v", err)
+		}
+	})
+	store, err := db.Open(context.Background(), url, db.AllSets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,10 +410,10 @@ func TestAssistantShareIncludeFutureAcrossSegmentsMachinesAndArchivePause(t *tes
 		{ID: "a2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Segment 2 reply on new engine", TS: time.Unix(711, 0)},
 	})
 
-	d.opts.AssistantShareLoader = func(ctx context.Context, machine, session string) (AssistantConversationSnapshot, error) {
+	d.opts.assistantShareLoader = func(ctx context.Context, machine, session string) (assistantConversationSnapshot, error) {
 		rows1, err := store.ConversationItemsForShare(ctx, logicalMachine, logicalSession, "gen-s1", 0, 2)
 		if err != nil {
-			return AssistantConversationSnapshot{}, err
+			return assistantConversationSnapshot{}, err
 		}
 		items1 := make([]assistantshare.LedgerItem, 0, len(rows1))
 		for _, r := range rows1 {
@@ -391,7 +431,7 @@ func TestAssistantShareIncludeFutureAcrossSegmentsMachinesAndArchivePause(t *tes
 		if seg2Active {
 			rows2, err := store.ConversationItemsForShare(ctx, seg2Machine, seg2Session, "gen-s2", 0, 2)
 			if err != nil {
-				return AssistantConversationSnapshot{}, err
+				return assistantConversationSnapshot{}, err
 			}
 			items2 := make([]assistantshare.LedgerItem, 0, len(rows2))
 			for _, r := range rows2 {
@@ -403,7 +443,7 @@ func TestAssistantShareIncludeFutureAcrossSegmentsMachinesAndArchivePause(t *tes
 			WithOrigin("user").
 			WithLogicalState(epoch, 0, false, archived, true).
 			WithSegments(segs...)
-		return AssistantConversationSnapshot{
+		return assistantConversationSnapshot{
 			Input:            input,
 			ConversationRole: "direction",
 			Title:            "Cross-machine direction",
