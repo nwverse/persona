@@ -827,7 +827,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const compacting = session?.compaction?.state === "running";
   // Compaction can report a working session before there is a reply to show.
   const compactingOnly = compacting && !streaming;
-  const working = state === "working" || streaming || outgoing > 0 || awaiting;
+  // Claude Code took the newest message back (#24231): the turn is over the moment the mark arrives, whatever the
+  // session says. The hub's idle push comes on its own stream and can land after the items, and the chat must not
+  // keep "Thinking" over a message it no longer draws.
+  const withdrawnTail = useMemo(() => {
+    const last = live.items.findLast((it) => isUserInput(it) && !it.queued && !it.wake);
+    return Boolean(last?.withdrawn);
+  }, [live.items]);
+  const working = !withdrawnTail && (state === "working" || streaming || outgoing > 0 || awaiting);
   // An Agent idle past its prompt cache's lifetime with a large context (#18249): the line over the composer.
   const promptCache = !assistant && !working ? session?.prompt_cache : undefined;
   const promptCacheCold = usePromptCacheExpired(promptCache);
@@ -2305,7 +2312,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     backgroundRound || backgroundOnly ||
     Boolean(!streaming && outgoing === 0 && !awaiting && session && (session.background_working || session.background_waiting || viewOf(session).reason?.kind === "background"));
   backgroundEndedRef.current = backgroundEnded;
-  const foregroundWorking = (state === "working" && !backgroundEnded) || awaiting;
+  const foregroundWorking = !withdrawnTail && ((state === "working" && !backgroundEnded) || awaiting);
   const canStopForeground = !backgroundEnded && sessionCan(session, "interrupt");
 
   // the turn ended, and not necessarily by this stop
@@ -2956,7 +2963,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // A Persona chat on either route — the Persona tab's prop, or on the generic /s route the session's own assistant
   // flag — so the dock never repeats its foreground turn (#6230). Background work keeps the bar either way.
   const dockBarShown = !compactingOnly && (!(assistant || session?.assistant) || backgroundOnly);
-  const runningWorking = state === "working" || awaiting || streaming;
+  const runningWorking = !withdrawnTail && (state === "working" || awaiting || streaming);
   // The dock handles foreground feedback until the timed work capsule appears. A turn with no expandable work
   // can use that feedback without adding an empty row to the transcript.
   const dockTurnClock = Boolean(session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
@@ -3411,7 +3418,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const centrePills = inBarRow && wideRow;
   const running = session && dockBarShown ? (
     <Suspense fallback={null}>
-      <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} startedAt={runStart} clock={barClock.current} plain={assistant} step={step} background={!backgroundState || backgroundState.kind === "workflow" ? background : null} wait={wait} subtasks={subtasks} command={command} hideForegroundVerb={Boolean(dockTurnClock && clocks > 0)} onStop={canStopForeground ? interrupt : undefined} onShown={setBarShown} />
+      <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail} startedAt={runStart} clock={barClock.current} plain={assistant} step={step} background={!backgroundState || backgroundState.kind === "workflow" ? background : null} wait={wait} subtasks={subtasks} command={command} hideForegroundVerb={Boolean(dockTurnClock && clocks > 0)} onStop={canStopForeground ? interrupt : undefined} onShown={setBarShown} />
     </Suspense>
   ) : null;
   // at the top of the composer's card, as cindy's pending queue (#5327); a phone on its side keeps it to one line beside

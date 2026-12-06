@@ -210,3 +210,18 @@ describe("a message Claude Code took back before answering it (#24231)", () => {
     expect(restoredNotice()).toHaveLength(0);
   });
 });
+
+describe("the turn ends the moment the withdrawal arrives (#24231)", () => {
+  it("stops the thinking row before the hub's idle status lands", async () => {
+    const id = await sendAndEcho();
+    // the items say withdrawn while the session still says working: the two come on their own streams
+    transcript.items = [...earlier, message(id, { withdrawn: true })];
+    captured.session = { ...captured.session, state: "working", status: "working", state_since: new Date().toISOString() };
+    await render();
+    expect(bubbles().filter((b) => b.includes(WORDS))).toHaveLength(0);
+    expect(host.textContent).not.toContain(t("chat-runningstatusbar.thinking"));
+    expect(host.textContent).not.toContain(t("chat-runningstatusbar.done"));
+    expect(stopControl()).toBeNull();
+    expect(box().value).toBe(WORDS);
+  });
+});
