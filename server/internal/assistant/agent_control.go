@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -1180,6 +1181,9 @@ type queuedReportDeliveryKey struct{}
 // for: in the next Supervision message (a question, a block or a finish soon: they are urgent). A question with urgent
 // false is no signal: it goes into the queue of questions that can wait (later.go) when a briefing will list it.
 func (s *Service) reportToSupervisor(ctx context.Context, machine, session string, args json.RawMessage, now time.Time) (answer string, reportErr error) {
+	if err := codereview.RejectWorkerReviewSkip(args); err != nil {
+		return "", err
+	}
 	var a struct {
 		ReportID   string                       `json:"report_id"`
 		ReportedAt time.Time                    `json:"reported_at"`
@@ -1564,6 +1568,21 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	if !immediate && effectiveKind != upReportProgress && s.reportsMidTurn(ctx, machine, session) {
 		g.NotBefore = now.Add(reportStopHold) // it waits for its Agent's stop, to go out with it (releaseReportsLocked)
 	}
+	autoReviewSuffix := ""
+	if effectiveKind == upReportDone && current.Supervision != nil && current.Supervision.AutoReview != nil {
+		a := current.Supervision.AutoReview
+		fallback := codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration
+		if codereview.IsActivelyRunning(a.State, a.StartedAt, a.DeadlineAt, now.UTC(), fallback) {
+			until := a.DeadlineAt
+			if until.IsZero() {
+				until = a.StartedAt.Add(fallback)
+			}
+			if g.NotBefore.Before(until) {
+				g.NotBefore = until
+			}
+			autoReviewSuffix = codereview.FormatReportDoneSuffix(a.viewInput(t.ID, now.UTC()), fallback)
+		}
+	}
 	// Suppressing a wake must still allow the report to update the ledger and feed.
 	if !s.deliverReportingReport(ctx, t, g) && s.supervisionAllowed(ctx, g) && !s.reporterStopped(ctx, t.Origin) {
 		if queued, _ := ctx.Value(queuedReportDeliveryKey{}).(bool); queued && g.level() != supervisionInfo {
@@ -1613,7 +1632,7 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 		return "Noted for your supervisor: it reads it with its next supervision message. Go on with the work.", nil
 	}
 	return "Sent to your supervisor: it reads it within minutes and answers you by message. Don't wait idle for it if there is " +
-		"other work in the task; stop when you cannot go on.", nil
+		"other work in the task; stop when you cannot go on." + autoReviewSuffix, nil
 }
 
 // reportsMidTurn: the Agent that reports is in the middle of a turn, so the turn's end signal follows its report
