@@ -168,6 +168,16 @@ type ManagerStatus struct {
 	PendingRestart bool `json:"pending_restart"`
 }
 
+// TodoAnswerDelivery is EventTodoAnswerDelivery's params (#25289): how the way to its Agent ended for an owner's answer
+// the manager recorded and answered with delivered "pending". Ref is that answer's delivery_ref; Delivered is "yes"
+// (its Agent has it) or "none" (it did not reach its Agent: refused before anything was typed, or handed to the
+// to-do's supervisor). The hub settles the receipts of the app writes answered with Ref and tells their final
+// todo_send_state; telling it again changes nothing. Sent only to a hub whose Hello says TodoAnswerDelivery.
+type TodoAnswerDelivery struct {
+	Ref       string `json:"ref"`
+	Delivered string `json:"delivered"`
+}
+
 // BodyStream is where MethodHTTPStreamed's body comes from: the relay the hub holds with ID (devicewire.RelayPath
 // ?id=, only the manager the request is for may take it), which carries exactly Size bytes as a body stream
 // (bus.WriteBody) and then closes normally.
@@ -189,6 +199,8 @@ const (
 	MethodSnapshot     = "manager.snapshot"
 	EventBroadcast     = "ws.broadcast"   // one way
 	EventManagerStatus = "manager.status" // one way: ManagerStatus (live roster status, e.g. pending_restart)
+	// EventTodoAnswerDelivery is one way: TodoAnswerDelivery, a recorded answer's delivery settled.
+	EventTodoAnswerDelivery = "todo.answer_delivery"
 
 	// The hub calls the assistant (Handler).
 	MethodHTTP = "http.request" // HTTPRequest → HTTPResponse

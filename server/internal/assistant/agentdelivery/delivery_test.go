@@ -513,3 +513,13 @@ func TestReanswerFailureAndReplay(t *testing.T) {
 		})
 	}
 }
+
+// A recorded answer's receipt tells the hub "yes" once its Agent has it and "none" when it did not reach it; nothing
+// while it is pending (#25289).
+func TestAnswerDeliveredSaysHowARecordedAnswerWent(t *testing.T) {
+	for delivery, want := range map[string]string{"sent": "yes", "none": "none", "blocked": "none", "pending": "", "": "", "later": ""} {
+		if got, ok := agentdelivery.AnswerDelivered(delivery); got != want || ok != (want != "") {
+			t.Errorf("%q: %q %v, want %q", delivery, got, ok, want)
+		}
+	}
+}

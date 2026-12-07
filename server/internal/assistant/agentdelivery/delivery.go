@@ -134,3 +134,17 @@ func (r *Reservations) Do(key string, deliver func() error) (bool, error) {
 	completed = true
 	return true, nil
 }
+
+// AnswerDelivered is what a hub is told of a recorded answer whose receipt says delivery (#25289), as
+// assistantwire.TodoAnswerDelivery's Delivered: "yes" once its Agent has it (sent), "none" when it did not reach its
+// Agent (none: handed to the to-do's supervisor; blocked: refused before anything was typed); false while it is still
+// pending, or for a delivery it does not know.
+func AnswerDelivered(delivery string) (string, bool) {
+	switch delivery {
+	case "sent":
+		return "yes", true
+	case "none", "blocked":
+		return "none", true
+	}
+	return "", false
+}
