@@ -206,9 +206,16 @@ func TestReviewCodeReadonlyProviderCompatibilityAndPermissionRefusal(t *testing.
 			{Name: "other-rt", Agent: "paseo", Source: "paseo"},
 		},
 	}
+	now := time.Now()
 	stored := []StoredLauncher{
-		{ManagedLauncher: proto.ManagedLauncher{Kind: "api", API: "messages", Name: "managed-msg", BaseURL: "https://api.example.invalid", Model: "claude-opus-5-5"}},
-		{ManagedLauncher: proto.ManagedLauncher{Kind: "api", API: "responses", Name: "managed-resp", BaseURL: "https://api.example.invalid", Model: "gpt-5"}},
+		{
+			ManagedLauncher: proto.ManagedLauncher{Kind: "api", API: "messages", Name: "managed-msg", BaseURL: "https://api.example.invalid", Model: "claude-opus-5-5"},
+			GatewayCatalog:  &gatewayModelCatalog{SyncedAt: now, Models: []proto.ProviderModel{{ID: "claude-opus-5-5"}}},
+		},
+		{
+			ManagedLauncher: proto.ManagedLauncher{Kind: "api", API: "responses", Name: "managed-resp", BaseURL: "https://api.example.invalid", Model: "gpt-5"},
+			GatewayCatalog:  &gatewayModelCatalog{SyncedAt: now, Models: []proto.ProviderModel{{ID: "gpt-5"}}},
+		},
 		{ManagedLauncher: proto.ManagedLauncher{Kind: "launcher", Name: "managed-claude", Agent: "claude"}},
 	}
 	if err := h.Store().PutSetting(ctx, LaunchersManagedKey, stored); err != nil {
