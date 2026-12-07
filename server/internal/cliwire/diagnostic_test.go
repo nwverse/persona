@@ -25,6 +25,21 @@ func TestDiagnosticPrivacy(t *testing.T) {
 	}
 }
 
+func TestDiagnosticTypeValid(t *testing.T) {
+	for _, typ := range []DiagnosticType{
+		DiagnosticValidation, DiagnosticPermission, DiagnosticAuthentication, DiagnosticRateLimit, DiagnosticAPI,
+	} {
+		if !typ.Valid() {
+			t.Errorf("allowlisted type %q is invalid", typ)
+		}
+	}
+	for _, typ := range []DiagnosticType{"", "private", "VALIDATION"} {
+		if typ.Valid() {
+			t.Errorf("non-closed type %q is valid", typ)
+		}
+	}
+}
+
 func TestDiagnosticCodeBoundaries(t *testing.T) {
 	for _, tc := range []struct{ code, want string }{
 		{"1", "1"}, {"123456789012", "123456789012"}, {"", ""}, {"0", ""}, {"-1", ""}, {"1.5", ""}, {"1234567890123", ""}, {"private", ""}, {"１２３", ""},
