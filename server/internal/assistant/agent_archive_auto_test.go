@@ -72,6 +72,14 @@ func TestAutoArchivable(t *testing.T) {
 		{"the Claude desktop app's session, quiet in its sidebar", func(s *proto.Session) {
 			s.Agent, s.AgentSurface, s.Status, s.State = "claude", transcript.SurfaceDesktop, proto.StatusOffline, proto.StateOffline
 		}, doneLong, idle, false},
+		{"a Codex App thread, quiet in its sidebar", func(s *proto.Session) { // Persona-only, the app untouched (#25286)
+			s.Agent, s.SourceKind, s.AgentSurface = "codex", "codex_history", transcript.SurfaceDesktop
+			s.Status, s.State = proto.StatusOffline, proto.StateOffline
+		}, none, idle, true},
+		{"a Codex App thread the app still has open", func(s *proto.Session) {
+			s.Agent, s.SourceKind, s.AgentSurface = "codex", "codex_history", transcript.SurfaceDesktop
+			s.Status, s.State = proto.StatusIdle, proto.StateIdle
+		}, none, idle, false},
 		{"a command-line session", func(s *proto.Session) { s.Agent, s.AgentSurface = "claude", transcript.SurfaceCLI }, none, idle, true},
 		{"still open in a tab", func(s *proto.Session) { s.Status, s.PaneID = proto.StatusIdle, "w1:p1" }, none, idle, false},
 		{"a tab without a status", func(s *proto.Session) { s.PaneID = "w1:p1" }, none, idle, false},
@@ -238,7 +246,7 @@ func TestClosedSessionArchivesItself(t *testing.T) {
 	}
 }
 
-// The automatic archive of a Codex thread or a runtime session is Persona's alone: the tool is asked nothing when the
+// The automatic archive of a Codex thread (here the Codex App's) or a runtime session is Persona's alone: the tool is asked nothing when the
 // pass archives it, when a list comes in, nor when new activity or the user restores it. The user's own archive still
 // reaches the tool (#25036).
 func TestAutoArchiveLeavesOtherToolsAlone(t *testing.T) {
@@ -254,8 +262,9 @@ func TestAutoArchiveLeavesOtherToolsAlone(t *testing.T) {
 		nn := playNativeNode(ft, "mac")
 		old := time.Now().Add(-5 * 24 * time.Hour).UTC()
 		list := []proto.Session{
+			// A Codex App thread (#25286).
 			{MachineID: "mac", SessionID: "codex-thread", Agent: "codex", SourceKind: "codex_history", Title: "codex",
-				Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: old},
+				AgentSurface: transcript.SurfaceDesktop, Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: old},
 			{MachineID: "mac", SessionID: "agy-1", Agent: "agy", SourceKind: proto.SourceRuntime, Title: "agy",
 				Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: old},
 		}
