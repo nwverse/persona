@@ -36,6 +36,8 @@ func (r *reading) canonicalPlace() placement {
 	externalDone := external && f.ExternalRun.Status == assistantwire.TodoExternalRunStatusDone
 	externalSeen := externalDone && r.seenSince(f.ExternalRun.UpdatedAt)
 	switch {
+	case external && externalRunWaits(f):
+		section = "needs_you"
 	case external && externalRunActive(f):
 		section = "working"
 	case externalDone:
@@ -70,6 +72,22 @@ func (r *reading) canonicalPlace() placement {
 			}
 		}
 	}
+	if state.ExecutionState == "start_failed" && (f.Superseded || f.cancelledStart()) && section != "cancelled" {
+		at := r.completionTime()
+		p.Phase = assistantwire.TodoPhaseDone
+		p.Section = assistantwire.TodoListSectionDone
+		p.boardSection = "done"
+		p.Reason = assistantwire.TodoReasonSuperseded
+		p.Line = line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
+		if f.cancelledStart() { // its supervisor's cancellation wins over a covering to-do, as in outcome (#24264)
+			p.boardSection, p.Reason = "cancelled", assistantwire.TodoReasonCanceled
+			p.Line = line(assistantwire.TodoLineKeyCanceled, "reason", cancelNote(f))
+		}
+		p.Since = utc(at)
+		p.Seen = r.seenSince(at)
+		p.Asks = nil
+		return p
+	}
 	switch section {
 	case "waiting":
 		switch {
@@ -89,7 +107,11 @@ func (r *reading) canonicalPlace() placement {
 		}
 		p.Since, p.wake = p.wait.Since, p.wait.WakeAt
 	case "needs_you", "can_wait":
-		r.canonicalAttention(&p)
+		if external && externalRunWaits(f) {
+			r.externalRunAsk(&p)
+		} else {
+			r.canonicalAttention(&p)
+		}
 	case "working":
 		r.canonicalWork(&p)
 	case "pending_review":
@@ -114,6 +136,11 @@ func (r *reading) canonicalPlace() placement {
 		default:
 			p.Line = line(assistantwire.TodoLineKeyCompleted, "by", f.DoneBy)
 		}
+		// An unseen delivery reads as closed and unseen (row 6) for its first 24 hours. Then, or once seen, it is Done.
+		if state.Lifecycle == "delivered" && !p.Seen && r.now.Before(p.Since.Add(justFinishedFor)) {
+			p.Section, p.Reason = assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonClosedUnseen
+			p.NextChangeAt = p.Since.Add(justFinishedFor)
+		}
 	case "someday":
 		p.Line = line(assistantwire.TodoLineKeySomeday)
 		if until := f.SomedayUntil; until != nil && until.Before(somedayNoDate) {
@@ -121,6 +148,9 @@ func (r *reading) canonicalPlace() placement {
 			p.NextChangeAt = utc(p.back)
 		}
 	case "todo":
+		if state.ExecutionState == "queued" || !f.StartQueuedAt.IsZero() {
+			return r.queued(p)
+		}
 		if r.canonicalStepRollup(&p) {
 			return p
 		}
@@ -205,13 +235,37 @@ func (r *reading) completionTime() time.Time {
 func (r *reading) canonicalAttention(p *placement) {
 	f, state := r.f, r.f.Canonical
 	switch {
-	case state.Lifecycle == "delivered":
-		p.Reason = assistantwire.TodoReasonFinishedUnseen
-		p.Line, p.Since = line(assistantwire.TodoLineKeyFinished), utc(r.completionTime())
 	case state.ExecutionState == "start_failed":
 		at := r.completionTime()
+		if !r.now.Before(at.Add(failedStartFor)) {
+			var expired placement
+			if sp, ok := r.someday(); ok {
+				expired = sp
+				expired.boardSection = "someday"
+				if !expired.back.IsZero() {
+					expired.NextChangeAt = utc(expired.back)
+				}
+			} else {
+				expired = r.rest()
+				expired.boardSection = "todo"
+			}
+			expired.Steps = p.Steps
+			*p = expired
+			return
+		}
+		if r.supervised() {
+			p.Phase = assistantwire.TodoPhaseWorking
+			p.Section = assistantwire.TodoListSectionWorking
+			p.boardSection = "working"
+			p.Reason = assistantwire.TodoReasonPersonaWorking
+			p.Line, p.Since = line(assistantwire.TodoLineKeyFailedStart, "error", f.StartError), utc(at)
+			p.NextChangeAt = utc(at.Add(failedStartFor))
+			p.Asks = nil
+			return
+		}
 		p.Reason = assistantwire.TodoReasonFailedStart
 		p.Line, p.Since = line(assistantwire.TodoLineKeyFailedStart, "error", f.StartError), utc(at)
+		p.NextChangeAt = utc(at.Add(failedStartFor))
 		if f.Origin != "" {
 			p.Asks = []assistantwire.OwnerAsk{withRisk(assistantwire.OwnerAsk{ID: "todo:retry@" + listed(at),
 				Kind: assistantwire.OwnerAskKindRetry, Home: assistantwire.OwnerAskHomeTodo}, assistantwire.OwnerAskRiskSafe)}
@@ -243,8 +297,6 @@ func (r *reading) canonicalAttention(p *placement) {
 func (r *reading) canonicalWork(p *placement) {
 	f, state := r.f, r.f.Canonical
 	switch state.ExecutionState {
-	case "queued":
-		p.Reason, p.Line = assistantwire.TodoReasonStarting, line(assistantwire.TodoLineKeyStarting)
 	case "waiting_agent_input":
 		p.Reason, p.Line = assistantwire.TodoReasonPersonaWorking, line(assistantwire.TodoLineKeyPersonaWorking)
 	case "idle", "running":

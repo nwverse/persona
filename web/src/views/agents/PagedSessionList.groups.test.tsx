@@ -159,7 +159,7 @@ const heading = (section: HTMLElement) => section.querySelector<HTMLButtonElemen
 /** A section as its heading reads: its name, then how many of its sessions need the user (when any do), then its count. */
 const summary = (section: HTMLElement) => {
   const top = section.querySelector<HTMLElement>("[data-sidebar-group-heading]")!;
-  const needs = top.querySelector(".text-attention")?.firstChild?.textContent;
+  const needs = top.querySelector(".text-status-needs-ink")?.firstChild?.textContent;
   return [heading(section).textContent, needs, top.querySelector("span[aria-hidden]")!.textContent].filter(Boolean).join(" ");
 };
 const rowsIn = (section: HTMLElement) => [...section.querySelectorAll<HTMLElement>("[data-row]")].map((el) => el.dataset.row);
@@ -514,7 +514,11 @@ describe("a list by group whose first read fails", () => {
     await settle();
     expect(host.querySelector('[role="status"]')).toBeNull();
     const alerts = [...host.querySelectorAll('[role="alert"]')].map((el) => el.textContent);
-    expect(alerts).toEqual(["HTTP 500"]);
+    // the plain words in the red line, the error as it came under Original (#24539)
+    expect(alerts).toEqual([t("sidebar.agents_read_failed")]);
+    const original = [...host.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].find((b) => b.textContent?.includes(t("ui-disclosure.raw")))!;
+    await act(async () => original.click());
+    expect(host.querySelector("pre")?.textContent).toBe("HTTP 500");
     vi.mocked(api).mockImplementation(answer);
     const retry = [...host.querySelectorAll("button")].find((b) => b.textContent === t("sidebar.retry"))!;
     await act(async () => retry.click());

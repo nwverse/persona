@@ -26,6 +26,15 @@ import type {
   TaskGateRecord,
   TaskGateReply,
   TaskGatesReply,
+  TaskFromInboxInput,
+  TaskFromInboxReply,
+  TaskInboxBindingInput,
+  TaskInboxBindingReply,
+  TaskInboxFiling,
+  TaskInboxLinkInput,
+  TaskInboxLinkReply,
+  TaskInboxRebindInput,
+  TaskInboxUndo,
   TaskLinkInput,
   TaskLinkRecord,
   TaskLinkReply,
@@ -38,6 +47,7 @@ import type {
 } from "./types";
 import {
   CAPABILITY_TASKS_CONTRACTS,
+  CAPABILITY_TASKS_INBOX,
   CAPABILITY_TASKS_WRITE_ROUTES,
   CODE_ASSISTANT_OFFLINE,
   CODE_TASK_NOT_FOUND,
@@ -45,9 +55,13 @@ import {
   TASK_REVISION_HEADER,
 } from "./types";
 
+import type { TaskListApiFilter } from "./cache";
+
 export interface TasksListReadOptions {
   /** Target a specific manager via X-Persona-Manager; omit to follow the current scope. */
   manager?: string;
+  /** Optional server-side tab filter (`active` | `needs_you` | `closed`); older servers safely ignore it. */
+  filter?: TaskListApiFilter;
   limit?: number;
   cursor?: string;
   etag?: string;
@@ -140,6 +154,12 @@ function capabilityOfManager(
   return { canRead, canWrite, known: true };
 }
 
+/** The Inbox commands must be explicitly advertised by their target. */
+export function supportsTasksInbox({ features = [], roster, targetManager }: TasksCapabilityInput): boolean {
+  const entry = roster?.managers.find((m) => m.id === (targetManager ?? roster.default));
+  return entry ? entry.online && entry.tasks_inbox_v1 === true : features.includes(CAPABILITY_TASKS_INBOX);
+}
+
 /** Strict 404 predicate: only an authoritative `404 task_not_found` confirms a task was deleted or does not exist. */
 export function isTaskNotFoundError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 404 && err.code === CODE_TASK_NOT_FOUND;
@@ -166,6 +186,7 @@ function newOpId(prefix = "task"): string {
 
 export async function listTasks(opts: TasksListReadOptions = {}): Promise<TasksListReadResult> {
   const query: Record<string, string> = {};
+  if (opts.filter) query.filter = opts.filter;
   if (opts.limit !== undefined) query.limit = String(opts.limit);
   if (opts.cursor) query.cursor = opts.cursor;
   const headers: Record<string, string> = { ...(managerHeaders(opts.manager) ?? {}) };
@@ -498,6 +519,46 @@ export async function removeTaskLink(id: string, linkId: string, manager?: strin
     query: { id: linkId },
     headers: managerHeaders(manager),
   });
+}
+
+export function linkInboxItemsToTask(id: string, input: TaskInboxLinkInput, manager?: string): Promise<TaskInboxLinkReply> {
+  return api(`/tasks/${enc(id)}/inbox-items`, { method: "POST", json: input, headers: managerHeaders(manager) });
+}
+
+export function unlinkInboxItemFromTask(id: string, inboxId: string, manager?: string): Promise<void> {
+  return api(`/tasks/${enc(id)}/inbox-items/${enc(inboxId)}`, { method: "DELETE", headers: managerHeaders(manager) });
+}
+
+export function confirmInboxItemTaskLink(id: string, inboxId: string, manager?: string): Promise<TaskLinkReply> {
+  return api<TaskLinkReply>(`/tasks/${enc(id)}/inbox-items/${enc(inboxId)}/confirm`, {
+    method: "POST",
+    headers: managerHeaders(manager),
+  });
+}
+
+export function rebindInboxItemTaskLink(
+  id: string,
+  inboxId: string,
+  input: TaskInboxRebindInput,
+  manager?: string,
+): Promise<TaskLinkReply> {
+  return api<TaskLinkReply>(`/tasks/${enc(id)}/inbox-items/${enc(inboxId)}/rebind`, {
+    method: "POST",
+    json: input,
+    headers: managerHeaders(manager),
+  });
+}
+
+export function undoTaskInboxFiling(id: string, input: TaskInboxUndo, manager?: string): Promise<TaskInboxFiling> {
+  return api(`/tasks/${enc(id)}/inbox-items/undo`, { method: "POST", json: input, headers: managerHeaders(manager) });
+}
+
+export function createTaskFromInbox(input: TaskFromInboxInput, manager?: string): Promise<TaskFromInboxReply> {
+  return api("/tasks/from-inbox", { method: "POST", json: input, headers: managerHeaders(manager) });
+}
+
+export function bindInboxEntityToTask(id: string, input: TaskInboxBindingInput, manager?: string): Promise<TaskInboxBindingReply> {
+  return api(`/tasks/${enc(id)}/inbox-entity-binding`, { method: "POST", json: input, headers: managerHeaders(manager) });
 }
 
 // ── External run & agent bindings ────────────────────────────────────────────

@@ -595,6 +595,11 @@ nonisolated enum Theme {
         static let presentationRoomy: CGFloat = 700
         static let presentationWide: CGFloat = 1100
         static let presentationShare: CGFloat = 0.84
+        /// The most of the page a pinned card takes open under its conversation's top bar (#23000); more scrolls in it.
+        static let pinnedCardShare: CGFloat = 0.6
+        /// A pinned card's title and status column beside its counts (#23000), scaled with the text: "While you were
+        /// away" in two lines, so four counts keep their labels whole on an iPhone.
+        static let pinnedCardLead: CGFloat = 92
         /// The square a new avatar is cropped in (Settings › Appearance › Avatar › New from Photo): no wider than this,
         /// narrower when the sheet is.
         static let avatarCrop: CGFloat = 320
@@ -1226,6 +1231,9 @@ nonisolated enum Theme {
         /// more, so the names fit in every language (「メッセージ」 at the least scale).
         static let tabBarItemWidth: CGFloat = 56
         static let tabBarItemHeight: CGFloat = 56
+        /// The phone's tab bar along the foot (#24480, `ShellTabBar`): the row of symbols, with the home indicator's
+        /// room under it. A tap target tall and a little more, so a symbol is never against the screen's edge.
+        static let tabBarHeight: CGFloat = 52
         /// iPhone Duo's side column, where the system puts its bars down the side (both displays: an 84 pt safe-area
         /// inset): the strip at the screen's edge the system's bars keep clear of. The status bar is centred on the rest of
         /// the column (its clock 49 pt from the edge on both displays), and so is the side tab bar.
@@ -1301,7 +1309,7 @@ nonisolated enum Theme {
 }
 
 extension AgentState {
-    var label: String {
+    nonisolated var label: String {
         switch self {
         case .needsYou: StateName.needsYou.text
         case .working: StateName.working.text

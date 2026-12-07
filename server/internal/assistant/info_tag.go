@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,12 +25,11 @@ import (
 // takes one away. The categories only grow otherwise.
 
 const (
-	// purposeInfoTag is the model use that tags: Sorting's model, always (models.go).
-	purposeInfoTag = "info.tag"
 	// infoTagTurnText bounds how much of a turn (what the user said, then the reply) is tagged.
 	infoTagTurnText = 1000
-	// infoTagTurnTimeout bounds tagging a turn after it ended; a text leaving Persona is tagged with a tighter one.
-	infoTagTurnTimeout = 30 * time.Second
+	// Completed-turn tagging is asynchronous, so a slow model stream has time to finish without delaying the user.
+	// Interactive classification and the outbound privacy send gate keep their own deadlines.
+	infoTagTurnTimeout = time.Minute
 	infoTagCacheMax    = 4000
 	// infoCategoryStoreTimeout bounds reading or writing one object's categories.
 	infoCategoryStoreTimeout = 5 * time.Second
@@ -123,54 +123,51 @@ func (s *Service) tagConversation(ctx context.Context, sid string, cats []string
 	return st.AddInfoCategories(wctx, db.InfoCategoryConversation, sid, cats, by, model)
 }
 
-// infoTagTurnSettled tags the turn of assistant conversation machine/sid that just ended and stayed still: what the
-// user said and the reply, its first infoTagTurnText characters. A turn that cannot be read or tagged leaves the
-// conversation's categories as they were; a meeting's batch is no turn here (turnEnded).
+// infoTagTurnSettled tags the turn of assistant conversation machine/sid that just ended and stayed still, unless a
+// send already tagged it (infoTagLatest, shared through infotagwait); a meeting's batch is no turn here (turnEnded).
 func (s *Service) infoTagTurnSettled(ctx context.Context, machine, sid string) {
-	waiting := true // until the turn is tagged, or found to be none to tag
-	defer func() {
-		if !waiting {
-			s.infoTagWaiting.set(sid, false)
+	s.infoTagWaiting.Resolve(ctx, sid, infoTagTurnTimeout+infoCategoryStoreTimeout, s.infoTagLatest(machine, sid, infoTagTurnTimeout))
+}
+
+// infoTagLatest tags the latest turn of assistant conversation machine/sid within timeout: what the user said and the
+// reply, its first infoTagTurnText characters. It reports whether nothing is left to tag; a turn that cannot be read
+// or tagged, or a newer one at work, leaves the conversation's categories as they were and the conversation waiting.
+func (s *Service) infoTagLatest(machine, sid string, timeout time.Duration) func(context.Context) bool {
+	return func(ctx context.Context) bool {
+		if _, durable := s.store().(infoCategoryStore); !durable {
+			return true
 		}
-	}()
-	if _, durable := s.store().(infoCategoryStore); !durable {
-		waiting = false
-		return
+		sess, ok := s.decoratedSession(machine, sid)
+		if !ok {
+			sess, ok = s.session(ctx, machine, sid)
+		}
+		if !ok || !sess.Assistant || sess.Starting {
+			return !(ok && sess.Assistant) // a conversation still starting is tagged at its turn's end
+		}
+		if sess.Status == proto.StatusWorking {
+			return false // a newer turn: tagged when it ends
+		}
+		ask, answer, err := s.lastTurnOf(ctx, machine, sid)
+		if err != nil {
+			return false
+		}
+		text := infoTagTurn(ask, answer)
+		if text == "" {
+			return true
+		}
+		cats, err := s.infoTag(ctx, text, s.infoTagFocus(ctx, spaceOf(sess)), timeout)
+		if err != nil && !modelUnconfigured(err) {
+			s.logf("info tag %s: %v", sid, infoTagFailure(err))
+			return false
+		}
+		if err == nil {
+			if err := s.keepTurnTags(ctx, sid, cats); err != nil {
+				s.logf("info categories: tag %s: %v", sid, err)
+				return false
+			}
+		}
+		return true
 	}
-	sess, ok := s.decoratedSession(machine, sid)
-	if !ok {
-		sess, ok = s.session(ctx, machine, sid)
-	}
-	if !ok || !sess.Assistant || sess.Starting {
-		waiting = ok && sess.Assistant // a conversation still starting is tagged at its turn's end
-		return
-	}
-	if sess.Status == proto.StatusWorking {
-		return // a newer turn: tagged when it ends
-	}
-	ask, answer, err := s.lastTurnOf(ctx, machine, sid)
-	if err != nil {
-		return
-	}
-	text := infoTagTurn(ask, answer)
-	if text == "" {
-		waiting = false
-		return
-	}
-	cats, err := s.infoTag(ctx, text, s.infoTagFocus(ctx, spaceOf(sess)), infoTagTurnTimeout)
-	if modelUnconfigured(err) {
-		waiting = false
-		return
-	}
-	if err != nil {
-		s.logf("info tag %s: %v", sid, infoTagFailure(err))
-		return
-	}
-	if err := s.keepTurnTags(ctx, sid, cats); err != nil {
-		s.logf("info categories: tag %s: %v", sid, err)
-		return
-	}
-	waiting = false
 }
 
 // keepTurnTags keeps what the model tagged of a turn of conversation sid: its categories, or that it was tagged with
@@ -229,7 +226,7 @@ func infoTagFailure(err error) string {
 // is tagged once.
 func (s *Service) infoTag(ctx context.Context, text string, focus []string, timeout time.Duration) ([]string, error) {
 	focus, _ = normalCategories(focus)
-	fp, err := s.modelFingerprint(ctx, purposeInfoTag)
+	fp, err := s.models().ModelFingerprint(ctx, models.PurposeInfoTag)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +235,7 @@ func (s *Service) infoTag(ctx context.Context, text string, focus []string, time
 		return cats, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
-	cats, err := tagInfoWith(cctx, s.purposeModel(purposeInfoTag), text, focus)
+	cats, err := tagInfoWith(cctx, s.models().PurposeModel(models.PurposeInfoTag), text, focus)
 	cancel()
 	if err != nil {
 		return nil, err

@@ -1,8 +1,9 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
@@ -20,22 +21,6 @@ func selfSupervisionEnv(t *testing.T, input proto.Item) *routeEnv {
 	e.f.items = []proto.Item{input}
 	e.f.mu.Unlock()
 	return e
-}
-
-func ownerInput() proto.Item {
-	return proto.Item{ID: "owner-input", Role: "user", Kind: proto.KindText, Text: "Which Go does this machine use?", ClientMsgID: "client-1"}
-}
-
-func supervisionInput() proto.Item {
-	return proto.Item{ID: "supervision-input", Role: "user", Kind: proto.KindText, Text: "Supervision round",
-		Source: &proto.MessageSource{Kind: proto.SourceSupervision}}
-}
-
-func selfPermission(id, session string) proto.Interaction {
-	ix := askPermission(id, session)
-	ix.MachineID = "server"
-	ix.ToolInput = json.RawMessage(`{"command":"command -v go && go version"}`)
-	return ix
 }
 
 // #18719, #20947: a supervising conversation's own ordinary approval, raised in a turn the owner started,
@@ -85,9 +70,10 @@ func TestSupervisorOwnPermissionReturnsToAppAfterHold(t *testing.T) {
 	ix := selfPermission("ix_self_background", "conv1")
 	done := e.raise(ix)
 	waitFor(t, "reviewer relay", func() bool { return hasRelayFrom(e.s, "bg1", cardAgentPermission, "interaction_id="+ix.ID) })
-	if !e.lastShown(ix.ID).Delegating {
-		t.Fatal("a background round's approval skipped its reviewer")
-	}
+	waitFor(t, "a background round's approval shown as delegating", func() bool {
+		shown, ok := e.shown(ix.ID)
+		return ok && shown.Delegating
+	})
 	// Well before it expires, past the hold (half of the card's time at most, askHoldFor at most).
 	e.s.askTick(ix.ExpiresAt.Add(-time.Minute))
 	shown := e.lastShown(ix.ID)

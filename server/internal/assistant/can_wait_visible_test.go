@@ -28,7 +28,7 @@ func TestCanWaitDecisionVisibleWithoutPushWithOrWithoutBriefing(t *testing.T) {
 		list := []listedTodo{{Todo: listed, Ask: &ask}}
 		for _, v2 := range []bool{false, true} {
 			cfg := s.settings(t.Context())
-			cfg.TodosV2 = boolPtr(v2)
+			cfg.TodosV2 = new(v2)
 			p := s.projectTodoRows(t.Context(), list, time.Now(), nil, cfg, false)
 			if p.err != nil {
 				t.Fatal(p.err)

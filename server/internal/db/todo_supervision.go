@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // ErrTodoRepositoryRevision means delivery must be checked against the current repository links.
@@ -66,11 +67,16 @@ type TodoSupervisionRow struct {
 // TodoCriterion is the latest report or check of one done_when entry. At and By
 // are absent for an entry nobody has checked; a report never accepts the task.
 type TodoCriterion struct {
-	Criterion string     `json:"criterion"`
-	State     string     `json:"state"` // pending, met, not_met
-	Evidence  string     `json:"evidence,omitempty"`
-	At        *time.Time `json:"at,omitempty"`
-	By        string     `json:"by,omitempty"` // agent:<machine>/<session>, supervisor:<conversation>, judge
+	EvidenceAt    *time.Time                        `json:"evidence_at,omitempty"`
+	ReturnReason  string                            `json:"return_reason,omitempty"`
+	ReturnPending bool                              `json:"return_pending,omitempty"`
+	Review        *assistantwire.CriterionReview    `json:"review,omitempty"`
+	Artifacts     []assistantwire.CriterionArtifact `json:"artifacts,omitempty"`
+	Criterion     string                            `json:"criterion"`
+	State         string                            `json:"state"` // pending, met, not_met
+	Evidence      string                            `json:"evidence,omitempty"`
+	At            *time.Time                        `json:"at,omitempty"`
+	By            string                            `json:"by,omitempty"` // agent:<machine>/<session>, supervisor:<conversation>, judge
 }
 
 // AlignTodoCriteria keeps the text and order of done_when authoritative. Reordered
@@ -87,6 +93,12 @@ func AlignTodoCriteria(doneWhen []string, criteria []TodoCriterion) []TodoCriter
 		if !ok || c.State != "pending" && c.State != "met" && c.State != "not_met" {
 			c = TodoCriterion{Criterion: text, State: "pending"}
 		}
+		if c.EvidenceAt != nil {
+			at := *c.EvidenceAt
+			c.EvidenceAt = &at
+		}
+		c.Review = nil // a read-only action projection is never persisted as authority
+		c.Artifacts = slices.Clone(c.Artifacts)
 		if c.At != nil {
 			at := *c.At
 			c.At = &at
@@ -169,6 +181,17 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 				answer = edit.record.AskID // the supervisor's ledger can explicitly supersede the observed wait
 			}
 		}
+		if answer != "" && edit.record.AskID == "" {
+			live, checkErr := liveDecisionAsk(ctx, tx, d.settingsTable(), edit.row, edit.record.Lifecycle, answer, true)
+			if checkErr != nil {
+				return checkErr
+			}
+			if live {
+				// Execution moved on with a handoff while this owner decision stayed open. The ledger change below
+				// answers that exact decision; don't require the transient execution axis still to carry its ask.
+				answer = ""
+			}
+		}
 		if err := edit.write(ctx, tx, change, answer, TodoStateProjection{Todo: edit.row.Legacy, Supervision: &r}); err != nil {
 			return err
 		}
@@ -191,6 +214,15 @@ func (d *DB) CheckTodoAsk(ctx context.Context, id, ask string) error {
 		return err
 	}
 	_, err = edit.observed.Transition(TodoStateRecord{}, ask)
+	if errors.Is(err, ErrTodoStateConflict) && edit.record.AskID == "" {
+		live, checkErr := liveDecisionAsk(ctx, d.pool, d.settingsTable(), edit.row, edit.record.Lifecycle, ask, false)
+		if checkErr != nil {
+			return checkErr
+		}
+		if live {
+			return nil
+		}
+	}
 	return err
 }
 
@@ -339,6 +371,11 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 		return nil, false, err
 	}
 	if expected.OwnerPassAt != nil {
+		// Acceptance belongs to the round that asked for it. Closing and reopening
+		// starts another round even when the old ask remains in settings.
+		if cur.ReopenedAt != nil && cur.ReopenedAt.After(*expected.OwnerPassAt) {
+			return nil, false, ErrTodoStateConflict
+		}
 		var raw json.RawMessage
 		if err := tx.QueryRow(ctx, `SELECT value->$1::text FROM settings
 			WHERE key = 'assistant.acceptance' FOR UPDATE`, id).Scan(&raw); err != nil {

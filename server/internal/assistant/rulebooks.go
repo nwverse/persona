@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/factbooks"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -161,7 +162,7 @@ func (s *Service) rulebookEntries(ctx context.Context, slug string, personal boo
 
 // rulebookActive says whether e is one of the rulebook's active rules at now: active in the ledger and not expired.
 func rulebookActive(e proto.AssistantEntry, now time.Time) bool {
-	return e.Status == "active" && (e.ExpiresAt == nil || now.Before(*e.ExpiresAt))
+	return e.Status == "active" && (e.ExpiresAt.IsZero() || now.Before(e.ExpiresAt))
 }
 
 // RenderRulebook renders cfg's entries at now, deterministically: the active rules by group in cfg.Groups' order (the
@@ -216,11 +217,11 @@ func RenderRulebook(cfg assistantwire.RulebookConfig, entries []proto.AssistantE
 			heading = g
 		}
 		fmt.Fprintf(&b, "- %s\n", oneLine(cmp.Or(strings.TrimSpace(e.Rule.CompactText), e.Text)))
-		if e.ExpiresAt != nil && e.ExpiresAt.Sub(now) <= rulebookExpiringSoon {
-			out.ExpiringSoon = append(out.ExpiringSoon, e.ID)
+		if !e.ExpiresAt.IsZero() && e.ExpiresAt.Sub(now) <= rulebookExpiringSoon {
+			out.ExpiringSoon = append(out.ExpiringSoon, string(e.ID))
 		}
 		if e.Rule.ReviewBy != "" && e.Rule.ReviewBy <= today {
-			out.ReviewDue = append(out.ReviewDue, e.ID)
+			out.ReviewDue = append(out.ReviewDue, string(e.ID))
 		}
 	}
 	out.ActiveMarkdown = b.String()
@@ -295,5 +296,51 @@ func (s *Service) setRulebooks(ctx context.Context, raw json.RawMessage) (*ownCh
 		s.settingsChanged(ctx)
 		s.rulebookViewsChanged(ctx) // a target, a computer or the order may be new: the copies follow (rulebook_materialize.go)
 		return i18n.T(s.lang(ctx), "assistant-settings_tool.rulebooks_saved", i18n.Args{"value": slugs(s.lang(ctx), value)}), nil
+	}}, nil
+}
+
+// LoadFactbooks are the managed factbooks the owner set up (assistant.factbooks), each valid one in the order saved.
+// The pure configuration policy lives in internal/assistant/factbooks.
+func (s *Service) LoadFactbooks(ctx context.Context) []assistantwire.FactbookConfig {
+	if s.storeFn.Load() == nil {
+		return []assistantwire.FactbookConfig{}
+	}
+	out := []assistantwire.FactbookConfig{}
+	for _, c := range s.settings(ctx).Factbooks {
+		if factbooks.ValidateConfig(c) == nil {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// getFactbooks is assistant.factbooks as saved, a JSON list.
+func (s *Service) getFactbooks(ctx context.Context) (string, error) {
+	raw, err := json.Marshal(s.LoadFactbooks(ctx))
+	return "now: " + string(raw) + "\n", err
+}
+
+// setFactbooks saves assistant.factbooks: the whole list, strict-decoded and checked by the factbooks component; []
+// removes them. The approval card and the settings write stay in the root Service machinery.
+func (s *Service) setFactbooks(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	value, err := factbooks.ParseConfigs(raw)
+	if err != nil {
+		return nil, factbooks.BadSettingsError(err)
+	}
+	before := s.LoadFactbooks(ctx)
+	if factbooks.SameConfigs(before, value) || len(before) == 0 && len(value) == 0 {
+		return &ownChange{summary: factbooks.UnchangedSummary(s.lang(ctx))}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	return &ownChange{cardText: func(l i18n.Lang) string {
+		return factbooks.ChangeCardText(l, before, value)
+	}, apply: func(ctx context.Context) (string, error) {
+		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Factbooks = value; return nil }); err != nil {
+			return "", err
+		}
+		s.settingsChanged(ctx)
+		return factbooks.SavedMessage(s.lang(ctx), value), nil
 	}}, nil
 }

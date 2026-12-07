@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -111,7 +112,7 @@ func heldShownOf(op db.HeldOperation) db.HeldOperation {
 	}
 	_ = json.Unmarshal(op.Call, &c)
 	if c.Caller != nil && c.Caller.CredentialID != "" {
-		op.CredentialID = c.Caller.CredentialID
+		op.CredentialID = string(c.Caller.CredentialID)
 	} else if c.Principal != nil {
 		op.CredentialID = c.Principal.ID
 	}
@@ -663,7 +664,7 @@ func heldSend(machine, sid, id, text string) devicewire.NodeCall {
 	params, _ := json.Marshal(map[string]any{"session_id": sid, "client_msg_id": id, "text": text})
 	return devicewire.NodeCall{MachineID: machine, Method: "session.send", Params: params, TimeoutMS: 2000, Request: "r-" + id,
 		Caller:     &devicewire.Caller{Kind: "device", CredentialID: "phone"},
-		Submission: &devicewire.Submission{ID: "sub-" + id, Kind: "human_input", OriginalText: text},
+		Submission: &devicewire.Submission{ID: devicewire.SubmissionID("sub-" + id), Kind: devicewire.SubmissionKindHumanInput, OriginalText: text},
 		Authority:  &devicewire.ShareAuthority{Issuer: "hub", Machine: machine, Generation: "g1"},
 		Hold:       &devicewire.Hold{Lang: "en"}}
 }
@@ -703,7 +704,7 @@ func TestHeldWhenTheComputerIsAway(t *testing.T) {
 	got := heldAnswerOf(t, out, err)
 	want := proto.UndeliveredMessage{ID: "m1", Text: "hello", At: got.At, State: proto.UndeliveredWaiting, Computer: "Studio Mac",
 		Error: "Will send when Studio Mac is back"}
-	if got != want || got.At.IsZero() {
+	if !reflect.DeepEqual(got, want) || got.At.IsZero() {
 		t.Fatalf("held = %+v, want %+v", got, want)
 	}
 	rows := st.all()
@@ -723,7 +724,7 @@ func TestHeldWhenTheComputerIsAway(t *testing.T) {
 			t.Errorf("the stored call keeps %s: %s", k, rows[0].Call)
 		}
 	}
-	if list := d.HeldMessages("mac", i18n.En)["s1"]; len(list) != 1 || list[0] != want {
+	if list := d.HeldMessages("mac", i18n.En)["s1"]; len(list) != 1 || !reflect.DeepEqual(list[0], want) {
 		t.Fatalf("the row shows %+v", list)
 	}
 	eventually(t, 2*time.Second, "the rows republished", func() bool { return pub.count("mac") > 0 })
@@ -823,7 +824,7 @@ func TestHeldMessagesFromSignedOutDeviceAreDeleteOnly(t *testing.T) {
 
 			for _, id := range []string{"signed-out", "other-device"} {
 				p := heldSend("mac", "s1", id, id)
-				p.Caller.CredentialID = id
+				p.Caller.CredentialID = devicewire.CredentialID(id)
 				out, err := d.Call(ctx, p)
 				if row := heldAnswerOf(t, out, err); row.State != proto.UndeliveredWaiting {
 					t.Fatalf("initial row: %+v", row)

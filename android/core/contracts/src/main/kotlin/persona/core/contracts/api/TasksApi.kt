@@ -6,6 +6,8 @@ import persona.core.contracts.PushInterceptsResponse
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.generated.TodoCounts
+import persona.core.contracts.generated.TodoSharedBlocker
 
 /** A confirmed card-scoped dismissal, retaining the token required for a lightweight Undo. */
 data class MessageDraftDismissal(val item: FeedItem, val dismissalId: String)
@@ -18,13 +20,27 @@ fun interface FeedPageReader {
     suspend fun read(since: String?, cursor: String?): FeedResponse
 }
 
+/** The default To-dos window and the Hub's projections for the complete list. */
+data class TodoListSnapshot(
+    val todos: List<Todo>,
+    val counts: TodoCounts? = null,
+    val sharedBlockers: List<TodoSharedBlocker> = emptyList(),
+    val closedCursors: List<TodoHistoryCursor> = emptyList(),
+)
+
+/** An opaque continuation belongs to the manager whose list supplied it. */
+data class TodoHistoryCursor(val manager: String?, val cursor: String)
+
+/** A page can contain open rows that already appeared in the default window. */
+data class TodoHistoryPage(val todos: List<Todo>, val nextCursor: String? = null)
+
 /** The capability disappeared before a launcher-specific Retry; never turn it into a plain Retry. */
 class LauncherRetryUnsupportedException : UnsupportedOperationException("Launcher retry unavailable")
 
 /** Tasks dispatched from an assistant conversation (docs/assistant/unified-entry.md; docs/protocol/protocol.md "Tasks and the chat feed"). */
 interface TasksApi {
-    /** Low-distraction mode and today's held pushes; demo/older test hubs keep the entry hidden. */
-    suspend fun lnMode(): LnModeResponse = LnModeResponse(false)
+    /** Low-distraction mode as reported by the hub; null when there is no answer. */
+    suspend fun lnMode(): LnModeResponse? = null
     suspend fun pushIntercepts(): PushInterceptsResponse = PushInterceptsResponse(emptyList())
     /** Exact metadata for a bound agent, independent of the Agents list filter and page. */
     suspend fun taskAgent(key: persona.core.contracts.SessionKey): persona.core.contracts.Session? = null
@@ -36,13 +52,52 @@ interface TasksApi {
      */
     suspend fun sessionChanges(since: String?): SessionChanges? = null
     suspend fun todos(): List<Todo>
+    suspend fun todoList(): TodoListSnapshot = TodoListSnapshot(todos())
+    suspend fun todoHistory(cursor: TodoHistoryCursor): TodoHistoryPage = TodoHistoryPage(emptyList())
+    /** A single to-do, including one beyond the default list window. */
+    suspend fun todo(id: String): Todo? = null
     /** A new to-do (`POST /api/v1/todos`), due at [due] when given (`due_at` or `due_date`: the calendar's tap, #4200). */
     suspend fun createTodo(title: String, notes: String = "", due: persona.core.contracts.TodoDue? = null): Todo = error("createTodo not implemented")
+    /** A new to-do with optional bound repositories (`repository_bindings`). */
+    suspend fun createTodo(
+        title: String,
+        notes: String = "",
+        due: persona.core.contracts.TodoDue? = null,
+        repositoryBindings: CreateRepositoryBindings? = null,
+    ): Todo = createTodo(title, notes, due)
+    /**
+     * Creates a new to-do with optional private images (`POST /api/v1/todos`, #11084), carrying [operationId] in
+     * `X-Persona-Op-Id` when [images] is non-empty and verifying persisted image metadata on the response.
+     */
+    suspend fun createTodoWithImages(
+        title: String,
+        notes: String = "",
+        due: persona.core.contracts.TodoDue? = null,
+        images: List<persona.core.contracts.TodoImageUpload> = emptyList(),
+        operationId: String? = null,
+    ): Todo = if (images.isEmpty()) createTodo(title, notes, due) else throw persona.core.contracts.TodoImagesUnsupportedException()
+    /** Reads one private to-do image's exact bytes (`GET /api/v1/todos/{id}/images/{image}`, #11084) under [manager]. */
+    suspend fun todoImageBytes(todoId: String, imageId: String, manager: String? = null): ByteArray =
+        throw persona.core.contracts.TodoImagesUnsupportedException()
+    /**
+     * Reads on-demand causal audit events for a to-do (`GET /api/v1/todos/{id}/trace`, #16433) under [manager].
+     * Returns null when the hub does not expose the trace route (older hub 404) or when `todos_v2` is disabled (409).
+     */
+    suspend fun todoCausalTrace(todoId: String, manager: String? = null): persona.core.contracts.TodoCausalTraceResponse? = null
+    /**
+     * Reads the server-owned v2 to-do board projection (`GET /api/v1/todos?closed_limit=50`, #18465).
+     * Returns null on older hubs, when `todos_v2` is disabled, or when the route is unavailable.
+     */
+    suspend fun todoBoard(manager: String? = null): persona.core.contracts.generated.TodoBoardRead? = null
     suspend fun patchTodo(id: String, title: String? = null, notes: String? = null, done: Boolean? = null): Todo = error("patchTodo not implemented")
     /** Files a Just finished to-do under Done, or removes only that seen mark for Undo (`PUT` / `DELETE …/{id}/seen`). */
     suspend fun setTodoSeen(id: String, seen: Boolean): Todo = error("setTodoSeen not implemented")
     /** Moves a to-do's due date (`PATCH /api/v1/todos/{id}` with `due_at` or `due_date`, the other cleared; #2045). */
     suspend fun setTodoDue(id: String, due: persona.core.contracts.TodoDue): Todo = error("setTodoDue not implemented")
+    /** Clears a to-do's due date (`PATCH /api/v1/todos/{id}` with `{"due_at": null}`), leaving reminder and priority intact. */
+    suspend fun clearTodoDue(id: String): Todo = error("clearTodoDue not implemented")
+    /** Updates a to-do's priority (`PATCH /api/v1/todos/{id}` with `{"priority": "high" | "" | "low"}`). */
+    suspend fun setTodoPriority(id: String, priority: String): Todo = error("setTodoPriority not implemented")
     /** The detail page's due date, reminder and priority, all three in one PATCH (#4636). */
     suspend fun setTodoPlan(id: String, plan: persona.core.contracts.TodoPlan): Todo = error("setTodoPlan not implemented")
     suspend fun deleteTodo(id: String) = Unit
@@ -57,6 +112,29 @@ interface TasksApi {
     /** Records a decision by hand; with [supersedesId], one that revises that earlier decision. A blank reason is not sent. */
     suspend fun addTodoDecision(todoId: String, question: String, choice: String, reason: String = "", supersedesId: String = ""):
         persona.core.contracts.TodoDecision = error("addTodoDecision not implemented")
+    /** Submits explicit options or custom replies for multiple pending decisions (`POST /api/v1/todos/decisions/batch`). */
+    suspend fun submitTodoDecisionsBatch(items: List<persona.core.contracts.TodoDecisionBatchItem>):
+        persona.core.contracts.TodoDecisionBatchResponse = error("submitTodoDecisionsBatch not implemented")
+    /** Server-computed same-cause clusters of pending decisions (`GET /api/v1/todos/decisions/groups`); null when unsupported or disabled. */
+    suspend fun todoDecisionGroups(): persona.core.contracts.generated.TodoDecisionGroupsResponse? = null
+    /** Bound repositories and Issue/PR links (`GET /api/v1/todos/{id}/repositories`); null when an older hub lacks the route. */
+    suspend fun todoRepositories(todoId: String): TaskRepositorySet? = null
+    /** Replaces bound repositories and links using dual CAS (`PUT /api/v1/todos/{id}/repositories`). */
+    suspend fun setTodoRepositories(
+        todoId: String,
+        expectedRevision: Long,
+        expectedCatalogRevision: Long,
+        repositories: List<TaskRepositoryInput>,
+    ): TaskRepositorySet = throw UnsupportedOperationException("Todo repositories unavailable")
+    /** Replaces Issue/PR links on one bound repository (`PUT /api/v1/todos/{id}/repositories/{repoId}/links`). */
+    suspend fun setTodoRepositoryLinks(
+        todoId: String,
+        repoId: String,
+        expectedRevision: Long,
+        links: List<RepositoryLinkInput>,
+    ): TaskRepositorySet = throw UnsupportedOperationException("Todo repository links unavailable")
+    /** Repository catalog for the request's manager (`GET /api/v1/assistant/repositories`); null on older hubs. */
+    suspend fun assistantRepositories(): RepositoryCatalog? = null
 
     /** A conversation's feed after [since] (an ISO time; null: all of it), with the plans its `plan` items name. */
     suspend fun feed(conversation: String, since: String?): FeedResponse

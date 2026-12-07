@@ -135,15 +135,54 @@ func machineBoundaryError(msg string) error {
 	return &rpc.Error{Code: proto.CodeMachineFileBoundary, Message: msg}
 }
 
-// validateRawMachinePath rejects empty or control-character-injected paths before any filesystem touch.
+// validateRawMachinePath rejects empty, control-character-injected, or unsafe Windows device/ADS/trailing-dot paths
+// before any filesystem touch.
 func validateRawMachinePath(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	return validateRawMachinePathForOS(raw, runtime.GOOS == "windows")
+}
+
+func validateRawMachinePathForOS(raw string, isWin bool) (string, error) {
+	if strings.TrimSpace(raw) == "" {
 		return "", fmt.Errorf("path is required")
 	}
-	for _, r := range trimmed {
+	for _, r := range raw {
 		if r == 0 || r < 0x20 || r == 0x7f {
 			return "", machineBoundaryError("path contains invalid control characters")
+		}
+	}
+	if isWin {
+		if strings.TrimRight(raw, ". ") != raw {
+			return "", machineBoundaryError("path component must not end with a dot or space on Windows")
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if isWin {
+		slashed := strings.ReplaceAll(trimmed, `\`, `/`)
+		// Block UNC paths (\\server\share, //127.0.0.1/C$/...) as well as device/verbatim prefixes (\\?\, \\.\, \??\).
+		if strings.HasPrefix(slashed, "//") || slashed == "/??" || strings.HasPrefix(slashed, "/??/") {
+			return "", machineBoundaryError("UNC, device, and verbatim paths are not allowed")
+		}
+		rest := slashed
+		// Permit only a full drive-rooted prefix ("C:/..."); reject drive-relative forms ("C:", "C:foo", "a:stream").
+		if len(rest) >= 2 && ((rest[0] >= 'a' && rest[0] <= 'z') || (rest[0] >= 'A' && rest[0] <= 'Z')) && rest[1] == ':' {
+			if len(rest) < 3 || rest[2] != '/' {
+				return "", machineBoundaryError("drive-relative paths are not allowed on Windows")
+			}
+			rest = rest[2:]
+		}
+		if strings.ContainsRune(rest, ':') {
+			return "", machineBoundaryError("path contains invalid colon or alternate data stream")
+		}
+		for _, seg := range strings.Split(rest, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				continue
+			}
+			if strings.TrimRight(seg, ". ") != seg {
+				return "", machineBoundaryError("path component must not end with a dot or space on Windows")
+			}
+			if isWindowsReservedName(seg) {
+				return "", machineBoundaryError("path component uses a reserved Windows device name")
+			}
 		}
 	}
 	return trimmed, nil
@@ -500,7 +539,7 @@ func (n *Node) machineFileRoots(ctx context.Context) proto.MachineFileRootsRespo
 		Roots: []proto.MachineFileRoot{},
 	}
 	seen := map[string]bool{}
-	add := func(id, label, path, kind string) {
+	add := func(id proto.MachineFileRootID, label, path string, kind proto.MachineFileRootKind) {
 		if strings.TrimSpace(path) == "" {
 			return
 		}
@@ -527,11 +566,11 @@ func (n *Node) machineFileRoots(ctx context.Context) proto.MachineFileRootsRespo
 	}
 
 	if n.home != "" {
-		add("home", "$HOME", n.home, "home")
+		add(proto.MachineFileRootID("home"), "$HOME", n.home, proto.MachineFileRootKindHome)
 	}
 	for _, drive := range logicalDriveRoots() {
 		label := strings.TrimSuffix(drive, `\`)
-		add("drive:"+strings.ToLower(label), label, drive, "drive")
+		add(proto.MachineFileRootID("drive:"+strings.ToLower(label)), label, drive, proto.MachineFileRootKindDrive)
 	}
 
 	// Active workspaces from terminal/runtime hosts (if available).
@@ -546,7 +585,7 @@ func (n *Node) machineFileRoots(ctx context.Context) proto.MachineFileRootsRespo
 				if label == "" {
 					label = filepath.Base(w.Cwd)
 				}
-				add("ws:"+w.ID, label, w.Cwd, "workspace")
+				add(proto.MachineFileRootID("ws:"+w.ID), label, w.Cwd, proto.MachineFileRootKindWorkspace)
 				wsCount++
 				if wsCount >= 8 {
 					break
@@ -560,21 +599,21 @@ func (n *Node) machineFileRoots(ctx context.Context) proto.MachineFileRootsRespo
 		if i >= 6 {
 			break
 		}
-		add(fmt.Sprintf("recent:%d", i), d.Name, d.Path, "workspace")
+		add(proto.MachineFileRootID(fmt.Sprintf("recent:%d", i)), d.Name, d.Path, proto.MachineFileRootKindWorkspace)
 	}
 
 	// Config directories (existing only).
 	if n.home != "" {
 		dataDir := identity.DataDir(n.home)
 		if dataDir != "" {
-			add("cfg:persona", filepath.Base(dataDir), dataDir, "config")
+			add(proto.MachineFileRootID("cfg:persona"), filepath.Base(dataDir), dataDir, proto.MachineFileRootKindConfig)
 		}
-		add("cfg:config", ".config", filepath.Join(n.home, ".config"), "config")
-		add("cfg:claude", ".claude", filepath.Join(n.home, ".claude"), "config")
-		add("cfg:codex", ".codex", filepath.Join(n.home, ".codex"), "config")
+		add(proto.MachineFileRootID("cfg:config"), ".config", filepath.Join(n.home, ".config"), proto.MachineFileRootKindConfig)
+		add(proto.MachineFileRootID("cfg:claude"), ".claude", filepath.Join(n.home, ".claude"), proto.MachineFileRootKindConfig)
+		add(proto.MachineFileRootID("cfg:codex"), ".codex", filepath.Join(n.home, ".codex"), proto.MachineFileRootKindConfig)
 	}
 	if runtime.GOOS != "windows" {
-		add("cfg:etc", "/etc", "/etc", "config")
+		add(proto.MachineFileRootID("cfg:etc"), "/etc", "/etc", proto.MachineFileRootKindConfig)
 	}
 
 	return resp
@@ -638,7 +677,7 @@ func (n *Node) machineFileList(req proto.MachineFileListRequest) (*proto.Machine
 		isDir := e.IsDir()
 		switch {
 		case isSymlink:
-			item.Kind = "symlink"
+			item.Kind = proto.MachineFileEntryKindSymlink
 			if target, rerr := os.Readlink(entryReal); rerr == nil {
 				item.LinkTarget = target
 			}
@@ -647,25 +686,25 @@ func (n *Node) machineFileList(req proto.MachineFileListRequest) (*proto.Machine
 			case serr == nil:
 				if res.RootPath != "" && !isWithinCanonicalRoot(resolvedTarget, res.RootPath) {
 					// Symlink points outside boundary root: keep metadata minimal and do not advertise traversal.
-					item.TargetKind = "other"
+					item.TargetKind = proto.MachineFileTargetKindOther
 				} else if tst.IsDir() {
-					item.TargetKind = "dir"
+					item.TargetKind = proto.MachineFileTargetKindDir
 					isDir = true
 				} else if tst.Mode().IsRegular() {
-					item.TargetKind = "file"
+					item.TargetKind = proto.MachineFileTargetKindFile
 					item.Size = tst.Size()
 				} else {
-					item.TargetKind = "other"
+					item.TargetKind = proto.MachineFileTargetKindOther
 				}
 			case errors.Is(serr, fs.ErrNotExist), errors.Is(serr, errTooManyLinks):
 				item.LinkBroken = true
 			}
 		case isDir:
-			item.Kind = "dir"
+			item.Kind = proto.MachineFileEntryKindDir
 		case e.Type().IsRegular():
-			item.Kind = "file"
+			item.Kind = proto.MachineFileEntryKindFile
 		default:
-			item.Kind = "other"
+			item.Kind = proto.MachineFileEntryKindOther
 		}
 
 		sensitive, reason := classifyMachineSensitivePath(entryDisplay, entryReal)
@@ -675,7 +714,7 @@ func (n *Node) machineFileList(req proto.MachineFileListRequest) (*proto.Machine
 		}
 		item.Sensitive = sensitive
 		item.SensitiveReason = reason
-		if item.Kind == "file" || (item.Symlink && item.TargetKind == "file") {
+		if item.Kind == proto.MachineFileEntryKindFile || (item.Symlink && item.TargetKind == proto.MachineFileTargetKindFile) {
 			item.Binary = isBinaryExtension(name)
 		}
 

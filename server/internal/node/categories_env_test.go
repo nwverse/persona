@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -471,19 +472,12 @@ done
 func TestCodexAppServerCategoriesStaleRestartsAndRefusesBusy(t *testing.T) {
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
-	fakeCodexHome(t, testThread)
-	rolloutDir := filepath.Join(os.Getenv("HOME"), ".codex", "sessions", "2026", "11", "24")
-	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
+	n, trace := offlineCodexProcessTest(t, testThread)
+	n.configureCodex(proto.CodexConfig{})
+	t.Setenv("CODEX_HOME", n.legacyCodexHome())
+	if err := os.MkdirAll(n.dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	rollout := filepath.Join(rolloutDir, "rollout-2026-11-24T00-00-00-"+testThread+".jsonl")
-	if err := os.WriteFile(rollout, []byte("{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PERSONA_FAKE_CODEX_PATH", rollout)
-	t.Setenv("PERSONA_FAKE_CODEX_COMPLETE", "1")
-	n := codexTestNode(t)
-	withFakeHub(t, n)
 	cwd := prepareCategoriesDir(t, n, ".persona/assistant", []string{})
 	ctx := context.Background()
 	waitIdle := func(id string) {
@@ -541,6 +535,7 @@ func TestCodexAppServerCategoriesStaleRestartsAndRefusesBusy(t *testing.T) {
 	if p3 == p1 {
 		t.Fatal("sensitive categories reused the live codex app-server that still had PERSONA_CATEGORIES=")
 	}
+	requireOfflineCodexFrame(t, trace, "thread-resume", map[string]string{"threadId": testThread})
 	if val, ok := envCategories(p3.cmd.Env); !ok || val != "emotion,finance" {
 		t.Fatalf("codex turn 3 env: ok=%v val=%q, want emotion,finance", ok, val)
 	}
@@ -697,5 +692,33 @@ func TestCategoriesStricterMatrix(t *testing.T) {
 		if got := categoriesStricter(tc.have, tc.want); got != tc.wantStrict {
 			t.Errorf("%s: categoriesStricter(%+v, %+v) = %v, want %v", tc.name, tc.have, tc.want, got, tc.wantStrict)
 		}
+	}
+}
+
+// The refusal of a message for stricter categories says why in the node log (the send_timing trace stops at
+// lifecycle_locked): whether the categories are only not known yet or grew, and what keeps the process working.
+func TestCategoriesRefusalWords(t *testing.T) {
+	n := &Node{}
+	p := &assistantProc{id: "qa-conv", cwd: "/qa/assistant"}
+	n.setSessionCategories("qa-conv", nil, true)
+	if got := n.categoriesChangeWord(p, ""); got != "are not known yet" {
+		t.Errorf("unknown categories: %q", got)
+	}
+	grown := []string{"emotion"}
+	n.setSessionCategories("qa-conv", &grown, false)
+	if got := n.categoriesChangeWord(p, ""); got != "grew" {
+		t.Errorf("grown categories: %q", got)
+	}
+	if got := p.workWord(); got != "nothing now" {
+		t.Errorf("idle process: %q", got)
+	}
+	p.tasks = []string{"qa: a background agent"}
+	if got := p.workWord(); got != "1 background task(s)" {
+		t.Errorf("background agent only: %q", got)
+	}
+	p.busy, p.compacting = true, true
+	p.written = []assistantInput{{queued: true, at: time.Now()}}
+	if got := p.workWord(); got != "a turn, 1 background task(s), a compaction, a held message" {
+		t.Errorf("everything at once: %q", got)
 	}
 }

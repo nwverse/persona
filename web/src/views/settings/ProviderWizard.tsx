@@ -14,6 +14,7 @@
 // (#5193), ① also offers "Paste a configuration" (ProviderPaste: a draft fills in this form, or opens a stored provider
 // on the same address with its models or key) and lists the rc-file aliases found on the computers, each opening the
 // import for itself. Opened from a provider import link (#5420), Add starts on that paste view with the link in it.
+import { ClaudeAPIWarning, useClaudeAPIWarning } from "./ClaudeAPIWarning";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, enc, errorText } from "../../lib/api";
 import {
@@ -282,6 +283,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   const works = claudeWorks(readiness);
   const assign = assignSet ?? assignByDefault(works, keyTest && !keyTest.running ? keyTest.result : null);
   const preset = presets?.find((p) => p.id === choice);
+  const apiRisk = useClaudeAPIWarning(existing !== null ? { name: old?.name, base_url: step === "key" ? preset?.base_url : f.base_url, model: step === "key" ? pf.model || preset?.model : probeModel || f.model, preset: step === "key" ? preset?.id : undefined } : null);
   // a hub with built-in presets names a provider itself and takes assign; an older one needs the name and knows no assign
   const hubNames = useStore((s) => hubHas(s.features, BUILTIN_PRESETS_FEATURE, true));
   // a hub that makes up a gateway's startup ID too: the ID waits under "More options"; an older one needs it typed
@@ -368,13 +370,13 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   useEffect(() => {
     const seq = ++testSeq.current;
     // a reference is checked by the save, never sent to a test (lib/providers.ts referencePending)
-    if (step !== "key" || !preset || !presetTestable(preset) || pf.key_by_reference || !testableKey(pf.api_key)) {
+    if (!apiRisk.ready || step !== "key" || !preset || !presetTestable(preset) || pf.key_by_reference || !testableKey(pf.api_key)) {
       setKeyTest(null);
       return;
     }
     const timer = setTimeout(() => void runKeyTest(seq), AUTO_TEST_MS);
     return () => clearTimeout(timer);
-  }, [step, preset?.id, pf.api_key, pf.key_by_reference, pf.model]);
+  }, [step, preset?.id, pf.api_key, pf.key_by_reference, pf.model, apiRisk.ready]);
 
   const runKeyTest = async (seq = ++testSeq.current) => {
     // here as well as at its callers: a reference sent as the key would hand its value to the preset's address
@@ -483,7 +485,10 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
       const list = r.models ?? [];
       setF((x) => {
         if (!current()) return x;
-        const models = mergeDiscovered(x.models, list, x.kind === "api" && x.api === "chat");
+        // Bound model slots survive a re-discovery that no longer reports their id (#22753).
+        // A discover response carrying an error is a partial catalog: merge it additively without pruning.
+        const keepIds = [x.model, x.small_model, x.subagent_model, x.opus_model, x.sonnet_model, x.haiku_model, x.fable_model].filter(Boolean);
+        const models = mergeDiscovered(x.models, list, x.kind === "api" && x.api === "chat", { keepIds, prune: !r.error });
         return { ...x, models, model: x.model || models.find((m) => m.checked)?.id || "" };
       });
       setFound({ n: list.length, error: r.error, check, seq });
@@ -496,7 +501,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   // A gateway's address and key are checked by themselves once they stop changing, once per connection (#4881):
   // the models are fetched, then the connection is tested.
   const autoReady = existing !== null && step === "connect" && !checked && !hasLegacyChat && autoCheckable(f, old);
-  const autoCheck = autoReady && !urlTyping;
+  const autoCheck = autoReady && !urlTyping && apiRisk.ready;
   useEffect(() => {
     if (!autoCheck) return;
     const timer = setTimeout(() => void runDiscover(true), AUTO_TEST_MS);
@@ -705,6 +710,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
           else if (step === "connect") next();
         }}
       >
+        <ClaudeAPIWarning warning={apiRisk.warning} />
         <ol aria-label={t("settings-providerwizard.steps")} className="flex items-center gap-2">
           {steps.map((s, i) => (
             <li key={s} className="flex min-w-0 items-center gap-2">
@@ -726,7 +732,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
         </ol>
 
         {hasLegacyChat && <label className="flex items-start gap-2 rounded-card bg-inset p-3 text-[12px] leading-relaxed text-ink-2">
-          <input type="checkbox" className="mt-0.5 shrink-0" checked={clearLegacyChat} onChange={(e) => setClearLegacyChat(e.target.checked)} />
+          <input type="checkbox" className="mt-0.5 shrink-0 accent-[var(--accent)]" checked={clearLegacyChat} onChange={(e) => setClearLegacyChat(e.target.checked)} />
           <span>{t("settings-providerwizard.chat_clear_legacy")}</span>
         </label>}
 
@@ -1221,7 +1227,7 @@ function ModelList({ f, setF, opening }: { f: ProviderForm; setF: React.Dispatch
     const id = adding.trim();
     if (!id) return;
     const known = f.models.some((m) => m.id === id);
-    setF((x) => (x.models.some((m) => m.id === id) ? { ...x, models: x.models.map((m) => (m.id === id ? { ...m, checked: true } : m)) } : { ...x, models: [...x.models, formModel({ id })], model: x.model || id }));
+    setF((x) => (x.models.some((m) => m.id === id) ? { ...x, models: x.models.map((m) => (m.id === id ? { ...m, checked: true } : m)) } : { ...x, models: [...x.models, { ...formModel({ id }), manual: true }], model: x.model || id }));
     setAdding("");
     if (!known) void lookUp(id);
   };
@@ -1419,7 +1425,7 @@ function Advanced({ f, setF, set, hadEnv }: {
         <TextField label={t("settings-providerwizard.proxy")} value={f.proxy} onChange={set("proxy")} mono placeholder="http://127.0.0.1:7890" hint="HTTP_PROXY / HTTPS_PROXY" />
         <TextField label="NO_PROXY" value={f.no_proxy} onChange={set("no_proxy")} mono placeholder="localhost,127.0.0.1" />
         <TextField label={t("settings-providerwizard.timeout")} value={f.timeout_ms} onChange={set("timeout_ms")} mono inputMode="numeric" placeholder="3000000" />
-        <TextField label={t("settings-providerwizard.compact_window")} value={f.compact_window} onChange={set("compact_window")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} />
+        <TextField label={t("settings-providerwizard.compact_window")} value={f.compact_window} onChange={set("compact_window")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} hint={t("settings-providerwizard.compact_window_hint")} />
         <TextField label={t("settings-providerwizard.max_context")} value={f.max_context} onChange={set("max_context")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} />
         <Labelled label={t("settings-providerwizard.default_effort")}>
           <select value={f.effort} onChange={(e) => set("effort")(e.target.value)} aria-label={t("settings-providerwizard.default_effort")} className={INPUT}>

@@ -80,7 +80,7 @@ func (s *Service) learnTaskLessons(ctx context.Context, t Todo, doneAt time.Time
 	if hasBrief {
 		briefRef = &brief
 	}
-	if !lessonFriction(reviews, briefRef, since, len(answers)) || !s.kbWritable(ctx) {
+	if !lessonFriction(reviews, briefRef, since, len(answers)) || !s.knowledge.Writable(ctx) {
 		return
 	}
 	// The health space's words never become lessons, and neither do those of a to-do whose conversations cannot be
@@ -88,7 +88,7 @@ func (s *Service) learnTaskLessons(ctx context.Context, t Todo, doneAt time.Time
 	if s.todoVerdicts(ctx, []string{t.ID}, map[string]Todo{t.ID: t}, nil)[t.ID] != todoShown {
 		return
 	}
-	e, err := s.kbGet(ctx)
+	e, err := s.knowledge.Get(ctx)
 	if err != nil || e == nil {
 		s.logf("task %s: lessons: knowledge base unavailable: %v", t.ID, err)
 		return
@@ -111,7 +111,7 @@ func (s *Service) learnTaskLessons(ctx context.Context, t Todo, doneAt time.Time
 	mctx, mcancel := context.WithTimeout(ctx, lessonsModelTimeout)
 	defer mcancel()
 	var out lessonsReply
-	err = s.purposeModel("kb.project").JSONMax(mctx, prompts.RenderTodoLessons(prompts.TodoLessons{Language: language, Owner: s.owner(ctx)}),
+	err = s.models().PurposeModel("kb.project").JSONMax(mctx, prompts.RenderTodoLessons(prompts.TodoLessons{Language: language, Owner: s.owner(ctx)}),
 		prompts.RenderTodoLessonsInput(in), lessonsModelTokens, &out)
 	if err != nil {
 		if !ai.IsPaused(err) {

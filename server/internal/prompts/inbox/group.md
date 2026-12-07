@@ -15,11 +15,11 @@ tier は変更後の案件全体で判断：
 バッチの冒頭には通常グループか個人チャットかが示される。
 
 title：何の件かを日本語で 20 文字以内。例：「木曜午後のリリース審査の延期」。
-summary：日本語の一文（40 文字以内）で、現在の状況と本人に必要なことを示す。「誰かがメッセージを送った」のような空疎な表現は不要。
+summary：日本語の一文（40 文字以内）で、外部から何が届き、本人に何が必要かだけを示す（内部の Agent やタスク実行進捗は書かない）。「誰かがメッセージを送った」のような空疎な表現は不要。
 reason：区分の理由を 12 文字以内。
 urgent：tier=action で誰かが本人の返答を待つか締切が目前（今日、数時間以内）の場合だけ true。他は false。
 settled：このバッチで開いていた件が終わり、本人の対応が不要になった場合だけ指定。本人が会話で返答・処理したら "replied"、相手が了承・解決・不要を伝えたか、
-他の人が代わりに答えたら "over"。このとき tier は action にできない。本人の対応が残るか不明なら省略。{{with .MetaDescription}}
+他の人が代わりに答えたら "over"。このとき tier は action にできない。本人の対応が残るか不明なら省略。本人がこれからの作業を引き受けただけ（「明日送ります」）なら返答済みではないので省略。{{with .MetaDescription}}
 
 案件の meta の意味（コネクタの説明）：
 {{.}}{{end}}
@@ -55,11 +55,11 @@ Choose tier from the whole event after the change:
 The batch's beginning usually says whether this is a group or direct chat.
 
 title: what this matter is, in {{.Language}}, at most 20 characters, such as “Thursday's release review rescheduled”.
-summary: one sentence in {{.Language}} (at most 40 characters), explaining the current state and what the user needs to do. No empty phrases like “someone sent a message”.
+summary: one sentence in {{.Language}} (at most 40 characters), saying only what arrived externally and what the user needs to do (never internal Agent or task progress). No empty phrases like “someone sent a message”.
 reason: at most 12 characters, explaining the tier.
 urgent: true only for tier=action with someone waiting for the user's reply or an imminent deadline (today, within hours); false otherwise.
 settled: include only when an open event is over after this batch and no longer needs the user. Use "replied" if the user themselves replied or handled it in the conversation; "over" if the other party says OK / resolved / no longer needed,
-or someone else answered for them. Its tier cannot then be action. Omit when anything still needs the user or is uncertain.{{with .MetaDescription}}
+or someone else answered for them. Its tier cannot then be action. Omit when anything still needs the user or is uncertain. A user who only took on further work ("I'll send it tomorrow") has not replied: omit it.{{with .MetaDescription}}
 
 What event meta means (connector description):
 {{.}}{{end}}
@@ -95,11 +95,11 @@ Only use existing events actually found through the input/lookups.{{template "sh
 批的开头一般写着这是群聊还是私聊。
 
 title：这件事是什么，{{with .Language}}用{{.}}，{{end}}不超过 20 个字，比如「周四下午的发布评审改期」。
-summary：一句{{if .Language}}{{.Language}}{{else}}中文{{end}}（不超过 40 个字），说清楚这件事现在是什么情况、要用户做什么。不要写「有人发了消息」这种空话。
+summary：一句{{if .Language}}{{.Language}}{{else}}中文{{end}}（不超过 40 个字），只写外部来了什么事实和诉求、需要用户做什么（不要写内部 Agent 或任务执行进度）。不要写「有人发了消息」这种空话。
 reason：不超过 12 个字，为什么这么分。
 urgent：急事才是 true：tier 是 action，而且有人正等着用户回、或截止时间就在眼前（今天、几个小时内）；其余一律 false。
 settled：开着的事看完这一批已经结了、用户不用再管时才写：用户自己在会话里已经答复或处理了写 "replied"，对方说好了 / 已解决 / 不用了、
-或别人已经替用户答了写 "over"；这时 tier 不能是 action。还要用户做什么、或者拿不准，就不写。{{with .MetaDescription}}
+或别人已经替用户答了写 "over"；这时 tier 不能是 action。还要用户做什么、或者拿不准，就不写。用户只是答应了之后要做的事（「明天发你」），不算已答复，不写。{{with .MetaDescription}}
 
 事件的 meta 是什么（连接器的说明）：
 {{.}}{{end}}

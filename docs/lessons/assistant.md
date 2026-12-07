@@ -1,5 +1,25 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A background launcher refresh chooses its nodes from one live inventory and shares it across the external sources
+  it saves (#24676). Detaching cancellation preserves context values, so remove both the display cache opt-in and the
+  request memo before the refresh. A main runtime lookup also needs live ownership because the hub applies a move
+  before managers receive the updated configuration. Restoring launcher sync labels and checking readiness use the
+  hub's live inventory: a local node connection callback and the hub's application of its state report can happen
+  in either order.
+
+- An `ask_user` question with no explicit deadline has a zero `askTodo.Deadline`, so `askTodoDeadlineDue` can never select it. The independent `todos.review_at` clock is the review path for those cards; do not invent a deadline that would also trigger default answers or overdue pushes. An expiry-only lifecycle claim needs its own observation fence, and finishing a claimed round must compare against that claim's `review_at` lease rather than a value reread after another worker may have stolen the lease.
+
+- A copy of an assistant chat is an ordinary chat with every tool unless its origin says otherwise. Branch to new chat
+  copies the transcript and the supervision instructions, and the hub sees an ordinary conversation: it may supervise what
+  it starts (`liveSideSupervisor`), send to Agents and leads, and raise its own cards, while the model believes it is the
+  main chat. An assistant side chat is therefore made only after its read-only origin is noted (`aside`), the policy is
+  the manager's on every tool entry point (`aside_policy.go`), and the node narrows the process's built-ins too; a note
+  in the prompt explains the limits but enforces none of them.
+
+- A folded task can still count in its own status bucket (#19908). The legacy To-dos list counts a carried step
+  with its parent, while Task Workspace counts each matching task in its own bucket. Derive workspace totals
+  from the bucket membership before folding so a filter or expansion cannot give the same board two totals.
+
 - A Claude Code `queued_command` absorbed mid-turn is delivery of that supervision send (#20091). The parser sets
   `Item.Queued` on the user text item; a matching `relay_id` in its message-source block completes confirmation.
   Do not require a non-queued user line, and do not read the attachment's `delivery_id` — that UUID is the runtime's,
@@ -94,6 +114,7 @@
 - The node process's PATH is not the assistant's shell PATH (#12483, 2026-11-21). A node started by a service manager has a minimal PATH, while the assistant's Bash runs through the user's login shell, whose PATH restores version-manager directories. `trustedPATH` then saw every `export PATH="<version manager>/bin:$PATH"; lark-cli …` as replacing the executable and asked for a whole-command card, one per call, even for `--help` reads. Ask the login shell for its PATH once (a marked line, cached; retried after a failed ask) and trust those directories; a directory outside that set and every write still ask. Tests seed the Node's login-shell directories instead of starting a shell.
 
 - Threaded extension input needs ordering at admission, before its receipt returns (#12616). Independent receive goroutines can both see an unbound thread and start separate conversations, or restore a binding after a later `/new`. Claim seen, capture the binding generation and reserve the position in one critical section before persisting the receipt; roll the claim and reservation back together if persistence fails. Keep commands, route lookup, start/send and binding ordered without holding the shared state mutex across RPCs. Include the generation in the queue key so rebinding does not wait for an old RPC, and carry that accepted generation through the guarded thread/default binding writes and run creation. A late old response may complete its node request but cannot restore channel state. Keep other keys and unthreaded input independent and remove drained entries. Exercise the public `ChannelReceive` entry: calling the forwarding helper directly does not verify admission.
+- Reject writes to a retired Labs switch before any side effects of its settings patch (#22476). Launcher edits save a model record and main-chat edits update its origin before the profile row is written. Test a mixed patch against all three records, and keep the retirement error code distinct from the revision conflict that prompts an older client to reload.
 - `--allowedTools` and `--disallowedTools` govern approval, not a reliable tool-visibility boundary (#11736). Per-conversation MCP narrowing must filter the actual `sessionMCPTools` response and repeat the same decision at the assistant's call entry (`guardRefusal`). Changing only launch flags can leave stale clients or direct calls with the old tool set; hiding a tool is not a substitute for call admission.
 - A node can rediscover tools as soon as it acknowledges invalidation (#17287). Start the manager's visibility
   transition before broadcasting invalidations, and resume decisions after publication. Track each discovery's
@@ -104,6 +125,8 @@
 - Snapshot sequence numbers must order application as well as computation (#10514). `publish` numbered snapshots under `pubMu` but applied their interaction lists later, so a delayed older list could withdraw a prepared approval installed by a newer one. Recheck the sequence under `pubMu` immediately before `askOnPhone`; skip only superseded interaction lists and leave current omissions and explicit lifecycle endings unchanged. Force two real publishers across an existing leaf-mutex gate, then prove the owner's Allow returns once and applies once. Sequence ordering alone is insufficient: a snapshot computed before registration can omit the card without a newer sequence. Only the original prepared caller may cancel its operation; withdrawing an auxiliary snapshot waiter returns a dismissal to that waiter while leaving the original call and owner card pending. Cover direct snapshot withdrawal, the original-caller cancellation control, final-result sharing and the real stale-handle integration.
 
 - A publisher gate must not hold a mutex needed to create the state the test waits for (#11572). The out-of-order snapshot fixture held `tasks.quiet.mu`; after prepared-card registration gained a cache-miss session lookup, that lookup waited on the same mutex and the test spun before the fresh publisher. Seed the already-observed session list with `fleetKeepPrevious` so the real prepared path bypasses that unrelated lookup, and keep the production ordering guard proved by mutation rather than weakening the race assertions.
+
+- A lookup that runs before a card is registered reads only what it needs, from memory (#22157). The generic-title resolver of #22103 checked a session's space policy through `s.session`, a full `session.get`; on a followed machine that also decorates the row with its unified state (deletion and archive ledgers, subagents, quiet marks under `tasks.quiet.mu`), so every card with a generic title waited on a publishing snapshot and the database, and the same #11572 fixture hung again even on a session-list hit. Policy checks read `fleetSessionRow` (the row, assistant flag and space `session.get` starts from) and ask the hub's device list only with the fleet off. The fixture's gate is the regression: fix the lookup, never the gate.
 
 - Moving temporary model outages to a durable manager retry must not swallow the node's other bounded recovery paths (#10444). Keep unavailable-model chains, recent transient 404s, safeguards refusals, gateway-quota recovery and tool-search resends on their existing contracts; only the outage classes owned by the new scheduler change. Tests of node-internal recovery can use a recoverable missing-model failure, while scheduled failure-fallback tests need a permanent error such as 401. Run the combined recovery tests after merging newer origin-attestation and delivery changes. Exercise the real hub interrupt and owner-message paths too: a direct `UserStopped` test misses a hub that notifies only Assistant, and `/exit` or `/quit` starts no turn that could cancel the wake.
 
@@ -199,6 +222,13 @@
   catalog and check `TestGoldenMCPTools` before trusting the footprint. Measure changed tool and shared-prompt sources
   too, so stale goldens cannot hide growth. Fitting the total budget does not register a new per-tool baseline key;
   keep that remaining gate explicit when baseline edits are not authorized.
+  When task-review changes combine, regenerate assistant and restricted leader goldens in all three languages
+  on the combined tree, retaining both schemas and shared follow-up templates; passing either PR alone does not
+  establish their combined fixed-prefix or outbound budget (#22595).
+
+- Include the node build in the assistant prepare cache (#24286). An independent node upgrade can change embedded
+  skills while the hub's rendered instructions stay byte-for-byte the same. Reuse the refresh sweep's inventory
+  read across directories and exercise the nested files in both managed skill copies.
 
 - Bind manual send approvals as tightly as standing grants (#9762). After the card
   resolves, serialize the sender recheck and transport with identity changes.
@@ -207,6 +237,8 @@
   new attempted text; audit that outcome separately and never report a fresh send.
 
 - Never use a held Postgres transaction or pooled connection as a lock across RPCs, human waits, or same-pool queries (#18578). `WithConversationEpoch`, `WithTodoRecoverySweep`, and `WithExternalInboxSweep` each held a transaction (row `FOR SHARE` or `pg_try_advisory_xact_lock`) without passing `tx` to their callback, causing callbacks to re-enter the same `MaxConns=8` pool and deadlock permanently under concurrent load; `Peer.Serve` synchronous DB writes, `AutoDoneTodo`/`ReviewTodo` transaction guards calling `logicalIndex()` / `ListTodoDecisions`, `SetTodoDecisionSupersedes` keeping a pooled `*pgxpool.Conn` across `ListTodoDecisions`, `LockKeyRotation`/`LockManagerMove` borrowing pooled slots, and `InboxItems` invoking callbacks over open `pgx.Rows` shared the same failure class. Replace callback lock wrappers with short-transaction durable leases (`conversation_execution_leases`, `manager_background_leases`) + compile-time I/O gates (`PhysicalCtx`) + node-side monotonic epoch fences (`RetiredAtEpoch`), isolate manager pools (`:fg`/`:bg`/`:ctl`) with bounded acquires and per-pool `idle_in_transaction_session_timeout`/`lock_timeout`, decouple `Peer.Serve` events via a per-machine ordered async queue with a `state.load` flush barrier, enforce R1/R2 in `internal/archguard`, keep `/api/v1/health` pure in-memory 200 (separate from `/api/v1/ready` and `/api/v1/health/deep`), and test every new path under `MaxConns=1` + `WithStrictReentrant()` + `TestPoolFreeAtIOBoundary`.
+
+  Session `statement_timeout`, `lock_timeout`, and `idle_in_transaction_session_timeout` are recovery backstops, never proof that a transaction boundary is correct. Pair their pool-recovery tests with a cancellation test that proves a preparing switch rolls back, its logical row lock is released, and its source stays active. Observe current lock waits through a separate control pool and count SQLSTATE `55P03`, so both waiting `FOR UPDATE` and immediate `FOR UPDATE NOWAIT` failures remain visible.
 
 - Rechecking an Inbox task link must not replay event handling (#5680). Existing processing conversations and saved
   drafts skip the initial task judge; resetting their processing fields to force another pass can duplicate work.
@@ -370,7 +402,7 @@ Pitfalls, unusual behavior, and decisions at the time (formerly `CLAUDE.md`; ind
 - Fake HOME is not isolation. Node follows launcher-selected `CLAUDE_CONFIG_DIR`; hardcoded profile launcher writes real transcripts, and cwd suffix `/.persona/assistant` makes real assistant chats appear in test hub, editable by test assistant (2026-11-01 chat-management tests). Copy launcher into fake HOME, redirect `CLAUDE_CONFIG_DIR` there, copy settings.json, define `_claude_launchers` in fake .bashrc, prompt only own created chats; delete full fake HOME afterward, keys included.
 - Unknown `assistant.send` session ID starts **blank new chat** rather than error if no transcript. Resume-or-report-failure calls (scheduled chats 2026-11-01) use `resume_only`; no process / transcript errors, hub creates / records new chat (`docs/assistant/assistant.md` “Scheduled tasks”). Busy state comes from hub working / needs_you and only listed sessions; retain long-lived chats in `keptSessions`, or 80 new transcripts on busy machine evict them.
 - **No per-message changing data in system prompt** (2026-11-01, `docs/assistant/assistant.md` “Live snapshots and prefix caching”). Prefix caching puts system / tools before history; one byte change rewrites hundreds of thousands of tokens after restart, first output 10 seconds to minutes. Snapshots accompany messages. Claude resume actually retains first system prompt until compaction, so old snapshot stale, not cache-invalidating. Real restart cache miss was **changed tools**: one removed MCP tool rewrites all, schema key order does not. Diagnose experimentally: copy real chat with new ID / temporary directory, change one thing per restart, inspect `message_start` cache_read_input_tokens.
-- Per-start compaction belongs in both the process environment and the final merged settings (#6481). Claude settings `env` can override the process. Preserve launcher settings / hooks, then pin the computed AUTO and MAX values last in both. A launcher AUTO value is not evidence of backend capacity. Match warm spares and restarts by explicit main-chat scope, not the assistant directory or model purpose; scheduled chats share both. Don't turn "nothing declared" into a Persona number (#3008, #3066): a guessed 200k, then fixed 200k / 400k targets, made 1M conversations compact at about 167k. The one Persona number left is explicit and narrow: `assistant.main_compact_window` (#7314) caps only the main conversation and the directions' lead conversations (#15318), only on a managed launcher that declares a larger window, and only when the manager sends it (absent or 0: no cap). The manager decides which conversations get it; the node applies what comes with a non-guest start, so a new kind of conversation is added in the manager alone. Before #15318 the node also required `is_main`, and leads woken all day by supervision grew to about 970k on a 1M launcher before anything compacted them. Follow what the launcher declares, write nothing otherwise (Claude Code already holds AUTO to its own model window), and read the real window from `result.modelUsage.<model>.contextWindow` where Persona needs it (the idle threshold). Write values only where Persona owns the environment (a managed launcher): over a shell launcher they would override its own declarations.
+- Per-start compaction belongs in both the process environment and the final merged settings (#6481). Claude settings `env` can override the process. Preserve launcher settings / hooks, then pin the computed AUTO and MAX values last in both. A launcher AUTO value is not evidence of backend capacity. Match warm spares and restarts by explicit main-chat scope, not the assistant directory or model purpose; scheduled chats share both. Don't turn "nothing declared" into a Persona number (#3008, #3066): a guessed 200k, then fixed 200k / 400k targets, made 1M conversations compact at about 167k. The one Persona number left is explicit and narrow: `assistant.main_compact_window` (#7314) caps only the main conversation and the directions' lead conversations (#15318), on managed launchers and unmanaged native Claude Code launchers (plain `claude`, shell functions/aliases, PATH wrapper scripts) unless the launcher declares a smaller window, and only when the manager sends it (absent or 0: no cap). The manager decides which conversations get it; the node applies what comes with a non-guest start, so a new kind of conversation is added in the manager alone. Before #15318 the node also required `is_main`, and leads woken all day by supervision grew to about 970k on a 1M launcher before anything compacted them. Follow what the launcher declares, write nothing otherwise (Claude Code already holds AUTO to its own model window), and read the real window from `result.modelUsage.<model>.contextWindow` where Persona needs it (the idle threshold). On unmanaged Claude launchers, write `CLAUDE_CODE_AUTO_COMPACT_WINDOW` alone (and never `CLAUDE_CODE_MAX_CONTEXT_TOKENS`) only when `assistant.main_compact_window` actively caps the window; leave ordinary conversations and smaller launcher declarations untouched.
 
 - Headless `claude -p` auto-compacts via `CLAUDE_CODE_AUTO_COMPACT_WINDOW`; idle compaction only interactive. `stream-json` `/compact` manually compacts. First resumed-process message sometimes does not compact, second does; one miss not proof unsupported.
 - `ssh_host` aliases exist only hub ~/.ssh/config. Giving remote assistant ssh <alias> supplies unusable command.
@@ -674,6 +706,10 @@ still counts, so it reads them all. The To-dos view's pushes (`todo_view_push.go
 copy: their recheck and clock read only the to-dos they are about and take supersession from each to-do's title, PR,
 plan and close alone (`projection.Superseded`).
 
+Core Tasks shares the view cache with legacy To-dos (#19908). A legacy list read or a clock recheck can replace an
+entry after a Core list read. Decide task membership in the shared projection so each path fingerprints the same set
+for `/api/v1/tasks/revision`. Keep the legacy view and its wake deadline for every row.
+
 ## Disable ToolSearch per server, not for the whole assistant process (#5838)
 
 Setting `ENABLE_TOOL_SEARCH=false` for Persona's assistant also forced every claude.ai connector's tools into each request (one connector alone was hundreds of tools and most of the context), causing repeated compaction. Never set it to false on Anthropic's own API (behind a gateway it is the right value: #10365, below). `personad mcp` marks only Persona tools with `_meta: {"anthropic/alwaysLoad": true}` when `PERSONA_ASSISTANT=1` (since #7317 only those the manager did not defer), and other servers keep Claude Code's normal deferred loading. The assistant's processes carry `ENABLE_TOOL_SEARCH=true` instead (#7317, below), which keeps that deferral. A regression test checks both the metadata and the process environment.
@@ -718,6 +754,10 @@ tools when it starts (a spare before it has a conversation), before the manager 
 (`originSet`, which `assistant/start.go` calls once the node has answered). Add it to `coreTools` if the AI twin's
 conversations show failed or extra calls.
 
+Tool watches wake on changes to the effective discovery preferences (#24881). At the MCP boundary, sort each
+advertised catalog by name before sending it and keep active sessions quiet when only descriptions change in the
+same locale. Keep changes to available names, schemas and loading marks observable so a runtime can refresh them.
+
 Claude Code also holds tool search off for a conversation that once ran without `ToolSearch` ("Tool search disabled:
 this conversation has run without ToolSearch, and stays so until it is compacted or cleared"), so conversations started
 before #5839 sent every tool, other servers' too, until their next compaction: about 8.7K tokens more per request on
@@ -754,6 +794,10 @@ and the stuck rule must not count a piece that never started, or every planned p
 
 ## Size a tool's text in tokens, not characters (#7316)
 
+For `agent_read` and `conversation_read` (#24564), a host can cut tool text at about 10 KB. Set the byte budget on
+the complete rendered result, including the header and omission notice, and keep the newest text. Clipping each
+reply from the front can discard its final conclusion or PR link before the result budget is applied.
+
 Claude Code refuses an MCP tool's output past 25,000 tokens (`MAX_MCP_OUTPUT_TOKENS`, which Persona does not set) and
 saves it to a file instead, so a result over it costs the call and the reads that recover it: on one install, 54 `kb_get`
 failures in 30 days, all on projects, then about 70 Bash / Read / sub-agent calls. Characters are a poor measure. With
@@ -761,7 +805,7 @@ Claude's tokenizer on knowledge-base text, CJK alone was 1.08 tokens a character
 digits and markdown (summaries, logs, chat messages) cost up to a third more than "one token a CJK character, two ASCII
 characters a token"; indented JSON was 1.8 characters a token, numeric ids 2.2, English prose 3.1. "One token a CJK
 character, 3.5 ASCII characters a token" put whole `kb_get` results at two thirds of their real count. `kb_get`'s
-ceiling (`estTokens`, `assistant/kb_get_fit.go`) counts a rune past ASCII as 1.25 tokens and an ASCII byte as half of
+ceiling (`estTokens`, `assistant/knowledge/kb_get_fit.go`) counts a rune past ASCII as 1.25 tokens and an ASCII byte as half of
 one, which stayed within 15% under the real count on all of these, and stops at 20,000. The size came from the data,
 not the model: linking a group chat to a project adds all its members to the project's people, so one project's
 meta.json held 3,708 ids, 92% of a 129,000-character result. Fold such lists in the tool's text rather than count on
@@ -1103,6 +1147,17 @@ remove its source entries in the same saved relay state. Do not change an uncert
 old once-only identity may already have reached the node. Test both an entirely obsolete digest and a mixed one,
 including a real database reload into a new service; the in-memory signal map alone does not survive restart.
 
+An Agent report can wait behind its turn while an earlier reply already gave the supervisor enough to park the task.
+When comparing the report with the park review, use the newest report's occurrence time. Folding reports preserves the
+oldest gathering time for scheduling, which can predate new evidence in the same entry.
+
+A worker's done report with a manual follow-up needs supervisor review (#24947). An unobserved external target's
+recheck time can trigger a timer, yet it supplies no evidence that the follow-up happened. Keep the target and reason
+in the report and reject automatic parking when recovery finds such a done report.
+
+An offline worker can still have an interaction registered under a former machine ID. A background task close must
+match that interaction by the configured canonical machine ID and the exact session ID, even without a live node row.
+
 An Agent's PR artifact is a claim, not proof of ownership. Deployment reports and
 evidence often name other Agents' PRs, sometimes under the same GitHub account.
 Automatic repository links need a native successful creation record or an
@@ -1249,6 +1304,10 @@ the same comment, and the row can collect a later comment while the first is wai
 source receipt with the Inbox write. Reserve only one action owner and pin the delivery before contacting the
 Agent. Record uncertain delivery against that recipient so a restarted worker does not try another one.
 
+Record routing ownership when journaling the receipt. Record triage after an Inbox rule or the routing model has
+classified the update. When a cursor carries several source events, keep each event's routing decision in its own
+receipt. A single event's chatter verdict cannot fold the rest of that batch.
+
 ## Recovery attempts follow the checkpointed session (#18343)
 
 A to-do can have several live Agents. An automatic resume records its delivery intent against the exact checkpoint
@@ -1291,6 +1350,17 @@ could not confirm the Agent started.", the words for an unknown outcome, about a
 that starts an Agent readies its start with the same steps as the others (`agentStartedHost`,
 `server/internal/assistant/start_host.go`), refuses what it can before anything is recorded, and keeps a definite
 refusal's reason; only an outcome that is really unknown says it is unknown.
+
+Companion placement needs the node's launcher advertisement for the selected name (#24373). A shell wrapper can
+advertise Assistant support through a separate channel and still start its Agent session in a terminal. Check the
+node's list before layering managed launchers or machine overrides onto it, since a shell wrapper can shadow a
+managed name. For a managed Antigravity launcher, the node needs the companion's base launcher.
+
+## Tool discovery has to fit the runtime's reply limit (#24563)
+
+Antigravity's legacy MCP proxy answers an empty `persona_call` itself. The MCP server's folded search already bounds its
+index, so testing that path alone misses the legacy proxy's reply limit. Check the proxy with a large catalog and
+keep deferred schemas discoverable through a narrower lookup.
 
 ## A CLI that ends normally may have answered with its own error (#18444)
 
@@ -1349,3 +1419,108 @@ Compare paths together with their computer. A destination with the same absolute
 checkout. Ask the original Node to attest its checkout and require every prior use to be stopped and released.
 Compare the attested head's revision when reserving the destination so a newer use blocks replacement. Keep
 the original checkout and operation available.
+
+- Failed-start events and the stuck watch describe the same incident (#21175). Share their initial wake in the
+  durable ledger and keep its escalation backstop. Recheck supervisor handling and replacement starts at delivery,
+  rather than waiting for the next watch pass to invalidate queued signals. A handled failed attempt is history.
+- Dispatch background notes can include a whole release checklist (#21175). A shared review reference there is not
+  evidence of shared functional scope: ground the existing-task quote in its title or goal. A `distinct_from`
+  declaration explains separation; its presence alone must not manufacture a duplicate match.
+
+## A section needs a way out that its rows can use (#20161)
+
+The canonical state table (#18506) put a delivery awaiting acknowledgement in Needs you. The acknowledgement is the
+seen receipt, and the clients offer it only in Just finished: Got it on the row, or opening the to-do. In Needs you a
+delivery had neither, and no time limit moved it, so accepted work the owner had not opened stayed there for days.
+The web then left it out of its attention count (#20264), and the badge stopped matching the section. A delivery now
+reads as closed and unseen (`spec/fixtures/todo-view/README.md`, `closed_unseen`): Just finished for its first 24
+hours, then Done. Before a state goes into a section, check that every client offers the action that moves it out
+there, or that time moves it out.
+
+## Re-parking must compare readings across Agent turns (#21609)
+
+An Agent checking the same queue is activity, not progress. Persist the wait fingerprint in review history and compare
+with the previous park even after an Agent turn or restart. Ignore report timestamps and repeated artifact receipts;
+retain known artifacts when an in-memory report disappears. The second identical reading requires a different review
+reason and carries a no-progress warning; the third requires an owner decision. Explicit PR events, merge reviews
+and person replies only remind: they must not force a decision merely because an external actor has not responded.
+Pre-upgrade active parks lack a comparable snapshot and retain their old budget until they end.
+
+- A manager-raised approval that carries a `DecisionClass` or `why_owner` skips every internal reviewer and lands on
+  the owner (#21987). Command-watch approvals did, so the owner got a stream of cards saying only "this command on this
+  computer". Give such a card a reviewer that is not its asker (`park_watch_route.go`), route it before standing
+  authorizations and delegation can answer it, keep owner-only scope in the binding the reviewer cannot change, and put
+  the direction, task, computer, exact command and wait on the card's first screen. `userApproval` scans the card's
+  text, so a task's own words ("waiting for a reply") must not decide a command's scope.
+
+## Primary deliverable links must survive every card projection (#22595)
+
+A task review's primary URL is separate from folded visual evidence. Extending only the conclusion renderer loses
+links in personal-verification asks, recovery from the durable review, delegated interactions, or the briefing
+projection. Reuse the visual-evidence link value and validation, then retain the list at each existing boundary.
+Keep the legacy primary URL for older clients; test accepted conclusions, accepted personal checks, owner decisions
+and both task-bound and taskless escalation. A renderer test alone cannot prove the tool input reached those cards.
+
+## A lagging summary can hold a failed-start wake after the owner finishes (#24157)
+
+Antigravity can report an unknown session status while its summary catches up with the transcript. A gate that saw
+the owner's turn working otherwise waits for an explicit stop or its safety deadline. A failed-start digest can use
+the companion's non-steering send once that turn was seen working and its status becomes unknown. The companion
+starts an idle session or queues the input behind its active turn. New owner input and ordinary relays still use
+the owner-turn gate. Once a turn is known idle, failed-start recovery can proceed during the owner's presence window.
+
+## A pending state is not a changed state
+
+A turn's end marked the conversation's information categories as not known until the settle timer tagged the turn a
+minute later, and every send in that minute carried `categories_unknown`. The node takes unknown as stricter than
+what its live process runs with, so a process with only a background Agent running refused the owner's follow-up as a
+category change, and the hub kept it on the generic busy backoff while the conversation showed no turn at work; an
+idle process was stopped and started cold instead. Settle a pending answer when someone needs it (a bounded, shared
+run, `server/internal/assistant/infotagwait`) rather than broadcasting "unknown" for the whole wait, and keep unknown
+for the cases that really are (a failed or late tagging). When a refusal stops a traced send, log why on the side
+that refused: the trace alone only showed the last phase it reached.
+
+## "Who sent this turn" is not "what words does this turn carry" (#24424)
+
+home_terminal_read's gate first reused the schedule component's `VerifiedOwnerTurnTexts` and kept only its `ok`. That
+`ok` also meant "the turn has words", which a recurring task's consent needs and a provenance gate does not, so an
+owner turn of a screenshot alone, sent from the phone, was refused with a message telling the owner to send it from
+the phone. When a second caller needs only part of a check's answer, split the answer, not the walk: one shared walk
+(`verifiedOwnerTurn` in `server/internal/assistant/schedule/schedule_consent.go`) with a predicate for each question
+(`VerifiedOwnerTurn`, `VerifiedOwnerTurnTexts`), and a test that runs both on the same turns so they cannot drift.
+The fix's docs then said every turn of a screenshot alone counts, and review found that a new conversation's first
+message with a picture is still refused: the node gives that line no client message id, and Start records only its
+words, so nothing vouches for a picture on it. Before writing what a provenance gate accepts, trace each kind of
+message to the record that vouches for it (here `humanSends.has` refuses an empty id) and test the ones it refuses.
+
+## A record naming a machine is not a copy on that machine (#25091)
+
+#24554 ranked competing projections of one assistant conversation and hid the weaker copies from the published list,
+with the explicit owner (the main conversation's machine, the background supervisor's, a direction record's) as the
+strongest authority. The check compared the owner's authority with the copy being published but never asked whether the
+owner carried a copy at all. A hub moved to a new computer without `machine_aliases` keeps direction records under the
+old hub's machine id, which no machine in the fleet has any more, so that id outranked the only real copy on the new hub
+and every such direction vanished from `/api/v1/sessions` (the web composer said the conversation was unavailable) while
+it kept running. Hiding a row is the destructive side of deduplication: let only a copy that exists (listed by its node,
+or a non-deleted logical root) shadow another, so a stale record can at worst leave a duplicate, never no row. Test
+deduplication with an owner that carries nothing, not only with two real copies.
+
+## A local computer is one whose node the manager starts, whichever manager (#14462)
+
+Reading a conversation's files directly, as a channel's answer does for its pictures, needs the manager and the
+conversation to share a file system. The device's kind says so: `devices.list` lists each manager its own computers
+only, and a `local` one's node is that manager's own child (`devices/machine.go`), so the built-in manager on the hub's
+machine and another manager running beside it on the same computer both qualify, each for its own assistant
+directory. "Built-in manager on the hub" is the wrong test, and a Persona Link node on the same host is not one: the
+manager cannot tell that it shares the file system or the user account.
+
+Three more things the pictures of channel answers ran into:
+
+- "Not a mention" is not "private": an IM channel's messages also come from groups and topics, whose answers others
+  read. `channel.PrivateReply` decides from the run's routing (`chat_kind`, and for a channel that sends no kind, no
+  chat, topic or thread named), for the prompt and the send alike.
+- `os.Root` refuses every link with an absolute target, and a path through an alias of the root's own path (`/var` and
+  `/private/var` on a Mac): resolve the requested path to its real path first, check that against the root, and still
+  open it through `os.Root`, which keeps a link swapped in meanwhile from leading out.
+- `strings.TrimSpace` on an answer turns indented code on its first line into text, and a Markdown picture in it into
+  one to send: answers are trimmed with `channel.TrimAnswer`, which keeps that indent.

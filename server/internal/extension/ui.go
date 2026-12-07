@@ -27,8 +27,12 @@ type UIItem struct {
 	// on the page of a launcher whose gateway is one of Hosts, or of any launcher when there are none: the plugin then
 	// answers unsupported for gateways not its own; it may send requests there with the key, as quota does), nav_page,
 	// overview_card, capsule_card, machine_section, inbox_item.
-	Placement string   `json:"placement"`
-	Hosts     []string `json:"hosts,omitempty"`
+	Placement string `json:"placement"`
+	// Clients narrows the extension's supported clients. Omitted inherits them.
+	Clients clientPlatforms `json:"clients,omitempty"`
+	// FallbackUI names another full page in the same extension.
+	FallbackUI fallbackUIID `json:"fallback_ui,omitzero"`
+	Hosts      []string     `json:"hosts,omitempty"`
 	// Icon is a nav_page's icon, from UIIcons (each app draws its own); the default when empty.
 	Icon string `json:"icon,omitempty"`
 	// IconColor is a nav_page's icon color, one of wire.Colors as a row's icon_color: drawn only while the owner chose
@@ -45,7 +49,8 @@ type UIItem struct {
 	RefreshMinutes int      `json:"refresh_minutes,omitempty"`
 	// Group is the sidebar group a nav_page goes in unless the user put it elsewhere (#9071, docs/extensions/extensions.md
 	// "UI slots"): pages of any extension naming the same id share it. Its title is translated in l10n's groups.
-	Group *UIGroup `json:"group,omitempty"`
+	Group     *UIGroup      `json:"group,omitempty"`
+	WebBundle WebBundleSpec `json:"web_bundle,omitzero"`
 }
 
 // UIGroup is a sidebar group a nav_page names: its id (a-z, 0-9, -) and its title in the manifest's language.
@@ -125,11 +130,8 @@ const (
 	SizeFull    = "full"
 )
 
-var (
-	UIPlatforms = []string{"ios", "mac", "android", "web"}
-	// UIIcons is the fixed icon set (a nav_page's, a row's, an empty state's): the schema's NavIcon.
-	UIIcons = wire.NavIcons
-)
+// UIIcons is the fixed icon set (a nav_page's, a row's, an empty state's): the schema's NavIcon.
+var UIIcons = wire.NavIcons
 
 // UIVersion is the version of the UI this hub knows: 1 the first eight items and two slots; 2 the slots of UISlots,
 // chart and stat_grid, refresh_after and the render context; 3 markdown, table, empty and loading, a row's icon, avatar
@@ -141,10 +143,12 @@ var (
 // charts and sparks, a row's extra actions, grids and carousels, date, time, multiple choice and multi-line fields,
 // title styles, named colors and more icons (#5464); 7 a section's key for the native stream (#5956), which needs no
 // downgrade; 8 the columns layout, a section's span, icon, link and columns (#9158); 9 a tile's gauge (#9337); 10 a
-// graph (#9727); 11 a scene (#12544); 12 a map (#14730); 13 a code's navigate, go to definition. An app says which it
-// draws (context.ui_version, 1 when it says nothing); the hub leaves out of a View what the app does not know, or
-// draws it with what it knows (Fit).
-const UIVersion = 13
+// graph (#9727); 11 a scene (#12544); 12 a map (#14730); 13 a code's navigate, go to definition; 14 reactive
+// DataModel, $expr bindings, Action.set, display_mode, and cell_strip / matrix_grid / diagram / formula / control_bar
+// primitives; 15 conditional visibility, graph edge labels and tones, graph steps, and sortable tables with sparse
+// cell styles. An app says which it draws (context.ui_version, 1 when it says nothing); the hub leaves out of a View
+// what the app does not know, or draws it with what it knows (Fit).
+const UIVersion = 15
 
 // PageSlot says whether placement is the extension's own page: extension_page, or plugin_page as it was called.
 func PageSlot(placement string) bool {
@@ -200,13 +204,14 @@ type UIParams struct {
 	Placement    string `json:"placement"`
 	Size         string `json:"size"`
 	// UIVersion is what the app that asks draws (UIVersion at most): a plugin may draw an older app something it knows.
-	UIVersion int          `json:"ui_version"`
-	TZ        string       `json:"tz,omitempty"`     // the user's time zone ("Asia/Shanghai"); "" when unknown
-	Locale    string       `json:"locale,omitempty"` // the app's language ("zh-Hans-CN")
-	Platform  string       `json:"platform,omitempty"`
-	Machine   *UIMachine   `json:"machine,omitempty"`
-	Launcher  *UILauncher  `json:"launcher,omitempty"`
-	Item      *UIInboxItem `json:"item,omitempty"`
+	UIVersion      int                 `json:"ui_version"`
+	TZ             string              `json:"tz,omitempty"`     // the user's time zone ("Asia/Shanghai"); "" when unknown
+	Locale         string              `json:"locale,omitempty"` // the app's language ("zh-Hans-CN")
+	Platform       string              `json:"platform,omitempty"`
+	ViewerDeviceID wire.ViewerDeviceID `json:"viewer_device_id,omitempty"` // authenticated viewing device id (dev_<12hex>), omitted when unknown
+	Machine        *UIMachine          `json:"machine,omitempty"`
+	Launcher       *UILauncher         `json:"launcher,omitempty"`
+	Item           *UIInboxItem        `json:"item,omitempty"`
 }
 
 // BadgeEvent is ui.badge, sent by a plugin: the badge on its nav_page's entry (no text clears it).
@@ -255,6 +260,11 @@ type RepositoryProviderItem = wire.RepositoryProviderItem
 // TextLookupItem is a contribution to text_lookup: a dictionary the apps ask for a word the user taps
 // (docs/extensions/extensions.md "Looking up a word").
 type TextLookupItem = wire.TextLookupItem
+
+// CodeIntelligenceItem is a contribution to code_intelligence: a provider the built-in file viewer asks where a name
+// is defined, implemented and used, what it is and what a file holds (docs/extensions/extensions.md "Code
+// intelligence for the file viewer").
+type CodeIntelligenceItem = wire.CodeIntelligenceItem
 
 // RepositoryLinkLabel is what a repository provider calls one kind of its links (wire.RepositoryLinkKinds), "MR" for a
 // pull_request: it only relabels.
@@ -354,6 +364,11 @@ func InboxSourceURL(itemID string) string {
 func SettingsURL(id string) string {
 	return "persona://settings/extensions/" + url.PathEscape(id)
 }
+
+// PhoneSettingsURL is the one link besides an extension's own settings that an action may open in another app page:
+// the phone's own settings (Settings › Connectors › This phone on Android), where the user manages what Persona may do
+// on that phone. It is matched exactly; clients without that page say where to open it instead.
+const PhoneSettingsURL = "persona://settings/connectors/phone"
 
 // Limits of a View.
 const (

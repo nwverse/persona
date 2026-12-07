@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -147,6 +148,7 @@ type reviewDecision struct {
 	Options                                                                                 []DecisionOption
 	OptionLeadsFull                                                                         []string
 	OptionFollowUps                                                                         []*compositeBotMessage
+	VisualEvidence                                                                          *visualEvidence
 }
 
 // decisionSpec holds the raw fields of a needs_user decision before validation and splitting.
@@ -159,6 +161,7 @@ type decisionSpec struct {
 	CostOfWaiting   string
 	Options         []DecisionOption
 	OptionFollowUps []*compositeBotMessage
+	VisualEvidence  *visualEvidence
 }
 
 // decisionPushLevel is the push level of a decision the owner is asked, by why it is theirs. Choosing what comes
@@ -328,6 +331,13 @@ func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 	if anyFollowUp {
 		d.OptionFollowUps = optionFollowUps
 	}
+	if in.VisualEvidence != nil {
+		validVisual, err := validateVisualEvidence(in.VisualEvidence)
+		if err != nil {
+			return reviewDecision{}, fmt.Errorf("needs_user is refused: %w", err)
+		}
+		d.VisualEvidence = validVisual
+	}
 	d.EvidenceDetail = appendDecisionDetail(detailParts...)
 	if modelLed && d.Recommend == "" && len(d.Options) >= 2 && d.Options[0].Label != "" {
 		d.Recommend = d.Options[0].Label
@@ -405,9 +415,11 @@ func (s *Service) decisionBackground(ctx context.Context, t Todo) (*askFrom, str
 	here := s.settings(ctx)
 	if t.Origin != "" && t.Origin == here.Main {
 		from.Main = true
-	} else if c, ok := s.session(ctx, here.MachineID, t.Origin); ok && t.Origin != "" {
-		if name := conversationName(c, ""); name != "" && strings.TrimSpace(c.Title) == name {
-			from.Title = clip(oneLine(name), 60)
+	} else if t.Origin != "" {
+		if c, ok := s.session(ctx, s.directionMachine(ctx, here, t.Origin), t.Origin); ok {
+			if name := conversationName(c, ""); name != "" && strings.TrimSpace(c.Title) == name {
+				from.Title = clip(oneLine(name), 60)
+			}
 		}
 	}
 	// The task's brief (task_brief.go) froze the owner's message that led to the work when it was handed out: that is
@@ -464,17 +476,20 @@ func (s *Service) decisionStands(t Todo) string {
 	return clip(oneLine(stands), 200)
 }
 
+// outsideKind is the authenticated kind of an outside decision's caller as its card and its to-do say it: a script, an
+// extension, else an app.
+func outsideKind(a *acceptAsk) assistantwire.TodoDecisionOutsideKind {
+	if k := assistantwire.TodoDecisionOutsideKind(a.OutsideKind); k.Valid() {
+		return k
+	}
+	return assistantwire.TodoDecisionOutsideKindApp
+}
+
 // decisionOriginShort returns a concise source title + date reference without quoting brief.Request.Text.
 // Full request context and stands live in backgroundText (inside the card's collapsible panel).
 func decisionOriginShort(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
 	if a.OutsideID != "" {
-		kind := a.OutsideKind
-		switch kind {
-		case "script", "extension":
-		default:
-			kind = "app"
-		}
-		return i18n.T(l, "assistant-reports.decision_outside_source_"+kind, i18n.Args{"source": a.OutsideSource})
+		return i18n.T(l, "assistant-reports.decision_outside_source_"+string(outsideKind(a)), i18n.Args{"source": a.OutsideSource})
 	}
 	f := a.From
 	if f == nil {
@@ -497,13 +512,7 @@ func decisionOriginShort(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
 // an ask that has none (not a decision, or one from before #3804).
 func backgroundText(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
 	if a.OutsideID != "" {
-		kind := a.OutsideKind
-		switch kind {
-		case "script", "extension":
-		default:
-			kind = "app"
-		}
-		line := i18n.T(l, "assistant-reports.decision_outside_source_"+kind, i18n.Args{"source": a.OutsideSource})
+		line := i18n.T(l, "assistant-reports.decision_outside_source_"+string(outsideKind(a)), i18n.Args{"source": a.OutsideSource})
 		if a.OutsideBackground != "" {
 			line += " · " + a.OutsideBackground
 		}
@@ -561,6 +570,11 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptAsk) []string {
 	}
 	if (neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero() {
 		out = append(out, i18n.T(l, "assistant-reports.decision_never_default"))
+	}
+	if a.VisualEvidence.HasAny() {
+		if plain := formatVisualEvidencePlain(l, a.VisualEvidence); plain != "" {
+			out = append(out, plain)
+		}
 	}
 	return out
 }
@@ -704,6 +718,7 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	}
 	label = strings.TrimSpace(label)
 	i := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == label })
+	asked = a.AskedAt.Format(timeKeyLayout)
 	if a.OutsideID != "" {
 		if i < 0 {
 			return acceptResult{}, errDecisionOption
@@ -733,9 +748,24 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	l := s.botLang(ctx)
 	s.deadlineAnswered(ctx, id, a.AskedAt) // their own answer: no default at its deadline, even if the send fails
 	msg := i18n.T(l, "assistant-reports.decision_chosen_to_agent", i18n.Args{"option": label, "leads_to": fullOptionLeadsTo(a, i)})
+	if a.Check == "" && !supervisorDecisionSettlement(ctx) {
+		at := decisionNow()
+		row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id,
+			Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(label),
+			Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID,
+			Reason: ownerChatDecisionProof(ctx).Reason, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage, CreatedAt: at}
+		result, decisionID, err := s.takeRecordedDecisionAnswer(ctx, id, t, a, row, msg, label)
+		if err != nil {
+			return acceptResult{}, err
+		}
+		s.issueCompositeOneShot(ctx, t, a, i, decisionID)
+		completeDismissal()
+		return result, nil
+	}
 	var sendErr error
 	if a.Check == "" { // a recurring check's decision goes to the supervisor instead (checkDecided)
-		if _, err := s.relayToTask(ctx, t.Origin, id, msg, label, func(cur Todo) bool {
+		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
+		if _, err := s.relayToTask(sendCtx, t.Origin, id, msg, label, func(cur Todo) bool {
 			return cur.DoneAt == nil && !acceptAskStale(a, cur)
 		}); err != nil {
 			s.logf("task %s: decision to agent: %v", id, err)
@@ -750,7 +780,8 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 		at, dec := decisionNow(), "dec_"+randomHex(8)
 		if ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: dec, TodoID: id,
 			Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(label),
-			Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID, CreatedAt: at}); err != nil {
+			Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID,
+			Reason: ownerChatDecisionProof(ctx).Reason, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage, CreatedAt: at}); err != nil {
 			s.logf("task %s: decision: %v", id, err)
 		} else if ok {
 			decisionID = dec
@@ -794,7 +825,7 @@ func (s *Service) routeDecisionAnswer(ctx context.Context, conversation, id, ask
 	if !ok || t.Origin != conversation {
 		return FeedItem{}, i18n.Err("assistant-tasks.route_no_task")
 	}
-	item, result, err := s.answerDecisionTextLocked(ctx, st, t, asked, text, false)
+	item, result, err := s.answerDecisionTextLocked(withOwnerDecisionAnswer(ctx), st, t, asked, text, false)
 	if err == nil && !result.taken {
 		err = i18n.Err("assistant-feishu_cards.already_handled")
 	}
@@ -828,7 +859,7 @@ func (s *Service) answerDecisionTextFromAppLocked(ctx context.Context, id, asked
 	if !ok {
 		return acceptResult{}, nil
 	}
-	_, result, err := s.answerDecisionTextLocked(ctx, st, t, asked, text, true)
+	_, result, err := s.answerDecisionTextLocked(withOwnerDecisionAnswer(ctx), st, t, asked, text, true)
 	return result, err
 }
 
@@ -896,21 +927,22 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 	s.deadlineAnswered(ctx, id, a.AskedAt)
 	var item FeedItem
 	var sendErr error
-	if a.Check == "" {
-		item, sendErr = s.routeToTaskChecked(ctx, t.Origin, id, text, func(cur Todo) bool {
-			return cur.DoneAt == nil && !acceptAskStale(a, cur)
-		})
-		if sendErr != nil {
-			if !undeliverable || !decisionWaitsForSupervisor(sendErr) {
-				return FeedItem{}, acceptResult{}, sendErr
-			}
-			s.logf("task %s: decision in words to agent: %v", id, sendErr)
-		}
-	}
 	at := decisionNow()
 	row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id,
 		Question: cmp.Or(a.Reason, i18n.T(s.botLang(ctx), "assistant-reports.verdict_decide")),
 		Choice:   decisionText(text), Source: db.DecisionManual, SourceMessage: item.ID, CreatedAt: at}
+	if a.Check == "" {
+		row.Reason = ownerChatDecisionProof(ctx).Reason
+		result, _, err := s.takeRecordedDecisionAnswer(ctx, id, t, a, row, text, "")
+		if err != nil {
+			return FeedItem{}, acceptResult{}, err
+		}
+		completeDismissal()
+		if answered, _ := s.storedDecisionAnswer(ctx, id, a.AskedAt.Format(timeKeyLayout)); answered != nil && answered.Answer != nil {
+			item.ID = answered.Answer.FeedItemID
+		}
+		return item, result, nil
+	}
 	if _, err := s.insertDecision(ctx, st, row); err != nil {
 		if a.Check == "" && sendErr == nil { // The Agent already has the words.
 			err = wordsSent{err}
@@ -1009,6 +1041,12 @@ func (s *Service) ownerCannotAnswer(ctx context.Context, id, asked, response str
 			r := &v.Reviews[n-1]
 			r.OwnerResponse, r.OwnerResponseAt = response, now
 			r.RestateAt = now // told with this signal: not also as undecidable
+			if r.ParkDelay != nil && r.ParkDelay.ConsumedAt == nil && response != respondExplainFirst {
+				// explain_first keeps this round open for a later option; the other fixed answers end it.
+				r.ParkDelay.Choice = response
+				r.ParkDelay.ConsumedAt = &now
+				r.ParkDelay.DidPark = false // a fixed answer is not explicit consent to postpone
+			}
 		}
 		if !stays && v.State == reviewNeedsUser {
 			v.State = ""
@@ -1103,7 +1141,8 @@ func ownerDecisionReturned(v *Supervision) bool {
 // decisionRecheckDue says a complete decision is old enough that it must not be pushed again before its supervisor
 // confirms the facts. The sweep persists the hand-back; owner projections also honor an already-persisted marker.
 func decisionRecheckDue(a *acceptAsk, now time.Time) bool {
-	return a != nil && a.OutsideID == "" && decideAsk(a) && a.AgentReply == nil && a.Recommend != "" && now.Sub(a.AskedAt) >= decisionRecheckAfter
+	return a != nil && a.OutsideID == "" && decideAsk(a) && a.AgentReply == nil && a.Recommend != "" &&
+		a.Check != parkDelayCheck && now.Sub(a.AskedAt) >= decisionRecheckAfter
 }
 
 // ---- old and unanswerable decisions ----
@@ -1180,7 +1219,7 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 		b.mu.Unlock()
 		s.askChanged(ctx)
 		s.todoPushOver(w.todo)
-		s.logf("task %s: its decision waited %s: back to its supervisor to confirm it", w.todo, humanDuration(now.Sub(a.AskedAt)))
+		s.logf("task %s: its decision waited %s: back to its supervisor to confirm it", w.todo, schedule.HumanDuration(now.Sub(a.AskedAt)))
 		s.signal(superviseSignal{Todo: w.todo, Kind: sigRecheck, Key: "recheck@" + a.AskedAt.UTC().Format(time.RFC3339Nano),
 			Minutes: int(now.Sub(a.AskedAt).Minutes()), Decision: s.signalDecision(ctx, &a)})
 	}

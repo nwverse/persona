@@ -10,12 +10,19 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+
+	"github.com/nwverse/persona/server/internal/mailwire"
 )
 
 // conn is a cached, logged-in IMAP client.
 type conn struct {
-	c        *imapclient.Client
-	lastUsed time.Time
+	c         *imapclient.Client
+	createdAt time.Time
+	lastUsed  time.Time
+}
+
+func (c *conn) aged(now time.Time, maxAge time.Duration) bool {
+	return !c.createdAt.IsZero() && now.Sub(c.createdAt) >= maxAge
 }
 
 // connProbe is when getConn checks a cached connection before handing it out: one unused for longer than after
@@ -58,25 +65,42 @@ func alive(ctx context.Context, c *imapclient.Client, wait time.Duration) bool {
 // getConn returns a logged-in IMAP client for the account, dialing if needed. The caller holds the account's lock
 // (withConnAt), so nothing else uses the connection while it is probed.
 func (s *Service) getConn(ctx context.Context, a *MailAccount) (*imapclient.Client, error) {
+	now := s.now()
+	maxAge := s.connMaxAge()
 	s.mu.Lock()
 	cached := s.conns[a.ID.String()]
 	// A connection that ended while it sat in the cache (the server hung up, or a reply after the last command could
 	// not be read) needs no NOOP, and no try of the operation is spent on it.
 	gone := cached != nil && ended(cached.c)
-	if cached != nil && !gone {
-		if idle := s.now().Sub(cached.lastUsed); idle <= idleTimeout {
-			cached.lastUsed = s.now()
-			s.mu.Unlock()
+	aged := cached != nil && cached.aged(now, maxAge)
+	if cached != nil && !gone && !aged {
+		if idle := now.Sub(cached.lastUsed); idle <= idleTimeout {
 			p := s.probeLimits()
-			if idle <= p.after || alive(ctx, cached.c, p.wait) {
+			if idle <= p.after {
+				cached.lastUsed = now
+				s.mu.Unlock()
 				return cached.c, nil
 			}
-			logf("mail: %s: the connection idle for %v did not answer a NOOP; reconnecting", a.ID.String(), idle.Round(time.Second))
-			if err := ctx.Err(); err != nil {
-				s.dropConn(a.ID.String())
-				return nil, err
+			s.mu.Unlock()
+			if alive(ctx, cached.c, p.wait) {
+				s.mu.Lock()
+				stillCached := s.conns[a.ID.String()] == cached
+				if stillCached {
+					cached.lastUsed = s.now()
+				}
+				s.mu.Unlock()
+				if stillCached {
+					return cached.c, nil
+				}
+				s.mu.Lock()
+			} else {
+				logf("mail: %s: the connection idle for %v did not answer a NOOP; reconnecting", a.ID.String(), idle.Round(time.Second))
+				if err := ctx.Err(); err != nil {
+					s.dropConn(a.ID.String())
+					return nil, err
+				}
+				s.mu.Lock()
 			}
-			s.mu.Lock()
 		}
 	}
 	stale := s.conns[a.ID.String()]
@@ -85,6 +109,9 @@ func (s *Service) getConn(ctx context.Context, a *MailAccount) (*imapclient.Clie
 	switch {
 	case stale != nil && gone && stale == cached:
 		logf("mail: %s: the cached connection had ended (%s); reconnecting", a.ID.String(), whyEnded(stale.c))
+	case stale != nil && aged && stale == cached:
+		logf("mail: %s: rotating cached connection aged %v; reconnecting", a.ID.String(), now.Sub(stale.createdAt).Round(time.Second))
+		stale.c.Close()
 	case stale != nil:
 		stale.c.Close()
 	}
@@ -122,9 +149,34 @@ func (s *Service) getConn(ctx context.Context, a *MailAccount) (*imapclient.Clie
 		c.Close()
 		return existing.c, nil
 	}
-	s.conns[a.ID.String()] = &conn{c: c, lastUsed: s.now()}
+	installedAt := s.now()
+	s.conns[a.ID.String()] = &conn{c: c, createdAt: installedAt, lastUsed: installedAt}
 	s.mu.Unlock()
 	return c, nil
+}
+
+// releaseAccount finishes an account's IMAP turn while still holding l. A cached
+// connection that crossed maxConnAge while active is closed and removed now instead
+// of lingering until the next sweep; otherwise, when used is true, lastUsed is
+// refreshed so active command time is not counted as idle time.
+func (s *Service) releaseAccount(id string, l accountLock, used bool) {
+	now := s.now()
+	maxAge := s.connMaxAge()
+	s.mu.Lock()
+	var expired *conn
+	if c := s.conns[id]; c != nil {
+		if c.aged(now, maxAge) {
+			expired = c
+			delete(s.conns, id)
+		} else if used {
+			c.lastUsed = now
+		}
+	}
+	s.mu.Unlock()
+	if expired != nil {
+		expired.c.Close()
+	}
+	l.release()
 }
 
 // dropConn removes the cached connection for an account, closing it.
@@ -184,7 +236,8 @@ func (s *Service) withConnTimeoutRetry(ctx context.Context, a *MailAccount, op s
 	if err := mu.acquire(ctx); err != nil {
 		return err
 	}
-	defer mu.release()
+	used := false
+	defer func() { s.releaseAccount(a.ID.String(), mu, used) }()
 
 	// The operation's own time starts once the account is free, on purpose: a
 	// slow mailbox ahead in the queue must not eat it.
@@ -211,6 +264,7 @@ func (s *Service) withConnTimeoutRetry(ctx context.Context, a *MailAccount, op s
 
 	maxTries := connTries
 	for try := 1; ; try++ {
+		used = false
 		c, err := s.getConn(opCtx, a)
 		if opCtx.Err() != nil {
 			return timeoutError()
@@ -221,6 +275,7 @@ func (s *Service) withConnTimeoutRetry(ctx context.Context, a *MailAccount, op s
 		step, why := "connect", ""
 		var lost, retryable bool
 		if err == nil {
+			used = true
 			err = run(c)
 			if err == nil {
 				return nil
@@ -249,10 +304,17 @@ func (s *Service) withConnTimeoutRetry(ctx context.Context, a *MailAccount, op s
 			continue
 		case lost:
 			return &UnreachableError{Account: a.ID.String(), err: err}
+		case step == "connect" && loginRefused(err):
+			return loginRefusal{err}
 		}
 		return err
 	}
 }
+
+type loginRefusal struct{ error }
+
+func (e loginRefusal) Unwrap() error        { return e.error }
+func (e loginRefusal) Is(target error) bool { return target == mailwire.ErrLoginRefused }
 
 // logTry writes one line for a failed try: the account, the operation, the step that failed (the stepError in err,
 // or connecting), what happens next, the raw error, and why the connection had ended when it had.

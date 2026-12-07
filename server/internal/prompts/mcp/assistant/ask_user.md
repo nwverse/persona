@@ -1,4 +1,4 @@
-Ask multiple-choice questions with explicit decision rights. Use decision_scope=internal for execution choices or recommendations: a designated supervisor is woken and answers as the assistant. Owner decisions require why_owner or owner_action. For a personal unlock, use owner_action=personal_unlock and let the owner act in their own app; never request a password or private key. Owners can also type an answer. Default wait=true holds this turn; a user message withdraws a waiting question, and a queued message can release the turn after two minutes. With wait=false, return at once, end the turn without guessing, and receive one later receipt with the answer, cancellation or expiry, including after restart. Questions wait up to two hours, or until deadline. An unanswered internal question authorizes nothing. Owner deadline defaults require reversible=true and recommend on every question; outward, spending, personal and irreversible actions never take a default.{{template "shared/mcp_language" .}}
+Ask multiple-choice questions. Use decision_scope=internal for execution choices or advice. The designated supervisor answers for Assistant. Unanswered internal asks grant no authority. Owner decisions need why_owner or owner_action. With owner_action=personal_unlock, the owner acts in their app. Never ask for passwords or private keys. Owners may type answers. Default wait=true holds, new input withdraws, and queued input can release the turn after two minutes. With wait=false, end without guessing. One receipt reports answer, cancellation, or expiry even after restart. Wait up to two hours or until deadline. Never default outward, spending, personal, or irreversible actions.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -8,29 +8,35 @@ Ask multiple-choice questions with explicit decision rights. Use decision_scope=
     "decision_scope": {
       "type": "string",
       "enum": ["internal", "owner"],
-      "description": "Internal execution questions go to a supervisor. Owner questions require why_owner or owner_action. Omitting all decision-right metadata is rejected."
+      "description": "Supply decision rights for each call."
     },
     "why_owner": {
       "type": "string",
       "enum": ["priority", "acceptance", "only_owner_knows", "visible_to_others", "irreversible"],
-      "description": "Why this decision requires the owner; omit for internal execution questions"
+      "description": "Owner-only reason. Omit for internal questions."
     },
     "owner_action": {
       "type": "string",
       "enum": ["personal_unlock", "login", "second_factor", "experience_check", "spending"],
-      "description": "An action only the owner can perform; never include credentials"
+      "description": "Owner-only action. Omit for internal questions. No credentials."
     },
     "wait": {
       "type": "boolean",
-      "description": "default true: hold this turn until the user answers. false: put the card up and return at once; the answer arrives later as a new message in this conversation"
+      "description": "False returns now and sends the receipt here."
     },
     "deadline": {
       "type": "string",
-      "description": "optional: until when the questions wait, a duration (\"30m\", \"4h\") or an RFC 3339 time, 1 minute to 30 days ahead; needs reversible and a recommend on every question"
+      "description": "Duration or RFC 3339, 1 minute to 30 days ahead. Requires reversible and recommend per question."
     },
     "reversible": {
       "type": "boolean",
-      "description": "with deadline: whether going ahead with the recommended options can be undone later. false for deleting, sending anything to other people, spending money or changing production: those are never taken by default"
+      "description": "Must be true to take the default. False for deletion, external sends, spending, or production changes."
+    },
+    "context_view": {
+      "type": "object",
+      "description": "Read-only UI v14 View (32 KiB max) for tables, metrics, charts, diagrams or formulas. Require plain-text fallback and a self-contained question. No html, pages, inputs, model or actions.",
+      "required": ["fallback"],
+      "properties": {"fallback": {"type": "string", "minLength": 1, "maxLength": 2000}}
     },
     "questions": {
       "type": "array",
@@ -41,7 +47,17 @@ Ask multiple-choice questions with explicit decision rights. Use decision_scope=
         "required": ["question", "options"],
         "properties": {
           "question": {
-            "type": "string"
+            "type": "string",
+            "description": "{{if eq .Lang "ja"}}1〜2文の見出し。回答のキー。{{else if eq .Lang "en"}}Headline in 1–2 sentences. Used as the answer key.{{else}}用一到两句话写标题，作为答案键。{{end}}"
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 16384,
+            "description": "{{if eq .Lang "ja"}}複数行の下書きや理由。UTF-8で最大16 KiB、NUL不可。{{else if eq .Lang "en"}}Multiline draft or rationale. Up to 16 KiB UTF-8 without NUL.{{else}}多行草稿或理由。UTF-8 最多 16 KiB，禁用 NUL。{{end}}"
+          },
+          "body_format": {
+            "type": "string",
+            "description": "{{if eq .Lang "ja"}}markdown で装飾。その他はプレーンテキスト。{{else if eq .Lang "en"}}Use markdown for formatting. Other values mean plain text.{{else}}用 markdown 排版，其余值按纯文本处理。{{end}}"
           },
           "header": {
             "type": "string",
@@ -52,7 +68,7 @@ Ask multiple-choice questions with explicit decision rights. Use decision_scope=
           },
           "recommend": {
             "type": "string",
-            "description": "the label of the option you recommend; required with deadline"
+            "description": "Recommended option label. Required with deadline."
           },
           "options": {
             "type": "array",

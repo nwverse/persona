@@ -62,7 +62,7 @@ type hubRun struct {
 	// The phone's socket (nil while down); phoneReady: it sent start and was answered ready (frames go to it only from
 	// then on); started: one sent start; downSince: since when it is down (from the first hub-mode upload while none
 	// ever started; a socket that never sent start counts as down); ended: the phone sent end.
-	phone      *phoneSocket
+	phone      audioPeer
 	phoneReady bool
 	started    bool
 	downSince  time.Time
@@ -88,19 +88,26 @@ type hubRun struct {
 	openFrom    *float64
 	openText    string
 	openAt      time.Time
-	openOn      *phoneSocket
+	openOn      audioPeer
 	openAssumed bool
 	held        []hubSentence
 
 	// The hub's live sentences (hub_segments.json's and those since), whether hub_segments.json lags behind them,
-	// when it was last written, the end of the latest one.
+	// when it was last written, the end of the latest one; timing is theirs: exact while every job that gave them
+	// declared exact_times (and the stored ones were exact), spread from the first that did not ("" before any).
 	hub        []kbwire.RecordingSegment
 	hubDirty   bool
 	hubPutAt   time.Time
 	lastHubEnd float64
+	timing     recordingwire.TranscriptTiming
 
 	interim    *liveInterim
 	interimRev int64
+
+	// The reminders while it records (meeting_guard.go): speechTo is the end of the latest speech heard (recording
+	// seconds), guard what was reminded and kept.
+	speechTo float64
+	guard    meetingGuard
 
 	// Problems: the upstream's (upstream_unavailable, upstream_failed) since upstreamAt, no captions, a job ended by
 	// a fatal error; shown is the problem the phone and meeting.json were told last.
@@ -196,7 +203,7 @@ func (s *Recordings) hubRunFor(e *kb.Engine, id string) *hubRun {
 // the phone's text filled, the standing problem. Nil when it has no live pass.
 func newHubRun(s *Recordings, e *kb.Engine, id string) *hubRun {
 	l, rec, err := writersOf(e).LiveRead(id)
-	if err != nil || !rec.HubTranscribed() || rec.Trimmed() {
+	if err != nil || !rec.HubTranscribed() || rec.Trimmed() || rec.Stopped() { // the hub ended it: no more live audio
 		return nil
 	}
 	t := rec.Conv.Transcription
@@ -213,8 +220,14 @@ func newHubRun(s *Recordings, e *kb.Engine, id string) *hubRun {
 	if t.Timeline != nil {
 		r.timeline.Merge(*t.Timeline)
 	}
+	if len(r.hub) > 0 {
+		r.timing = h.EffectiveTiming()
+	}
 	for _, sg := range r.hub {
 		r.lastHubEnd = max(r.lastHubEnd, sg.End)
+		if !sg.Echo {
+			r.speechTo = max(r.speechTo, sg.End) // a run made again mid-meeting counts the silence from its last speech
+		}
 	}
 	switch t.Problem {
 	case problemNoInterim:
@@ -243,12 +256,16 @@ func newHubRun(s *Recordings, e *kb.Engine, id string) *hubRun {
 func (r *hubRun) loop() {
 	t := time.NewTicker(r.s.tm().hubTick)
 	defer t.Stop()
+	guard := time.NewTicker(r.s.tm().guardEvery)
+	defer guard.Stop()
 	for {
 		select {
 		case <-r.quit:
 			return
 		case now := <-t.C:
 			r.tick(now)
+		case now := <-guard.C:
+			r.guardCheck(now) // meeting_guard.go
 		}
 	}
 }
@@ -311,7 +328,7 @@ func (r *hubRun) roleNowLocked() string {
 
 // attach makes p the recording's socket; the one before it is replaced (the fatal error replaced, closed). A run
 // ended meanwhile takes none: the code it ended with.
-func (r *hubRun) attach(p *phoneSocket) (refused string) {
+func (r *hubRun) attach(p audioPeer) (refused string) {
 	r.mu.Lock()
 	if r.stopped {
 		r.mu.Unlock()
@@ -330,7 +347,7 @@ func (r *hubRun) attach(p *phoneSocket) (refused string) {
 // spans missing before it; next, the live log's length, read under the run's lock so that every line appended later
 // goes out after ready), its timeline joins the union, the socket is up from now (the fallback's "down" ends) and the
 // standing problem goes out.
-func (r *hubRun) begin(p *phoneSocket, t *recordingwire.Timeline, from float64, gaps [][2]float64) {
+func (r *hubRun) begin(p audioPeer, t *recordingwire.Timeline, from float64, gaps [][2]float64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.phone != p || r.stopped {
@@ -350,7 +367,7 @@ func (r *hubRun) begin(p *phoneSocket, t *recordingwire.Timeline, from float64, 
 }
 
 // detach: socket p is over; ended says the phone sent end (else it is down from now).
-func (r *hubRun) detach(p *phoneSocket, ended bool) {
+func (r *hubRun) detach(p audioPeer, ended bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.phone != p {
@@ -414,7 +431,7 @@ func (r *hubRun) roleFrame(at float64, attendance string) {
 // makes p the socket that saw it open; one at a later time means the open span ended unseen (its speaking off lost):
 // it is closed there as assumed (expireSpanLocked) and the new one opens. A speaking off closes the open span also
 // after it was assumed open (releaseHoldLocked): the phone said where it ended.
-func (r *hubRun) speaking(p *phoneSocket, on bool, at float64, text string) {
+func (r *hubRun) speaking(p audioPeer, on bool, at float64, text string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.stopped {
@@ -571,6 +588,9 @@ func (r *hubRun) acceptLocked(s hubSentence, echo bool) {
 	r.hub = append(r.hub, kbwire.RecordingSegment{Start: s.Start, End: s.End, Text: text, Source: recordingwire.SourceHub, Echo: echo})
 	r.hubDirty = true
 	r.lastHubEnd = max(r.lastHubEnd, s.End)
+	if !echo {
+		r.speechTo = max(r.speechTo, s.End)
+	}
 	if r.upstream != "" || r.fatal {
 		r.upstream, r.fatal = "", false
 		r.tellProblemLocked()
@@ -605,6 +625,9 @@ func (r *hubRun) interimLocked(start float64, text string) {
 		return
 	}
 	now := time.Now()
+	if strings.TrimSpace(text) != "" { // a caption is speech heard, up to the live edge
+		r.speechTo = max(r.speechTo, float64(r.edge)/recordingwire.AudioRate)
+	}
 	r.interim = &liveInterim{Start: start, Text: text, At: now}
 	r.interimRev = max(now.UnixMilli(), r.interimRev+1)
 	r.phoneSendLocked(map[string]any{"type": "interim", "start": start, "text": text})
@@ -629,7 +652,8 @@ func (r *hubRun) putHubLocked() {
 		return
 	}
 	r.hubPutAt = time.Now()
-	if _, err := writersOf(r.e).HubTranscriptPut(r.id, recordingwire.HubPassLive, r.hub); err != nil {
+	timing := cmp.Or(r.timing, recordingwire.TimingSpread)
+	if _, err := writersOf(r.e).HubTranscriptPutWithTiming(r.id, recordingwire.HubPassLive, timing, r.hub); err != nil {
 		switch {
 		case errors.Is(err, kbwire.ErrReadOnly):
 			return // kept until it can be written

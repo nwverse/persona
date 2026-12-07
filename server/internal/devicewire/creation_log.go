@@ -65,37 +65,41 @@ func ClassifyCreationFailureCode(code string, timedOut, canceled, closed bool) s
 }
 
 var creationFailureReasons = map[string]bool{
-	"agy_pool_full":          true,
-	"agy_upgrading":          true,
-	"agy_cold_start_timeout": true,
-	"agy_incompatible":       true,
-	"agy_companion_offline":  true,
-	"rpc_timeout":            true,
-	"rpc_cancelled":          true,
-	"runtime_away":           true,
-	"runtime_error":          true,
-	"engine_missing":         true,
-	"launcher_missing":       true,
-	"launcher_incompatible":  true,
-	"launcher_kind_missing":  true,
-	"readonly_unsupported":   true,
-	"open_elsewhere":         true,
-	"directory_untypable":    true,
-	"shell_waiting":          true,
-	"start_line_rejected":    true,
-	"agent_start_stalled":    true,
-	"codex_not_logged_in":    true,
-	"bad_request":            true,
-	"workspace_busy":         true,
-	"start_error":            true,
+	"agy_pool_full":             true,
+	"agy_upgrading":             true,
+	"agy_cold_start_timeout":    true,
+	"agy_start_timeout":         true,
+	"agy_incompatible":          true,
+	"agy_companion_offline":     true,
+	"rpc_timeout":               true,
+	"rpc_cancelled":             true,
+	"runtime_away":              true,
+	"runtime_error":             true,
+	"engine_missing":            true,
+	"launcher_missing":          true,
+	"launcher_incompatible":     true,
+	"launcher_kind_missing":     true,
+	"readonly_unsupported":      true,
+	"open_elsewhere":            true,
+	"directory_untypable":       true,
+	"shell_waiting":             true,
+	"start_line_rejected":       true,
+	"agent_start_stalled":       true,
+	"codex_not_logged_in":       true,
+	"claude_not_logged_in":      true,
+	"bad_request":               true,
+	"workspace_busy":            true,
+	"workspace_start_in_flight": true,
+	"workspace_session_active":  true,
+	"start_error":               true,
 }
 
-// Production Claude/Codex IDs are UUIDs. Synthetic IDs are useful to isolated
-// tests. Other identifiers are deliberately not copied into diagnostic logs.
-// Compiled on first use, not whenever a program that links the contract starts (a hook, #5239). A contract depends
-// on the standard library only, so not internal/lazyre.
+// Production session IDs are bare UUIDs or runtime-prefixed UUIDs (for example desktop-agy-<uuid>, agy-<uuid>,
+// codex-<uuid>). Synthetic IDs are useful to isolated tests. Other identifiers are deliberately not copied into
+// diagnostic logs. Compiled on first use, not whenever a program that links the contract starts (a hook, #5239).
+// A contract depends on the standard library only, so not internal/lazyre.
 var creationLogSession = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|synthetic-[a-z0-9_-]{1,64})$`)
+	return regexp.MustCompile(`^(?:(?:(?:desktop-)?(?:agy|codex|claude|traex|opencode|pi|t3code)-)?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|synthetic-[a-z0-9_-]{1,64})$`)
 })
 
 var creationLogCodes = map[string]map[string]bool{

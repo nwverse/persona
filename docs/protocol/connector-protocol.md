@@ -57,7 +57,7 @@ Manifest fields:
 
 | Method | Parameters → result | Notes |
 | --- | --- | --- |
-| `status` | `{}` → `{state, account?, via?, error?, guide?, guide_url?, missing_scopes?, last_sync?, last_event?}` | Memory-only, no network; hub polls every 30 seconds (every 3 seconds while `starting`). `guide_url` is an optional page the App may open for a fix (for example an Open Platform permission page); `missing_scopes` names permissions when the connector can identify them. State `ok` / `starting` / `not_configured` / `not_signed_in` / `no_permission` / `rate_limited` / `error`; `error` carries a neutral progress or wait sentence for `starting` or `rate_limited` |
+| `status` | `{}` → `{state, account?, via?, error?, guide?, guide_url?, missing_scopes?, last_sync?, last_event?, sync_health?}` | Memory-only, no network; hub polls every 30 seconds (every 3 seconds while `starting`). `guide_url` is an optional page the App may open for a fix (for example an Open Platform permission page); `missing_scopes` names permissions when the connector can identify them. State `ok` / `starting` / `not_configured` / `not_signed_in` / `no_permission` / `rate_limited` / `error`; `error` carries a neutral progress or wait sentence for `starting` or `rate_limited` |
 | `catalog.list` | `{}` → `{sources: [...]}` | Optional `catalog`: source/tool metadata and recipes; validated without executing tools ("Source catalog" below) |
 | `catalog.call` | `{source, tool, args?}` → `{text}` | Current catalog only; non-read-only or missing tools answer `not_read_only`; args is an object, default `{}` |
 | `tools.list` | `{}` → `{tools: [{name, description, input_schema}]}` | Read-only tools, names prefixed `<id>_` |
@@ -74,7 +74,7 @@ Manifest fields:
 | `outbound.send` | `{request_key, option_key, channel, target, resolved_target?, text, mentions?, reply_to?, reply_in_thread?}` → `{outcome, message_ref?, recall_action?, target?, reason?}` | `outbound_send` declared only, **only after explicit owner approval** ("Outbound send" below). Dispatched to the single chosen `(connector, option_key)` with a 30-second timeout; hub never falls back to another connector or identity. `request_key` deduplicates in-flight calls and replays confirmed `sent` / `already_delivered` results. `outcome` is `sent`, `already_delivered`, `refused`, `unavailable`, or `unknown`; transport drops, timeouts, uncoded errors, or unrecognized outcomes map to `unknown`, never success or `refused` |
 | `inbox.collect` | `{}` → `{things: [InboxThing]}` | Memory-only |
 | `inbox.reply` | `{thread, item_id?, last?, text, client_id?, changes?}` → `{}` | User pressed Send, itself confirmation. App `client_id` ensures one send on retry, connector derives if absent. `changes: [{ref, field, value}]` first update document-row status (Change Status / AI-twin proposal), allowing empty text |
-| `archive.changes` | `{cursor, limit}` → `{batches: [{source?, chat: {id, name, kind, topic?, muted?, collapsed?, done?, updated_at?, state?, state_at?, source_url?}, messages}], next, more}` | Program-owned cursor, stored / returned unchanged, initial empty string. Chat flags and message fields below (“Chat flags and document signals”). Batches archive as `<source>-<chat.id>`; absent source uses connector ID, otherwise must be `archive_sources`; invalid source drops batch / logs |
+| `archive.changes` | `{cursor, limit}` → `{batches: [{source?, chat: {id, name, kind, bot?, topic?, muted?, collapsed?, done?, updated_at?, state?, state_at?, source_url?}, messages}], next, more}` | Program-owned cursor, stored / returned unchanged, initial empty string. Chat flags and message fields below (“Chat flags and document signals”). Batches archive as `<source>-<chat.id>`; absent source uses connector ID, otherwise must be `archive_sources`; invalid source drops batch / logs |
 | `archive.media` | `{ref}` → `{mime, data}` | Base64 archive media, max 20 MB, stored in chat attachments. Optional; absent yields [Attachment] row |
 | `history.chats` | `{}` → `{chats: [{id, name, kind, muted?, collapsed?, done?, bot?, estimate?, source?}]}` | History declared only, read-only. The conversations whose older history can be imported (“History” below) |
 | `archive.history` | `{chat, before?, after?, around?, limit?}` → `{messages?, older?, newer?, more?, unreadable?, pace?}` | History declared only, read-only. One page of one conversation, oldest first (“History” below) |
@@ -92,6 +92,15 @@ Manifest fields:
 | `inbox.settle` | `{threads}` → `{settled: {thread: reason}}` | Settle declared; which still-open hub items are ended under current rules, e.g. older rules / no longer collected thread; hub marks done |
 | `machines.online` | `{machine}` → `{}` | Machines declared; user's computer just connected, allowing token-on-computer connector retry. Hub does not await reply |
 | `auth.get` / `auth.set` | `{}` / `{source, machine?, machine_name?}` → `{source, machine?, scopes?, scopes_known}` | User chooses auth source, hub stores (currently GitHub only: machine gh login / device-code login). `auth.set` **after each startup** and user change; program does not persist. Scopes present only if GitHub reports token permissions |
+
+The optional `sync_health` array carries the latest observations of the source's synchronization stages. Each record
+requires `stage` and `state`. An optional `subject` identifies an account or binding with an opaque identifier. The
+synchronization state can be `healthy`, `partial_failure`, `reconnect`, `disabled` or `degraded`. One binding can need
+reconnection while the connector as a whole is still `ok`. The optional `code` is a redacted reason. Use the times in
+`last_attempt_at`, `last_success_at` and `failure_since` when known. `failures` and `sustained` describe the active
+failure, and `last_p0_at` and `last_p1_at` keep notification times for cooldown. Programs that do not observe these
+stages can omit the array. See the `SyncHealth` definition in `schema/extension/connector.schema.json` for the fields
+and allowed values.
 
 An archive can attach a stable HTTP(S) `source_url` to a chat so project views can identify the same external
 source. `state` and `state_at` describe the source's delivery state. A deployment or user acceptance belongs
@@ -112,6 +121,8 @@ A connector that declares `outbound_send` implements `connector.OutboundSender` 
 - **Additive compatibility**: `outbound_send` and its optional `canonical_target`, `reply_to`, `reply_in_thread`, and `source_account` fields stay on connector protocol version 2. Older hubs that already carry `#1680` ignore unknown extension capabilities once with a log while keeping the connector's other capabilities running, and ignore unknown optional fields on `outbound.prepare` results.
 
 `InboxThing`: required thread (stable item key), kind, label, title, sender, preview, context, at (when the latest step happened), last (latest-step marker; a change means new activity unless `at` is older than the open item's latest step: that is an earlier step read again, neither counted nor allowed to move the item back), url, `open_url`, `reply_to`, `can_reply`, tier (action / fyi / noise, blank for model), why, done (read / replied: item finished), read, `tags: [{key, value, name}]` (repo / chat / sender user-mutable), rules, extra below, group / id / meta (“Event grouping”).
+
+- Channel: optional `channel: {id, kind, name?}`, the conversation of the connector the thing came from when one connector fronts several (a chat, a mailbox, a webhook). `id` is stable within the connector (1 to 128 bytes), `kind` is one of `direct`, `group`, `topic`, `mail`, `webhook`, `schedule`, `repo`, `doc`, `other` (the hub keeps one it does not know as `other`) and `name` has at most 80 characters. The item lists it as `connector.channel`, the apps may group by it and an Inbox scope names it (`docs/assistant/inbox.md`, "Channels and scopes"). One that does not hold is left out and the thing is still taken. Old hub ignores it.
 
 - Rules: user's original sorting instructions for source / account (extension `triage_rules`, `docs/extensions/extensions.md` “Conventional settings”). If present, **use only these**, not global hub `inbox.rules`; empty uses global. Hub defaults remain below, user overrides. Multiline allowed, max 4000 characters, truncate excess. Top-level thing field even migrated extra-bearing connectors. Old hub ignores, uses global.
 - Fallback connectors put `extra.rule_tier` on every item; model sorts first, fallback admits unclassifiable items even without tier. Ordinary connector extra reads only this field. Extension connectors without fallback need working sorting model to enable (`docs/extensions/extensions.md` “General rules for the Inbox (#1730)”).
@@ -203,7 +214,7 @@ A connector read tool (`tools.call`) can return declarative UI views (`views: [V
 | `posts.pending` | `{limit?}` → `{posts: [{id, comment_count, at}]}` | Changed-comment-count posts needing reread within text retention, newest first, max 500 |
 | `archive.chats` | `{source?}` → `{chats: [{id, name, cursor, last_at, messages}]}` | Own source (ID or `archive_sources`) knowledge chats with upstream ID / cursor; initial archive resumes here, no duplicates / gaps |
 | `sent.record` (the hub's own name, not `connector.`) | `{target, text, summary?, session_id?, machine_id?, message_ref?, setting?}` → `{}` | Keeps a send the connector made in the user's name outside the write gate in the sent-as-user ledger (#5278). Only for a connector whose manifest has `sends_as_user`, else permission_denied; `text` and `target` (an object) are required; at most 60 calls at once per extension and then one a second, else rate_limited with `retry_after`; the hub sets the row's origin and `let_through` itself (`docs/extensions/extensions.md` "Sent as the user: `sent.record`") |
-| changed event | `{scope}` | Chats / items / inbox changed. Inbox: collected right away. Chats / items: the knowledge base reads that connector's chats (or the items) at its next round, a few seconds later, even before `poll_seconds`, at most once a minute (#1562). Unknown scope dropped / logged |
+| changed event | `{scope}` | Chats / items / inbox changed. Inbox events collect the connectors that sent them in the next round. The regular two-minute poll still collects every Inbox connector. Chats / items: the knowledge base reads that connector's chats (or the items) at its next round, a few seconds later, even before `poll_seconds`, at most once a minute (#1562). Unknown scope dropped / logged |
 
 If extension also contributes events (`docs/extensions/extensions.md` “Events”), hub event.<name> is delivered to `serve.Listener` connector Hear(ctx,name,params) in own goroutine, no response. Without implementation, drop as before. WeChat bot uses `agent.needs_you` (`docs/extensions/wechat.md`).
 
@@ -223,8 +234,13 @@ one leaves it out, and its chats or documents never match that rule; a hub that 
 
 - **A chat** (an `archive.changes` batch's `chat`, a `history.chats` entry): the selection's kind rules match `kind` dm
   (a person), group, bot (bots, apps, agents), official (an official or service account) and system (the service's own
-  notices). `history.chats` allows only these; a batch's chat may have another kind (`mail`, `issue`, `pr`…), which
-  matches no kind rule. `muted`: the owner
+  notices). `history.chats` allows only these; a batch's chat may have another kind (`mail`, `issue`, `pr`,
+  `subscription`…), which matches no kind rule and keeps the pre-selection full archive. A chat source (one that
+  declares `history`, or a built-in chat module) must report one of the five chat kinds: an empty or unrecognized
+  kind from such a source is normalized to `group` by the hub on both the daily and history paths, so a missing or
+  invented kind can never bypass the selection. `bot` says the other side is a bot/app/agent regardless of `kind`
+  (a dm with a bot, or a group of bots); it is optional on batch chats exactly as on `history.chats`, and the
+  selection's `bot` rule matches either `kind: "bot"` or `bot: true`. `muted`: the owner
   muted it, a source's automatic muting of large groups included; `collapsed`: the owner folded it away (a chat box,
   folded groups); `done`: the owner marked it done. A batch carries them every time it reports the chat, so a change at
   the source reaches the knowledge base with the next message.

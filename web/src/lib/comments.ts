@@ -22,7 +22,7 @@ export type DiffScope =
   | { kind: "review"; scope: "uncommitted" }
   | {
       kind: "review";
-      scope: "branch" | "commit" | "turn";
+      scope: "branch" | "commit" | "turn" | "session";
       base: string;
       /** The full base hash, when the card still has it (the display `base` is short). */
       baseHash?: string;
@@ -88,6 +88,19 @@ export interface ElementSpot {
   port?: number;
 }
 
+/** The rendered file, its snapshot, a block path, and the original text in its immediate context. */
+export interface MarkdownAnchor {
+  v: 1;
+  mid: string;
+  path: string;
+  revision: string | null;
+  block: number[];
+  offset: number;
+  exact: string;
+  prefix: string;
+  suffix: string;
+}
+
 export interface QuoteComment {
   /** The reader's note (at most MAX_COMMENT_CHARS). */
   body: string;
@@ -96,7 +109,7 @@ export interface QuoteComment {
   image?: { item: string; src: string };
   spot?: CodeSpot;
   /** The displayed file location and, for a draft, the file panel it came from. */
-  file?: { location: string; panel?: Extract<Panel, { kind: "file" }> };
+  file?: { location: string; panel?: Extract<Panel, { kind: "file" }>; markdown?: MarkdownAnchor };
   /** An element picked in a dev server preview (lib/preview.ts, #150); its HTML is the quote's text. */
   element?: ElementSpot;
 }
@@ -146,14 +159,14 @@ export function diffLabel(d: DiffScope): string {
   if (d.kind === "review") {
     if (d.scope === "uncommitted") return "uncommitted";
     if (d.scope === "branch") return `branch since ${d.base}`;
-    if (d.scope === "turn") {
+    if (d.scope === "turn" || d.scope === "session") {
       const base = d.baseHash ?? d.base;
       if (d.emptyBase) {
-        if (d.target) return `turn ..${d.target}`;
-        return d.live ? "turn ..live" : "turn";
+        if (d.target) return `${d.scope} ..${d.target}`;
+        return d.live ? `${d.scope} ..live` : d.scope;
       }
-      if (d.live && !d.target) return `turn ${base}..live`;
-      return d.target ? `turn ${base}..${d.target}` : `turn ${base}`;
+      if (d.live && !d.target) return `${d.scope} ${base}..live`;
+      return d.target ? `${d.scope} ${base}..${d.target}` : `${d.scope} ${base}`;
     }
     return `since ${d.baseHash ?? d.base}`;
   }
@@ -172,16 +185,21 @@ export function parseDiffLabel(v: string): DiffScope | null {
     const scope = since[1] === "since" ? "commit" : "branch";
     return { kind: "review", scope, base: since[2], ...(scope === "commit" ? { baseHash: since[2] } : {}) };
   }
-  const liveTurn = /^turn ([0-9a-f]+)\.\.live$/.exec(value);
-  if (liveTurn) return { kind: "review", scope: "turn", base: liveTurn[1], baseHash: liveTurn[1], live: true };
+  const liveCheckpoint = /^(turn|session) ([0-9a-f]+)\.\.live$/.exec(value);
+  if (liveCheckpoint) {
+    const scope = liveCheckpoint[1] as "turn" | "session";
+    return { kind: "review", scope, base: liveCheckpoint[2], baseHash: liveCheckpoint[2], live: true };
+  }
   if (value === "turn ..live") return { kind: "review", scope: "turn", base: "", emptyBase: true, live: true };
-  const turn = /^turn (?:([0-9a-f]*)\.\.)?([0-9a-f]+)$/.exec(value);
-  if (turn) {
-    if (turn[1] !== undefined) {
-      const base = turn[1];
-      return { kind: "review", scope: "turn", base: base || turn[2], ...(base ? { baseHash: base } : { emptyBase: true }), target: turn[2] };
+  if (value === "session ..live") return { kind: "review", scope: "session", base: "", emptyBase: true, live: true };
+  const checkpoint = /^(turn|session) (?:([0-9a-f]*)\.\.)?([0-9a-f]+)$/.exec(value);
+  if (checkpoint) {
+    const scope = checkpoint[1] as "turn" | "session";
+    if (checkpoint[2] !== undefined) {
+      const base = checkpoint[2];
+      return { kind: "review", scope, base: base || checkpoint[3], ...(base ? { baseHash: base } : { emptyBase: true }), target: checkpoint[3] };
     }
-    return { kind: "review", scope: "turn", base: turn[2], baseHash: turn[2] };
+    return { kind: "review", scope, base: checkpoint[3], baseHash: checkpoint[3] };
   }
   return null;
 }
@@ -227,6 +245,20 @@ export function textQuote(words: string, anchor: TextAnchor | undefined, from?: 
 
 // i18n-ignore: the block below is written into the message for the agent and read back by parseCommentBlock
 const HEAD = /^(Code comment|Element comment|Comment) (\d+)$/;
+const MARKDOWN_ANCHOR = "Markdown anchor: ";
+
+function parseMarkdownAnchor(line: string, location: string): MarkdownAnchor | undefined {
+  try {
+    const a: Partial<MarkdownAnchor> | null = JSON.parse(line.slice(MARKDOWN_ANCHOR.length));
+    if (a?.v === 1 && typeof a.mid === "string" && a.mid && typeof a.path === "string" && a.path &&
+        a.path.replaceAll("\r", "\\r").replaceAll("\n", "\\n") === location &&
+        (a.revision === null || typeof a.revision === "string") && Array.isArray(a.block) &&
+        a.block.every((i) => Number.isSafeInteger(i) && i >= 0) && typeof a.offset === "number" &&
+        Number.isSafeInteger(a.offset) && a.offset >= 0 && typeof a.exact === "string" && a.exact.trim() &&
+        typeof a.prefix === "string" && typeof a.suffix === "string") return a as MarkdownAnchor;
+  } catch { /* A future or damaged anchor must not hide the original quote. */ }
+  return undefined;
+}
 
 /** The first line of a comment block (`Comment 2`, `Code comment 1`, `Element comment 3`). */
 export function isCommentHead(line: string): boolean {
@@ -267,6 +299,7 @@ export function commentBlock(q: DraftQuote, n: number, images?: readonly number[
       out.push("Selected text:", ...q.text.split("\n").map((l) => `> ${l}`));
       // Old clients still read the selection. They show these lines at the start of the note.
       if (c.file) out.push(`File: ${c.file.location}`);
+      if (c.file?.markdown) out.push(MARKDOWN_ANCHOR + JSON.stringify(c.file.markdown));
     }
   }
   if (note) out.push("", note);
@@ -289,9 +322,10 @@ export function parseCommentBlock(block: string): DraftQuote | null {
     while (i < lines.length && /^ {0,3}>/.test(lines[i])) words.push(lines[i++].replace(/^ {0,3}> ?/, ""));
     const location = /^File: (.+)$/.exec(lines[i] ?? "")?.[1];
     if (location) i++;
+    const markdown = location && lines[i]?.startsWith(MARKDOWN_ANCHOR) ? parseMarkdownAnchor(lines[i++], location) : undefined;
     const body = lines.slice(i).join("\n").trim();
     const text = words.join("\n");
-    return { text: location ? text : text.trim(), comment: location ? { body, file: { location } } : { body } };
+    return { text: location ? text : text.trim(), comment: location ? { body, file: { location, ...(markdown ? { markdown } : {}) } } : { body } };
   }
   if (head[1] === "Element comment") return parseElementBlock(lines.slice(1));
   const spot: Partial<CodeSpot> = { omitted: 0 };

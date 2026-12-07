@@ -96,7 +96,6 @@ type historyTurn struct {
 // read in the order of their ordinals, not of their rows.
 func writeCodexHistory(t *testing.T, home string, turns []historyTurn) {
 	t.Helper()
-	sqlite := sqlite3WithJSON(t)
 	q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	var b strings.Builder
 	b.WriteString(`CREATE TABLE IF NOT EXISTS thread_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL,
@@ -122,9 +121,7 @@ func writeCodexHistory(t *testing.T, home string, turns []historyTurn) {
 	for i := len(rows) - 1; i >= 0; i-- {
 		b.WriteString(rows[i])
 	}
-	if out, err := exec.Command(sqlite, filepath.Join(home, "thread_history_1.sqlite"), b.String()).CombinedOutput(); err != nil {
-		t.Fatalf("sqlite3: %v: %s", err, out)
-	}
+	sqliteWrite(t, filepath.Join(home, "thread_history_1.sqlite"), b.String())
 }
 
 func userItem(id, text string) [2]string {
@@ -269,6 +266,34 @@ func TestCodexAppChatHistoryComesFromTheAppsDatabase(t *testing.T) {
 	if got := n.codexAppHistoryPath(src, nil); got != "" {
 		t.Fatalf("archived chat's history at %q", got)
 	}
+}
+
+// Persona's copy of an App chat's history is written only when its transcript is read: a chat used in the App since
+// is listed with the App's time, not the copy's, or it reads quiet here and archives itself while in use (#25286).
+func TestCodexAppChatListedWithTheAppsTime(t *testing.T) {
+	n := remoteTestNode(t)
+	home := n.codexHome()
+	project := t.TempDir()
+	old := time.Now().Add(-10 * 24 * time.Hour).Truncate(time.Millisecond)
+	writeCodexApp(t, home, project, codexAppSchema+codexAppRow(appChat, "", project, "Alpha chat", old, 0))
+	writeCodexHistory(t, home, []historyTurn{
+		{thread: appChat, id: "t0", status: "completed", ordinal: 0, items: [][2]string{userItem("u0", "fix the export")}},
+	})
+	id, _ := readChat(t, n, appChat) // writes the copy
+	if err := os.Chtimes(n.transcriptPath(id), old, old); err != nil {
+		t.Fatal(err)
+	}
+	used := time.Now().Add(-time.Hour).Truncate(time.Millisecond) // a turn in the App since; nobody read it here
+	writeCodexApp(t, home, project, "DELETE FROM threads;"+codexAppRow(appChat, "", project, "Alpha chat", used, 0))
+	for _, s := range n.codexSessions(map[string]bool{}) {
+		if s.SourceThreadID == appChat {
+			if !s.UpdatedAt.Equal(used.UTC()) {
+				t.Fatalf("listed as updated %v, want the App's %v", s.UpdatedAt, used.UTC())
+			}
+			return
+		}
+	}
+	t.Fatal("the chat is not listed")
 }
 
 func TestCodexAppHistoryRebuildsLegacyMarks(t *testing.T) {

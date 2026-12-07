@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -41,10 +44,10 @@ const (
 	OriginExtension = "extension"
 	// OriginWeeklyReview is a weekly review meeting's call conversation (#19127); origin_ref is the review's id.
 	OriginWeeklyReview = "weekly_review"
+	// OriginAside is a read-only side chat opened beside another assistant conversation (aside.go,
+	// docs/assistant/assistant.md "Side chats"); origin_ref is that conversation's public id.
+	OriginAside = "aside"
 )
-
-// purposeLarkAgent is the model purpose the Feishu plugin's /agent conversations run under.
-const purposeLarkAgent = "lark.agent"
 
 // Who noted an origin: the start itself, or the backfill (which a redo may judge again).
 const (
@@ -69,8 +72,9 @@ type originBook struct {
 	m      map[string]*convOrigin // by session id
 	// checked: the sessions the backfill has seen since the hub started (an origin it could not save is tried again
 	// after a restart, not on every list).
-	checked map[string]bool
-	running bool // a backfill from a list is on (originsChanged): the next list waits for it
+	checked   map[string]bool
+	running   bool // a backfill from a list is on (originsChanged): the next list waits for it
+	extAgents webpublishadapt.ExternalAgentOriginStore
 }
 
 // originsLocked reads the book once; b.mu is held. A failed read leaves it unloaded (nothing is saved over it).
@@ -106,8 +110,8 @@ func (s *Service) saveOriginsLocked(ctx context.Context) error {
 	return st.PutSetting(ctx, originsKey, s.origins.m)
 }
 
-// originSet notes where a conversation the hub just started comes from, and the extension that opened it (ext, "" for
-// none): it replaces whatever the backfill may have guessed from the list in between.
+// originSet records a new conversation's origin and opener (ext, "" for none), replacing any backfill guess.
+// It schedules the snapshot so the start can answer without waiting for the hub.
 func (s *Service) originSet(ctx context.Context, machine, id, origin, ref, ext string) {
 	if id == "" {
 		return
@@ -131,7 +135,7 @@ func (s *Service) originSet(ctx context.Context, machine, id, origin, ref, ext s
 	if err != nil {
 		s.logf("save conversation origins: %v", err)
 	}
-	s.publish(ctx)
+	s.publishSoon()
 }
 
 // originMadeMain drops the extension that opened conversation id, which becomes the main one: it is the user's from
@@ -192,8 +196,25 @@ func (s *Service) inboxOrigin(ctx context.Context, machine, id string) (inbox, k
 	return o != nil && o.Origin == OriginInbox && (o.MachineID == "" || s.sameMachine(machine, o.MachineID)), true
 }
 
+// originMachine returns the computer recorded when conversation id was opened, or "" if unknown.
+func (s *Service) originMachine(ctx context.Context, id string) string {
+	if id == "" {
+		return ""
+	}
+	b := &s.origins
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.originsLocked(ctx) {
+		return ""
+	}
+	if o := b.m[id]; o != nil {
+		return o.MachineID
+	}
+	return ""
+}
+
 // taskOwnOrigin verifies that the saved destination belongs to an ordinary task conversation.
-func (s *Service) taskOwnOrigin(ctx context.Context, t Task) bool {
+func (s *Service) taskOwnOrigin(ctx context.Context, t schedule.Task) bool {
 	b := &s.origins
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -222,6 +243,30 @@ func (s *Service) conversationOrigins() (map[string]shownOrigin, bool) {
 	return out, true
 }
 
+func (s *Service) conversationOriginOf(ctx context.Context, machine, id string) (origin, ref, ext, originMachine string, found bool, err error) {
+	if id == "" {
+		return "", "", "", "", false, nil
+	}
+	b := &s.origins
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.originsLocked(ctx) {
+		return "", "", "", "", false, errors.New("conversation origins unavailable")
+	}
+	if o := b.m[id]; o != nil && (machine == "" || o.MachineID == "" || s.sameMachine(machine, o.MachineID)) {
+		return o.Origin, o.Ref, o.Ext, o.MachineID, true, nil
+	}
+	return "", "", "", "", false, nil
+}
+
+func (s *Service) recordExternalAgentOrigin(ctx context.Context, p assistantwire.AgentExternalOriginParams) error {
+	return s.origins.extAgents.Record(ctx, s.store(), s.logf, s.canonical(strings.TrimSpace(string(p.MachineID))), p)
+}
+
+func (s *Service) externalAgentOriginOf(ctx context.Context, machine, session string) (role, ext string, external bool, err error) {
+	return s.origins.extAgents.Lookup(ctx, s.store(), s.logf, s.canonical(strings.TrimSpace(machine)), session, s.sameMachine)
+}
+
 // ---- the backfill ----
 
 // originEvidence is what the hub still knows about the conversations it started before origins were noted.
@@ -246,24 +291,24 @@ func (s *Service) gatherOriginEvidence(ctx context.Context) originEvidence {
 		}
 		b.mu.Unlock()
 	}
-	if sc, err := s.lockedSchedule(ctx); err == nil {
+	if sc, err := s.schedule().LockedSchedule(ctx); err == nil {
 		into := map[string]bool{} // conversations tasks send into: the user's, not the task's
-		for _, t := range sc.tasks {
+		for _, t := range sc.Tasks {
 			if t.SessionID != "" {
 				into[t.SessionID] = true
 			}
 		}
-		for _, t := range sc.tasks {
+		for _, t := range sc.Tasks {
 			if t.RunSessionID != "" {
 				ev.tasks[t.RunSessionID] = t.ID
 			}
 		}
-		for _, r := range sc.runs {
+		for _, r := range sc.Runs {
 			if r.SessionID != "" && !into[r.SessionID] && ev.tasks[r.SessionID] == "" {
 				ev.tasks[r.SessionID] = r.RefID
 			}
 		}
-		sc.mu.Unlock()
+		sc.Mu.Unlock()
 	}
 	return ev
 }

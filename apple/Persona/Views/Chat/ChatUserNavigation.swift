@@ -22,13 +22,17 @@ import PersonaWire
 
     /// Image-only inputs use an image-group line id rather than the hub's item id.
     static func lineID(for mark: EdgeMark, lines: [ChatLine]) -> String? {
+        line(for: mark, lines: lines)?.id
+    }
+
+    static func line(for mark: EdgeMark, lines: [ChatLine]) -> ChatLine? {
         lines.first { line in
             if line.id == mark.id || line.holds(mark.id) { return true }
             if case .userImages(_, let images) = line.content {
                 return images.contains { $0.seq == mark.seq }
             }
             return false
-        }?.id
+        }
     }
 }
 
@@ -36,7 +40,7 @@ import PersonaWire
 /// replays or rapid prompt bursts never cancel and restart in-flight HTTP requests (eliminating HTTP 499 storms),
 /// and tab returns skip redundant refetches when the settled index already covers the current state (P9).
 @MainActor final class ChatUserInputIndexLoader {
-    struct Trigger: Equatable, Sendable {
+    nonisolated struct Trigger: Equatable, Sendable {
         var key: SessionKey
         var enabled: Bool
         var resets: Int
@@ -44,9 +48,10 @@ import PersonaWire
         var history: String?
         var reloading: Bool
         var config: ServerConfig?
+        var includeBeforeClear = false
     }
 
-    struct Result: Equatable, Sendable {
+    nonisolated struct Result: Equatable, Sendable {
         var key: SessionKey
         var index: ChatUserInputIndex
     }
@@ -140,6 +145,8 @@ import PersonaWire
                     let index = try await fetch(key)
                     guard !Task.isCancelled else { return }
                     guard latestTrigger?.key == key, latestTrigger?.config == requestTrigger.config else { return }
+                    guard latestTrigger?.includeBeforeClear == requestTrigger.includeBeforeClear,
+                          latestTrigger?.resets == requestTrigger.resets else { break }
                     let liveHistory = currentHistory()
                     if let liveHistory, index.history != liveHistory {
                         await reload(key)
@@ -181,6 +188,8 @@ import PersonaWire
             }
 
             if !succeeded {
+                // A clear or history disclosure may have superseded the request while it was in flight.
+                if latestTrigger?.resets != requestTrigger.resets || latestTrigger?.includeBeforeClear != requestTrigger.includeBeforeClear { continue }
                 // Older/offline hubs retain the loaded-only navigator; wait until the trigger changes again.
                 let failedVersion = triggerVersion
                 while !Task.isCancelled && triggerVersion == failedVersion {
@@ -196,6 +205,7 @@ import PersonaWire
               settled.key == trigger.key,
               settled.config == trigger.config,
               settled.resets == trigger.resets,
+              settled.includeBeforeClear == trigger.includeBeforeClear,
               result.key == trigger.key else {
             return false
         }
@@ -227,7 +237,7 @@ import PersonaWire
                 }
             }
         } onCancel: { [weak self] in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 self?.cancelWaiter(id)
             }
         }

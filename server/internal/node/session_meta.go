@@ -66,6 +66,7 @@ type quickMeta struct {
 	// doing / doingAt: what the agent's latest tool call does, when no text came after it (transcript.Activity).
 	doing        string
 	doingAt      time.Time
+	doingWords   string // the Agent's own words doing quotes, unclipped for the row's opened part (transcript.ActivityWords)
 	tool         string // the name of that call (transcript.Meta.LastTool)
 	wake         bool   // the latest turn was a background task waking the agent
 	readAt       time.Time
@@ -85,10 +86,11 @@ type quickMeta struct {
 	// (transcript.Meta; Session.ContextTokens / ContextWindow, #2430). Carried over from the last read when the tail
 	// holds no reply (one huge line can fill it).
 	contextTokens, contextWindow int
-	// contextAt / cacheTTL: when the Claude reply behind contextTokens was written, and the prompt cache lifetime the
+	// contextAt / cacheTTL: when the native request behind contextTokens was sampled, and the Claude cache lifetime the
 	// latest reply that wrote to the cache reported (transcript.Meta.ContextAt / CacheTTL; Session.PromptCache, #18249).
 	// contextAt is carried over with contextTokens; cacheTTL on its own, when the tail's replies only read the cache.
 	contextAt                 time.Time
+	codexContextTotal         int64
 	cacheTTL                  proto.PromptCacheTTL
 	contextStats              transcript.ContextStats
 	contextFullWindow         bool
@@ -461,7 +463,8 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		m.asks = closeout.AskOf(m.lastText)
 	}
 	if t := tm.LastTool; t != nil {
-		m.doing, m.doingAt, m.tool = transcript.Activity(t.Name, t.Input), t.At, t.Name
+		m.doing, m.doingWords = transcript.ActivityWords(t.Name, t.Input)
+		m.doingAt, m.tool = t.At, t.Name
 	}
 	m.turnOpen = tm.Codex && (tm.TurnOpen || off > 0 && !tm.TurnClosed)
 	m.claudeTurn = !tm.Codex && tm.TurnOpen
@@ -502,11 +505,22 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 	m.speed = tm.Speed
 	m.version, m.versionAt, m.ultracode, m.ultracodeAt = tm.Version, tm.VersionAt, tm.Ultracode, tm.UltracodeAt
 	m.contextTokens, m.contextWindow, m.contextAt, m.cacheTTL = tm.ContextTokens, tm.ContextWindow, tm.ContextAt, tm.CacheTTL
+	m.codexContextTotal = tm.CodexContextTotal
+	if tm.Codex && covered && !rewound && prev.codexContextTotal > 0 {
+		// A bounded tail can start at a quota replay whose original request is outside it.
+		// Do not date that same request again or revive context already compacted away.
+		if tm.CodexContextTotal > 0 && tm.CodexContextTotal <= prev.codexContextTotal && !tm.ContextCompacted {
+			m.contextTokens, m.contextAt = prev.contextTokens, prev.contextAt
+		}
+		m.codexContextTotal = max(m.codexContextTotal, prev.codexContextTotal)
+	}
+
 	m.contextStats = tm.ContextStats
 	m.contextFullWindow = off == 0 || tm.ContextStats.CompactedInWindow
 	if m.contextTokens == 0 && !tm.ContextCompacted && prev.size > 0 && prev.size <= st.Size() {
 		// No reply in the tail: the last read's stands, unless the tail compacted it away (unknown until a reply, #9207).
 		m.contextTokens, m.contextWindow, m.contextAt = prev.contextTokens, prev.contextWindow, prev.contextAt
+		m.codexContextTotal = prev.codexContextTotal
 	}
 	if m.cacheTTL == "" && prev.size > 0 && prev.size <= st.Size() {
 		m.cacheTTL = prev.cacheTTL // the tail's replies only read the cache: the lifetime of the last write stands
@@ -790,16 +804,15 @@ func lineTime(line []byte) time.Time {
 	return t
 }
 
-// activityOf is the session's activity for the list: what its latest tool call does, and since when.
-func (m quickMeta) activityOf() (string, *time.Time) {
-	if m.doing == "" {
-		return "", nil
+// putActivity puts the session's activity on s for the list: what its latest tool call does, since when, and the
+// Agent's own words its line quotes, whole (Session.ActivityOriginal, #24758; the manager adds the summary).
+func (m quickMeta) putActivity(s *proto.Session) {
+	s.Activity, s.ActivityAt = m.doing, nil
+	if m.doing != "" && !m.doingAt.IsZero() {
+		at := m.doingAt.UTC()
+		s.ActivityAt = &at
 	}
-	if m.doingAt.IsZero() {
-		return m.doing, nil
-	}
-	at := m.doingAt.UTC()
-	return m.doing, &at
+	s.SetActivityParts(s.ActivitySummary(), m.doingWords)
 }
 
 // lastUsed is when the session was last really used: its last exchange, or the file time for transcripts

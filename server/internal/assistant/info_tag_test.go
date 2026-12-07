@@ -1,89 +1,21 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
-	"sync"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// infoCategoryMemStore is a registry store that keeps information categories as assistant_info_categories does: a
-// tagger only adds, and a category the user took away comes back only when the user adds it.
-type infoCategoryMemStore struct {
-	*trackRegistryStore
-	mu      sync.Mutex
-	rows    map[string]map[string]db.InfoCategory // ref → category → row
-	readErr error
-}
-
-func (st *infoCategoryMemStore) AddInfoCategories(_ context.Context, kind, ref string, cats []string, by, model string) error {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.rows == nil {
-		st.rows = map[string]map[string]db.InfoCategory{}
-	}
-	if st.rows[kind+"/"+ref] == nil {
-		st.rows[kind+"/"+ref] = map[string]db.InfoCategory{}
-	}
-	for _, c := range cats {
-		was, ok := st.rows[kind+"/"+ref][c]
-		if ok && !(was.RemovedByUser && by == db.InfoCategoryByUser) {
-			continue
-		}
-		st.rows[kind+"/"+ref][c] = db.InfoCategory{Ref: ref, Category: c, By: by, Model: model}
-	}
-	return nil
-}
-
-func (st *infoCategoryMemStore) RemoveInfoCategories(_ context.Context, kind, ref string, cats []string) error {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.rows == nil {
-		st.rows = map[string]map[string]db.InfoCategory{}
-	}
-	if st.rows[kind+"/"+ref] == nil {
-		st.rows[kind+"/"+ref] = map[string]db.InfoCategory{}
-	}
-	for _, c := range cats {
-		st.rows[kind+"/"+ref][c] = db.InfoCategory{Ref: ref, Category: c, By: db.InfoCategoryByUser, RemovedByUser: true}
-	}
-	return nil
-}
-
-func (st *infoCategoryMemStore) InfoCategories(_ context.Context, kind string, refs []string) (map[string][]db.InfoCategory, error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.readErr != nil {
-		return nil, st.readErr
-	}
-	out := map[string][]db.InfoCategory{}
-	for _, ref := range refs {
-		for _, c := range st.rows[kind+"/"+ref] {
-			out[ref] = append(out[ref], c)
-		}
-	}
-	return out, nil
-}
-
-// infoTagModel answers a tagging call as told, keeping what it was asked.
-type infoTagModel struct {
-	answer string
-	err    error
-	system []string
-	user   []string
-}
-
-func (m *infoTagModel) JSON(_ context.Context, system, user string, out any) error {
-	m.system, m.user = append(m.system, system), append(m.user, user)
-	if m.err != nil {
-		return m.err
-	}
-	return json.Unmarshal([]byte(m.answer), out)
-}
 
 // The tagging prompt (#13246), byte for byte, with and without a track's focus; the text goes as the user message
 // as it is; an answer keeps only the categories the manager knows, each once, in order.
@@ -186,5 +118,59 @@ func TestInfoTagTurn(t *testing.T) {
 	long := infoTagTurn("q", string(make([]rune, 2000)))
 	if n := len([]rune(long)); n != infoTagTurnText {
 		t.Errorf("long turn has %d runes", n)
+	}
+}
+
+// A completed turn may be tagged by a slow Responses stream after the old 30-second deadline.
+func TestInfoTagSettledTurnWaitsForSlowResponse(t *testing.T) {
+	testInfoTagSettledResponse(t, 45*time.Second, true)
+}
+
+func TestInfoTagSettledTurnHonorsParentDeadline(t *testing.T) {
+	testInfoTagSettledResponse(t, 500*time.Millisecond, false)
+}
+
+func testInfoTagSettledResponse(t *testing.T, parentBudget time.Duration, wantTag bool) {
+	t.Helper()
+	started := make(chan struct{}, 1)
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"response.created\"}\n\n")
+		w.(http.Flusher).Flush()
+		started <- struct{}{}
+		ready := time.NewTimer(31 * time.Second)
+		defer ready.Stop()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ready.C:
+		}
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"categories\\\":[\\\"finance\\\"]}\"}\n\ndata: {\"type\":\"response.completed\"}\n\n")
+	}))
+	t.Cleanup(model.Close)
+
+	f := newFakeHub()
+	f.infoTagModel, f.ownModels = true, true
+	f.hello.Models.TriageAI = &ai.Config{BaseURL: model.URL, APIKey: "fixture-key", API: "responses", Model: "sorting"}
+	f.sessions["qa-machine"] = []proto.Session{{SessionID: "qa-main", Assistant: true, Status: proto.StatusIdle}}
+	f.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Tag this monthly budget."}}
+	st := &infoCategoryMemStore{trackRegistryStore: &trackRegistryStore{memStore: &memStore{}}}
+	s := newServiceOn(t, f, st)
+	s.noteConversationSpaces(t.Context(), []db.ConversationSpace{{MachineID: "qa-machine", SessionID: "qa-main"}})
+	ctx, cancel := context.WithTimeout(t.Context(), parentBudget)
+	defer cancel()
+	s.infoTagTurnEnded(ctx, "qa-main")
+	s.infoTagTurnSettled(ctx, "qa-machine", "qa-main")
+	select {
+	case <-started:
+	default:
+		t.Fatal("the model stream never began")
+	}
+	if !wantTag && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatal("the parent deadline did not expire")
+	}
+	cats, _ := s.conversationCategories(t.Context(), "qa-main")
+	if slices.Contains(cats, categoryFinance) != wantTag || s.infoTagWaiting.Has("qa-main") == wantTag {
+		t.Fatalf("settled categories = %v, pending = %t, want saved tag = %t", cats, s.infoTagWaiting.Has("qa-main"), wantTag)
 	}
 }

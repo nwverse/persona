@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -180,7 +179,7 @@ func (s *standby) tryListen() {
 	if !s.wanted || s.ln != nil {
 		return // unwanted meanwhile (a connection's Node takes the socket), or another try listened first
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := prepareNodeSocketDir(path); err != nil {
 		s.logf("standby: %v", err)
 		return
 	}
@@ -197,6 +196,12 @@ func (s *standby) tryListen() {
 	// Never unlink on close: the next Node listens on the same path, maybe before this one is closed.
 	ln.(*osproc.UnixListener).SetUnlinkOnClose(false)
 	_ = os.Chmod(path, 0o600)
+	if err := verifyNodeSocketDACL(path); err != nil {
+		ln.Close()
+		_ = os.Remove(path)
+		s.logf("standby: %v", err)
+		return
+	}
 	fi, err := os.Stat(path)
 	if err != nil {
 		ln.Close()
@@ -270,6 +275,11 @@ func (s *standby) holding() bool {
 
 func (s *standby) serve(c net.Conn) {
 	defer c.Close()
+	// A retained Windows socket can still admit a sandbox after its Node
+	// disconnects. Standby has no Agent identity to authorize its requests.
+	if restricted, err := readonlySocketRestricted(c); err != nil || restricted {
+		return
+	}
 	_ = c.SetDeadline(time.Now().Add(2 * time.Second)) // a request is one short line; unwant waits for this
 	r := bufio.NewReader(c)
 	line, err := r.ReadBytes('\n')

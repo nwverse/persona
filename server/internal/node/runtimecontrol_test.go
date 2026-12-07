@@ -196,7 +196,7 @@ func TestRuntimeModes(t *testing.T) {
 	waitFor(t, "listed", func() bool { _, ok := listed(t, n)["session-m2"]; return ok })
 	_, err := nodeCall(t, n, "session.modes", map[string]any{"session_id": "session-m2", "effort": "high"})
 	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != "unsupported" || len(dsh.got("session.modes")) != 0 {
+	if !errors.As(err, &re) || re.Code != proto.CodeModesUnsupported || len(dsh.got("session.modes")) != 0 {
 		t.Fatalf("a runtime without modes: %v", err)
 	}
 }
@@ -626,5 +626,32 @@ func TestRuntimeLauncherCheckFailsOnACLIErrorLine(t *testing.T) {
 	host.mu.Unlock()
 	if result := n.launcherCheck(context.Background(), "paseo-claude"); !result.OK || result.Answer != "OK" {
 		t.Fatalf("an answer failed the check: %+v", result)
+	}
+}
+
+func TestRuntimeManualQuotaRefreshFlagIsForwarded(t *testing.T) {
+	n, _ := runtimeNode(t)
+	hello := paseoEngineHello()
+	hello["caps"].(map[string]any)["check"] = true
+	host := dialRuntime(t, n, hello)
+	enablePaseo(n)
+	var refresh bool
+	host.mu.Lock()
+	host.answer = func(_ string, raw json.RawMessage) (any, error) {
+		var p struct {
+			Refresh bool `json:"refresh_quota"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		refresh = p.Refresh
+		return proto.LauncherCheck{OK: true, Model: "opus", Answer: "ok"}, nil
+	}
+	host.mu.Unlock()
+	if _, err := nodeCall(t, n, "launchers.check", map[string]any{"name": "paseo-claude", "model": "opus", "refresh_quota": true}); err != nil {
+		t.Fatal(err)
+	}
+	if !refresh {
+		t.Fatal("explicit quota refresh was not forwarded to the runtime")
 	}
 }

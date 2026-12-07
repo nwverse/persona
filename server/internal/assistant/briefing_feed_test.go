@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -16,21 +18,6 @@ import (
 
 // The `brief` item of a routine's conversation (modules/briefing/feed.go): the apps' copy of the card, written whether or not the
 // Lark bot is on.
-
-func (e *briefRunEnv) briefItems() []FeedItem {
-	e.t.Helper()
-	items, _, err := e.s.feed(context.Background(), e.sess.SessionID, time.Time{})
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	var out []FeedItem
-	for _, it := range items {
-		if it.Kind == feedBrief {
-			out = append(out, it)
-		}
-	}
-	return out
-}
 
 // With the Lark bot's switches off the routine still writes its facts into its conversation: the same rows as the card has,
 // no Lark card sent. (The task to verify is planted with a card; a card-less ask is in acceptance_cardless_test.go.)
@@ -163,13 +150,13 @@ func TestBriefAcceptRoute(t *testing.T) {
 func TestBriefRetryAddsNoSecondItem(t *testing.T) {
 	e := newBriefRunEnv(t, true)
 	task, _ := taskByID(e.s, "morning")
-	if _, err := e.s.runTask(task, time.Now(), time.Now(), false, true); err != nil {
+	if _, err := e.s.schedule().RunTask(task, time.Now(), time.Now(), false, true); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(e.briefItems()); n != 1 {
 		t.Fatalf("%d items after the retry, want 1", n)
 	}
-	if _, err := e.s.runTask(task, time.Now(), time.Now(), false, false); err != nil {
+	if _, err := e.s.schedule().RunTask(task, time.Now(), time.Now(), false, false); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(e.briefItems()); n != 2 {
@@ -200,6 +187,7 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
+	s.todos.mu.Lock()
 	s.todos.todos = map[string]*Todo{
 		"closed":    {ID: "closed", DoneAt: &closed},
 		"again":     {ID: "again", ReopenedAt: &closed},
@@ -208,18 +196,21 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 		"automatic": {ID: "automatic", DoneAt: &closed, DoneBy: db.DoneByAuto},
 		"retry":     {ID: "retry", Supervision: &Supervision{State: reviewUserCheck, Reviews: []TaskReview{{At: old, Verdict: reviewAccepted, UserCheck: true}}}},
 	}
-	s.accept.loaded = true
-	s.accept.asks = map[string]*acceptAsk{
-		"closed": {AskedAt: old}, "again": {AskedAt: fresh}, "reopened": {AskedAt: old},
-		"accepted": {AskedAt: old, AcceptedAt: closed}, "automatic": {AskedAt: old},
-		"retry": {AskedAt: old, AcceptedAt: closed},
-	}
 	// An old closed task, including one that still has a verification ask, can fall
 	// outside the actual list the web reads when the page opens.
 	for i := range 50 {
 		id := "recent-" + strconv.Itoa(i)
 		s.todos.todos[id] = &Todo{ID: id, CreatedAt: fresh, DoneAt: &fresh}
 	}
+	s.todos.mu.Unlock()
+	s.accept.mu.Lock()
+	s.accept.loaded = true
+	s.accept.asks = map[string]*acceptAsk{
+		"closed": {AskedAt: old}, "again": {AskedAt: fresh}, "reopened": {AskedAt: old},
+		"accepted": {AskedAt: old, AcceptedAt: closed}, "automatic": {AskedAt: old},
+		"retry": {AskedAt: old, AcceptedAt: closed},
+	}
+	s.accept.mu.Unlock()
 	page, _ := todoPageGet(t, s, "?closed_limit=50")
 	if len(page.Todos) < 50 {
 		t.Fatalf("bounded list has only %d rows", len(page.Todos))

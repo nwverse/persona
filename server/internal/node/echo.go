@@ -53,6 +53,11 @@ type echoRecord struct {
 	// Parts are the ids of the items of Line that are this send's when the line holds several sends (Claude Code writes
 	// the messages it queued during a turn as one line: echoSpans); none when the whole line is its.
 	Parts []string `json:"parts,omitempty"`
+	// Withdrawn: when the node saw that Claude Code took this message back before answering it (withdrawn.go, #24231).
+	// The hub keeps it in the send's record (sent_messages.echo; the send's state stays delivered, which every hub
+	// version reads: docs/protocol/rolling-upgrade-compatibility.md) and hands it back to a node that started again,
+	// which marks the message again without another look.
+	Withdrawn time.Time `json:"withdrawn,omitzero"`
 	// scanned: lines through this seq were looked at for it and did not fit (a line stays as it was parsed).
 	scanned int
 }
@@ -76,10 +81,10 @@ func (r *echoRecord) foundIn(in string) bool {
 }
 
 const (
-	// echoTextLen: what a record keeps of the text; matching looks at no more than echoPrefix of it.
+	// echoTextLen: what a record keeps of the text; all retained words participate in matching.
 	echoTextLen = 200
-	// echoPrefix: a text this long or longer fits a line that starts with the same words (the page cuts long texts,
-	// Claude Code turns pictures into chips); a shorter one must be the same.
+	// echoPrefix: the minimum shared prefix for a clipped record or page (the page cuts long texts,
+	// Claude Code turns pictures into chips). Every available word must agree; shorter sends match in full.
 	echoPrefix = 12
 	// echoWithin: a line written later than this after the send is not its copy (Codex writes a message sent mid-turn
 	// when the turn ends); the record stops being looked for.
@@ -189,6 +194,34 @@ func (l *echoLog) record(id, clientMsgID string) (echoRecord, bool) {
 	defer l.mu.Unlock()
 	for _, r := range l.recs[id] {
 		if r.ClientMsgID == clientMsgID {
+			return *r, true
+		}
+	}
+	return echoRecord{}, false
+}
+
+// byLine is the session's record whose message is the transcript line `line` (its items' id before '#').
+func (l *echoLog) byLine(id, line string) (echoRecord, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, r := range l.recs[id] {
+		if line != "" && r.Line == line {
+			return *r, true
+		}
+	}
+	return echoRecord{}, false
+}
+
+// markWithdrawn notes that the message on the transcript line `line` was withdrawn at `at` (kept when noted before),
+// and returns its record as it is now; false when no send of an app's is that line (a message typed in the terminal).
+func (l *echoLog) markWithdrawn(id, line string, at time.Time) (echoRecord, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, r := range l.recs[id] {
+		if line != "" && r.Line == line {
+			if r.Withdrawn.IsZero() {
+				r.Withdrawn = at
+			}
 			return *r, true
 		}
 	}
@@ -491,11 +524,15 @@ func isCompactSend(s string) bool {
 	return len(f) > 0 && f[0] == "/compact"
 }
 
-func echoWordsMatch(words, sent []rune) bool {
-	if len(sent) < echoPrefix {
+func echoWordsMatch(words, sent []rune, clipped bool) bool {
+	if !clipped || len(sent) < echoPrefix {
 		return string(words) == string(sent)
 	}
-	return len(words) >= echoPrefix && string(words[:echoPrefix]) == string(sent[:echoPrefix])
+	// Compare every available word, not only the minimum identifying prefix: quote
+	// headings are shared by distinct comments. A clipped record or page can still
+	// match its longer copy when all of the shorter side agrees.
+	n := min(len(words), len(sent))
+	return n >= echoPrefix && string(words[:n]) == string(sent[:n])
 }
 
 // echoFits: the line's words are what was typed — the same, or for a long text the same start. A message of only
@@ -514,10 +551,12 @@ func echoFits(r *echoRecord, line []proto.Item) bool {
 	}
 	var words []rune
 	user, notice := false, false
+	clipped := len([]rune(r.Text)) >= echoTextLen
 	first := "" // the line's first word
 	for _, it := range line {
 		switch {
 		case it.Role == "user" && it.Kind == proto.KindText:
+			clipped = clipped || it.FullSize > len(it.Text) || strings.Contains(it.Text, "\n…（已截断")
 			if f := strings.Fields(it.Text); first == "" && len(f) > 0 {
 				first = f[0]
 			}
@@ -538,12 +577,12 @@ func echoFits(r *echoRecord, line []proto.Item) bool {
 	if bare := strings.TrimSpace(r.Text); strings.HasPrefix(bare, "/") && !strings.ContainsFunc(bare, unicode.IsSpace) && first == bare {
 		return true // a command picked its arguments in the terminal (/model opens a picker: "/model opus")
 	}
-	if echoWordsMatch(words, sent) {
+	if echoWordsMatch(words, sent, clipped) {
 		return true
 	}
 	// Antigravity prepends "/plan " to plain user prompts submitted while in plan mode.
 	if first == "/plan" && !strings.HasPrefix(strings.TrimSpace(r.Text), "/") && strings.HasPrefix(string(words), "/plan") {
-		return echoWordsMatch(words[len("/plan"):], sent)
+		return echoWordsMatch(words[len("/plan"):], sent, clipped)
 	}
 	return false
 }
@@ -888,9 +927,11 @@ func (n *Node) echoed(id string, f *transcript.File, items []proto.Item) []proto
 		}
 	}
 	items = n.echoes.tag(id, echoInTranscript, items)
+	items = n.automaticCompactItems(id, f, items)
 	if f != nil && n.isAssistantSession(id) {
 		items = f.FoldBackgroundPlaceholders(items)
 	}
+	markTextLang(items) // the reply's language, for the apps (text_lang.go)
 	return items
 }
 

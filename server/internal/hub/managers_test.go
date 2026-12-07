@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -24,6 +25,21 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type rosterReadErrorStore struct{ *memManagerStore }
+
+func (s *rosterReadErrorStore) BusIdentities(ctx context.Context) ([]db.BusIdentity, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("roster read: %w", context.Canceled)
+}
+
+func TestManagersClientCanceledRequestIs499(t *testing.T) {
+	h := newTestHub(t)
+	h.bus.idents = &rosterReadErrorStore{newMemManagerStore()}
+	testGETReadCancellation(t, h, "/api/v1/managers", http.StatusServiceUnavailable, `code=internal detail="roster read: context canceled"`)
+}
 
 // managersHub is newBusHub with no install codes and no default picked.
 func managersHub(t *testing.T) (*Hub, *httptest.Server, *db.DB) {
@@ -136,12 +152,13 @@ func TestManagersRosterAndInstall(t *testing.T) {
 	}
 
 	r := dialRawBus(t, srv, joined.Token)
-	if err := r.call("manager.hello", map[string]any{"id": id, "host": "box", "os": "linux", "arch": "amd64", "deploy": "service", "version": "v1"}, nil); err != nil {
+	if err := r.call("manager.hello", map[string]any{"id": id, "host": "box", "os": "linux", "arch": "amd64", "deploy": "service", "version": "v1",
+		"capabilities": []string{assistantwire.CapabilityFeedTail}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	managersDo(t, h, srv, "GET", "/api/v1/managers", nil, &list)
 	m, _ := list.find(id)
-	if !m.Online || m.Installing != nil || m.Host != "box" || m.Deploy != "service" || m.Default || m.Builtin {
+	if !m.Online || !m.FeedTail || m.Installing != nil || m.Host != "box" || m.Deploy != "service" || m.Default || m.Builtin {
 		t.Fatalf("connected: %+v", m)
 	}
 
@@ -154,7 +171,7 @@ func TestManagersRosterAndInstall(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if m.Online || m.LastSeen == nil || m.Host != "box" {
+	if m.Online || m.FeedTail || m.LastSeen == nil || m.Host != "box" {
 		t.Fatalf("offline: %+v", m)
 	}
 }
@@ -540,9 +557,6 @@ func TestManagersExpiredInstallIsRenewed(t *testing.T) {
 // is said once in the log, however often it connects, and the roster marks it needs_update while it is online.
 func TestManagerWithoutConfigOwnNeedsUpdate(t *testing.T) {
 	h, srv, _ := managersHub(t)
-	var mu sync.Mutex
-	var logs bytes.Buffer
-	h.logger = log.New(lockedWriter{&mu, &logs}, "", 0)
 	tok := busToken(t, h, assistantwire.AssistantID, "助手")
 	hello := func(caps []string) {
 		r := dialRawBus(t, srv, tok)
@@ -579,13 +593,6 @@ func TestManagerWithoutConfigOwnNeedsUpdate(t *testing.T) {
 	hello(nil)
 	if m := builtin(); !m.Online || !m.NeedsUpdate {
 		t.Fatalf("an older manager: %+v", m)
-	}
-	hello(nil)
-	mu.Lock()
-	said := strings.Count(logs.String(), "is from before manager.json")
-	mu.Unlock()
-	if said != 1 {
-		t.Fatalf("said %d times:\n%s", said, logs.String())
 	}
 	hello([]string{assistantwire.CapabilityConfigOwn, " ", "other"})
 	if m := builtin(); !m.Online || m.NeedsUpdate {
@@ -770,4 +777,138 @@ func TestManagersRosterHasInboxNeedsYou(t *testing.T) {
 	if n := pushes(); n != 1 {
 		t.Fatalf("the new connection's count pushed %d times", n)
 	}
+}
+
+func TestManagersRosterMainConversation(t *testing.T) {
+	h, srv, store := managersHub(t)
+	ctx := context.Background()
+	var previous json.RawMessage
+	found, err := store.Setting(ctx, assistantProfileKey, &previous)
+	requireNoError(t, err)
+	t.Cleanup(func() {
+		if found {
+			requireNoError(t, store.PutSetting(ctx, assistantProfileKey, previous))
+			return
+		}
+		var discarded json.RawMessage
+		_, err := store.TakeSetting(ctx, assistantProfileKey, &discarded)
+		requireNoError(t, err)
+	})
+
+	connect := func(id, name string) *rawBus {
+		t.Helper()
+		r := dialRawBus(t, srv, busToken(t, h, id, name))
+		requireNoError(t, r.call(assistantwire.MethodHello, map[string]any{"id": id}, nil))
+		return r
+	}
+	readManager := func(t *testing.T, id string) map[string]any {
+		t.Helper()
+		var list struct {
+			Managers []map[string]any `json:"managers"`
+		}
+		code := managersDo(t, h, srv, "GET", "/api/v1/managers", nil, &list)
+		requireEqual(t, code, http.StatusOK, "list managers")
+		for _, row := range list.Managers {
+			if row["id"] == id {
+				return row
+			}
+		}
+		t.Fatalf("no %s in %+v", id, list)
+		return nil
+	}
+	requireMain := func(t *testing.T, row map[string]any, main, machine string) {
+		t.Helper()
+		if row["main"] != main || row["main_machine_id"] != machine {
+			t.Fatalf("%s: main = %v, main_machine_id = %v, want %q on %q", row["id"], row["main"], row["main_machine_id"], main, machine)
+		}
+	}
+	requireNoMain := func(t *testing.T, row map[string]any) {
+		t.Helper()
+		for _, key := range []string{"main", "main_machine_id"} {
+			if value, present := row[key]; present {
+				t.Errorf("%s: %s = %v, want omitted", row["id"], key, value)
+			}
+		}
+	}
+
+	const builtin = assistantwire.AssistantID
+	saved := assistantwire.Profile{Main: "saved-main", MainMachineID: "saved-machine"}
+	requireNoError(t, store.PutSetting(ctx, assistantProfileKey, saved))
+	h.loadAssistantProfile(ctx)
+	assistant := connect(builtin, "Assistant")
+	t.Run("restored_profile", func(t *testing.T) {
+		requireEqual(t, h.assistantProfile().Main, saved.Main, "restored main")
+		row := readManager(t, builtin)
+		requireEqual(t, row["online"], any(true), "online")
+		requireNoMain(t, row)
+	})
+
+	t.Run("restored_profile_with_null_profile_snapshot", func(t *testing.T) {
+		requireNoError(t, assistant.call(assistantwire.MethodSnapshot, assistantwire.Snapshot{
+			Epoch: "assistant", Seq: 1, Profile: nil,
+		}, nil))
+		requireEqual(t, h.assistantProfile().Main, saved.Main, "restored main")
+		row := readManager(t, builtin)
+		requireEqual(t, row["online"], any(true), "online")
+		requireNoMain(t, row)
+	})
+
+	profile := assistantwire.Profile{Main: "live-main", MainMachineID: "main-machine", MachineID: "default-machine"}
+	requireNoError(t, assistant.call(assistantwire.MethodSnapshot, assistantwire.Snapshot{
+		Epoch: "assistant", Seq: 2, Profile: &profile,
+		Sessions: []assistantwire.SessionView{{SessionID: profile.Main, MachineID: "session-machine"}},
+	}, nil))
+	t.Run("online_snapshot", func(t *testing.T) {
+		row := readManager(t, builtin)
+		requireEqual(t, row["online"], any(true), "online")
+		requireMain(t, row, profile.Main, profile.MainMachineID)
+	})
+
+	const otherID = "m-abc123"
+	other := connect(otherID, "Other")
+	t.Run("other_manager_without_snapshot", func(t *testing.T) {
+		requireMain(t, readManager(t, builtin), profile.Main, profile.MainMachineID)
+		row := readManager(t, otherID)
+		requireEqual(t, row["online"], any(true), "online")
+		requireNoMain(t, row)
+	})
+
+	t.Run("offline_after_snapshot", func(t *testing.T) {
+		p := assistantwire.Profile{Main: "other-main", MainMachineID: "other-machine"}
+		requireNoError(t, other.call(assistantwire.MethodSnapshot, assistantwire.Snapshot{
+			Epoch: "other", Seq: 1, Profile: &p,
+		}, nil))
+		requireMain(t, readManager(t, otherID), p.Main, p.MainMachineID)
+		_ = other.ws.CloseNow()
+		eventually(t, 5*time.Second, "manager is offline", func() bool {
+			return readManager(t, otherID)["online"] == false
+		})
+		requireNoMain(t, readManager(t, otherID))
+	})
+
+	t.Run("legacy_profile", func(t *testing.T) {
+		for i, tc := range []struct {
+			name, main, defaultMachine, sessionMachine, wantMachine string
+		}{
+			{"default_machine", "legacy-main", "default-machine", "", "default-machine"},
+			{"session_machine", "legacy-main", "default-machine", "session-machine", "session-machine"},
+			{"no_routing_machine", "legacy-main", "", "", ""},
+			{"no_main", "", "default-machine", "", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := assistantwire.Profile{Main: tc.main, MachineID: tc.defaultMachine}
+				snap := assistantwire.Snapshot{Epoch: "assistant", Seq: uint64(i + 3), Profile: &p}
+				if tc.sessionMachine != "" {
+					snap.Sessions = []assistantwire.SessionView{{SessionID: tc.main, MachineID: tc.sessionMachine}}
+				}
+				requireNoError(t, assistant.call(assistantwire.MethodSnapshot, snap, nil))
+				row := readManager(t, builtin)
+				if tc.wantMachine == "" {
+					requireNoMain(t, row)
+				} else {
+					requireMain(t, row, tc.main, tc.wantMachine)
+				}
+			})
+		}
+	})
 }

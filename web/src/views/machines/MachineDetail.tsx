@@ -7,7 +7,7 @@
 // module's page of its own (core/module-host.ts `standalonePages`): while that module is off there is no button.
 import { MoveToManager } from "../ManagerParts";
 import { hostedManagersForMachine, offlineManagerOf, useRoster } from "../../lib/managers";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
 import { api, ApiError, enc, errorText, isAbort } from "../../lib/api";
 import { ago, byAttention, stateOf } from "../../lib/format";
 import { openUsageMap } from "../../lib/usage-map-link";
@@ -34,15 +34,17 @@ import {
   usedOfTotal,
   type DetailMachine,
   type DetailMetrics,
+  type GPUMetric,
   type Level,
   type MetricRange,
 } from "../../lib/machine-detail";
-import { alertLabel, launcherFailing, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
+import { alertLabel, launcherFailing, launcherHealthStale, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
 import { channelLabel, executionHealth } from "../../lib/execution";
 import { hubLabel, routeText } from "../../lib/mesh";
 import { machineDeployment } from "../../lib/machine-deploy";
 import { classifyConnection } from "../../lib/node-health";
 import { SCREEN_PAGE, screenPath, showsScreen } from "../../lib/computer";
+import { openRemoteScreenSpatialWindow, useSpatialActive } from "../../lib/spatial";
 import { standaloneOn, useModuleStates } from "../../core/module-host";
 import { osFamily } from "../../lib/machine-capabilities";
 import { MachineToolView, MachineViewLinks } from "./MachineViews";
@@ -62,10 +64,15 @@ import { lazyOverlay } from "../LazyOverlay";
 import { homeUser, LinkSwitch } from "./LinkSwitch";
 import { BrowserSection } from "./BrowserSection";
 import { ComputerSection } from "./ComputerSection";
+import { DesktopSection } from "./DesktopSection";
 import { IPhoneSection } from "./IPhoneSection";
 import { EngineSection } from "./EngineSection";
 import { openNewAgent } from "../../lib/new-agent";
 import { openMachineTerminal } from "../../lib/machine-terminal";
+import { useHomeShells } from "../../lib/shell-entry";
+import { machineShellTarget } from "../../lib/home-terminal";
+import type { PanesResponse } from "../../lib/terminals";
+import { noteHomeListing } from "../../lib/space-name";
 import { sessionWorkspace } from "../../lib/agent-repos";
 import { useWorkspaceCatalog, type HostWorkspace } from "../../lib/workspace-catalog";
 import { boardAgentPreset } from "../../lib/workspace-agent-preset";
@@ -74,7 +81,7 @@ import { PersonaSessionFilter } from "./PersonaSessionFilter";
 import { ENGINE_HOSTS } from "../../lib/engines";
 import { NodeHealth } from "./NodeHealth";
 import { UsageSection } from "./UsageSection";
-import { MachineExtensionSections } from "../extensions/ExtensionSlots";
+import { MachineExtensionSections } from "../extensions/ExtensionPlaces";
 import { t } from "../../i18n";
 
 // MACHINE_RENAME_FEATURE: the hub renames computers (PUT /api/v1/machines/{id}/name, docs/server/machines.md
@@ -256,6 +263,16 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const ownHub = !m?.hub_id || !selfHub || m.hub_id === selfHub; // one of this hub's own computers
   const connFailure = m && !expectedDisconnect && !goneWith ? classifyConnection(m) : null;
   const panesOn = useStore(s => s.features.includes("terminal_panes"));
+  const homeShells = useHomeShells();
+  // whether this computer keeps My terminals: its terminal listing, read once here where the hub opens them
+  const [listed, setListed] = useState<{ mid: string; data: PanesResponse } | null>(null);
+  useEffect(() => {
+    if (!panesOn || !homeShells || !online) return;
+    const ctrl = new AbortController();
+    api<PanesResponse>(`/machines/${enc(mid)}/panes`, { signal: ctrl.signal }).then((data) => { noteHomeListing(mid, data); setListed({ mid, data }); }, () => {});
+    return () => ctrl.abort();
+  }, [mid, panesOn, homeShells, online]);
+  const shellTarget = machineShellTarget(homeShells, listed?.mid === mid ? listed.data : undefined);
   const catalog = useWorkspaceCatalog(Boolean(work && m && ownHub));
   const inventory = useMemo(() => ownHub ? catalog.workspaces.filter(w => w.machine_id === mid && w.source !== "session-directory") : [], [catalog.workspaces, mid, ownHub]);
   const groups = useMemo(() => {
@@ -276,6 +293,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   // a hub that renames computers, and one of its own (a linked hub's is renamed there)
   const canRename = useStore((s) => s.features.includes(MACHINE_RENAME_FEATURE)) && m?.kind !== "hub" && ownHub;
   const [renaming, setRenaming] = useState(false);
+  const spatial = useSpatialActive();
 
   if (!m) {
     return (
@@ -304,7 +322,12 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
       right={
         <>
           {showsScreen(m) && standaloneOn(SCREEN_PAGE) && (
-            <Button icon="monitor" href={screenPath(mid)} title={t("machines-machinedetail.screen_hint")}>
+            <Button
+              icon="monitor"
+              href={screenPath(mid)}
+              title={t(spatial ? "machines-machinedetail.screen_spatial_hint" : "machines-machinedetail.screen_hint")}
+              onClick={spatial ? (e) => { e.preventDefault(); void openRemoteScreenSpatialWindow(mid); } : undefined}
+            >
               {t("machines-machinedetail.screen")}
             </Button>
           )}
@@ -340,7 +363,11 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
           </div>
           {online && <div className="flex flex-wrap items-center gap-2">
             <Button tone="primary" className="[@media(pointer:coarse)]:min-h-11" icon="plus" onClick={() => openNewAgent({ machineId: mid })}>{t("space-page.new_agent")}</Button>
-            {panesOn && <Button className="[@media(pointer:coarse)]:min-h-11" icon="terminal" onClick={() => openMachineTerminal({ mid })}>{t("sidebar.nav_terminal")}</Button>}
+            {/* the Terminal page where this computer keeps My terminals (lib/home-terminal.ts machineShellTarget), else its
+                shells, as before the listing is read */}
+            {panesOn && (shellTarget === "shell"
+              ? <Button className="[@media(pointer:coarse)]:min-h-11" icon="terminal" onClick={() => navigate({ name: "shell", mid })}>{t("sidebar.nav_shell")}</Button>
+              : <Button className="[@media(pointer:coarse)]:min-h-11" icon="terminal" onClick={() => openMachineTerminal({ mid })}>{t("sidebar.nav_terminal")}</Button>)}
           </div>}
           {!online && !expectedDisconnect && !goneWith && (
             <Button tone="secondary" icon="retry" busy={reconnecting} onClick={() => void reconnect()}>
@@ -548,14 +575,18 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
 
         {m.computer && <ComputerSection mid={mid} computer={m.computer} online={online} manager={m.manager} />}
         {m.browser && <BrowserSection mid={mid} browser={m.browser} online={online} />}
+        {m.desktop && <DesktopSection mid={mid} desktop={m.desktop} online={online} screenModule={standaloneOn(SCREEN_PAGE)} />}
         {m.iphone && <IPhoneSection mid={mid} iphone={m.iphone} online={online} mac={osFamily(m) === "macos"} />}
 
         {/* channel health (channel × computer) */}
-        {online && channelHealth.length > 0 && (
+        {(() => {
+          const visibleChannelHealth = channelHealth.filter((r) => !launcherHealthStale(r));
+          if (!online || visibleChannelHealth.length === 0) return null;
+          return (
           <section data-testid="machine-channel-health">
-            <Heading title={t("machines-machinedetail.channel_health")} count={channelHealth.length} />
+            <Heading title={t("machines-machinedetail.channel_health")} count={visibleChannelHealth.length} />
             <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
-              {channelHealth.map((r) => {
+              {visibleChannelHealth.map((r) => {
                 const name = r.channel || r.launcher;
                 const label = r.channel_kind === "native" ? channelLabel(undefined, name) : name;
                 const notLoggedIn = launcherNotLoggedIn(r);
@@ -581,21 +612,26 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                     {failing && r.error && (
                       <p className="line-clamp-2 break-words font-mono text-submeta text-ink-3" title={r.error}>{r.error}</p>
                     )}
-                    {(r.endpoints?.length ?? 0) > 0 && (
-                      <div className="flex flex-wrap gap-1 pt-0.5">
-                        {r.endpoints!.map((ep) => (
-                          <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherFailing(ep) ? "red" : undefined}>
-                            {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : t("machines-machinedetail.channel_failing")}
-                          </Pill>
-                        ))}
-                      </div>
-                    )}
+                    {(() => {
+                      const eps = (r.endpoints ?? []).filter((ep) => r.kind === "usage_limit" || !launcherHealthStale(ep));
+                      if (!eps.length) return null;
+                      return (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {eps.map((ep) => (
+                            <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherFailing(ep) ? "red" : undefined}>
+                              {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : t("machines-machinedetail.channel_failing")}
+                            </Pill>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}
             </div>
           </section>
-        )}
+          );
+        })()}
 
         {/* launchers */}
         <section>
@@ -719,13 +755,19 @@ function Monitor({
   const { metrics } = data;
   const live = online ? (metrics.latest ?? undefined) : undefined;
   const perCore = coresNow(metrics.latest, online);
+  const current = live && (
+    <>
+      <NowTiles s={live} cores={system?.cores} machine={machine} />
+      {live.gpus && live.gpus.length > 0 && <GPUReadings gpus={live.gpus} />}
+    </>
+  );
 
   // Nothing in the whole range (offline all along, or just started): one line instead of three empty charts.
   if (isEmpty(metrics.points))
     return (
       <>
-        {live && <NowTiles s={live} cores={system?.cores} machine={machine} />}
-        {coresNow(metrics.latest, online) && <CoreBars cores={coresNow(metrics.latest, online)!} />}
+        {current}
+        {perCore && <CoreBars cores={perCore} />}
         <div className={cx("flex flex-col items-center gap-2.5 rounded-card bg-surface px-4 py-7 text-center shadow-card transition-opacity duration-200", data.range !== range && "opacity-60")}>
           <p className="text-[12.5px] text-ink-2">
             {online ? t("machines-machinedetail.just_started") : t("machines-machinedetail.offline_range", { range: RANGES[data.range].label })}
@@ -741,10 +783,45 @@ function Monitor({
 
   return (
     <>
-      {live && <NowTiles s={live} cores={system?.cores} machine={machine} />}
+      {current}
       <Charts data={data} range={range} live={live} system={system} />
       {perCore && <CoreBars cores={perCore} />}
     </>
+  );
+}
+
+function GPUReadings({ gpus }: { gpus: GPUMetric[] }) {
+  const heading = useId();
+  return (
+    <section aria-labelledby={heading} className="mb-3">
+      <h3 id={heading} className="mb-2 text-meta font-medium text-ink">
+        {t("machines-machinedetail.gpu")}
+      </h3>
+      <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {gpus.map((gpu) => (
+          <li key={gpu.index} className="min-w-0 rounded-card bg-surface p-3 shadow-card">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+              <span className="text-label text-ink-2">{t("machines-machinedetail.gpu_index", { index: gpu.index })}</span>
+              <span className="min-w-0 break-words text-card-title font-medium text-ink">{gpu.name}</span>
+            </div>
+            <dl className="mt-2 grid grid-cols-2 gap-2">
+              <div>
+                <dt className="text-label text-ink-2">{t("machines-machinedetail.gpu_utilization")}</dt>
+                <dd className="text-meta font-medium tabular-nums text-ink">{percent(gpu.utilization_percent)}</dd>
+              </div>
+              <div>
+                <dt className="text-label text-ink-2">{t("machines-machinedetail.gpu_memory")}</dt>
+                <dd className="text-meta font-medium tabular-nums text-ink">
+                  {gpu.memory_used_bytes === undefined && gpu.memory_total_bytes === undefined
+                    ? bytesBin(undefined)
+                    : usedOfTotal(gpu.memory_used_bytes, gpu.memory_total_bytes)}
+                </dd>
+              </div>
+            </dl>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 

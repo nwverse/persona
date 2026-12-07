@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -103,7 +104,7 @@ func (s *Service) isFailoverEligibleOffline(ctx context.Context, machine, sid st
 	if sid == cfg.Main && (machine == cfg.mainRouteMachine() || machine == cfg.MachineID) {
 		return true
 	}
-	if slices.Contains(cfg.Leaders, sid) && machine == cfg.MachineID {
+	if slices.Contains(cfg.Leaders, sid) && (s.sameMachine(machine, s.directionMachine(ctx, cfg, sid)) || s.sameMachine(machine, cfg.MachineID)) {
 		return true
 	}
 	if st, ok := s.store().(logicalConversationStore); ok {
@@ -152,7 +153,10 @@ func (s *Service) machineFallbackConversations(ctx context.Context) [][2]string 
 		add(cfg.mainRouteMachine(), cfg.Main)
 	}
 	for _, leader := range cfg.Leaders {
-		add(cfg.MachineID, leader)
+		if d := s.directionOf(leader); d != nil && d.Outside != nil {
+			continue
+		}
+		add(s.directionMachine(ctx, cfg, leader), leader)
 	}
 	return out
 }
@@ -160,7 +164,7 @@ func (s *Service) machineFallbackConversations(ctx context.Context) [][2]string 
 // machineFallbackCandidate picks the first backup computer and healthy launcher from
 // assistant.machine_fallbacks that is physically online, not the current computer, not a work
 // computer, and supports SupervisionPolicy.
-func (s *Service) machineFallbackCandidate(ctx context.Context, current conversationExecution) (targetMachine, targetLauncher, passed string) {
+func (s *Service) machineFallbackCandidate(ctx context.Context, current models.ConversationExecution) (targetMachine, targetLauncher, passed string) {
 	cfg := s.settings(ctx)
 	fallbacks := machineFallbacksOf(cfg)
 	if len(fallbacks) == 0 {
@@ -205,8 +209,8 @@ func (s *Service) machineFallbackLauncher(ctx context.Context, machine, preferre
 		agent string
 	}
 	var discovered []discoveredFallback
-	if list, known := s.launchersHere(ctx, machine); known {
-		agentOf := s.candidateAgentLookup(ctx, machine, list, known)
+	if list, known := s.models().LaunchersHere(ctx, machine); known {
+		agentOf := s.models().CandidateAgentLookup(ctx, machine, list, known)
 		for _, l := range list {
 			if l.Source != proto.ExternalLauncherSource {
 				discovered = append(discovered, discoveredFallback{name: l.Name, agent: cmp.Or(l.Agent, agentOf(l.Name))})
@@ -214,7 +218,7 @@ func (s *Service) machineFallbackLauncher(ctx context.Context, machine, preferre
 		}
 	}
 	discovered = append(discovered, discoveredFallback{name: "claude", agent: "claude"})
-	sortReplacementOrder(discovered, func(d discoveredFallback) (string, string) {
+	models.SortReplacementOrder(discovered, func(d discoveredFallback) (string, string) {
 		return d.name, d.agent
 	})
 	for _, d := range discovered {
@@ -223,7 +227,7 @@ func (s *Service) machineFallbackLauncher(ctx context.Context, machine, preferre
 
 	var skipped []string
 	for _, name := range candidates {
-		if h, found := s.launcherHealth(ctx, machine, name); found && h.unusable() {
+		if h, found := s.models().LauncherHealth(ctx, machine, name); found && h.Unusable() {
 			skipped = append(skipped, name+": "+cmp.Or(h.Kind, h.State))
 			continue
 		}
@@ -306,7 +310,7 @@ func (s *Service) machineFallbackSweep(ctx context.Context, now time.Time) {
 	}
 }
 
-func (s *Service) machineFallbackStart(ctx context.Context, st logicalSwitchStore, logicalMachine, sid string, current conversationExecution, c *db.LogicalConversation, now time.Time) {
+func (s *Service) machineFallbackStart(ctx context.Context, st logicalSwitchStore, logicalMachine, sid string, current models.ConversationExecution, c *db.LogicalConversation, now time.Time) {
 	targetMachine, targetLauncher, passed := s.machineFallbackCandidate(ctx, current)
 	if targetMachine == "" {
 		s.logf("machine fallback %s/%s: no backup computer available (%s)", logicalMachine, short(sid), cmp.Or(passed, "none eligible"))
@@ -349,7 +353,7 @@ func (s *Service) machineFallbackStart(ctx context.Context, st logicalSwitchStor
 		ConversationID: sid,
 		ExpectedEpoch:  epoch,
 		Before:         current,
-		Target: conversationExecution{
+		Target: models.ConversationExecution{
 			Machine:        targetMachine,
 			Launcher:       targetLauncher,
 			PermissionMode: cmp.Or(current.PermissionMode, "default"),

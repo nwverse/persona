@@ -80,6 +80,11 @@ const OffloadNamespace = "offload"
 // contribution. A provider answers them with ext.Methods under this namespace.
 const CloudNamespace = "cloud"
 
+// CodeIntelNamespace is the code_intelligence extension point's: the manager asks code_intel.status, definition,
+// implementation, references, hover and symbols (schema/extension/code_intelligence.schema.json), with the
+// code_intelligence item's id as the contribution. A provider answers them with ext.Methods under this namespace.
+const CodeIntelNamespace = "code_intel"
+
 // SentNamespace is the hub's own namespace for the sent-as-user ledger: RecordSent is sent.record.
 const SentNamespace = "sent"
 
@@ -294,6 +299,24 @@ func (h *Hub) BrowserRun(ctx context.Context, p wire.BrowserRunParams) (wire.Bro
 // queue_full and invalid_params; assistant_offline and machine_offline are worth trying again.
 func (h *Hub) AssistantEvent(ctx context.Context, p wire.AssistantEventParams) (wire.AssistantEventResult, error) {
 	return callHub[wire.AssistantEventResult](ctx, h, "assistant.event", p)
+}
+
+// DeviceRelayDevices lists online paired full-access devices advertising a named relay channel over /api/v1/ws
+// (permission device.relay:<channel>, named grant only).
+func (h *Hub) DeviceRelayDevices(ctx context.Context, p wire.DeviceRelayDevicesParams) (wire.DeviceRelayDevicesResult, error) {
+	return callHub[wire.DeviceRelayDevicesResult](ctx, h, "device.relay.devices", p)
+}
+
+// DeviceRelayCall relays one opaque JSON payload to a specific paired device on a named channel without cross-device
+// fallback (permission device.relay:<channel>, named grant only).
+func (h *Hub) DeviceRelayCall(ctx context.Context, p wire.DeviceRelayCallParams) (wire.DeviceRelayCallResult, error) {
+	return callHub[wire.DeviceRelayCallResult](ctx, h, "device.relay.call", p)
+}
+
+// DeviceRelayCancel cancels an in-flight relay call started by this extension on a named channel
+// (permission device.relay:<channel>, named grant only).
+func (h *Hub) DeviceRelayCancel(ctx context.Context, p wire.DeviceRelayCancelParams) (wire.DeviceRelayCancelResult, error) {
+	return callHub[wire.DeviceRelayCancelResult](ctx, h, "device.relay.cancel", p)
 }
 
 // APIBroadcast sends an api.broadcast event notification to online apps (docs/extensions/extensions.md

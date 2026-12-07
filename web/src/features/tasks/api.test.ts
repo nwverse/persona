@@ -7,24 +7,33 @@ import {
   addTaskGate,
   addTaskLink,
   answerTaskAsk,
+  bindInboxEntityToTask,
   applyTaskWrittenToCache,
   clearTaskCache,
   clearTaskExternalRun,
+  confirmInboxItemTaskLink,
   createTask,
+  createTaskFromInbox,
   deleteTask,
   dismissTaskDecision,
   doneCheckTask,
   editTask,
   filterTaskSummaries,
+  getCachedTaskCounts,
   getCachedTaskDetail,
+  getCachedTaskList,
+  invalidateCachedTaskLists,
+  isNeedsYouTaskPhase,
   isTaskManagerOfflineError,
   isTaskNotFoundError,
   isTasksContractsUnavailableError,
+  linkInboxItemsToTask,
   listTasks,
   markTaskSeen,
   putTaskExternalRun,
   readTaskDetail,
   readTaskTimeline,
+  rebindInboxItemTaskLink,
   recordTaskDecision,
   removeTaskGate,
   removeTaskLink,
@@ -32,16 +41,22 @@ import {
   retryTaskStart,
   satisfyTaskGate,
   setCachedTaskDetail,
+  setCachedTaskList,
   setTaskQuiet,
+  shouldContinueTaskPaging,
+  supportsTasksInbox,
   TASK_REVISION_HEADER,
   taskCompositeKey,
   taskExternalRunID,
   taskExternalRunSource,
   taskID,
   taskImagePath,
+  taskListApiFilter,
   taskManagerID,
   unbindTaskAgent,
+  undoTaskInboxFiling,
   undoDismissTaskDecision,
+  unlinkInboxItemFromTask,
   unmarkTaskSeen,
   type TaskDetailsResponse,
   type TaskSummary,
@@ -161,6 +176,61 @@ describe("Core Task Kernel API client & capability negotiation", () => {
     expect(isTaskNotFoundError(new ApiError(409, "off", { code: "tasks_contracts_unavailable" }))).toBe(false);
     expect(isTaskManagerOfflineError(new ApiError(503, "offline", { code: "assistant_offline" }))).toBe(true);
     expect(isTasksContractsUnavailableError(new ApiError(409, "off", { code: "tasks_contracts_unavailable" }))).toBe(true);
+  });
+
+  it("offers Inbox commands only when the addressed assistant advertises them", () => {
+    const roster = { default: "current", managers: [
+      { id: "current", name: "Current", online: true, tasks_inbox_v1: true },
+      { id: "older", name: "Older", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true },
+      { id: "away", name: "Away", online: false, tasks_inbox_v1: true },
+    ] };
+    expect(supportsTasksInbox({ roster })).toBe(true);
+    expect(supportsTasksInbox({ roster, targetManager: "older", features: ["tasks_inbox_v1"] })).toBe(false);
+    expect(supportsTasksInbox({ roster, targetManager: "away" })).toBe(false);
+    expect(supportsTasksInbox({ features: ["tasks_inbox_v1"] })).toBe(true);
+    expect(supportsTasksInbox({ assistant: { tasks_kernel: true } })).toBe(false);
+  });
+
+  it("sends the five Inbox commands with the owner's header and round-trips filing undo", async () => {
+    const manager = "work";
+    const task = "todo/a";
+    const item = { id: "mail:thread/42", version: "inbox-version" };
+    const undo = { items: [{ ...item, archive_id: "archive-token" }] };
+    const ref = { provider: "github", item: { kind: "issue", id: "org/repo#42" } };
+    const link = { items: [item], mark_done: true, forward_once: true };
+    const create = { items: [item], direction_id: "direction", part_of: "parent", bind_entity: ref };
+    const binding = { external_ref: ref, policy: { delivery_route: "supervisor_first" as const } };
+    const rebind = { to_task_id: "todo/b" };
+    const calls: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      const path = new URL(input, location.origin).pathname;
+      calls.push([init?.method, path, new Headers(init?.headers).get(MANAGER_HEADER), init?.body && JSON.parse(String(init.body))]);
+      if (init?.method === "DELETE") return new Response(null, { status: 204 });
+      if (path.endsWith("/confirm")) return jsonRes({ link: { id: "link_confirmed", kind: "inbox_item", external_ref: `inbox:${item.id}`, role: "context", created_at: "", updated_at: "" } });
+      if (path.endsWith("/rebind")) return jsonRes({ link: { id: "link_rebound", kind: "inbox_item", external_ref: `inbox:${item.id}`, role: "context", created_at: "", updated_at: "" } });
+      if (path.endsWith("/undo")) return jsonRes({ changed: [item.id] });
+      if (path.endsWith("/from-inbox")) return jsonRes({ task: { id: "new-task" }, links: [] }, 201);
+      if (path.endsWith("/inbox-entity-binding")) return jsonRes({ binding: { id: "binding" }, link: { id: "link" } }, 201);
+      return jsonRes({ links: [{ id: "link" }], forward_scheduled: [item.id], changed: [item.id], undo });
+    }));
+
+    const result = await linkInboxItemsToTask(task, link, manager);
+    expect(result).toMatchObject({ forward_scheduled: [item.id], undo });
+    await expect(undoTaskInboxFiling(task, result.undo!, manager)).resolves.toEqual({ changed: [item.id] });
+    await unlinkInboxItemFromTask(task, item.id, manager);
+    await expect(confirmInboxItemTaskLink(task, item.id, manager)).resolves.toMatchObject({ link: { id: "link_confirmed" } });
+    await expect(rebindInboxItemTaskLink(task, item.id, rebind, manager)).resolves.toMatchObject({ link: { id: "link_rebound" } });
+    await expect(createTaskFromInbox(create, manager)).resolves.toMatchObject({ task: { id: "new-task" } });
+    await expect(bindInboxEntityToTask(task, binding, manager)).resolves.toMatchObject({ binding: { id: "binding" } });
+    expect(calls).toEqual([
+      ["POST", "/api/v1/tasks/todo%2Fa/inbox-items", manager, link],
+      ["POST", "/api/v1/tasks/todo%2Fa/inbox-items/undo", manager, undo],
+      ["DELETE", "/api/v1/tasks/todo%2Fa/inbox-items/mail%3Athread%2F42", manager, undefined],
+      ["POST", "/api/v1/tasks/todo%2Fa/inbox-items/mail%3Athread%2F42/confirm", manager, undefined],
+      ["POST", "/api/v1/tasks/todo%2Fa/inbox-items/mail%3Athread%2F42/rebind", manager, rebind],
+      ["POST", "/api/v1/tasks/from-inbox", manager, create],
+      ["POST", "/api/v1/tasks/todo%2Fa/inbox-entity-binding", manager, binding],
+    ]);
   });
 
   it("cold-reads detail & timeline by (manager, id) and executes Core write endpoints with exact paths and headers", async () => {
@@ -287,13 +357,204 @@ describe("Core Task Kernel API client & capability negotiation", () => {
       { id: taskID("1"), manager: taskManagerID("m1"), title: "Alpha active", phase: "working", updated_at: "2026-12-01T00:00:00Z" },
       { id: taskID("2"), manager: taskManagerID("m1"), title: "Beta decision", phase: "needs_you", updated_at: "2026-12-01T00:00:00Z" },
       { id: taskID("3"), manager: taskManagerID("m1"), title: "Gamma finished", phase: "done", updated_at: "2026-12-01T00:00:00Z" },
+      { id: taskID("4"), manager: taskManagerID("m1"), title: "Delta supervisor review", phase: "pending_review", updated_at: "2026-12-01T00:00:00Z" },
     ];
-    expect(filterTaskSummaries(rows, "active", "").map((r) => r.id)).toEqual(["1", "2"]);
-    expect(filterTaskSummaries(rows, "needs_you", "").map((r) => r.id)).toEqual(["2"]);
+    expect(isNeedsYouTaskPhase("needs_you")).toBe(true);
+    expect(isNeedsYouTaskPhase("pending_review")).toBe(true);
+    expect(filterTaskSummaries(rows, "active", "").map((r) => r.id)).toEqual(["1", "2", "4"]);
+    expect(filterTaskSummaries(rows, "needs_you", "").map((r) => r.id)).toEqual(["2", "4"]);
     expect(filterTaskSummaries(rows, "done", "").map((r) => r.id)).toEqual(["3"]);
     expect(filterTaskSummaries(rows, "active", "beta").map((r) => r.id)).toEqual(["2"]);
 
     expect(taskImagePath("t1", "img1", "/api/v1/tasks/t1/images/img1?manager=m1")).toBe("/tasks/t1/images/img1");
     expect(taskImagePath("t1", "img1", "https://evil.example/img1")).toBeNull();
+  });
+
+  it("passes optional filter query param, isolates cache by (manager, filter), and guards legacy pagination", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        urls.push(String(input));
+        return Promise.resolve(jsonRes({ tasks: [], counts: { open: 1, closed: 2, needs_you: 0 } }));
+      }),
+    );
+
+    expect(taskListApiFilter("active")).toBe("active");
+    expect(taskListApiFilter("needs_you")).toBe("needs_you");
+    expect(taskListApiFilter("done")).toBe("closed");
+
+    await listTasks({ manager: "m1", filter: "active", limit: 50 });
+    await listTasks({ manager: "m1", filter: "needs_you", limit: 50 });
+    await listTasks({ manager: "m1", filter: "closed", limit: 50 });
+    await listTasks({ manager: "m1", limit: 50 });
+
+    expect(urls[0]).toContain("filter=active");
+    expect(urls[1]).toContain("filter=needs_you");
+    expect(urls[2]).toContain("filter=closed");
+    expect(urls[3]).not.toContain("filter=");
+
+    const openRow: TaskSummary = {
+      id: taskID("t_open"),
+      manager: taskManagerID("m1"),
+      title: "Open work",
+      phase: "working",
+      updated_at: "2026-12-01T10:00:00Z",
+    };
+    const doneRow: TaskSummary = {
+      id: taskID("t_done"),
+      manager: taskManagerID("m1"),
+      title: "Done work",
+      phase: "done",
+      updated_at: "2026-12-01T09:00:00Z",
+    };
+
+    setCachedTaskList(
+      "m1",
+      { tasks: [openRow], counts: { open: 1, closed: 2, needs_you: 0 }, etag: '"e-active"', fetchedAt: 100 },
+      "replace",
+      "active",
+    );
+    setCachedTaskList(
+      "m1",
+      { tasks: [doneRow], counts: { open: 1, closed: 2, needs_you: 0 }, etag: '"e-done"', fetchedAt: 200 },
+      "replace",
+      "done",
+    );
+    setCachedTaskList(
+      "m2",
+      { tasks: [], counts: { open: 0, closed: 0, needs_you: 0 }, etag: '"e-m2"', fetchedAt: 150 },
+      "replace",
+      "active",
+    );
+
+    expect(getCachedTaskList("m1", "active")?.tasks.map((r) => r.id)).toEqual(["t_open"]);
+    expect(getCachedTaskList("m1", "done")?.tasks.map((r) => r.id)).toEqual(["t_done"]);
+    expect(getCachedTaskList("m1", "needs_you")).toBeUndefined();
+    expect(getCachedTaskCounts("m1")).toEqual({ open: 1, closed: 2, needs_you: 0 });
+
+    // Invalidating m1 while keeping active clears active's etag, evicts sibling done cache, and leaves m2 intact.
+    invalidateCachedTaskLists("m1", "active");
+    expect(getCachedTaskList("m1", "active")?.tasks.map((r) => r.id)).toEqual(["t_open"]);
+    expect(getCachedTaskList("m1", "active")?.etag).toBeUndefined();
+    expect(getCachedTaskList("m1", "done")).toBeUndefined();
+    expect(getCachedTaskList("m2", "active")?.etag).toBe('"e-m2"');
+
+    // Upgraded server (homogeneous filter results) trusts nextCursor.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "active",
+        tasks: [openRow],
+        counts: { open: 1, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+
+    // Legacy server (mixed phases) stops active once counts.open items are collected.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "active",
+        tasks: [openRow, doneRow],
+        counts: { open: 1, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(false);
+
+    // Legacy server continues active when fewer than counts.open items have been found so far.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "active",
+        tasks: [openRow, doneRow],
+        counts: { open: 3, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+
+    // Rolling-upgrade Hub filtering an older Manager may return an empty page with a non-empty nextCursor;
+    // mixedResponse is false (0 < 0), so paging must continue.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [],
+        counts: { open: 5, closed: 500, needs_you: 2 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+    expect(
+      shouldContinueTaskPaging({
+        filter: "active",
+        tasks: [],
+        counts: { open: 5, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+
+    // Legacy server (mixed phases) MUST NOT stop needs_you early when matchedCount >= counts.needs_you
+    // (older counts.needs_you omits deferred/can_wait items), as long as unscanned open tasks remain.
+    const needsRow: TaskSummary = {
+      id: taskID("t_needs"),
+      manager: taskManagerID("m1"),
+      title: "Need decision",
+      phase: "needs_you",
+      updated_at: "2026-12-01T11:00:00Z",
+    };
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [needsRow, doneRow],
+        counts: { open: 3, closed: 500, needs_you: 1 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+
+    // Legacy server stops needs_you once all counts.open open tasks have been scanned (avoiding closed history).
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [needsRow, openRow, doneRow],
+        counts: { open: 2, closed: 500, needs_you: 1 },
+        nextCursor: "c2",
+      }),
+    ).toBe(false);
+
+    // Legacy server stops needs_you when counts.needs_you=0 and all open tasks have already been scanned.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [openRow, doneRow],
+        counts: { open: 1, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(false);
+
+    // Legacy server stops needs_you immediately when counts.open=0.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [doneRow],
+        counts: { open: 0, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(false);
+
+    // Legacy server continues done when page 1 had only open tasks and counts.closed > 0.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "done",
+        tasks: [openRow],
+        counts: { open: 1, closed: 5, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+
+    // Missing cursor always stops.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "active",
+        tasks: [openRow],
+        counts: { open: 5, closed: 0, needs_you: 0 },
+        nextCursor: undefined,
+      }),
+    ).toBe(false);
   });
 });

@@ -47,9 +47,19 @@ Each source has its own switch in the settings, all on by default:
 - `assistant`: when the owner wrote to one of Persona's conversations, from the reply-wait events
   ([availability](north-star.md)); times only, never the conversation or the text. Those events are kept 30 days.
 - `conversations`: what the owner wrote to Persona's conversations, from the chat search index; slash commands, a
-  conversation hidden from extensions (a health one among them) and the Health space are left out.
-- `agents`: the one line the triage writes at the end of each Agent turn (`session_work_events`, kept 30 days), with the
-  Agent's name and directory; the assistant's own conversations and every space's sessions are left out.
+  conversation hidden from extensions (a health one among them) and the Health space are left out, and so is what
+  Persona delivered there for someone else (another conversation, a notice, A2A, an extension; the index keeps none of
+  it, #22046).
+- `agents`: what each Agent did, read from its own conversation (`server/internal/assistant/agentdays`, #23224), not
+  from the per-turn triage, which is off unless the owner turns it on: every turn an Agent ended that day (the
+  transcript's turn-end marker, from Claude Code and Codex alike; for another runtime, the next typed line) and the
+  last reply it wrote in that turn, or its closeout's account (`did`, with the status when not done). A day keeps the
+  latest four turns of each Agent, taken one round at a time across the Agents so every Agent that worked appears,
+  each line clipped to 300 characters and the day's lines to 150 and 24 KB; the day digest condenses them in the one
+  model call it makes a day. The Agent's name and directory come with each line; the assistant's own conversations,
+  subagents, deleted sessions and every space's sessions are left out, and a computer that cannot be reached is not
+  read. A day kept before this reading (its key's Agents letter `a` instead of `A`) is read again once. Beside them,
+  the owner's own app messages to their Agents (#22076).
 - `chats`: the knowledge base's chats and mail threads with messages on the window's dates.
 - `knowledge`: the knowledge base's project timeline lines and the minutes of meetings recorded in the window.
 
@@ -157,6 +167,9 @@ looks only at the newest review's booked meeting, at the time its to-do says now
   review, where **Call me now** rings again at once, another time can be picked, or just the document kept. The to-do
   stays: moving it books a new call at the new time.
 - **Held**: once the call ends, the meeting's to-do is done.
+- **On another device**: while the call is on, it is among the calls going on now (#21320,
+  [voice.md](voice.md) "Calls going on now"): its `answered` report lists it on the device that sent it, and `ended`
+  (or 11 minutes) takes it off, so another device shows it and can ask it to hang up.
 - **What came of it** is the meeting's `call`, for the time booked now only: `ringing`, `answered`, `missed` (or
   declined, or it could not ring), `ended`, or `notified` (a push instead of a ring). Moving the to-do starts afresh.
 - **Call me now** (`choice: "call"`) rings at once for the booked meeting, before its time too, unless a call about it
@@ -189,6 +202,26 @@ Without the module (or when the review cannot be read) the call talks as an urge
 On the review's page the meeting bar shows what came of the booked time's call ("You missed Persona's call at …") and
 **Call Me Now** while nothing rings; Settings › Weekly Review › Review Meeting offers Persona Calls You or Notification
 Only, only when the hub's settings carry `call`.
+
+### On the web
+
+A review call rings the browser too where the owner lets urgent calls ring computers (`docs/assistant/urgent-call.md`
+"Who rings"; the incoming call card, `docs/web/web.md` "Incoming calls"), named for the meeting. Answered there, the
+core hands it to the weekly-review module (`callKinds: ["review"]`, `takeAnsweredCall`, as the iPhone's core hands it
+to `ReviewMeetingCall`), which opens `/reviews/<id>/call/<call id>` and walks the review as the iPhone does
+(`web/src/modules/weekly-review/call-walk.ts`, the same lines, pause, commands and limits):
+
+- Persona speaks with the browser's own speech (`speechSynthesis`, in the interface language, a sentence at a time); the
+  owner is heard through the hub's dictation in the pauses only, so Persona's own voice is never taken for theirs.
+- A question goes to the call's conversation as the owner's message (`queueToSession`), and the answer is read from its
+  new items (`after_seq`) once it stops growing, at most 45 seconds.
+- The page is the presenter on the page Persona is on; the arrows, the dots and the keys turn it, cutting what is being
+  said. Under it, the call's bar: its name and clock, the last line Persona said, Mute (the owner is not heard) and
+  Hang Up.
+- The call ends when the walk does, on Hang Up, on leaving the page, or at `max_seconds` (Persona says the time is up):
+  `POST /api/v1/assistant/calls/{id}/state` `ended` with its seconds and the transcript ("Persona: …" and the owner's
+  lines), and the review shows again with the meeting held. A reload loses the call (the page then shows the review);
+  without the module the call goes on as an urgent one, in its conversation with a voice call.
 
 ## Settings
 
@@ -225,7 +258,11 @@ Without the module the manager answers 404 and the hello has no `module.weekly-r
 - **Web** (`web/src/modules/weekly-review`, gated on `module.weekly-review`): Settings › Weekly review holds the switch,
   the day and time, the source switches, Review my week and the kept reviews; `/reviews/<id>` presents one review a page
   at a time ("Presenting a weekly review" in `docs/design/DESIGN_SYSTEM.md`), and `/reviews` opens the Settings category.
-  It has no sidebar entry.
+  It has no sidebar entry. The meeting bar under the pages says what came of the booked time's call (Persona calling,
+  on the call, missed with a time to pick, held) and offers **Call Me Now** while no call rings or is on, reading the
+  review again every 5 seconds while one does; Settings › Weekly review › Review Meeting offers Persona Calls You or
+  Notification Only only when the hub's settings carry `call` (#19127). A review call rings the web too where the
+  owner lets urgent calls ring computers (`docs/assistant/urgent-call.md` "Who rings").
 - **iPhone and iPad** (`apple/Modules/WeeklyReview`, gated on `module.weekly-review`): Settings › Advanced › Weekly
   Review holds the same switches, Review My Week and the kept reviews; a review opens full screen, swiped a page at a
   time, its title, week and page in the header. `docs/apple/ios.md` "Modules".

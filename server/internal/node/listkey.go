@@ -24,6 +24,9 @@ func listKeySized(list []proto.Session, size int) string {
 		w.str(s.Title, '|')
 		w.str(s.PaneID, '|')
 		w.str(s.SpaceName, '|')
+		if s.SpaceRole != proto.SessionSpaceOrdinary { // a space becomes the home space under the same id and label
+			w.str(string(s.SpaceRole.PaneSpaceRole()), '|')
+		}
 		w.str(s.ParentSpaceID, '|')
 		w.str(s.SlotName, '|')
 		w.str(s.LastText, '|')
@@ -78,6 +81,7 @@ func listKeySized(list []proto.Session, size int) string {
 		if s.Activity != "" { // a new step shows at once, not with the next 10 s of updated_at
 			w.b.WriteString("activity:")
 			w.str(s.Activity, '/')
+			w.str(s.ActivityOriginal(), '/') // words past the line's 40 characters (#24758)
 			w.int(unixOf(s.ActivityAt), '\n')
 		}
 		// Restored runtime metadata changes assistant classification without a new runtime event. An engine runtime's
@@ -158,6 +162,10 @@ func listKeySized(list []proto.Session, size int) string {
 		}
 		w.str(strconv.FormatBool(s.BackgroundWaiting), ',')
 		w.str(strconv.FormatUint(uint64(s.BackgroundStalledSince), 10), '\n') // a stall that begins or ends changes the row; its time is fixed while it lasts
+		if s.ForegroundStalledSince != 0 {
+			w.b.WriteString("foreground-stalled:")
+			w.int(int64(s.ForegroundStalledSince), '\n')
+		}
 		for _, t := range s.BackgroundEnded() {
 			w.b.WriteString("ended:")
 			w.str(string(t.ID), '/')

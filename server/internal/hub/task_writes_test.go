@@ -59,7 +59,7 @@ func TestCoreTaskWritesRouteByManager(t *testing.T) {
 	personalToken := busToken(t, h, personal, "Personal")
 	teamToken := busToken(t, h, team, "Team")
 	var personalCalls, teamCalls atomic.Int32
-	connect := func(id, token, epoch string, writes bool, calls *atomic.Int32) *rawBus {
+	connect := func(id, token, epoch string, writes bool, calls *atomic.Int32, capabilities ...string) *rawBus {
 		t.Helper()
 		r := dialRawBusWith(t, srv, token, func(_ context.Context, method string, params json.RawMessage) (any, error) {
 			switch method {
@@ -96,6 +96,7 @@ func TestCoreTaskWritesRouteByManager(t *testing.T) {
 		if writes {
 			caps = append(caps, assistantwire.CapabilityTaskWriteRoutes)
 		}
+		caps = append(caps, capabilities...)
 		if err := r.call(assistantwire.MethodHello, map[string]any{"id": id, "capabilities": caps}, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -116,7 +117,7 @@ func TestCoreTaskWritesRouteByManager(t *testing.T) {
 		t.Fatal("a read-only peer received a write or was advertised as writable")
 	}
 	taskHTTP(t, mux, http.MethodPost, core, h.cfg.Token, "", "", title, http.StatusOK)
-	current := connect(team, teamToken, "writer", true, &teamCalls)
+	connect(team, teamToken, "writer", true, &teamCalls)
 	if !slices.Contains(h.taskContractsFeatures(), assistantwire.CapabilityTaskWriteRoutes) {
 		t.Fatal("write capability requires all connected Managers")
 	}
@@ -136,13 +137,28 @@ func TestCoreTaskWritesRouteByManager(t *testing.T) {
 	taskHTTP(t, mux, http.MethodPatch, path+"?manager="+personal, extensionToken, "", "", `{"title":"Wrong Manager"}`, http.StatusForbidden)
 	taskHTTP(t, mux, http.MethodPut, path+"/agents/box/session", extensionToken, "", "", "", http.StatusForbidden)
 	taskHTTP(t, mux, http.MethodPost, path+"/handoffs", extensionToken, "", "", "{}", http.StatusForbidden)
+	linkEdit := `{"id":"repo_link:pull_request:4:repo_example","label":"Release review"}`
+	got = taskHTTP(t, mux, http.MethodPatch, path+"/links", h.cfg.Token, team, "", linkEdit, http.StatusOK)
+	if !strings.Contains(got, `"manager":"`+team+`"`) || !strings.Contains(got, `"method":"PATCH"`) {
+		t.Fatalf("link edit did not reach the selected Manager: %s", got)
+	}
+	taskHTTP(t, mux, http.MethodPatch, path+"/links", extensionToken, team, "", linkEdit, http.StatusForbidden)
 	if out := taskHTTP(t, mux, http.MethodPatch, path, extensionToken, "", "", `{"title":"Bad control \u001b"}`, http.StatusForbidden); !strings.Contains(out, codeTerminalControls) {
 		t.Fatalf("stored text bypassed extension input validation: %s", out)
 	}
-	if err := current.call(assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: "writer", Seq: 2}, nil); err != nil {
+	const linkInbox = `{"items":[{"id":"example-update"}]}`
+	inboxPath := path + "/inbox-items"
+	taskHTTP(t, mux, http.MethodPost, inboxPath, h.cfg.Token, team, "", linkInbox, http.StatusConflict)
+	current := connect(team, teamToken, "inbox-writer", true, &teamCalls, assistantwire.CapabilityTaskInbox)
+	if got := taskHTTP(t, mux, http.MethodPost, inboxPath, h.cfg.Token, team, "", linkInbox, http.StatusOK); !strings.Contains(got, `"manager":"`+team+`"`) {
+		t.Fatalf("Inbox link did not reach the selected Manager: %s", got)
+	}
+	taskHTTP(t, mux, http.MethodPost, inboxPath, extensionToken, team, "", linkInbox, http.StatusForbidden)
+	if err := current.call(assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: "inbox-writer", Seq: 2}, nil); err != nil {
 		t.Fatal(err)
 	}
 	taskHTTP(t, mux, http.MethodPatch, path, h.cfg.Token, team, "", "{}", http.StatusConflict)
+	taskHTTP(t, mux, http.MethodPost, inboxPath, h.cfg.Token, team, "", linkInbox, http.StatusConflict)
 	// A completed operation remains readable even after the Manager opts out.
 	if got := taskHTTP(t, mux, http.MethodPost, core, h.cfg.Token, team, createOp, title, http.StatusOK); got != created {
 		t.Fatalf("opt-out changed the accepted receipt: %s", got)
@@ -241,7 +257,13 @@ func TestCoreTaskWriteReceiptsAndLegacyClientsOverPostgres(t *testing.T) {
 	// envelope. iOS image creates keep their original durable replay.
 	const textOp = "d0000000-0000-4000-8000-000000000022"
 	harmony := do(http.MethodPost, "/todos", textOp, `{"title":"From a share action","notes":"Shared content"}`, http.StatusOK)
-	if !strings.Contains(harmony, `"todo":{"id":"todo_`) || !strings.Contains(harmony, "Shared content") {
+	var legacy struct {
+		Todo struct {
+			ID    string `json:"id"`
+			Notes string `json:"notes"`
+		} `json:"todo"`
+	}
+	if err := json.Unmarshal([]byte(harmony), &legacy); err != nil || !strings.HasPrefix(legacy.Todo.ID, "todo_") || legacy.Todo.Notes != "Shared content" {
 		t.Fatalf("legacy text create: %s", harmony)
 	}
 	if receipt, err := hubStore.ClientOp(ctx, textOp); err != nil || receipt != nil {

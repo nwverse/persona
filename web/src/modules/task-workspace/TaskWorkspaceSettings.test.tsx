@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
-// Task Workspace lazy Settings page (#19908 P4-8): verifies all 3+1 panels
-// (Workspace preference & naming, Direction notes with notes_at concurrency,
-// Repositories CRUD transport, Attention preferences with /attention-prefs),
-// Manager scoping without cross-manager bleed, and 404/503 recovery UI.
+// Task Workspace settings cover workspace naming, direction notes with notes_at concurrency,
+// and attention preferences, including manager scoping and recovery on 404/503.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const toastMock = vi.hoisted(() => vi.fn());
 
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class {
@@ -24,6 +24,11 @@ vi.hoisted(() => {
     dispatchEvent: () => false,
   })) as typeof window.matchMedia;
 });
+
+vi.mock("../../ui/atoms", async (orig) => ({
+  ...(await orig<typeof import("../../ui/atoms")>()),
+  toast: (...args: unknown[]) => toastMock(...args),
+}));
 
 import { initI18n, t } from "../../i18n";
 import { resetTodosV2StateForTest } from "../../lib/labs-todos-v2";
@@ -67,6 +72,7 @@ let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(async () => {
+  toastMock.mockReset();
   await initI18n("en", {
     en: async () => ({
       default: Object.fromEntries(Object.entries(enTaskWorkspace).map(([k, v]) => [`task-workspace.${k}`, v])),
@@ -102,26 +108,13 @@ afterEach(() => {
 });
 
 describe("TaskWorkspaceSettings (P4-8)", () => {
-  it("loads and updates all 3+1 panels against /api/v1/modules/task-workspace/*", async () => {
+  it("loads and updates workspace naming, direction notes, and attention preferences", async () => {
     const calls: { method: string; path: string; manager: string | null; body?: unknown }[] = [];
     let preference: "prefer-existing" | "prefer-new" = "prefer-existing";
     let baseDir = "~/work";
     let notes = "Ship clean slices";
     let notesAt = "2026-12-01T10:00:00Z";
     let digestMinutes = 30;
-    let repos = [
-      {
-        id: "repo_1",
-        provider: "github",
-        instance_url: "https://github.com",
-        path: "nwverse/persona",
-        canonical_url: "https://github.com/nwverse/persona",
-        name: "Persona",
-        verification_status: "verified",
-        verified_at: "2026-12-01T09:00:00Z",
-      },
-    ];
-
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "http://hub.example.com");
       const method = init?.method ?? "GET";
@@ -164,19 +157,6 @@ describe("TaskWorkspaceSettings (P4-8)", () => {
         notesAt = "2026-12-02T12:00:00Z";
         return json({ notes, notes_at: notesAt });
       }
-      if (url.pathname === "/api/v1/modules/task-workspace/repositories" && method === "GET") {
-        return json({ manager: manager ?? "assistant", catalog_revision: 3, repositories: repos });
-      }
-      if (url.pathname === "/api/v1/modules/task-workspace/repositories/providers") {
-        return json({
-          manager: manager ?? "assistant",
-          providers: [{ id: "github", name: "GitHub", builtin: true, hosts: ["github.com"], state: "available" }],
-        });
-      }
-      if (url.pathname === "/api/v1/modules/task-workspace/repositories/repo_1" && method === "DELETE") {
-        repos = [];
-        return json({ receipt: "rcpt_1" });
-      }
       if (url.pathname === "/api/v1/modules/task-workspace/attention-prefs") {
         if (method === "PUT") digestMinutes = body.digest_window_minutes;
         return json({ manager: manager ?? "assistant", digest_window_minutes: digestMinutes });
@@ -204,9 +184,6 @@ describe("TaskWorkspaceSettings (P4-8)", () => {
       }
       return json({});
     }));
-
-    // Auto-expand repositories when arriving via #repositories anchor
-    history.replaceState(null, "", "/settings?tab=task-workspace#repositories");
 
     act(() => root.render(<TaskWorkspaceSettings tab="task-workspace" />));
     await flush();
@@ -265,16 +242,7 @@ describe("TaskWorkspaceSettings (P4-8)", () => {
       body: { notes: "Updated direction guidance", notes_at: "2026-12-01T10:00:00Z" },
     }));
 
-    // 3. Repositories auto-expanded via #repositories and uses module transport
-    expect(host.querySelector('[data-settings-group="repositories"]')).not.toBeNull();
-    expect(host.querySelector('[data-repository="repo_1"]')).not.toBeNull();
-    expect(calls).toContainEqual(expect.objectContaining({
-      method: "GET",
-      path: "/api/v1/modules/task-workspace/repositories",
-      manager: "assistant",
-    }));
-
-    // 4. Attention preferences: digest window routes to /attention-prefs; other prefs use /assistant
+    // 3. Attention preferences: digest window routes to /attention-prefs; other prefs use /assistant
     const digestGroup = host.querySelector<HTMLElement>('[data-todos-v2-pref="todos_v2_digest_window_minutes"]')!;
     const digest60Btn = [...digestGroup.querySelectorAll<HTMLButtonElement>("button")]
       .find((b) => b.textContent === t("settings-labs.todos_v2_minutes", { minutes: 60 }))!;
@@ -383,5 +351,339 @@ describe("TaskWorkspaceSettings (P4-8)", () => {
     await flush();
     expect(host.querySelector('[data-state="offline"]')).not.toBeNull();
     expect(host.textContent).toContain(enTaskWorkspace.settings_offline_title);
+  });
+
+  it("toggles owner_words_triage_enabled via PATCH /assistant with default off, busy guard, and toasts", async () => {
+    const calls: { method: string; path: string; manager: string | null; body?: unknown }[] = [];
+    let triageEnabled = false;
+    let resolvePendingPatch: ((res: Response) => void) | undefined;
+    let holdNextPatch = true;
+
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://hub.example.com");
+      const method = init?.method ?? "GET";
+      const manager = new Headers(init?.headers).get(MANAGER_HEADER);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, path: url.pathname, manager, body });
+
+      if (url.pathname === "/api/v1/modules/task-workspace/workspace-profiles") {
+        return json({
+          manager: manager ?? "assistant",
+          workspace_naming_version: WORKSPACE_NAMING_VERSION,
+          workspace_rules: {},
+          system_defaults: {},
+          task_workspace_preference: "prefer-existing",
+        });
+      }
+      if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+        return json({ manager: manager ?? "assistant", directions: [] });
+      }
+      if (url.pathname === "/api/v1/modules/task-workspace/attention-prefs") {
+        return json({ manager: manager ?? "assistant", digest_window_minutes: 0 });
+      }
+      if (url.pathname === "/api/v1/assistant") {
+        if (method === "PATCH") {
+          triageEnabled = body.owner_words_triage_enabled === true;
+          const payload = {
+            manager: manager ?? "assistant",
+            todos_v2: true,
+            owner_words_triage_enabled: triageEnabled,
+          };
+          if (holdNextPatch) {
+            holdNextPatch = false;
+            return new Promise<Response>((resolve) => {
+              resolvePendingPatch = resolve;
+            });
+          }
+          return json(payload);
+        }
+        return json({
+          manager: manager ?? "assistant",
+          todos_v2: true,
+          owner_words_triage_enabled: triageEnabled,
+        });
+      }
+      return json({});
+    }));
+
+    act(() => root.render(<TaskWorkspaceSettings tab="task-workspace" />));
+    await flush();
+
+    const toggle = host.querySelector<HTMLButtonElement>(
+      `[data-settings-row="owner-words-triage"] button[role="switch"]`,
+    )!;
+    expect(toggle).not.toBeNull();
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(host.textContent).toContain(enTaskWorkspace.settings_owner_words_triage_label);
+    expect(host.textContent).toContain(enTaskWorkspace.settings_owner_words_triage_hint);
+
+    // Click to enable: optimistic update + busy disables duplicate PATCH while in flight
+    act(() => toggle.click());
+    await flush();
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(toggle.disabled).toBe(true);
+    act(() => toggle.click());
+    await flush();
+    expect(calls.filter((c) => c.method === "PATCH" && c.path === "/api/v1/assistant")).toHaveLength(1);
+
+    // Resolve first PATCH
+    await act(async () => {
+      resolvePendingPatch?.(new Response(JSON.stringify({
+        manager: "assistant",
+        todos_v2: true,
+        owner_words_triage_enabled: true,
+      }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    });
+    await flush();
+
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(calls).toContainEqual(expect.objectContaining({
+      method: "PATCH",
+      path: "/api/v1/assistant",
+      manager: "assistant",
+      body: { owner_words_triage_enabled: true },
+    }));
+    expect(toastMock).toHaveBeenCalledWith(enTaskWorkspace.settings_owner_words_triage_saved, "ok");
+
+    // Click again to disable
+    toastMock.mockClear();
+    act(() => toggle.click());
+    await flush();
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(calls).toContainEqual(expect.objectContaining({
+      method: "PATCH",
+      path: "/api/v1/assistant",
+      manager: "assistant",
+      body: { owner_words_triage_enabled: false },
+    }));
+    expect(toastMock).toHaveBeenCalledWith(enTaskWorkspace.settings_owner_words_triage_saved, "ok");
+  });
+
+  it("defaults owner_words_triage_enabled to off when omitted by an older Hub or when GET /assistant fails", async () => {
+    let failAssistantGet = false;
+
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://hub.example.com");
+      const manager = new Headers(init?.headers).get(MANAGER_HEADER);
+
+      if (url.pathname === "/api/v1/modules/task-workspace/workspace-profiles") {
+        return json({
+          manager: manager ?? "assistant",
+          workspace_naming_version: WORKSPACE_NAMING_VERSION,
+          workspace_rules: {},
+          system_defaults: {},
+          task_workspace_preference: "prefer-existing",
+        });
+      }
+      if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+        return json({ manager: manager ?? "assistant", directions: [] });
+      }
+      if (url.pathname === "/api/v1/modules/task-workspace/attention-prefs") {
+        return json({ manager: manager ?? "assistant", digest_window_minutes: 0 });
+      }
+      if (url.pathname === "/api/v1/assistant") {
+        if (failAssistantGet) {
+          return json({ error: "temporary_error" }, 500);
+        }
+        // Older Hub omits owner_words_triage_enabled
+        return json({ manager: manager ?? "assistant", todos_v2: true });
+      }
+      return json({});
+    }));
+
+    act(() => root.render(<TaskWorkspaceSettings tab="task-workspace" manager="assistant" />));
+    await flush();
+    let toggle = host.querySelector<HTMLButtonElement>(
+      `[data-settings-row="owner-words-triage"] button[role="switch"]`,
+    )!;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+
+    // Failed GET /assistant also safely defaults to off
+    failAssistantGet = true;
+    act(() => root.render(<TaskWorkspaceSettings tab="task-workspace" manager="work" />));
+    await flush();
+    toggle = host.querySelector<HTMLButtonElement>(
+      `[data-settings-row="owner-words-triage"] button[role="switch"]`,
+    )!;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("rolls back owner_words_triage_enabled and shows an error toast when PATCH /assistant fails", async () => {
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://hub.example.com");
+      const method = init?.method ?? "GET";
+      const manager = new Headers(init?.headers).get(MANAGER_HEADER);
+
+      if (url.pathname === "/api/v1/modules/task-workspace/workspace-profiles") {
+        return json({
+          manager: manager ?? "assistant",
+          workspace_naming_version: WORKSPACE_NAMING_VERSION,
+          workspace_rules: {},
+          system_defaults: {},
+          task_workspace_preference: "prefer-existing",
+        });
+      }
+      if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+        return json({ manager: manager ?? "assistant", directions: [] });
+      }
+      if (url.pathname === "/api/v1/modules/task-workspace/attention-prefs") {
+        return json({ manager: manager ?? "assistant", digest_window_minutes: 0 });
+      }
+      if (url.pathname === "/api/v1/assistant") {
+        if (method === "PATCH") {
+          return json({ error: "read-only role cannot change settings" }, 403);
+        }
+        return json({
+          manager: manager ?? "assistant",
+          todos_v2: true,
+          owner_words_triage_enabled: false,
+        });
+      }
+      return json({});
+    }));
+
+    act(() => root.render(<TaskWorkspaceSettings tab="task-workspace" />));
+    await flush();
+
+    const toggle = host.querySelector<HTMLButtonElement>(
+      `[data-settings-row="owner-words-triage"] button[role="switch"]`,
+    )!;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+
+    act(() => toggle.click());
+    await flush();
+
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(toggle.disabled).toBe(false);
+    expect(toastMock).toHaveBeenCalledWith(
+      expect.stringContaining("read-only role cannot change settings"),
+      "error",
+    );
+  });
+
+  it("isolates owner_words_triage_enabled across Manager switches and sends target X-Persona-Manager header", async () => {
+    const calls: { method: string; path: string; manager: string | null; body?: unknown }[] = [];
+    const triageByManager: Record<string, boolean> = {
+      assistant: true,
+      work: false,
+    };
+
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://hub.example.com");
+      const method = init?.method ?? "GET";
+      const manager = new Headers(init?.headers).get(MANAGER_HEADER) ?? "assistant";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, path: url.pathname, manager, body });
+
+      if (url.pathname === "/api/v1/modules/task-workspace/workspace-profiles") {
+        return json({
+          manager,
+          workspace_naming_version: WORKSPACE_NAMING_VERSION,
+          workspace_rules: {},
+          system_defaults: {},
+          task_workspace_preference: "prefer-existing",
+        });
+      }
+      if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+        return json({ manager, directions: [] });
+      }
+      if (url.pathname === "/api/v1/modules/task-workspace/attention-prefs") {
+        return json({ manager, digest_window_minutes: 0 });
+      }
+      if (url.pathname === "/api/v1/assistant") {
+        if (method === "PATCH") {
+          triageByManager[manager] = body.owner_words_triage_enabled === true;
+        }
+        return json({
+          manager,
+          todos_v2: true,
+          owner_words_triage_enabled: triageByManager[manager],
+        });
+      }
+      return json({});
+    }));
+
+    act(() => root.render(<TaskWorkspaceSettings tab="task-workspace" />));
+    await flush();
+
+    let toggle = host.querySelector<HTMLButtonElement>(
+      `[data-settings-row="owner-words-triage"] button[role="switch"]`,
+    )!;
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+
+    // Switch to `work`: must immediately reflect `work`'s false state without bleeding `assistant`'s true state
+    act(() => chooseManager("work"));
+    await flush();
+    toggle = host.querySelector<HTMLButtonElement>(
+      `[data-settings-row="owner-words-triage"] button[role="switch"]`,
+    )!;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+
+    // Toggle on for `work` and verify X-Persona-Manager: work
+    act(() => toggle.click());
+    await flush();
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(calls).toContainEqual(expect.objectContaining({
+      method: "PATCH",
+      path: "/api/v1/assistant",
+      manager: "work",
+      body: { owner_words_triage_enabled: true },
+    }));
+
+    // Switch back to `assistant` and verify its state stayed independent
+    triageByManager.assistant = false;
+    act(() => chooseManager("assistant"));
+    await flush();
+    toggle = host.querySelector<HTMLButtonElement>(
+      `[data-settings-row="owner-words-triage"] button[role="switch"]`,
+    )!;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it.each([false, true])("keeps repository management out of Task Workspace with settings_v2=%s", async (settingsV2) => {
+    const calls: string[] = [];
+    Object.assign(getState(), {
+      assistant: { manager: "assistant", todos_v2: true, tasks_kernel: true, settings_v2: settingsV2 },
+    });
+
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://hub.example.com");
+      const manager = new Headers(init?.headers).get(MANAGER_HEADER) ?? "assistant";
+      calls.push(url.pathname);
+
+      if (url.pathname === "/api/v1/modules/task-workspace/workspace-profiles") {
+        return json({
+          manager,
+          workspace_naming_version: WORKSPACE_NAMING_VERSION,
+          workspace_rules: {},
+          system_defaults: {},
+          task_workspace_preference: "prefer-existing",
+        });
+      }
+      if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+        return json({ manager, directions: [{ id: "dir_1", name: "Tasks Architecture" }] });
+      }
+      if (url.pathname === "/api/v1/modules/task-workspace/attention-prefs") {
+        return json({ manager, digest_window_minutes: 30 });
+      }
+      if (url.pathname === "/api/v1/assistant") {
+        return json({ manager, todos_v2: true, tasks_kernel: true, settings_v2: settingsV2 });
+      }
+      return json({});
+    }));
+
+    history.replaceState(null, "", "/settings?tab=task-workspace#repositories");
+    act(() => root.render(<TaskWorkspaceSettings tab="task-workspace" />));
+    await flush();
+
+    // Workspace naming, Directions, and Attention Preferences stay rendered
+    expect(host.querySelector('[data-settings-group="workspace-naming"]')).not.toBeNull();
+    expect(host.querySelector('[data-direction="dir_1"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-group="attention-prefs"]')).not.toBeNull();
+
+    expect(host.querySelector('[data-settings-chapter="repositories"]')).toBeNull();
+    expect(host.querySelector('[data-settings-group="repositories"]')).toBeNull();
+    expect(calls).not.toContainEqual(expect.stringMatching(/\/repositories(?:\/|$)/));
   });
 });

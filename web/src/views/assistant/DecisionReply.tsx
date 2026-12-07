@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { ApiError, credentialOwner, enc, errorText, isTransient } from "../../lib/api";
+import { reconcileTodoAnswerRow } from "../../lib/accept-brief";
 import { sendRouted } from "../../lib/feed";
 import { useComposition } from "../../lib/ime";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
@@ -88,6 +89,8 @@ export function DecisionReply({
   onActiveChange,
   onFocus,
   onAnswered,
+  autoFocus = false,
+  onClose,
 }: {
   id: string;
   todo: ReplyTodo;
@@ -100,6 +103,10 @@ export function DecisionReply({
   onActiveChange?: (active: boolean) => void;
   onFocus?: () => void;
   onAnswered?: () => void;
+  /** Opened on request (#23364): the field takes the focus as it appears. */
+  autoFocus?: boolean;
+  /** Escape on an empty field puts it away again; absent where the field is always there. */
+  onClose?: () => void;
 }) {
   const ime = useComposition();
   const fieldRef = useRef<HTMLTextAreaElement>(null);
@@ -139,6 +146,10 @@ export function DecisionReply({
     onActiveChangeRef.current = onActiveChange;
     onAnsweredRef.current = onAnswered;
   }, [onBusyChange, onUncertainChange, onActiveChange, onAnswered]);
+
+  useLayoutEffect(() => {
+    if (autoFocus) fieldRef.current?.focus();
+  }, [autoFocus]);
 
   useLayoutEffect(() => {
     activeEpoch.current = scope.epoch;
@@ -237,9 +248,11 @@ export function DecisionReply({
       }
     } catch (e) {
       if (!isCurrent()) return;
-      if (e instanceof ApiError && e.code === "ask_stale") {
+      if (e instanceof ApiError && (e.code === "ask_stale" || e.status === 409 && (!e.code || e.code === "conflict"))) {
         settled = true;
         if (ownedLock.current?.seq === runSeq) ownedLock.current.settled = true;
+        const row = e.body?.todo as Todo | undefined;
+        if (row) reconcileTodoAnswerRow(row, todo.id, todo.manager);
         setReceipt(t("assistant-brief.handled"));
         onAnsweredRef.current?.();
         void refreshTodos();
@@ -313,6 +326,8 @@ export function DecisionReply({
               e.stopPropagation();
               e.nativeEvent.stopPropagation();
               e.currentTarget.blur();
+              // nothing typed: the field goes away again, as it was opened on request (#23364)
+              if (!draft && onClose) onClose();
               return;
             }
             if (e.key === "Enter" && ((!e.shiftKey && !e.altKey) || e.metaKey || e.ctrlKey)) {

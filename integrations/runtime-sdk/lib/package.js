@@ -196,7 +196,7 @@ function processStartIdentity(pid) {
       ? ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString("o")`]
       : ['-o', 'lstart=', '-p', String(pid)]
     const command = process.platform === 'win32' ? 'powershell.exe' : 'ps'
-    return execFileSync(command, args, { encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } }).trim().replace(/\s+/g, ' ')
+    return execFileSync(command, args, { encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } }).trim().replace(/\s+/g, ' ')
   } catch {
     return ''
   }
@@ -388,7 +388,7 @@ export function installCurrent(store, hash, files, { keep = [] } = {}) {
     }
     const entries = readdirSync(store)
     const preserve = new Set([hash, before, currentHash(store)])
-    for (const active of keep) if (HASH_DIR.test(active)) preserve.add(active)
+    for (const active of keep ?? []) if (HASH_DIR.test(active)) preserve.add(active)
     try {
       for (const active of activeVersions(store)) preserve.add(active)
     } catch {

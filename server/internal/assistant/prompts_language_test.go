@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_tools_prompts
+
 package assistant
 
 // The inbox's and the titles' prompts in the user's language (docs/protocol/i18n.md): golden for en / ja
@@ -10,8 +12,6 @@ import (
 	"time"
 )
 
-var promptLocales = []string{"en", "ja"}
-
 func TestGoldenInboxTriageLanguage(t *testing.T) {
 	ctx := context.Background()
 	for _, locale := range append([]string{"zh-Hans"}, promptLocales...) {
@@ -20,8 +20,8 @@ func TestGoldenInboxTriageLanguage(t *testing.T) {
 		h.in.model = model
 		h.f.hello.Locale = locale
 		it := goldenItems(t)["group"]
-		h.inbox.items[it.ID] = it
-		h.triageOne(ctx, it)
+		h.Service.inbox.items[it.ID] = it
+		h.Service.triageOne(ctx, it)
 		c := onlyCall(t, calls())
 		if locale == "zh-Hans" {
 			golden(t, "inbox_triage.group.system", c.System) // the same as without a language
@@ -39,8 +39,8 @@ func TestGoldenInboxDraftLanguage(t *testing.T) {
 		h.in.models[purposeDraft] = model
 		h.f.hello.Locale = locale
 		it := goldenItems(t)["dm"]
-		h.inbox.items[it.ID] = it
-		if _, err := h.draftReply(ctx, it.ID, ""); err != nil {
+		h.Service.inbox.items[it.ID] = it
+		if _, err := h.Service.draftReply(ctx, it.ID, ""); err != nil {
 			t.Fatal(err)
 		}
 		c := onlyCall(t, calls())

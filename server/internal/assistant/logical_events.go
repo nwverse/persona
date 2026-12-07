@@ -62,7 +62,7 @@ func (s *Service) NodeEvent(machine, event string, raw json.RawMessage) bool {
 			return s.nodeEvent(machine, event, raw)
 		}
 		s.logicalChanged()
-		rows, _, err := s.logicalIndex()
+		rows, _, err := s.readLogicalIndex(false)
 		if err != nil {
 			return false
 		}
@@ -255,4 +255,5 @@ func (s *Service) logicalRebind(ctx context.Context, c *db.LogicalConversation) 
 			s.setSessions(c.MachineID, list)
 		}
 	}
+	s.publishSoon()
 }

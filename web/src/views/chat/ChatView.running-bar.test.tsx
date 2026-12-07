@@ -6,7 +6,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Item, Session } from "../../lib/types";
+import type { AssistantInfo, Item, Session } from "../../lib/types";
 import { initI18n, t } from "../../i18n";
 
 await initI18n("zh-Hans");
@@ -20,6 +20,7 @@ vi.hoisted(() => {
 
 const captured = vi.hoisted(() => ({
   session: { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "idle", state: "idle" } as Session,
+  assistant: undefined as AssistantInfo | undefined,
   conn: "online" as "online" | "connecting" | "offline",
 }));
 const transcript = vi.hoisted(() => ({ items: [] as Item[], loading: false, error: "", hasMore: false, streaming: "", streamEnded: false, streamEndedThrough: undefined as number | undefined }));
@@ -30,7 +31,7 @@ vi.mock("../../lib/store", async (importOriginal) => {
     ...store,
     getSession: () => captured.session,
     useStore: <T,>(select: (s: ReturnType<typeof store.getState>) => T) =>
-      select({ ...store.getState(), conn: captured.conn, sessions: { hub: [captured.session] } }),
+      select({ ...store.getState(), conn: captured.conn, sessions: { hub: [captured.session] }, ...(captured.assistant && { assistant: captured.assistant }) }),
   };
 });
 vi.mock("../../lib/panel", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/panel")>(), usePanel: () => null }));
@@ -43,6 +44,8 @@ const { ChatView } = await import("./ChatView");
 let host: HTMLDivElement;
 let root: Root;
 const flush = async () => {
+  // The first dock bar suspends while its module loads. Timer ticks alone can finish before it renders.
+  await act(() => vi.dynamicImportSettled());
   for (let i = 0; i < 6; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 };
 const dockBar = () => host.querySelector("[data-running-status]");
@@ -67,11 +70,160 @@ beforeEach(async () => {
 });
 afterEach(() => {
   act(() => root.unmount());
+  captured.assistant = undefined;
   host.remove();
   vi.unstubAllGlobals();
 });
 
+describe("follow-up delivery while a reply is running", () => {
+  const working: Session = {
+    machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
+    agent: "agy", assistant: true, source_kind: "runtime", launcher: "agy", model: "model-a", effort: "medium",
+    status: "working", state: "working", capabilities: { send: true, queue_send_now: true },
+  };
+  const draw = async () => {
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant={captured.session.assistant} />));
+    await flush();
+  };
+  const expectDelivery = (placeholder: string, label: string, title: string) => {
+    expect(host.querySelector("textarea")?.placeholder).toBe(placeholder);
+    const button = host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]');
+    expect(button?.getAttribute("aria-label")).toBe(label);
+    expect(button?.title).toBe(title);
+  };
+  const expectQueue = (placeholder = t("chat-chatview.queue_placeholder")) =>
+    expectDelivery(placeholder, t("chat-composer.queue"), t("chat-composer.queue_hint"));
+  const expectImmediate = () => expectDelivery("补充消息，立即发送", "立即发送", "立即发送（Enter）");
+  const setPreference = (on: boolean) => {
+    captured.assistant = { machine_id: "hub", conversations: [], interject_background: on };
+  };
+
+  it("switches the Assistant composer between queue and immediate delivery in the open chat", async () => {
+    captured.session = working;
+    setPreference(false);
+    await draw();
+    expectQueue();
+    setPreference(true);
+    await draw();
+    expectImmediate();
+    setPreference(false);
+    await draw();
+    expectQueue();
+  });
+
+  it.each<[string, Partial<Session>]>([
+    ["compaction", { compaction: { state: "running", started_at: "2026-11-13T01:00:01Z" } }],
+    ["an approval wait", { status: "blocked", state: "needs_you" }],
+    ["an approval before the phase changes", { pending_interactions: 1 }],
+    ["a native queued follow-up", { queued: ["Earlier follow-up", "Assistant update"], queued_relayed: 1 }],
+    ["a new model", { model_pick: { launcher: "agy", model: "model-b" } }],
+    ["a new effort", { model_pick: { launcher: "agy", model: "model-a", effort: "high" } }],
+    ["a launcher switch", { pending_switch: { launcher: "other" } }],
+    ["a pending permission change", { bypass_pending: true }],
+    ["a runtime without interjection support", { agent: "other", source_kind: "runtime" }],
+  ])("keeps queue delivery during %s with immediate delivery enabled", async (_reason, patch) => {
+    captured.session = { ...working, ...patch };
+    setPreference(true);
+    await draw();
+    expectQueue();
+  });
+
+  it("keeps the background wait prompt when Antigravity holds its queue", async () => {
+    captured.session = { ...working, background_waiting: true };
+    setPreference(true);
+    await draw();
+    expectQueue(t("chat-chatview.queue_placeholder_background"));
+  });
+
+  it("sends immediately on native Claude and queues when it is on the Agent SDK", async () => {
+    captured.session = { ...working, agent: "claude", source_kind: undefined, launcher: "claude" };
+    setPreference(true);
+    await draw();
+    expectImmediate();
+    captured.session = { ...captured.session, runtime: "agentsdk" };
+    await draw();
+    expectQueue();
+  });
+
+  it("keeps a different Assistant manager's preference out of this conversation", async () => {
+    captured.session = { ...working, manager: "work" };
+    captured.assistant = { manager: "assistant", machine_id: "hub", conversations: [], interject_background: true };
+    await draw();
+    expectQueue();
+  });
+
+  it("sends immediately on direct Codex peers and queues on Codex peers with a queue", async () => {
+    setPreference(false);
+    captured.session = { ...working, assistant: false, agent: "codex", source_kind: "codex_app_server", capabilities: { send: true } };
+    await draw();
+    expectImmediate();
+    captured.session = { ...captured.session, capabilities: { send: true, queue_send_now: true } };
+    await draw();
+    expectQueue();
+  });
+});
+
 describe("the Persona conversation says its foreground turn exactly once (#6230)", () => {
+  it.each([true, false])("shows one compaction status with queued input and relays (Assistant route: %s)", async (assistant) => {
+    captured.session = {
+      machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
+      state: "working", status: "working", assistant: true,
+      capabilities: { send: true, interrupt: false },
+      compaction: { state: "running", started_at: "2026-11-13T01:00:01Z" },
+      // i18n-ignore: match the hub's relay prefix.
+      queued: ["Owner's next request", "来自「Example chat」：Background update"],
+      queued_relayed: 1,
+      undelivered: [{
+        id: "waiting", text: "Waiting for delivery", at: "2026-11-13T01:00:02Z",
+        state: "waiting", reason: "queued", error: "Will send after the current reply",
+      }],
+    };
+    const render = () => act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />));
+    render();
+    await flush();
+
+    const compaction = [...host.querySelectorAll('[role="status"]')].filter(el => el.textContent === t("assistant-assistantchat.compacting"));
+    expect(compaction).toHaveLength(1);
+    expect(compaction[0].classList.contains("shadow-card")).toBe(false);
+    expect(inStreamIndicator()).toBeNull();
+    expect(host.textContent).not.toContain(t("chat-empty-response.no_response"));
+    expect(dockBar()).toBeNull();
+    expect(host.querySelector("[data-queue-header], [data-delivery-banner]")).toBeNull();
+    expect(host.querySelector("[data-queue-row]")?.textContent).toContain("Owner's next request");
+    const relay = host.querySelector<HTMLButtonElement>("[data-queue-relayed-summary]")!;
+    expect(relay.getAttribute("aria-expanded")).toBe("false");
+    expect(relay.querySelector("[data-queue-relayed-when]")).toBeNull();
+    act(() => relay.click());
+    expect(host.querySelector("[data-queue-relayed-list]")?.textContent).toContain("Background update");
+
+    const footnote = host.querySelector('[data-undelivered="waiting"] [role="status"] span');
+    expect(footnote?.classList.contains("text-ink-2")).toBe(true);
+    expect(footnote?.textContent).toBe(t("chat-undeliveredbubbles.queued_default"));
+    expect(host.querySelector("textarea")?.placeholder).toBe("补充消息，排队发送");
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')?.title).toBe("排队发送（Enter）");
+
+    transcript.streaming = "An actual streamed reply";
+    render();
+    await flush();
+    expect(host.querySelector('[data-answer="streaming"]')?.textContent).toContain(transcript.streaming);
+  });
+
+  it("closes the task tray before Escape can interrupt a foreground turn", async () => {
+    captured.session = { ...captured.session, status: "working", state: "working", capabilities: { send: true, interrupt: true } };
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    const entry = host.querySelector<HTMLButtonElement>('[data-tray-entry="needs"]')!;
+    const composer = host.querySelector<HTMLElement>("[data-composer-input]")!;
+    const escape = (target: EventTarget, repeat = false) => target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, repeat }));
+    act(() => entry.click());
+    await flush();
+    act(() => { composer.focus(); escape(composer); });
+    expect(entry.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(entry);
+    act(() => { escape(entry, true); });
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith("/interrupt"))).toBe(false);
+  });
+
   it("hides the dock bar across the whole working turn, keeping one in-stream indicator", async () => {
     captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z" } as Session;
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
@@ -252,10 +404,10 @@ describe("Agent chats never render duplicate competing Working… timers (#12380
     await flush();
     expect(dockBar()).not.toBeNull();
     expect(dockBar()?.querySelector("[data-running-verb]")).toBeNull();
-    expect(dockClocks()).toHaveLength(1);
-    expect(liveWorkLine()?.textContent).toContain("正在工作…");
+    expect(dockClocks()).toHaveLength(0);
+    expect(liveWorkLine()?.textContent).toContain("进行中");
     expect(liveWorkLine()?.querySelector<HTMLButtonElement>(":scope > button")?.getAttribute("aria-expanded")).toBe("false");
-    expect(workClocks()).toHaveLength(0);
+    expect(workClocks()).toHaveLength(1);
   });
 
   it("keeps the live work line above batched streamed text in an Agent chat with only one elapsed timer", async () => {
@@ -265,9 +417,9 @@ describe("Agent chats never render duplicate competing Working… timers (#12380
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
     expect(dockBar()).not.toBeNull();
-    expect(dockClocks()).toHaveLength(1);
+    expect(dockClocks()).toHaveLength(0);
     expect(liveWorkLine()).not.toBeNull();
-    expect(workClocks()).toHaveLength(0);
+    expect(workClocks()).toHaveLength(1);
   });
 
   it("still shows the in-stream elapsed timer in Persona chats where the dock bar is hidden", async () => {
@@ -587,7 +739,7 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     act(() => resetMessageFeedback());
   });
 
-  it("Agent chats surface active action in stream while dock bar omits duplicate foreground verb and owns timer (Route 2)", async () => {
+  it("Agent chats show the active action, completed steps and one elapsed timer together", async () => {
     const { turnCapsule } = await import("./TurnStatusCapsule");
     await turnCapsule.load();
     captured.session = { machine_id: "hub", session_id: "c1", title: "Agent", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z", assistant: false } as Session;
@@ -601,14 +753,15 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     await flush();
 
     expect(dockBar()?.querySelector("[data-running-verb]")).toBeNull();
-    expect(dockBar()?.querySelectorAll("[data-running-elapsed]")).toHaveLength(1);
+    expect(dockBar()?.querySelectorAll("[data-running-elapsed]")).toHaveLength(0);
     const live = liveWorkLine();
-    expect(live?.textContent).toContain("正在运行 npm test");
+    expect(live?.textContent).toContain("正在跑测试");
     expect(live?.querySelector(".chat-shimmer")).not.toBeNull();
     expect(live?.textContent).not.toContain("读取 1 个文件");
     expect(live?.textContent).not.toContain("运行 1 条命令");
-    expect(live?.textContent).not.toContain("正在工作…");
-    expect(live?.querySelector("[data-work-elapsed]")).toBeNull();
+    expect(live?.textContent).not.toContain("进行中");
+    expect(live?.querySelector("[data-work-elapsed]")).not.toBeNull();
+    expect(live?.querySelector("[data-work-steps]")?.textContent).toBe("已完成 1 步");
   });
 });
 

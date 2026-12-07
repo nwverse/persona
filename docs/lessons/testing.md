@@ -1,5 +1,13 @@
 # Lessons: testing and validation
 
+- When a JSONL diagnostic reports a physical line number (#21886), test invalid bytes as well as invalid JSON.
+  A text reader can decode several lines at once and raise before handing the bad line to the parser. Decode UTF-8
+  inside the numbered row loop so both failures identify the damaged line without an incomplete report.
+
+- Validate explicit transcript selections against physical lines before publishing a redacted fixture (#23367).
+  A range may extend past the end if it starts inside the source. A selection entirely past the end is an input error,
+  even when an earlier source produced rows. Existing lines still count when their records are skipped.
+
 - A manager route's response contract is also asserted by hub relay tests (#13234). When making a closed plan's
   dismiss response idempotent, update both the manager's route test and the hub's end-to-end plan lifecycle test;
   verify the returned state and persisted state, rather than only replacing the expected HTTP status.
@@ -127,6 +135,8 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 
 - `synctest.Wait` is not a general goroutine barrier (#1836): mutex contention and real socket I/O, including an `httptest` server's accept loop, do not count as durably blocked. A test waiting for quiescence can hang even though its target operation is waiting as intended. For these integration tests, use explicit entered/release/completed channels and bounded waits; reserve `synctest` for fixtures whose blocking operations it can track.
 
+- When a test reads a log before a timer fires, use a buffer that locks both writes and reads (`TestBusStatsFlushesPerMinute`, #23689). `synctest.Wait` orders completed work before the test resumes. Elapsed fake time does not order the test's read before a later timer write. [Go issue 74352](https://github.com/golang/go/issues/74352)
+
 - A channel created in a `synctest` bubble belongs to that bubble: closing it, sending on it or waiting on it from
   another bubble is a runtime fatal that stops the whole test binary (#18498, #18525). Process-wide state a test reaches
   from a bubble must not keep such a channel after the bubble ends. The ai rate-limit gates (`server/internal/ai/limit.go`,
@@ -174,6 +184,8 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 
 - A web test that waits a fixed number of `act` turns can still lose to a lazy chunk (2026-11-10, #2874). `RelayAccounts.test` pushed an account's page whose first item is a header, drawn by the `CodeViews` chunk under `lazyPage`; its first draw waits for a dynamic import, and under Vitest even importing a module that is already loaded takes event-loop turns, not just microtasks (2 to 8 `setImmediate` turns in three quiet runs). In one of three loaded full-suite runs that outlasted `settle`'s eight `act` turns and the header was missing; delaying the chunk by 300 ms failed the test every time. Load the chunks first with `beforeAll(() => loadPages(), 60_000)` (as `CodeViews.test` and `ime-enter.test` do), or wait for what the test looks for, rather than adding turns. When a mocked lazy module is the boundary, delaying its real factory makes the gap deterministic; await that import inside `act` and then assert the mounted element with a bounded wait, so module resolution does not escape `act` (#7156).
 
+- Keep startup test fixtures scoped to the import they hold (#24776). A held diagnostics import can start the real reporter during teardown. Tests that observe requests while the language catalog loads can use a no-op diagnostics module. Diagnostics handoff tests keep their own held import.
+
 - A concurrency test that passes with `-race` can still fail without it (2026-11-06, #5908). `-race` slows the instrumented code, so the goroutines meet in a different order. `TestInstallClaimsOperation` passed 20 of 20 runs with `-race` and failed 13 to 29 of 40 without it. Without `-race` its second install usually ran only after the first had committed and used up the preview, and got a 403 from the market check that the PR's own `-race` runs never reached. Run a new concurrency test with `-count`, both with and without `-race`. For the interleaving that matters, set up the state directly instead of hoping two goroutines meet there (here: claim the operation, drop the preview, then install again).
 
 - Goroutines that outlive a test must not call `t.Logf` or read global switches changed after the test ends (2026-11-06, #4822). `computer.nolock` / `computer.cursor` send in their own goroutines; late logging panics (`Log in goroutine after ... has completed`). A fake Mac node reading global `fakeNodesBuiltin` per request sees changes from the preceding test's cleanup, letting late requests fail an already-finished test. Guard logging with a lock and `over` flag set by `t.Cleanup`; fake nodes capture the switch once at creation.
@@ -184,13 +196,14 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 
 - A snapshot observer must not own a prepared approval's lifecycle (#13303). `askOnPhone` replays connection snapshots and withdraws observers when they disappear. If it reattaches an unanswered prepared card through `awaitPrepared`, cancelling that observer takes the shared caller-cancellation path and removes the original card while its tool call is still waiting. Keep every active prepared card out of snapshot waiters, before clarification as well as after it; its original caller and prepared timer own cancellation, expiry and final delivery. A regression that only observes the flaky `pending = 0` outcome is not enough: assert that no observer is created, then clarify and resolve the original card exactly once.
 
-- Shortening a shared input window for one event must not expire another event's admission (#10480). `TestAvailabilityReplyWaitWithoutQueue` set `availInputFor` to 1 ms before starting its supervision round; an `inOrder` delay then expired the supervision input, recorded the round as `other`, and timed out the fixture. Scope the shortened window to the owner message and restore it immediately. Do not lengthen the assertion deadline or change production round attribution for a race the fixture created.
+- Shortening a shared input window for one event must not expire another event's admission (#10480). `TestAvailabilityReplyWaitWithoutQueue` set `availInputFor` (now `availability.AvailInputFor`) to 1 ms before starting its supervision round; an `inOrder` delay then expired the supervision input, recorded the round as `other`, and timed out the fixture. Scope the shortened window to the owner message and restore it immediately. Do not lengthen the assertion deadline or change production round attribution for a race the fixture created.
 
 - Waiting for an asynchronous event needs a threshold, not an exact global count (#10456). `TestReadinessAuthStatusRetry` waited for exactly two auth-status requests, but prefetch and the second readiness read could legitimately start a third first, so the check missed `==2` forever and timed out. Require the second request (`>=2`) and keep the old-node one-request control exact. Do not increase the deadline for a valid extra request.
 
 - A fake's one-shot hook keyed only by machine runs for whoever lists that machine next, a background goroutine included (2026-11-18, #10331). `TestACardMessageReopensOnlyItsOwnTask` armed `fakeHub.afterList["box"]` for the card message's own look at the task's agents. The acceptance before it had started the todo-token sync (`syncTodoTokens`), which lists the same machine; on a busy machine that list was still out when the hook was armed, took it and ran it in the background, so the card message never did (6 of 1000 runs at `-cpu 4`). Tie such a hook to the call under test (a context value the test sets, `listHooked`), not to whichever call comes next. To find who took one, print `debug.Stack()` where the hook fires and run until it fails.
 
 - The assistant bus writes `m.sessions` and `h.clients`; tests modifying them need the same lock (2026-11-06, #4822). `takeFleetSessions` writes `fleet.sessions` under `m.mu`. Direct test assignment to `n.m.sessions` produces DATA RACE with `-race -count=30` and can be overwritten by an old list still in transit. Use `editSessions` (first `settleAssistant`, then edit under `m.mu`) and `appClient(h)`, not direct assignment.
+- Once an assistant test's service may be at work, the fake hub's hello changes only through `setHello` / `setLocale` (2026-12-04, #22414). A fixture that starts a task (`newOutageSupervisedService`) returns while goroutines it started still read the hello: the plan task's async start and the agent's tab naming (`nameAgentTabLater` resolves the `agent.title` model, which reads the locale). Five outage tests then wrote `f.hello.Locale = "en"` without `f.mu`. In a whole-package run the tab naming read half of that write, a string with a nil pointer and length 2, and `i18n.Valid` crashed with SIGSEGV inside a map lookup: a torn string, not an empty map. A single `-race` pass over those tests reported nothing, because in most schedules the test took `f.mu` between the read and the write; `-race -count=20 -cpu 1,4` reported it once in 200 runs.
 
 - When multiple goroutines independently generate and send the same state, generation and sending need one lock (2026-11-06, #4822). On assistant connection, `FleetUp` sends each machine's list, while `Resync` snapshots also resend lists. Previously each called `decorated()` before leaving its lock, then `Tell` afterward; a stale list lacking the snapshot's "Persona" title sometimes reached hub last and stayed, failing `TestTheMainConversationIsAlwaysPersona` about 3% of the time. `publishList` now generates, deduplicates, and sends under `sentMu`. Waiting in tests for "the new list arrived" is insufficient: it may be that stale list.
 
@@ -310,7 +323,8 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
   A pristine screenshot after such mutations needs a fresh app container, not just another mock reset. An empty XCUI composer can also return its placeholder as `value`; when checking that automatic stand-in words were not restored, assert their absence (or the model's empty draft), not `value == ""`.
 - All UI tests launch with `app.launchPinned()` (`UITestStyle`). The app remembers prior test styles; BeautifulUI looks different, so unspecified tests inherit someone else's appearance
   (LongSessionTests failed after BeautifulStyleTests). Default is Liquid Glass; `TEST_RUNNER_PERSONA_UI_STYLE=beautiful` runs the whole suite in BeautifulUI.
-  Style-specific tests pass `-ui.style` themselves. It launches through `launchPersona()`, which only performs a clean Demo Mode start and never overrides navigation. `UITestStyleTests` scans source (`launch()` and `launchPersona()` both count as omissions).
+  Style-specific tests pass `-ui.style` themselves. `launchPersona()` only performs a clean Demo Mode start and never overrides navigation or pins a style.
+  `scripts/test/test_apple_design_rules.py` enforces this without a Mac: an unpinned `launch()` / `launchPersona()` in a file that does not pass `-ui.style` fails, and `.launchPersona(` calls are a per-file count that may only fall (PersonaTests' `UITestStyleTests` runs the same unpinned-launch scan on a Mac).
 - On compact screens, SwiftUI can inherit `assistant-sidebar` onto the drawer footer buttons, replacing their individual identifiers in XCUITest even though they remain visible. Query the actual exported tree: the shared test helpers first try the individual identifier, then the drawer-container identifier plus the exact localized label. Do not weaken the visibility or tap assertions, or use an app-wide Settings label that can match a hidden page.
 - Drawer-close swipes start on the visible pushed-aside page, not a fixed screen fraction: conversation rows deliberately own left swipes for Archive, and sidebar sizing can move a row under that fraction. Intersect the close surface with the window before choosing the start point; its full frame can extend offscreen. Keep the real swipe and the closed-drawer assertion.
 - A shell place root's ☰ is not Back (#8221): a generic `back()` there opens the drawer, while Assistant remains the drawn strip page underneath. Do not use `assistantDrawn()` alone to decide the next action: with the drawer open, choose `sidebar-main` to return to the main conversation, or the requested place directly instead of opening the drawer again (#9603).
@@ -489,6 +503,24 @@ limit also cut off that log (#8962, fixed by #8968).
 - A test cannot tell Go's cache about a file outside `server/` or about what a child process read, so a reader of
   `spec/`, `schema/`, `sdk/go/`, `docs/` or client sources stays correct only while it runs uncached.
 
+## A test type that embeds the database or the Service costs every compile of its package (2026-12-06, #24085)
+
+A struct that embeds a type gets a compiler-written wrapper for each method it promotes, for the struct and for its
+pointer, and its package compiles every one, used or not. A store fake `struct{ *db.DB }` that replaces one method adds
+about 1,900 functions; a fixture that embeds the assistant's `*Service` adds about 13,000. In the assistant root
+package's test archive they were 176,516 of its 282,274 functions. Measured there with no build cache for the package,
+each such store fake costs about 0.16 s and 50 MB of its test compile, and the two inbox fixtures that embedded
+`*Service` cost 2.8 s and 1.3 GiB.
+
+- A fake holds what it replaces methods of in a named field (`DB *db.DB`) and declares only those methods.
+  `platformtest.OverrideDB(base, fake)` (`OverrideRepos` for a `*repositorystore.Store`) makes it a store: one type,
+  compiled in `platformtest`, embeds the database and forwards each method it declares to the fake when the fake has
+  it. It panics on a fake method it would not forward; add the forwarding method in
+  `server/internal/assistant/platform/platformtest/override.go`.
+- A fixture or adapter holds the Service in a field (`Service *Service`, or `s` as the components' Host adapters do,
+  #23973) instead of embedding it.
+- `go tool nm` on the package's test archive counts the wrappers by type: a type with thousands of text symbols is one.
+
 ## Running the hosted CI lanes on a Mac (2026-11-09)
 
 The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer machine:
@@ -497,6 +529,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - `server/internal/extension/denohost` needs `bun` on PATH at the version `.github/workflows/server-test.yml` pins (1.4.2); without it `TestTrustedAdapterMatchesOfficialSDK` fails with "Bun is required", and with another version the committed `adapter.mjs` looks stale. A pinned copy outside the global environment works: `npm install --prefix <dir> bun@1.4.2`.
 - `scripts/ci/scripts.sh` expects Python 3.11 or later with `scripts/ci/requirements.txt` (PyYAML, Pillow) and `actionlint` (CI: `go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12`). Xcode's `/usr/bin/python3` (3.9, no PyYAML) fails about twenty suites for reasons unrelated to the change; use a venv first on PATH.
 - `scripts/ci/apple.sh` refuses anything but Xcode 26.0.x (`DEVELOPER_DIR` defaults to `/Applications/Xcode_26.0.1.app`) and creates its own stock 26.0 simulator. On a Mac with only a newer Xcode, run a copy kept outside the repository that changes only those two things (drops the version check, picks the simulator runtime matching the selected Xcode's SDK) and sources the worktree's `common.sh`; every other step runs as written. Say in the PR which Xcode ran it.
+- The wire-types ratchet (`scripts/ci/wire_types_ratchet.py`) used to spawn `go test -count=1 -run ^TestEmit$ ./internal/archguard/wirecount/` from inside the Python comparison. Every local `merge-pr.sh` run (`merge_wire_types.py` counts the merge result and the base), every direct ratchet or `--update` run and every Python suite run on a Mac with Go on `PATH` therefore compiled the counter and rewrote the shared `go-build` cache (a cold rebuild is about 100 MiB for this package; after a cache cleanup the regeneration was visible several times a day). The Go counter already emitted its JSON document to `WIRE_COUNTS_OUT`; #23480 added the matching Python backend: `--counts-file` or `WIRE_COUNTS_FILE` reads that document and runs the identical comparison with no Go process. The Go backend stays the default for `guards.sh`, the scripts lane and the merge gate, so CI strictness is unchanged; a machine that must not compile Go produces the artifact on a Go-capable gate runner and points the ratchet at it. The Go-backed `CounterTests`/`MergeGateTests` still enable themselves when `go` is on `PATH`; on a Mac, check the no-Go path with `scripts/test/test_wire_ratchet_backend.py` and the `RatchetTests` under a `PATH` that has no Go.
 
 ## Test database setup (2026-11-10, #2786)
 
@@ -798,7 +831,6 @@ first, and the old copy's state goes its own way.
   `ConnectionTests.testWaitingMessageAfterRelaunch` then fails consistently (no "Send automatically when connected" after reopen, zero hub receipts), while the `waiting` message remains in `Library/Caches/state/outbox.json`,
   looking like an outbox-restoration bug and costing multiple people half a day. Default simulator signing (`sim.sh`, or `xcodebuild build-for-testing` without signing overrides)
   passed on both iOS 27.2 and 26.0. If pairing, outbox, and chat lists all fail to restore, check build mode first: no output from `otool -l <App>/<executable> | grep __entitlements` means unsigned.
-- Always launch with `app.launchPinned()` (pinning style), not `launchPersona()`; `UITestStyleTests` scans source to enforce this.
 - In zsh, `for v in "dark shell" …; do set -- $v` does not split on spaces (no default word splitting); `$1` is the whole string and `$2` empty, breaking appearance/layout arguments
   while tests stay green. Run such loops in `bash -c '…'`.
 - When new clients move model selection to a separate API, legacy-feature save requests omit model fields to avoid stale drafts overwriting selections. But old-hub PUT may interpret omission as clearing, so first verify unified-config capability and retain original fields for old hubs. FakeHub tests cover both protocols, not only the new endpoint.
@@ -868,6 +900,15 @@ first, and the old copy's state goes its own way.
   The app's terminate and relaunch are good anchors.
 - Body-count tests (`RenderBudgetTests`) wait for the page to settle before measurement (2026-11-03, #475). Launch still loads/layouts history, and the first measured `rev` push
   gets blamed for those bubbles, looking like "unchanged-screen push redraws 6 bubbles"; order changes or a second measurement remove it. Now wait for unchanged counts for 1 second (`settled()`).
+- **A UI test nobody can run keeps checking what used to be true** (2026-12-05, #22907). Three `MultiHubTests` cases waited for
+  `navigationBars["hub"]` for weeks after Settings › Hub Connection was renamed (and translated in zh-Hans), so they stopped at their
+  first line. Behind it were three more stale premises: the documented mocks' hub names had been translated (Home, Work) while the tests
+  still looked for the old Chinese ones, the second group's Disconnect row had moved below the screen, and the agent the relaunch looked
+  for had moved to another assistant in the mock. Every check that something was absent passed whatever the app did. Find a page by an
+  identifier on its list (`hubs.page`, like `connectors-list`), not by its title, and prove each changed check with a run that must fail:
+  a deliberately broken build, a mock that cannot merge the hubs, a step left out. Those runs also showed that a relaunch with
+  `-pairURL` pairs afresh, so it cannot show what a disconnect left (a cold launch without it does), and that `HubNoticeUITests`' check
+  that OK does not open the hub page did work: it failed on a broken build, since that page's title still is `hub`.
 
 ## Disconnection does not mean refusal logging finished (2026-11-05, #2243)
 
@@ -1193,7 +1234,7 @@ The test binary does not recognize `voice`, reruns the whole package recursively
 - Symptom: `npx playwright install chromium` on Debian 11 says "does not support chromium on debian11-x64"; ubuntu20.04 packages also fail. Playwright MCP looks for `/opt/google/chrome/chrome` and cannot launch either.
 - Download Chrome for Testing `chrome-headless-shell-linux64.zip` (version from `last-known-good-versions.json`), inspect missing libraries with `ldd`. Without sudo, `apt-get download` their debs, `dpkg-deb -x` into your own directory, and set `LD_LIBRARY_PATH` when launching.
   Extract Chinese fonts (such as Noto Sans CJK) likewise, add the font directory in `fonts.conf`, and set `FONTCONFIG_FILE`, or Chinese renders as boxes. Use installed `playwright-core`: `chromium.launch({ executablePath, env })`. Put each download in a new directory, outside the repository.
-- Waiting: pages maintain WebSockets, so `waitUntil: "networkidle"` may never settle. Use `load`, then wait for specific page text. After fake-hub login with `/?token=mock`, wait for the sidebar before navigating to the screenshot target, or capture the login page instead.
+- Waiting: pages hold WebSockets open, so wait for `load` and then page text, never `networkidle` (`scripts/ci/web_e2e_wait_ratchet.py`). After fake-hub login with `/?token=mock`, wait for the sidebar before navigating to the screenshot target, or capture the login page instead.
 
 ## Local iOS unit tests: xcodebuild waits ten more minutes after failures (2026-11-06, #3507)
 
@@ -1519,3 +1560,22 @@ parts are still listed under it: the icon's image, and the `Text` as a static te
 that label finds two elements for one line, so a count of the matches said the words twice where the page draws them
 once (`FirstMessageFailedTests`, which checks that Persona's page says why once). To count the places a text is drawn,
 count the matches that have no match inside them (`places(saying:)`); to find one, any match does.
+
+## Making the web suite faster without changing what it runs (2026-12-05, #23131)
+
+Every Vitest file runs in a fresh worker process, so anything a worker does once is done ~2,300 times. Three traps came
+up while cutting that. Setting `NODE_COMPILE_CACHE` for the workers alone does nothing: Node writes the cache at a normal
+exit and Vitest stops each fork with `SIGTERM`, so the cache never received jsdom's files; `web/src/test-compile-cache.ts`
+writes it from an `afterAll`. `pool: "threads"` looked 6% faster in one run but failed 35 tests in 10 files: a test that
+sets `process.env.TZ` does not change the time zone inside a worker thread, so forks stay. And a module that holds a big
+string literal is not cheap because `JSON.parse` is fast: the 0.8 MB `client-rest` catalog cost about 70 ms per file to
+fetch from the Vitest process and compile before parsing, so the tests' catalogs are read from a file (#23152). To find
+such costs, time each step of the setup inside a worker and compare base, change, change, base on the same machine; the
+summary's `setup` / `environment` / `import` sums show where the time went.
+
+## A fake on PATH can skip the test that builds its fixture (2026-12-06, #24544)
+
+`fakeSSH` in `server/internal/devices` puts a directory holding only a fake `ssh` on `PATH`. A test that called it
+before `hubNodeBinary`, which builds a node with the go tool, skipped with "no go tool" on every machine, so its
+expectation went stale unnoticed (its node had since become a resident one, updated over the update protocol, not
+ssh). Build fixtures before replacing `PATH`, and read `-v` output for `SKIP` before counting a new test as run.

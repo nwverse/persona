@@ -1,9 +1,11 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { PhoneTodoStartSection } from './PhoneTodoStartSection';
-import { TodoWorkspace } from '../models/TodoWorkspace';
+import { TodoWorkspace, TodoWorkspaceItem } from '../models/TodoWorkspace';
 import { PhoneTodoDetailEditor } from '../models/PhoneTodoDetailEditor';
+import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
 import { tr } from '../design/Strings';
+import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Colors } from '../design/Colors';
@@ -11,6 +13,13 @@ import { Motion } from '../design/Motion';
 import { Haptics } from '../platform/Haptics';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { relativeActivityDate } from '../core/PhoneDate';
+import type { CardDeliverableLink } from '../core/CardLinks';
+import { extractTodoDetailDeliverables } from '../core/CardLinks';
+import { CardLinksView } from './CardLinksView';
+import { MarkdownText } from './MarkdownText';
+import { NeedsYouPulseDot, WorkingArcSpinner } from './StatusMotionMarks';
+import type { AutoReviewProjection, AutoReviewSemanticTone } from '../core/CrossModelReview';
+import { projectAutoReviewView } from '../core/CrossModelReview';
 
 @ComponentV2
 export struct PhoneTodoDetailForm {
@@ -22,8 +31,79 @@ export struct PhoneTodoDetailForm {
   @Param tone: ResourceColor = Colors.link;
   @Param statusLine:string = '';
   @BuilderParam statusMenu: () => void;
+  @Event onOpenSubtask: (subtask: TodoWorkspaceItem) => void = () => {};
+  @Event onLink: (address: string) => void = (_address: string) => {};
+  @Local private autoReviewExpanded: boolean = false;
+  @Local private autoReviewExpandedKey: string = '';
+
+  private autoReviewScopeKey(): string {
+    return [this.workspace.selected.manager, this.workspace.selected.id, this.workspace.selected.autoReview?.id || ''].join('|');
+  }
+
+  private isAutoReviewExpanded(): boolean {
+    return this.autoReviewExpanded && this.autoReviewExpandedKey === this.autoReviewScopeKey();
+  }
+
+  private toggleAutoReviewExpanded(): void {
+    Haptics.tap();
+    const key = this.autoReviewScopeKey();
+    const next = !this.isAutoReviewExpanded();
+    Motion.run(this.getUIContext(), Motion.state(nativeEnvironment.reduceMotion), () => {
+      this.autoReviewExpandedKey = key;
+      this.autoReviewExpanded = next;
+    });
+  }
+
+  private autoReviewProjection(): AutoReviewProjection | undefined {
+    return projectAutoReviewView(this.workspace.selected.autoReview, this.workspace.selected.isAutoReviewRunning());
+  }
+
+  private autoReviewToneInk(tone: AutoReviewSemanticTone): ResourceColor {
+    if (tone === 'positive') return Colors.positive;
+    if (tone === 'danger') return Colors.danger;
+    if (tone === 'caution') return Colors.working;
+    return Colors.secondary;
+  }
+
+  private autoReviewToneWash(tone: AutoReviewSemanticTone): ResourceColor {
+    if (tone === 'positive') return Colors.positiveWash;
+    if (tone === 'danger') return Colors.dangerWash;
+    if (tone === 'caution') return Colors.workingWash;
+    return Colors.control;
+  }
+
+  private autoReviewOutcomeLabel(view: AutoReviewProjection): string {
+    if (view.outcomeLabelKey) return tr(view.outcomeLabelKey);
+    return view.outcome;
+  }
+
+  private autoReviewMetadataLine(view: AutoReviewProjection): string {
+    const parts: string[] = [];
+    if (view.showFindingsCount && view.count !== undefined) {
+      parts.push(tr('auto_review_findings_count').replace('{count}', String(view.count)));
+    }
+    if (view.blocking !== undefined && view.blocking > 0) {
+      parts.push(tr('session_review_blocking').replace('{count}', String(view.blocking)));
+    }
+    if (view.reworkRound !== undefined && view.reworkRound > 0) {
+      parts.push(tr('auto_review_rework_round').replace('{round}', String(view.reworkRound)));
+    }
+    if (view.turns !== undefined && view.turns > 0) {
+      parts.push(tr('auto_review_turns').replace('{count}', String(view.turns)));
+    }
+    if (view.toolCalls !== undefined && view.toolCalls > 0) {
+      parts.push(tr('auto_review_tool_calls').replace('{count}', String(view.toolCalls)));
+    }
+    if (view.reviewerLabel) {
+      parts.push(view.reviewerLabel);
+    }
+    return parts.join(' · ');
+  }
 
   private metric(normal: number, largest: number): number { return PhoneStyle.formSize(normal,largest,nativeEnvironment.fontScale); }
+  private deliverableLinks(): CardDeliverableLink[] {
+    return extractTodoDetailDeliverables(Wire.parse(this.workspace.selected.raw), this.workspace.selected.ask);
+  }
   private canChange(field: string): boolean {
     return this.workspace.detailEditable() && !this.workspace.saving && !this.editor.unavailable.includes(field);
   }
@@ -94,32 +174,226 @@ export struct PhoneTodoDetailForm {
     this.editor.change(this.workspace,plan,field);
   }
 
+  private isNeedsYou(): boolean { return this.status === tr('needs_you'); }
+
+  private subtaskState(child: TodoWorkspaceItem): string {
+    if (this.workspace.subtaskWaiting(child)) return 'waiting';
+    return this.workspace.state(child);
+  }
+
+  private subtaskStatusLabel(child: TodoWorkspaceItem): string {
+    const st = this.subtaskState(child);
+    if (st === 'waiting') return tr('todo_subtask_waiting');
+    return tr(['needs_you', 'working'].includes(st) ? st : 'todo_state_' + st);
+  }
+
+  private subtaskStatusTint(child: TodoWorkspaceItem): ResourceColor {
+    const st = this.subtaskState(child);
+    if (st === 'needs_you') return Colors.needs;
+    if (st === 'working' || st === 'waiting') return Colors.working;
+    if (st === 'checking') return Colors.unread;
+    return Colors.secondary;
+  }
+
+  private async toggleSubtaskDone(child: TodoWorkspaceItem): Promise<void> {
+    if (!this.workspace.detailEditable() || this.workspace.saving || child.startError) return;
+    const nextDone = !child.isDone();
+    if (nextDone) Haptics.success(); else Haptics.tap();
+    const ok = await this.workspace.setDone(child, nextDone, true);
+    if (!ok) return;
+    const msg = tr(nextDone ? 'todo_toggled_done_toast' : 'todo_toggled_open_toast').replace('{title}', child.title);
+    toastCenter.success(msg, tr('ks_undo'), () => {
+      const latest = this.workspace.items.find((item: TodoWorkspaceItem) => item.id === child.id && item.manager === child.manager) || child;
+      void this.workspace.setDone(latest, !nextDone, true);
+    });
+  }
+
+  @Builder subtasksSection() {
+    Column({ space: Tokens.spaceS }) {
+      Text(tr('todo_detail_subtasks').replace('{n}', String(this.workspace.subtasksFor(this.workspace.selected).length)))
+        .fontSize(Tokens.typeSize('sectionHeader', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('sectionHeader'))
+        .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+        .fontWeight(600)
+        .fontColor(Colors.secondary)
+        .padding({ left: Tokens.spaceXs })
+        .id('todo.detail.subtasks.header')
+
+      Column({ space: 0 }) {
+        ForEach(this.workspace.subtasksFor(this.workspace.selected), (child: TodoWorkspaceItem, idx: number) => {
+          if (idx > 0) this.rule(Tokens.controlBar + Tokens.spaceM)
+          Row({ space: Tokens.spaceS }) {
+            Button({ type: ButtonType.Normal }) {
+              Stack() {
+                if (child.isDone() && !child.startError) {
+                  SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
+                }
+              }
+                .width(20)
+                .height(20)
+                .borderRadius(Tokens.radiusCapsule)
+                .border({
+                  width: 1.4,
+                  color: child.isDone() && !child.startError ? Colors.positive : Colors.secondary,
+                  radius: Tokens.radiusCapsule
+                })
+                .backgroundColor(child.isDone() && !child.startError ? Colors.positive : Color.Transparent)
+            }
+              .width(Tokens.controlBar)
+              .height(Tokens.controlBar)
+              .padding(0)
+              .backgroundColor(Color.Transparent)
+              .enabled(this.workspace.detailEditable() && !this.workspace.saving && !child.startError)
+              .accessibilityText(tr(child.isDone() ? 'reopen' : 'todo_complete') + ' · ' + child.title)
+              .onClick(() => { void this.toggleSubtaskDone(child); })
+              .id('todo.detail.subtask.tick.' + child.id)
+
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: Tokens.spaceS }) {
+                Column({ space: Tokens.spaceXxs }) {
+                  Text(child.title)
+                    .fontSize(Tokens.typeSize('cardTitle', nativeEnvironment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('cardTitle'))
+                    .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(child.isDone() ? Colors.secondary : Colors.ink)
+                    .decoration({ type: child.isDone() ? TextDecorationType.LineThrough : TextDecorationType.None })
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Row({ space: Tokens.spaceXs }) {
+                    if (this.subtaskState(child) === 'working') {
+                      WorkingArcSpinner({ diameter: 10, tint: Colors.workingMark, surface: Color.Transparent, showCoreDot: true })
+                    } else if (this.subtaskState(child) === 'needs_you') {
+                      NeedsYouPulseDot({ dotSize: 6, tint: Colors.needsMark, surface: Colors.surface, bordered: false })
+                    } else {
+                      Circle().width(6).height(6).fill(this.subtaskStatusTint(child))
+                    }
+                    Text(this.subtaskStatusLabel(child))
+                      .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontColor(this.subtaskStatusTint(child))
+                  }
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+
+                SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary]).accessibilityLevel('no')
+              }
+              .width('100%')
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceXs, right: Tokens.spaceL })
+            }
+              .layoutWeight(1)
+              .padding(0)
+              .backgroundColor(Color.Transparent)
+              .onClick(() => {
+                Haptics.selection();
+                this.onOpenSubtask(child);
+              })
+              .id('todo.detail.subtask.open.' + child.id)
+          }
+          .width('100%')
+          .padding({ left: Tokens.spaceXs })
+        }, (child: TodoWorkspaceItem, idx: number) => [
+          child.id,
+          idx > 0 ? 'd' : 'f',
+          child.title,
+          String(child.isDone()),
+          child.startError,
+          this.subtaskState(child),
+          this.workspace.detailEditable() ? 'e' : 'r',
+          child.updatedAt
+        ].join('|'))
+      }
+      .width('100%')
+      .backgroundColor(Colors.surface)
+      .borderRadius(PhoneStyle.cardRadius)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
+      .clip(true)
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .id('todo.detail.subtasks')
+  }
+  @Builder statusPill() {
+    Text(this.status).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(600)
+      .fontColor(this.isNeedsYou() ? Colors.needs : this.tone)
+      .padding({left:Tokens.spaceS,right:Tokens.spaceS,top:Tokens.spaceXxs+1,bottom:Tokens.spaceXxs+1})
+      .backgroundColor(this.isNeedsYou() ? Colors.needsWash : Colors.control).borderRadius(Tokens.radiusCapsule)
+      .bindContextMenu(this.statusMenu,ResponseType.LongPress)
+  }
+
+  @Builder autoReviewRunningChip() {
+    Row({ space: Tokens.spaceXxs + 2 }) {
+      WorkingArcSpinner({ diameter: 10, tint: Colors.workingMark, surface: Color.Transparent, showCoreDot: true })
+      Text(tr('auto_review_running'))
+        .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Colors.secondary)
+    }
+      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs + 1, bottom: Tokens.spaceXxs + 1 })
+      .backgroundColor(Colors.control)
+      .borderRadius(Tokens.radiusCapsule)
+      .id('todo.detail.auto_review.running_chip')
+  }
+
   @Builder summary() {
     Column({space:6}) {
-      TextInput({text:this.editor.title,placeholder:tr('todo_detail_title')})
+      TextArea({text:this.editor.title,placeholder:tr('todo_detail_title')})
         .width('100%').constraintSize({minHeight:this.metric(28,35.3)}).padding(0).borderRadius(0).backgroundColor(Color.Transparent)
         .fontSize(Tokens.typeSize('pageTitle', nativeEnvironment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('pageTitle')).maxFontScale(Tokens.typeMaxScale('pageTitle'))
+        .lineHeight(Tokens.typeLineHeightVp('pageTitle', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab))
         .fontWeight(600).fontColor(Colors.ink)
         .enabled(this.canChange('title')).enterKeyType(EnterKeyType.Done).onFocus(() => this.editor.focus(this.workspace))
-        .onChange((v:string) => this.editor.type(v)).onSubmit(() => this.editor.commitTitle(this.workspace))
+        .onChange((v:string) => {
+          if (v.includes('\n') || v.includes('\r')) {
+            const cleaned = v.replace(/[\r\n]+/g, '');
+            this.editor.type(cleaned);
+            this.editor.commitTitle(this.workspace);
+            try { this.getUIContext().getFocusController().clearFocus(); } catch (_) {}
+            return;
+          }
+          this.editor.type(v);
+        })
+        .onSubmit(() => this.editor.commitTitle(this.workspace))
         .onBlur(() => this.editor.commitTitle(this.workspace)).id('todo.detail.title')
-      Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(6),cross:LengthMetrics.vp(4)}}) {
-        Text(this.status).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(600).fontColor(this.tone)
-          .padding({left:7,right:7,top:2,bottom:2}).backgroundColor(Colors.control).borderRadius(10)
-          .bindContextMenu(this.statusMenu,ResponseType.LongPress)
-        Text('·').fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
-        Text(this.activeCount()).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
-        if (this.created()) {
+      if (nativeEnvironment.fontScale >= 1.25) {
+        Column({space:Tokens.spaceXs}) {
+          this.statusPill()
+          if (this.workspace.selected.isAutoReviewRunning()) {
+            this.autoReviewRunningChip()
+          }
+          Text(this.activeCount()).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+          if (this.created()) {
+            Text(this.created()).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start)
+      } else {
+        Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(6),cross:LengthMetrics.vp(4)}}) {
+          this.statusPill()
+          if (this.workspace.selected.isAutoReviewRunning()) {
+            this.autoReviewRunningChip()
+          }
           Text('·').fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
-          Text(this.created()).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+          Text(this.activeCount()).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
-        }
-      }.width('100%')
+          if (this.created()) {
+            Text('·').fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
+            Text(this.created()).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+          }
+        }.width('100%')
+      }
       if (this.statusLine) Text(this.statusLine).fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
       if (this.workspace.selected.doneReason) Text(this.workspace.selected.doneReason).fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
@@ -201,24 +475,209 @@ export struct PhoneTodoDetailForm {
       this.mark(field==='priority' ? $r('sys.symbol.flag') : $r('sys.symbol.folder'))
       this.words(tr('todo_detail_'+field))
       Text(field==='project' ? this.projectName() : tr('todo_detail_'+(this.editor.plan.priority || 'normal')))
-        .fontSize(Tokens.typeSize('cardTitle', nativeEnvironment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
-      SymbolGlyph($r('sys.symbol.chevron_down')).fontSize('11vp').fontColor([Colors.tertiary])
+      SymbolGlyph($r('sys.symbol.chevron_down')).fontSize('12vp').fontColor([Colors.secondary])
     }.width('100%').constraintSize({minHeight:this.metric(51.8,58.8)}).padding({left:20,right:20})
       .enabled(this.canChange(field)).bindMenu(this.choices(field)).id('todo.plan.'+field)
+  }
+
+  @Builder conclusionSection() {
+    Column({ space: Tokens.spaceXs }) {
+      Text(tr(this.editor.askVerdict || this.editor.askSummary || this.editor.askRecommend ? 'todo_conclusion_section_title' : 'deliverable_links_section_title'))
+        .fontSize(Tokens.typeSize('sectionHeader', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('sectionHeader'))
+        .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+        .fontWeight(600)
+        .fontColor(Colors.secondary)
+        .width('100%')
+
+      if (this.editor.askVerdict) {
+        Text(this.editor.askVerdict)
+          .fontSize(Tokens.typeSize('cardTitle', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('cardTitle'))
+          .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.ink)
+          .width('100%')
+      }
+
+      if (this.editor.askSummary && this.editor.askSummary !== this.workspace.selected.doneReason) {
+        Text(this.editor.askSummary)
+          .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
+
+      if (this.editor.askRecommend) {
+        Text(tr('todo_conclusion_recommended').replace('{value}', this.editor.askRecommend))
+          .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
+
+      if (this.deliverableLinks().length > 0) {
+        CardLinksView({
+          links: this.deliverableLinks(),
+          todoId: this.workspace.selected.id,
+          idPrefix: 'todo.detail.link',
+          onLink: (address: string) => this.onLink(address)
+        })
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+    .padding(Tokens.spaceL)
+    .backgroundColor(Colors.surface)
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: PhoneStyle.cardRadius })
+    .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
+    .id('todo.detail.conclusion')
+  }
+
+  @Builder autoReviewSection(view: AutoReviewProjection) {
+    Column({ space: Tokens.spaceS }) {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: Tokens.spaceS }) {
+          Column({ space: Tokens.spaceXxs + 2 }) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              alignItems: ItemAlign.Center,
+              alignContent: FlexAlign.Center,
+              space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXxs) }
+            }) {
+              if (view.running) {
+                WorkingArcSpinner({ diameter: 12, tint: Colors.workingMark, surface: Color.Transparent, showCoreDot: true })
+              }
+              Text(tr('auto_review_title'))
+                .fontSize(Tokens.typeSize('sectionHeader', nativeEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('sectionHeader'))
+                .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+                .fontWeight(600)
+                .fontColor(Colors.ink)
+              if (this.autoReviewOutcomeLabel(view)) {
+                Text(this.autoReviewOutcomeLabel(view))
+                  .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.autoReviewToneInk(view.tone))
+                  .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+                  .backgroundColor(this.autoReviewToneWash(view.tone))
+                  .borderRadius(Tokens.radiusCapsule)
+                  .id('todo.detail.auto_review.outcome')
+              }
+              if (view.dedupJoined) {
+                Text(tr('auto_review_dedup_joined'))
+                  .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+                  .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+                  .backgroundColor(Colors.control)
+                  .borderRadius(Tokens.radiusCapsule)
+                  .id('todo.detail.auto_review.dedup')
+              }
+            }.width('100%')
+
+            if (this.autoReviewMetadataLine(view)) {
+              Text(this.autoReviewMetadataLine(view))
+                .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.secondary)
+                .width('100%')
+                .id('todo.detail.auto_review.meta')
+            }
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          SymbolGlyph(this.isAutoReviewExpanded() ? Symbols.up : Symbols.down)
+            .fontSize('12vp')
+            .fontColor([Colors.secondary])
+            .accessibilityLevel('no')
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+        .width('100%')
+        .padding(0)
+        .backgroundColor(Color.Transparent)
+        .accessibilityText(tr('auto_review_title'))
+        .accessibilityDescription(tr(this.isAutoReviewExpanded() ? 'control_expanded' : 'control_collapsed'))
+        .onClick(() => this.toggleAutoReviewExpanded())
+        .id('todo.detail.auto_review.toggle')
+
+      if (this.isAutoReviewExpanded()) {
+        Divider().strokeWidth(0.5).color(Colors.divider)
+        if (view.findings) {
+          Column() {
+            MarkdownText({
+              text: view.findings,
+              chatReply: true,
+              onLink: (address: string) => this.onLink(address)
+            })
+          }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .id('todo.detail.auto_review.findings')
+        }
+        if (view.error) {
+          Text(view.error)
+            .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.working)
+            .width('100%')
+            .padding(Tokens.spaceS)
+            .backgroundColor(Colors.workingWash)
+            .borderRadius(Tokens.radiusControl)
+            .id('todo.detail.auto_review.error')
+        }
+        if (!view.findings && !view.error) {
+          Text(tr(view.running ? 'auto_review_running_detail' : 'auto_review_no_notes'))
+            .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.secondary)
+            .width('100%')
+            .id('todo.detail.auto_review.empty')
+        }
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+    .padding(Tokens.spaceL)
+    .backgroundColor(Colors.surface)
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: PhoneStyle.cardRadius })
+    .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
+    .id('todo.detail.auto_review')
   }
 
   build() {
     Column({space:Tokens.spaceL}) {
       this.summary()
+      if (this.editor.askVerdict || this.editor.askSummary || this.editor.askRecommend || this.deliverableLinks().length > 0) {
+        this.conclusionSection()
+      }
+      if (this.autoReviewProjection()) {
+        this.autoReviewSection(this.autoReviewProjection()!)
+      }
       Column() {
         this.toggleRow('due','todo_detail_due')
         if (this.editor.plan.hasDue) {
           this.rule(60);this.toggleRow('allDay','todo_detail_all_day')
-          this.rule(20);this.dateRow('due')
+          this.rule(60);this.dateRow('due')
         }
-        this.rule(20);this.toggleRow('remind','todo_detail_remind')
+        this.rule(60);this.toggleRow('remind','todo_detail_remind')
         if (this.editor.plan.hasReminder) {
           this.rule(60);this.dateRow('remind')
           if (Wire.text(this.workspace.selected.data(),'reminded_at')) Text(tr('todo_detail_reminded').replace('{text}',this.dateLabel(Date.parse(Wire.text(this.workspace.selected.data(),'reminded_at')))))
@@ -234,6 +693,8 @@ export struct PhoneTodoDetailForm {
         .animation(Motion.layout(nativeEnvironment.reduceMotion))
       if (this.workspace.selected.startError || this.workspace.selected.origin && !this.workspace.selected.agents.length)
         PhoneTodoStartSection({workspace:this.workspace})
+      if (this.workspace.subtasksFor(this.workspace.selected).length > 0)
+        this.subtasksSection()
     }.width('100%').alignItems(HorizontalAlign.Start).padding({top:0})
   }
 }

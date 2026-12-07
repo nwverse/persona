@@ -26,6 +26,15 @@ import (
 // runtimeHistoryTimeout bounds one runtime's answer to one sessions.history page.
 var runtimeHistoryTimeout = 30 * time.Second
 
+// Node-built-in history source names for the readers this package owns (TRAE CLI threads and stopped omp session
+// files). The core sessionhistory contract carries Source as an opaque string and its exported source vocabulary is
+// under a shrink-only domain-rule baseline, so these node-owned sources stay unexported constants here rather than
+// new core constants; the hub relays the strings unchanged.
+const (
+	historySourceTraex = "traex"
+	historySourceOmp   = "omp"
+)
+
 type historyParams struct {
 	Since   string `json:"since"`
 	Until   string `json:"until"`
@@ -33,6 +42,11 @@ type historyParams struct {
 	Limit   int    `json:"limit"`
 	Source  string `json:"source"`
 	Runtime string `json:"runtime"`
+	// Assistant selects the assistant-conversation history window behind assistant.conversations (B4): the
+	// node's own Claude/Codex assistant scans (Codex archived_sessions included) and the assistant-classified
+	// rows of runtimes that declare caps.history. The default (false) is the Agent sessions history the hub's
+	// /api/v1/sessions?include_inactive=1 serves and keeps assistant conversations out.
+	Assistant bool `json:"assistant"`
 }
 
 func init() { nodeRPC("sessions.history", (*Node).sessionsHistory) } // sessions active in a time window, inactive ones too
@@ -49,7 +63,8 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (sessio
 		return sessionhistory.Answer{}, err
 	}
 	switch p.Source {
-	case "", sessionhistory.SourceClaude, sessionhistory.SourceCodex, sessionhistory.SourceRuntime:
+	case "", sessionhistory.SourceClaude, sessionhistory.SourceCodex, sessionhistory.SourceRuntime,
+		historySourceTraex, historySourceOmp:
 	default:
 		return sessionhistory.Answer{}, errors.Join(sessionhistory.ErrInvalid, errors.New("unknown source "+p.Source))
 	}
@@ -74,6 +89,9 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (sessio
 	exclude := func(s *proto.Session) bool {
 		return (ownedOnly && !n.startedByPersona(s)) || n.listBlocked(s.SessionID, s.Cwd)
 	}
+	if p.Assistant {
+		return n.assistantSessionsHistory(ctx, q, after, ownedOnly, exclude), nil
+	}
 	ans := sessionhistory.Answer{Rows: []sessionhistory.Row{}, Complete: true}
 	var parts []sessionhistory.Part[sessionhistory.Row]
 	if wants(sessionhistory.SourceClaude) {
@@ -90,10 +108,43 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (sessio
 			if p.Runtime != "" && p.Runtime != id {
 				continue
 			}
-			part, state := runtimeHistory(ctx, h, q, after, exclude)
+			part, state := runtimeHistory(ctx, h, q, after, exclude, nil)
 			parts = append(parts, part)
 			ans.Sources = append(ans.Sources, state)
 		}
+	}
+	// The connected omp extension runs as an omp-<pid> runtime and already serves its full catalog through
+	// listHistory; the built-in omp disk scan covers stopped sessions with no extension connection. Dedup by id so
+	// the same file is not listed twice when both sources answer.
+	runtimeHistoryIDs := map[string]bool{}
+	for _, part := range parts {
+		for _, it := range part.Items {
+			if it.V.Source == sessionhistory.SourceRuntime {
+				runtimeHistoryIDs[it.V.Session.SessionID] = true
+			}
+		}
+	}
+	if wants(historySourceTraex) {
+		traexItems := n.traexHistory(q, ownedOnly)
+		var traexPart sessionhistory.Part[sessionhistory.Row]
+		traexPart.Items = sessionhistory.After(traexItems, after)
+		parts = append(parts, traexPart)
+		var traexState sessionhistory.SourceState
+		traexState.Source = historySourceTraex
+		traexState.Honored = true
+		traexState.Complete = true
+		ans.Sources = append(ans.Sources, traexState)
+	}
+	if wants(historySourceOmp) {
+		ompItems := n.ompHistory(q, ownedOnly, runtimeHistoryIDs)
+		var ompPart sessionhistory.Part[sessionhistory.Row]
+		ompPart.Items = sessionhistory.After(ompItems, after)
+		parts = append(parts, ompPart)
+		var ompState sessionhistory.SourceState
+		ompState.Source = historySourceOmp
+		ompState.Honored = true
+		ompState.Complete = true
+		ans.Sources = append(ans.Sources, ompState)
 	}
 	for _, s := range ans.Sources {
 		ans.Complete = ans.Complete && s.Honored && s.Complete
@@ -102,6 +153,15 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (sessio
 	for _, it := range page {
 		if ownedOnly {
 			it.V.Session.StartedByPersona = true
+		}
+		if it.V.Session.Agent == "" {
+			// Every history row names its runtime: the built-in sources set Agent explicitly and runtime rows are
+			// normalized from the hello agent; this keeps the wire invariant for any future source.
+			if it.V.Runtime != "" {
+				it.V.Session.Agent = it.V.Runtime
+			} else {
+				it.V.Session.Agent = it.V.Source
+			}
 		}
 		it.V.Session.Title = transcript.ListTitle(it.V.Session.Title) // as the live list's rows (sessionListIn, #16343)
 		ans.Rows = append(ans.Rows, it.V)
@@ -118,8 +178,10 @@ func historyItem(r sessionhistory.Row) sessionhistory.Item[sessionhistory.Row] {
 }
 
 // runtimeHistory asks one runtime for the page: not at all when it does not declare caps.history. A session the live
-// list would exclude is dropped before paging, so a page stays full.
-func runtimeHistory(ctx context.Context, h *runtimeConn, q sessionhistory.Query, after *sessionhistory.Key, exclude func(*proto.Session) bool) (sessionhistory.Part[sessionhistory.Row], sessionhistory.SourceState) {
+// list would exclude is dropped before paging, so a page stays full. keep, when non-nil, further filters the
+// normalized rows (the assistant history window keeps only assistant conversations); the raw row's assistant mark
+// is restored before keep runs.
+func runtimeHistory(ctx context.Context, h *runtimeConn, q sessionhistory.Query, after *sessionhistory.Key, exclude func(*proto.Session) bool, keep func(*proto.Session) bool) (sessionhistory.Part[sessionhistory.Row], sessionhistory.SourceState) {
 	h.mu.Lock()
 	id, supported := h.hello.Runtime, h.hello.Caps.History
 	h.mu.Unlock()
@@ -169,6 +231,12 @@ func runtimeHistory(ctx context.Context, h *runtimeConn, q sessionhistory.Query,
 				continue
 			}
 			s.Archived = r.Session.Archived
+			if keep != nil {
+				s.Assistant = r.Session.Assistant
+				if !keep(&s) {
+					continue
+				}
+			}
 			r.Session = s
 			page.Items = append(page.Items, sessionhistory.Item[sessionhistory.Row]{Key: key, V: r})
 		}
@@ -194,7 +262,7 @@ func (n *Node) claudeHistory(q sessionhistory.Query, ownedOnly bool) []sessionhi
 	n.mu.Lock()
 	forked := maps.Clone(n.forked)
 	n.mu.Unlock()
-	own := n.assistantProject()
+	own := n.ownPersonaOf()
 	persona := n.personaProjectDirs()
 	unlisted := n.runtimes.unlistedTranscripts()
 	newest := map[string]cand{} // an older copy in another config directory is the same session
@@ -210,7 +278,8 @@ func (n *Node) claudeHistory(q sessionhistory.Query, ownedOnly bool) []sessionhi
 		if err != nil || st.ModTime().UnixMilli() < q.Since.UnixMilli() || (st.Size() < 2048 && !forked[id] && !ownedOnly) {
 			continue // a record last written before the window was not used in it
 		}
-		if isAssistantProject(filepath.Base(filepath.Dir(p)), own) {
+		// The assistant's conversations are not Agents' work, this node's nor another Persona's on the computer (#22961).
+		if base := filepath.Base(filepath.Dir(p)); own.assistantProject(base) || assistantShapedProject(base) {
 			continue
 		}
 		if !forked[id] && (n.agentFiltered("claude", p) || !unlisted[id] && n.oneShotRun(id, filepath.Base(filepath.Dir(p)), p, st, persona)) {
@@ -260,7 +329,11 @@ func (n *Node) codexHistory(q sessionhistory.Query, ownedOnly bool) []sessionhis
 		archived           bool
 	}
 	newest := map[string]cand{}
+	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range n.codexInventory().Homes {
+		if !n.codexHomeReadable(home, deadline) {
+			continue
+		}
 		live, _ := filepath.Glob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-*.jsonl"))
 		archived, _ := filepath.Glob(filepath.Join(home, "archived_sessions", "rollout-*.jsonl"))
 		for i, p := range append(live, archived...) {

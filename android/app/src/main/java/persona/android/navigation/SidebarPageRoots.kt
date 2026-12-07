@@ -119,14 +119,14 @@ internal class SidebarPageRoots {
  * is in front. iOS keeps paths, not live views (docs/design/sidebar-navigation.md).
  */
 internal fun retainsSidebarComposition(root: NavKey): Boolean = when (root) {
-    AssistantRoute, StarredMessagesRoute, InboxRoute, TodosRoute, KnowledgeRoute, MachinesRoute, LarkMessagesRoute, SidebarScheduleRoute -> true
+    AssistantRoute, OverviewRoute, WorkspaceBoardRoute, StarredMessagesRoute, InboxRoute, TodosRoute, KnowledgeRoute, MachinesRoute, LarkMessagesRoute, SidebarScheduleRoute -> true
     is KnowledgeKindRoute -> true
     else -> false
 }
 
 /** A sidebar place that is its own root at regular width. A pushed extension page (`depth > 0`) is a drill-down. */
 internal fun isSidebarPlaceRoot(key: NavKey): Boolean = when (key) {
-    StarredMessagesRoute, InboxRoute, TodosRoute, KnowledgeRoute, MachinesRoute, LarkMessagesRoute, SidebarScheduleRoute -> true
+    OverviewRoute, WorkspaceBoardRoute, StarredMessagesRoute, InboxRoute, TodosRoute, KnowledgeRoute, MachinesRoute, LarkMessagesRoute, SidebarScheduleRoute -> true
     is KnowledgeKindRoute -> true
     is TodoDetailRoute -> true
     is ExtensionUiRoute -> key.depth == 0
@@ -139,6 +139,8 @@ internal fun isSidebarPlaceRoot(key: NavKey): Boolean = when (key) {
  */
 internal fun sidebarShadeKey(root: NavKey): String = when (root) {
     AssistantRoute -> AssistantSidebarShade.Conversation
+    OverviewRoute -> AssistantSidebarShade.Overview
+    WorkspaceBoardRoute -> "workspace-board"
     StarredMessagesRoute -> AssistantSidebarShade.Starred
     InboxRoute -> AssistantSidebarShade.Inbox
     LarkMessagesRoute -> AssistantSidebarShade.Messages
@@ -243,6 +245,8 @@ internal fun regularPromotion(stack: List<NavKey>, openedAsRoot: (NavKey) -> Boo
  * conversation is not a place route (item 6).
  */
 internal fun placeRootFor(key: NavKey): NavKey? = when {
+    key == OverviewRoute -> OverviewRoute
+    key == WorkspaceBoardRoute -> WorkspaceBoardRoute
     key == StarredMessagesRoute -> StarredMessagesRoute
     key == LarkMessagesRoute -> LarkMessagesRoute
     isInboxDestination(key) -> InboxRoute
@@ -256,6 +260,8 @@ internal fun placeRootFor(key: NavKey): NavKey? = when {
 /** Stable id for the NavDisplay that keeps [root] composed while another root is in front. */
 internal fun sidebarHostId(root: NavKey): String = when (root) {
     AssistantRoute -> SidebarRootHosts.CONVERSATION
+    OverviewRoute -> "overview"
+    WorkspaceBoardRoute -> "workspace-board"
     StarredMessagesRoute -> "starred"
     InboxRoute -> "inbox"
     LarkMessagesRoute -> "lark-messages"

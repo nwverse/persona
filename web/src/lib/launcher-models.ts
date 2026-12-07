@@ -50,6 +50,8 @@ export interface AgentModel {
    *  each effort runs as, by effort (they are in `aliases` too). A pick sends this row's id and an effort; the hub sends
    *  the suffixed id. A session running one of them runs this row at that effort (`effortOfModel`). */
   effort_models?: Record<string, string>;
+  /** Cross-protocol compatibility tier when a multi-protocol channel bridges this model for the launcher's runtime. */
+  edge_tier?: "native" | "bridged_stable" | "bridged_experimental";
 }
 
 /** The effort `model` stands for on `row` when it is one of the row's effort-suffixed ids (`effort_models`), any case. */
@@ -72,6 +74,8 @@ export interface LocalCLIDefault {
 }
 
 export interface LauncherModels {
+  /** Hub-confirmed per-model quota blocks; null means the reset is unknown. */
+  unavailable_models?: Record<string, string | null>;
   /** What the launcher runs: claude, codex, traex, a runtime's agent. */
   agent: string;
   /** Empty: this agent has no list (no picker). */
@@ -119,6 +123,8 @@ export interface MachineLaunchers {
   launchers: Launcher[];
   /** Absent from an older hub; null when the purpose is not a launcher use. */
   default?: LauncherDefault | null;
+  /** Present only for `?purpose=assistant` on managers that include the main chat's default. */
+  main_default?: LauncherDefault | null;
   /** "New agent" only: absent from an older hub, with no profile in use, or none whose launcher this computer has. */
   tiers?: PickerTier[];
   /** The profile the presets come from (they follow its switches). */
@@ -145,6 +151,8 @@ export interface UnavailableLauncher {
   /** not_main_chat, api_protocol, launcher_out_of_scope, launcher_own_service, launcher_unhealthy */
   code?: string;
   reason: string;
+  /** Known subscription reset for an unavailable launcher; older hubs omit it. */
+  resets_at?: string;
 }
 
 /** The launchers on `mid` with the default of `purpose` (the hub's own when absent: "New agent"). `host`: what a start in
@@ -165,7 +173,7 @@ export function defaultLabel(d: LauncherDefault | null | undefined, fallback = "
   return parts.length ? t("lib-launcher-models.default_named", { name: parts.join(" · ") }) : t("lib-launcher-models.default");
 }
 
-// The hub gives a model list 70 s (assistant/models_launchers.go): the node may have to start the CLI to ask its /model.
+// The hub gives a model list 70 s (assistant/models/models_launchers.go): the node may have to start the CLI to ask its /model.
 const MODELS_HUB_MS = 70_000;
 
 async function readModelCatalog<T extends LauncherModels>(path: string, params: [string, string | undefined][], opts: { manager?: string; signal?: AbortSignal; dedupe?: boolean }): Promise<T | null> {

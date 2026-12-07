@@ -28,6 +28,7 @@ import { AgentRow } from "./machines/AgentRow";
 import { Empty } from "./session/files/parts";
 import { t } from "../i18n";
 import { markAllSeenLabel, stateCount } from "../lib/state-labels";
+import { homeSession, spaceGroupLabel } from "../lib/space-name";
 
 const TONE: Record<TodoTone, string> = {
   red: "bg-red-tint text-red",
@@ -35,7 +36,7 @@ const TONE: Record<TodoTone, string> = {
   amber: "bg-orange-tint text-orange",
   idle: "bg-field text-ink-2",
   off: "bg-field text-ink-3",
-  attention: "bg-field text-attention",
+  attention: "bg-field text-status-needs-ink",
 };
 
 export function SpacePage({ mid, space: routeName, workspaceId, onToggleSidebar }: { mid: string; space: string; workspaceId?: string; onToggleSidebar: () => void }) {
@@ -96,7 +97,7 @@ export function SpacePage({ mid, space: routeName, workspaceId, onToggleSidebar 
         <span className="truncate">{machineName}</span>
       </a>
       <h1 className="flex min-w-0 flex-1 items-center gap-1.5 text-[14px] font-semibold text-ink">
-        <span className="truncate">{known?.title || routeName}</span>
+        <span className="truncate">{sp.sessions.some(homeSession) ? spaceGroupLabel(sp) : known?.title || routeName}</span>
         {pinned && <span title={t("space-page.pinned")} className="shrink-0 text-accent"><Icon name="pin" size={12} stroke={2.2} /><span className="sr-only">{t("space-page.pinned")}</span></span>}
         {muted && <span title={t("space-page.muted")} className="shrink-0 text-ink-3"><Icon name="bellOff" size={12} stroke={2.2} /><span className="sr-only">{t("space-page.muted")}</span></span>}
       </h1>

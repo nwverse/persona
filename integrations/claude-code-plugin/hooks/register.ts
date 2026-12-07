@@ -33,7 +33,7 @@ import {
   readPermissionAnswer,
   readPoll,
   recordPreTool,
-  socketPath,
+  socketPaths,
   takePreTool,
   toolCallKey,
   verdict,
@@ -139,8 +139,10 @@ export const register: Register = on => {
     try {
       return await next(e)
     } finally {
-      compacting = false
-      compactionReport = queueCompactionReport($, compactionReport, 'end', compactTrigger)
+      if (compacting) {
+        compacting = false
+        compactionReport = queueCompactionReport($, compactionReport, 'end', compactTrigger)
+      }
     }
   })
 
@@ -429,6 +431,31 @@ export const register: Register = on => {
     )
     return started
   })
+
+  on('session.end', async ($, e, next) => {
+    // session.end fires for several reasons (Claude Code's SessionEndReason: clear, resume,
+    // logout, prompt_input_exit, other). Only the terminal ones mean this generation's poll loop
+    // should stop: a one-shot `claude -p` run finishes with reason 'other' (#24253), and logout /
+    // prompt_input_exit end the session. For 'clear' (/clear) and 'resume' the same loop must keep
+    // polling — /clear does not fire session.start, and the loop re-anchors on the new session id
+    // detected inside poll (see the loop comment above); bumping the generation here would kill
+    // polling and the permission/question bridge until the plugin is reloaded (ARK P1 on #24299).
+    const terminal = e.reason === 'other' || e.reason === 'logout' || e.reason === 'prompt_input_exit'
+    if (terminal) {
+      // The detached poll loop started in session.start is inside a 25 s held /poll and is not
+      // awaited by the session-end chain. Bump the generation so the while-loop guard exits once
+      // the current poll settles, and issue the existing fast wait_ms:1 wake poll. The node's
+      // same-session single-flight (ccPluginRegistry.polled closes the older waiting channel when
+      // a newer poll arrives) answers the old 25 s hold at once with an empty list, so the UDS
+      // request completes and the process can exit instead of waiting out POLL_WAIT_MS. The
+      // engine's http.fetch init has no signal field (it is stripped at the op boundary), so
+      // aborting the request from the plugin is not available; the server-side release is the
+      // deterministic path.
+      loop++
+      void wakePoll?.()
+    }
+    return next(e)
+  })
 }
 
 function handleToolDone(
@@ -532,8 +559,9 @@ async function run(
   updatePermissionAuth: (sock: string, session: string, answer: PollAnswer, now: number | undefined) => void,
 ): Promise<void> {
   const home = homeDir(await $.env.get('USERPROFILE'), await $.env.get('HOME'))
-  const sock = socketPath(home, await $.env.get('PERSONA_HOME'))
-  if (sock === undefined) return
+  const socks = socketPaths(home, await $.env.get('PERSONA_HOME'))
+  const primarySock = socks[0]
+  if (primarySock === undefined) return
   const pluginVersion = await manifestVersion($)
   const engineVersion = await $.session
     .version()
@@ -552,20 +580,26 @@ async function run(
       reset = at > 0 ? { at_ms: at, reset: true } : undefined
     }
     const revision = wakeRevision
-    let answer: PollAnswer
-    try {
-      const res = await $.http.fetch(`${BASE}/poll`, post(sock, {
-        session_id: session,
-        plugin_version: pluginVersion,
-        engine_version: engineVersion,
-        capabilities: CAPABILITIES,
-        observed_effort: observedEffort(session) ?? reset,
-        ...(classicPassedOver() ? { classic_passed_over: true } : {}),
-        wait_ms: waitMs,
-      }))
-      answer = readPoll(res.status, res.text)
-    } catch {
-      answer = { kind: 'unavailable' }
+    const payload = {
+      session_id: session,
+      plugin_version: pluginVersion,
+      engine_version: engineVersion,
+      capabilities: CAPABILITIES,
+      observed_effort: observedEffort(session) ?? reset,
+      ...(classicPassedOver() ? { classic_passed_over: true } : {}),
+      wait_ms: waitMs,
+    }
+    let sock = primarySock
+    let answer: PollAnswer = { kind: 'unavailable' }
+    for (const candidate of socks) {
+      sock = candidate
+      try {
+        const res = await $.http.fetch(`${BASE}/poll`, post(candidate, payload))
+        answer = readPoll(res.status, res.text)
+        break
+      } catch {
+        answer = { kind: 'unavailable' }
+      }
     }
     const receivedAt = await $.clock.now().catch(() => undefined)
     if (!current()) return
@@ -629,19 +663,20 @@ async function notifyPermissionDone($: Engine, sock: string, body: Record<string
 }
 
 async function reportCompaction($: Engine, phase: 'start' | 'end', trigger: CompactionTrigger): Promise<void> {
-  const sock = socketPath(
+  const socks = socketPaths(
     homeDir(await $.env.get('USERPROFILE'), await $.env.get('HOME')),
     await $.env.get('PERSONA_HOME'),
   )
   const session = await $.session.id().catch(() => '')
-  if (sock === undefined || session === '') return
-  try {
-    await $.http.fetch(
-      `${BASE}/compact`,
-      post(sock, buildCompactionPayload(session, phase, trigger), COMPACTION_REPORT_TIMEOUT_MS),
-    )
-  } catch {
-    // The compaction itself neither waits for this report nor fails with it.
+  if (socks.length === 0 || session === '') return
+  const payload = buildCompactionPayload(session, phase, trigger)
+  for (const sock of socks) {
+    try {
+      await $.http.fetch(`${BASE}/compact`, post(sock, payload, COMPACTION_REPORT_TIMEOUT_MS))
+      return
+    } catch {
+      // Try the next candidate (Windows legacy fallback) or ignore: compaction never waits for this report.
+    }
   }
 }
 

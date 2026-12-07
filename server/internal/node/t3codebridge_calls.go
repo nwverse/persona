@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -21,9 +22,15 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		AfterSeq  *int          `json:"after_seq"`
 		Text      string        `json:"text"`
 		Images    []proto.Image `json:"images"`
+		Steer     bool          `json:"steer"`
 		Cwd       string        `json:"cwd"`
 		Prompt    string        `json:"prompt"`
 		Resume    string        `json:"resume"`
+		Launcher  string        `json:"launcher"`
+		AgentType string        `json:"agent_type"`
+		Model     string        `json:"model"`
+		Effort    string        `json:"effort"`
+		Mode      string        `json:"permission_mode"`
 	}
 	_ = json.Unmarshal(params, &p)
 	var pics []t3codePicture // checked before anything is sent: a picture T3 Code would not take refuses the message
@@ -45,10 +52,12 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 			}
 			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: 只能接着 T3 Code 里还在的线程"}
 		}
+		asked := t3codeAsked{launcher: strings.TrimSpace(p.Launcher), kind: strings.TrimSpace(p.AgentType),
+			model: strings.TrimSpace(p.Model), effort: strings.TrimSpace(p.Effort), mode: strings.TrimSpace(p.Mode)}
 		if strings.TrimSpace(p.Prompt) == "" && len(pics) == 0 {
-			return b.openWaiting(p.Cwd) // T3 Code starts a thread only with its first message: it waits for one
+			return b.openWaiting(ctx, p.Cwd, asked) // T3 Code starts a thread only with its first message: it waits for one
 		}
-		return b.startThread(ctx, p.Cwd, p.Prompt, pics)
+		return b.startThread(ctx, p.Cwd, p.Prompt, pics, asked)
 	}
 
 	b.mu.Lock()
@@ -56,7 +65,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 	_, waits := b.waiting[p.SessionID]
 	b.mu.Unlock()
 	if threadID == "" && waits {
-		return b.waitingRequest(ctx, method, p.SessionID, p.Text, pics)
+		return b.waitingRequest(ctx, method, p.SessionID, p.Text, pics, p.Steer)
 	}
 	if threadID == "" {
 		return nil, &rpc.Error{Code: "session_gone", Message: "这个会话已经不在 T3 Code 里了"}
@@ -69,17 +78,23 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		if strings.TrimSpace(p.Text) == "" && len(pics) == 0 {
 			return ok, nil
 		}
-		if err := b.send(ctx, threadID, p.Text, pics); err != nil {
+		queued, err := b.send(ctx, threadID, p.Text, pics, p.Steer)
+		if err != nil {
 			return nil, err
+		}
+		if queued { // it waits behind the running turn, or the question that turn waits on (docs/integrations/runtimes.md)
+			return map[string]any{"ok": true, "queued": true}, nil
 		}
 		return ok, nil
 	case "session.interrupt":
 		var res struct {
 			Status string `json:"status"`
 		}
-		err := b.mcp.call(ctx, "t3_thread_interrupt", map[string]any{"threadId": threadID, "stop": true}, &res)
-		var te *t3codeToolError
-		if errors.As(err, &te) && strings.HasSuffix(te.Code, "_escalation_denied") {
+		// Above the bridge's ceiling, with a full-access session signed in for this stop (actOnThread).
+		err := b.actOnThread(ctx, threadID, "stop", "t3_thread_interrupt", map[string]any{"threadId": threadID, "stop": true}, &res)
+		var signIn *t3codeSignInError
+		if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
+			b.logf("t3code bridge: stopping thread %s: %v", threadID, err)
 			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里停下它"}
 		}
 		if err != nil {
@@ -98,20 +113,150 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 	}
 }
 
-// send sends a message to the thread threadID: `t3 thread send`, or with its pictures through T3 Code's MCP tools
-// (t3codebridge_pictures.go).
-func (b *t3codeBridge) send(ctx context.Context, threadID, text string, pics []t3codePicture) error {
-	var err error
+// t3codeSendResult is what `t3 thread send --json`, `t3_thread_send` and `t3_thread_send_attachments` answer.
+type t3codeSendResult struct {
+	Status   string `json:"status"`
+	Delivery string `json:"delivery"`
+}
+
+func (r t3codeSendResult) queued() bool {
+	if r.Delivery != "" {
+		return r.Delivery == "queued"
+	}
+	return r.Status == "queued"
+}
+
+// send sends a message to the thread threadID:
+//   - with pictures, through T3 Code's MCP attachment tools (t3codebridge_pictures.go; T3 Code's
+//     t3_thread_send_attachments accepts no mode argument and hardcodes mode "auto" server-side);
+//   - with steer true on a busy thread (text only), through MCP t3_thread_send with mode "steer" (sendSteer),
+//     falling back to `t3 thread send` only on explicit pre-dispatch refusals so a message is never delivered twice;
+//   - otherwise through `t3 thread send` (mode "queue" on busy threads, starting a turn on idle threads).
+//
+// queued is T3 Code saying the message only waits behind the thread's running turn (a busy thread gets it as its next
+// turn), a turn that may be waiting on a question.
+func (b *t3codeBridge) send(ctx context.Context, threadID, text string, pics []t3codePicture, steer bool) (queued bool, err error) {
 	if len(pics) > 0 {
-		err = b.sendPictures(ctx, threadID, text, pics)
-	} else {
-		_, err = t3codeRun(ctx, text, "thread", "send", "--json", threadID, "-")
+		var said t3codeSendResult
+		if err := b.sendPictures(ctx, threadID, text, pics, &said); err != nil {
+			return false, err
+		}
+		b.wakeSoon()
+		return said.queued(), nil
 	}
+	if steer && b.isThreadBusy(threadID) {
+		queued, fallback, err := b.sendSteer(ctx, threadID, text)
+		if !fallback {
+			return queued, err
+		}
+	}
+	var said t3codeSendResult
+	out, err := t3codeRun(ctx, text, "thread", "send", "--json", threadID, "-")
 	if err != nil {
-		return err
+		return false, err
 	}
+	_ = json.Unmarshal(out, &said)
 	b.wakeSoon()
-	return nil
+	return said.queued(), nil
+}
+
+// isThreadBusy reports whether threadID's last listed status is an active run.
+func (b *t3codeBridge) isThreadBusy(threadID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return t3codeLive(b.threads[threadID].Status)
+}
+
+// sendSteer attempts to steer a busy thread mid-turn via MCP t3_thread_send with mode "steer" (using actOnThread so
+// threads above approval-required sign in a temporary full-access session and revoke it right after).
+//
+// Duplicate-delivery safety (like codex_remote.go): fallback is true ONLY when T3 Code explicitly refused the call
+// before dispatching the message (older server rejecting mode, no steerable running turn, mode/access refusal, or a
+// failed full-access sign-in). Any uncertain failure (transport/timeout/HTTP 5xx/orchestration_error/missing receipt)
+// returns delivered: "unknown" (uncertain) instead of falling back to `t3 thread send`, which could deliver twice.
+func (b *t3codeBridge) sendSteer(ctx context.Context, threadID, text string) (queued bool, fallback bool, err error) {
+	var said t3codeSendResult
+	args := map[string]any{"threadId": threadID, "message": text, "mode": "steer"}
+	err = b.actOnThread(ctx, threadID, "steer", "t3_thread_send", args, &said)
+	if err == nil {
+		if said.Delivery == "" && said.Status == "" {
+			return false, false, uncertain(errors.New("t3_thread_send returned no delivery receipt"))
+		}
+		b.wakeSoon()
+		return said.queued(), false, nil
+	}
+	if t3codeSteerFallsBackToQueue(err) {
+		if b.logf != nil {
+			b.logf("t3code bridge: steering thread %s fell back to queue: %v", threadID, err)
+		}
+		return false, true, nil
+	}
+	if t3codeSteerDefiniteRefusal(err) {
+		return false, false, err
+	}
+	return false, false, uncertain(err)
+}
+
+// t3codeSteerFallsBackToQueue reports whether err proves T3 Code refused t3_thread_send(mode: "steer") before
+// dispatching the message, so falling back to `t3 thread send` cannot deliver a duplicate.
+func t3codeSteerFallsBackToQueue(err error) bool {
+	var signIn *t3codeSignInError
+	if errors.As(err, &signIn) || errors.Is(err, errT3CodeSignedOut) {
+		return true
+	}
+	var rpcErr *t3codeRPCError
+	if errors.As(err, &rpcErr) {
+		return rpcErr.Code == -32602 || rpcErr.Code == -32601 // Invalid params (e.g. unknown mode) / Method not found
+	}
+	var te *t3codeToolError
+	if !errors.As(err, &te) {
+		return false
+	}
+	if t3codeEscalationDenied(err) || te.Code == "capability_denied" || te.Code == "invalid_request" {
+		return true
+	}
+	if te.Code == "thread_not_sendable" {
+		return !strings.Contains(strings.ToLower(te.Message), "archived")
+	}
+	return te.Code == "" && t3codeIsParamRefusal(te.Message)
+}
+
+// t3codeIsParamRefusal reports whether a plain-text MCP tool error (no structured code) is a schema or parameter
+// rejection before the tool handler ran (e.g. T3 Code's advertisedArgumentsOnly "Unknown argument \"mode\".").
+func t3codeIsParamRefusal(msg string) bool {
+	s := strings.ToLower(msg)
+	for _, needle := range []string{
+		"unknown argument",
+		"unrecognized",
+		"invalid param",
+		"invalid argument",
+		"unexpected property",
+		"additional propert",
+		"unknown tool",
+		"not supported",
+		"unsupported",
+	} {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// t3codeSteerDefiniteRefusal reports a pre-dispatch refusal where falling back to `t3 thread send` would not help
+// (such as a deleted, archived, or disabled thread) while nothing was delivered.
+func t3codeSteerDefiniteRefusal(err error) bool {
+	var te *t3codeToolError
+	if !errors.As(err, &te) {
+		return false
+	}
+	switch te.Code {
+	case "thread_not_found", "parent_not_active", "provider_unavailable", "model_unavailable":
+		return true
+	case "thread_not_sendable":
+		return strings.Contains(strings.ToLower(te.Message), "archived")
+	}
+	return false
 }
 
 // known is the Persona session id and T3 thread id of id, a Persona session id or a T3 thread id.
@@ -130,7 +275,7 @@ func (b *t3codeBridge) known(id string) (string, string) {
 // resumed answers a start that resumes a thread T3 Code still has: its prompt and pictures, if any, are sent to it.
 func (b *t3codeBridge) resumed(ctx context.Context, sid, threadID, prompt string, pics []t3codePicture) (any, error) {
 	if strings.TrimSpace(prompt) != "" || len(pics) > 0 {
-		if err := b.send(ctx, threadID, prompt, pics); err != nil {
+		if _, err := b.send(ctx, threadID, prompt, pics, false); err != nil {
 			return nil, err
 		}
 	}
@@ -173,12 +318,12 @@ func (b *t3codeBridge) projectFor(cwd string) (t3codeProject, bool) {
 }
 
 // startThread starts a thread in the T3 project that holds cwd, with its first message (launch).
-func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string, pics []t3codePicture) (any, error) {
+func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string, pics []t3codePicture, asked t3codeAsked) (any, error) {
 	p, found := b.projectFor(cwd)
 	if !found {
 		return nil, errT3CodeOutsideProjects()
 	}
-	th, err := b.launch(ctx, p, prompt, pics)
+	th, err := b.launch(ctx, p, prompt, pics, asked)
 	if err != nil {
 		return nil, err
 	}
@@ -187,6 +332,7 @@ func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string, pics
 	b.mu.Lock()
 	b.threadOf[sid] = th.ThreadID
 	b.threads[th.ThreadID] = th
+	b.rememberEffortLocked(th)
 	b.mu.Unlock()
 	b.wakeSoon()
 	return map[string]any{"session": row}, nil
@@ -198,18 +344,35 @@ func errT3CodeOutsideProjects() error {
 	return &rpc.Error{Code: "unsupported", Message: "unsupported: 这个文件夹不在 T3 Code 的项目里，先在 T3 Code 里把它加成项目"}
 }
 
-// launch starts a thread in project p with its first message (`t3 thread start`, or through T3 Code's MCP tools when it
-// carries pictures), with T3 Code's defaults for that project (its default model and mode, the project's root as its
-// workspace), and answers the thread as the bridge knows it until T3 Code lists it.
-func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt string, pics []t3codePicture) (t3codeThreadListed, error) {
+// launch starts a thread in project p with its first message, with the provider, model, thinking effort and mode
+// picked for what its start asked (startFor) and the project's root as its workspace, and answers the thread as the
+// bridge knows it until T3 Code lists it. A start with no mode picked goes through `t3 thread start` (with its pictures,
+// T3 Code's MCP tools) and gets T3 Code's default mode for that project; one with a mode is launched in that mode
+// (launchInMode).
+func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt string, pics []t3codePicture, asked t3codeAsked) (t3codeThreadListed, error) {
+	st, err := b.startFor(ctx, p, asked)
+	if err != nil {
+		return t3codeThreadListed{}, err
+	}
 	var launched t3codeLaunched
-	if len(pics) > 0 {
-		var err error
-		if launched, err = b.launchPictures(ctx, p, prompt, pics); err != nil {
+	switch {
+	case len(pics) > 0:
+		if launched, err = b.launchPictures(ctx, p, prompt, pics, st); err != nil {
 			return t3codeThreadListed{}, err
 		}
-	} else {
-		out, err := t3codeRun(ctx, prompt, "thread", "start", "--json", p.ID, "-")
+	case st.runtimeMode != "":
+		if launched, err = b.launchInMode(ctx, p, prompt, st); err != nil {
+			return t3codeThreadListed{}, err
+		}
+	default:
+		args := []string{"thread", "start", "--json"}
+		if sel := st.sel; sel != nil {
+			args = append(args, "--provider", sel.InstanceID, "--model", sel.Model)
+			for _, o := range sel.Options {
+				args = append(args, "--option", fmt.Sprintf("%s=%v", o.ID, o.Value))
+			}
+		}
+		out, err := t3codeRun(ctx, prompt, append(args, p.ID, "-")...)
 		if err != nil {
 			return t3codeThreadListed{}, err
 		}
@@ -221,12 +384,58 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt strin
 	if t3codeSessionID(launched.ThreadID) == "" {
 		return t3codeThreadListed{}, errors.New("T3 Code 给出的线程 id 用不了")
 	}
+	return st.thread(launched, p, prompt), nil
+}
+
+// thread is a thread just launched with st, as the bridge knows it until T3 Code lists it.
+func (st t3codeStart) thread(launched t3codeLaunched, p t3codeProject, prompt string) t3codeThreadListed {
 	status := "idle"
 	if launched.RunID != nil {
 		status = "starting"
 	}
-	return t3codeThreadListed{ThreadID: launched.ThreadID, ProjectID: p.ID, Title: t3codeLaunchTitle(prompt), Status: status,
-		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}, nil
+	th := t3codeThreadListed{ThreadID: launched.ThreadID, ProjectID: p.ID, Title: t3codeLaunchTitle(prompt), Status: status,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano), RuntimeMode: st.runtimeMode, InteractionMode: st.interactionMode,
+		effort: st.effort}
+	if st.sel != nil {
+		th.ProviderInstanceID, th.Model = st.sel.InstanceID, st.sel.Model
+	}
+	return th
+}
+
+// launchInMode launches a thread in project p whose first message is prompt, in st's mode, through t3_thread_launch:
+// with the bridge's own session when that mode is within its ceiling (approval-required), else with a full-access
+// session signed in for this start and revoked after.
+func (b *t3codeBridge) launchInMode(ctx context.Context, p t3codeProject, prompt string, st t3codeStart) (t3codeLaunched, error) {
+	var launched t3codeLaunched
+	args := st.launchArgs(p, prompt)
+	if st.runtimeMode == "approval-required" {
+		err := b.mcp.call(ctx, "t3_thread_launch", args, &launched)
+		return launched, err
+	}
+	err := b.withFullAccess(ctx, "start", func(m *t3codeMCP) error {
+		return m.call(ctx, "t3_thread_launch", args, &launched)
+	})
+	return launched, err
+}
+
+// launchArgs are t3_thread_launch's arguments for a thread in project p whose first message is text (may be empty): the
+// title `t3 thread start` gives it, st's provider, model and options, and st's modes when it has them.
+func (st t3codeStart) launchArgs(p t3codeProject, text string) map[string]any {
+	args := map[string]any{"projectId": p.ID, "title": t3codeLaunchTitle(text)}
+	if strings.TrimSpace(text) != "" {
+		args["message"] = text
+	}
+	if sel := st.sel; sel != nil {
+		ms := map[string]any{"instanceId": sel.InstanceID, "model": sel.Model}
+		if len(sel.Options) > 0 {
+			ms["options"] = sel.Options
+		}
+		args["modelSelection"] = ms
+	}
+	if st.runtimeMode != "" {
+		args["runtimeMode"], args["interactionMode"] = st.runtimeMode, st.interactionMode
+	}
+	return args
 }
 
 // t3codeTitleOf is the title T3 Code gives a thread started without one: its message's first line.

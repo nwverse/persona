@@ -69,7 +69,6 @@ import androidx.compose.ui.node.requireDensity
 import kotlinx.coroutines.launch
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import dev.chrisbanes.haze.HazeState
 import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.icons.PhIcons
 
@@ -243,13 +242,22 @@ fun JIconButton(
     selected: Boolean = false,
     count: Int = 0,
     expandOnHomePress: Boolean = true,
+    onLongClick: (() -> Unit)? = null,
+    onLongClickLabel: String? = null,
 ) {
-    if (count <= 0) JIconButtonBox(icon, contentDescription, onClick, modifier, enabled, raised, tint, badge, selected, expandOnHomePress)
-    else Box(modifier) {
+    if (count <= 0) {
+        JIconButtonBox(
+            icon, contentDescription, onClick, modifier, enabled, raised, tint, badge, selected, expandOnHomePress,
+            onLongClick = onLongClick, onLongClickLabel = onLongClickLabel,
+        )
+    } else Box(modifier) {
         // The circle clips the button's ripple; the capsule hangs over its edge, so it sits outside that clip.
         val palette = PersonaTheme.palette
         val label = if (count > 99) "99+" else "$count"
-        JIconButtonBox(icon, contentDescription, onClick, Modifier, enabled, raised, tint, badge, selected, expandOnHomePress)
+        JIconButtonBox(
+            icon, contentDescription, onClick, Modifier, enabled, raised, tint, badge, selected, expandOnHomePress,
+            onLongClick = onLongClick, onLongClickLabel = onLongClickLabel,
+        )
         Text(label, style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.SemiBold),
             color = palette.ink2, maxLines = 1,
             modifier = Modifier.align(Alignment.BottomEnd).clearAndSetSemantics {}.stableAlpha(if (enabled) 1f else 0.4f)
@@ -258,24 +266,19 @@ fun JIconButton(
     }
 }
 
-/** A round floating navigation action, using the same Glass material as the home header actions. */
+/** A round navigation action that can be drawn inside the captured page content. */
 @Composable
 fun JHomeNavigationIconButton(
     icon: PhIcon,
     contentDescription: String,
     onClick: () -> Unit,
 ) {
-    // A control inside the page body cannot sample the body's ancestor Haze source. Sample the
-    // window-aligned page backdrop just within the circle, without recapturing the transcript.
-    val glass = if (PersonaTheme.style == AppStyle.Glass && PersonaTheme.glass != GlassLevel.Solid &&
-        LocalGlassSource.current != null) remember { HazeState() } else null
-    CompositionLocalProvider(LocalGlassSource provides glass) {
+    // This in-page control sits inside the recording of the transcript. Use the solid circle so
+    // it stays legible over text without recapturing its background or sampling an ancestor.
+    CompositionLocalProvider(LocalGlassSource provides null) {
         HomeNavigationActions {
-            Box(Modifier.clip(CircleShape)) {
-                if (glass != null) PageBackdrop(Modifier.matchParentSize().glassSource())
-                JIconButtonBox(icon, contentDescription, onClick, Modifier, enabled = true, raised = true,
-                    tint = null, badge = false, selected = false, expandOnHomePress = false, circular = true)
-            }
+            JIconButtonBox(icon, contentDescription, onClick, Modifier, enabled = true, raised = true,
+                tint = null, badge = false, selected = false, expandOnHomePress = false, circular = true)
         }
     }
 }
@@ -284,13 +287,14 @@ fun JHomeNavigationIconButton(
 private fun JIconButtonBox(
     icon: PhIcon, contentDescription: String?, onClick: () -> Unit, modifier: Modifier, enabled: Boolean, raised: Boolean,
     tint: Color?, badge: Boolean, selected: Boolean, expandOnHomePress: Boolean, circular: Boolean = false,
+    onLongClick: (() -> Unit)? = null, onLongClickLabel: String? = null,
 ) {
     val palette = PersonaTheme.palette
     val style = PersonaTheme.style
     val color = tint ?: palette.ink
     val homeAction = raised && style == AppStyle.Glass && LocalHomeNavigationActions.current
     val interactive = homeAction && enabled && LocalGlassSource.current != null &&
-        PersonaTheme.glass == GlassLevel.Liquid && !PersonaTheme.reduceMotion
+        glassChromeLevel == GlassLevel.Liquid && !PersonaTheme.reduceMotion
     val pressSource = if (interactive) remember { MutableInteractionSource() } else null
     val feedback = if (pressSource != null) {
         val pressed by pressSource.collectIsPressedAsState()
@@ -327,7 +331,21 @@ private fun JIconButtonBox(
                     else -> Modifier.clip(CircleShape)
                 },
             )
-            .clickable(interactionSource = pressSource, indication = LocalIndication.current, enabled = enabled, role = Role.Button, onClick = onClick)
+            .then(
+                if (onLongClick != null) {
+                    Modifier.combinedClickable(
+                        interactionSource = pressSource,
+                        indication = LocalIndication.current,
+                        enabled = enabled,
+                        role = Role.Button,
+                        onClick = onClick,
+                        onLongClick = onLongClick,
+                        onLongClickLabel = onLongClickLabel,
+                    )
+                } else {
+                    Modifier.clickable(interactionSource = pressSource, indication = LocalIndication.current, enabled = enabled, role = Role.Button, onClick = onClick)
+                },
+            )
             .semantics { if (contentDescription != null) this.contentDescription = contentDescription }
             .stableAlpha(if (enabled) 1f else 0.4f),
         contentAlignment = Alignment.Center,

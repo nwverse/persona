@@ -10,6 +10,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -101,8 +102,8 @@ func (s *Service) loadApprovalJournalLocked(ctx context.Context) bool {
 	}
 	b.list, b.loaded = list, true
 	// Reconnect may load the journal before the scheduler. Gate result delivery
-	// before an owner can claim a restored command from this batch.
-	b.recovering = b.recovering || slices.ContainsFunc(list, approvalJournalEntry.unansweredDetached)
+	// before an owner can claim a restored command or durable prepared card from this batch.
+	b.recovering = b.recovering || slices.ContainsFunc(list, approvalJournalEntry.unansweredWaiting)
 	return true
 }
 
@@ -132,7 +133,7 @@ func (s *Service) approvalJournalGrantRecord(ctx context.Context, id string, gra
 	if !s.loadApprovalJournalLocked(ctx) {
 		return approvalJournalEntry{}, false, errors.New("the clarification journal is unavailable")
 	}
-	digest, _ := detachedStoredFingerprintDigest(grant.Fingerprint)
+	digest, _ := commandgate.StoredFingerprintDigest(grant.Fingerprint)
 	for i := len(b.list) - 1; i >= 0; i-- {
 		a := b.list[i]
 		if a.ID == id && (a.Fingerprint != "" && digest != "" && a.Fingerprint == digest ||
@@ -156,7 +157,7 @@ func (s *Service) saveApprovalJournalLocked(ctx context.Context) error {
 
 func approvalJournalOccurrence(ix proto.Interaction) (time.Time, string, error) {
 	if ix.Detachable {
-		fingerprint, err := detachedFingerprintDigest(ix)
+		fingerprint, err := commandgate.FingerprintDigest(ix)
 		return ix.CreatedAt, fingerprint, err
 	}
 	return ix.CreatedAt, "", nil
@@ -220,38 +221,16 @@ func (s *Service) approvalJournalApplying(ctx context.Context, ix proto.Interact
 	if !s.loadApprovalJournalLocked(ctx) {
 		return errors.New("the clarification journal is unavailable")
 	}
-	summary := safeInteractionSummary(ix)
-	i := slices.IndexFunc(b.list, func(a approvalJournalEntry) bool { return approvalJournalMatches(a, ix) })
-	if i < 0 {
-		b.list = append(b.list, approvalJournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID,
-			CreatedAt: createdAt, Fingerprint: fingerprint, Kind: ix.Kind, Summary: summary, Private: ix.Private, live: true})
-		i = len(b.list) - 1
-	} else {
-		if ix.Private {
-			b.list[i].Private = true
-		}
-		if b.list[i].Summary == "" && summary != "" {
-			b.list[i].Summary = summary
-		}
-		if b.list[i].Kind == "" && ix.Kind != "" {
-			b.list[i].Kind = ix.Kind
-		}
-		if b.list[i].CreatedAt.IsZero() {
-			b.list[i].CreatedAt = createdAt
-		}
-		if b.list[i].Fingerprint == "" {
-			b.list[i].Fingerprint = fingerprint
-		}
-	}
-	b.list[i].live = true
-	if b.list[i].Result != "" {
-		if b.list[i].Status == "failed" {
-			return fmt.Errorf("%w: %s", errApprovalExecutionUncertain, b.list[i].Result)
+	a, _ := b.upsertJournalOccurrenceLocked(ix, createdAt, fingerprint)
+	a.live = true
+	if a.Result != "" {
+		if a.Status == "failed" {
+			return fmt.Errorf("%w: %s", errApprovalExecutionUncertain, a.Result)
 		}
 		return errors.New("the approval already has a terminal result")
 	}
-	b.list[i].Status = "applying"
-	b.list[i].UpdatedAt = time.Now().UTC()
+	a.Status = "applying"
+	a.UpdatedAt = time.Now().UTC()
 	if err := s.saveApprovalJournalLocked(ctx); err != nil {
 		return fmt.Errorf("save approval execution state: %w", err)
 	}
@@ -301,6 +280,25 @@ func questionInvalidationResultText(id, summary string) string {
 	return fmt.Sprintf("Question %s was cancelled by a restart or upgrade and is no longer pending. Nothing was applied. Create a fresh ask_user card if you still need the user's answer.", id)
 }
 
+func (b *approvalBook) upsertJournalOccurrenceLocked(ix proto.Interaction, createdAt time.Time, fingerprint string) (*approvalJournalEntry, string) {
+	summary := safeInteractionSummary(ix)
+	i := slices.IndexFunc(b.list, func(a approvalJournalEntry) bool { return approvalJournalMatches(a, ix) })
+	if i < 0 {
+		b.list = append(b.list, approvalJournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID,
+			CreatedAt: createdAt, Fingerprint: fingerprint, Kind: ix.Kind, Summary: summary, Private: ix.Private})
+		return &b.list[len(b.list)-1], ""
+	}
+	a := &b.list[i]
+	prevSummary := a.Summary
+	a.Private = a.Private || ix.Private
+	a.Summary, a.Kind = cmp.Or(a.Summary, summary), cmp.Or(a.Kind, ix.Kind)
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = createdAt
+	}
+	a.Fingerprint = cmp.Or(a.Fingerprint, fingerprint)
+	return a, prevSummary
+}
+
 func (s *Service) approvalJournalFinished(ctx context.Context, ix proto.Interaction, status, text string, finalized bool) approvalJournalEntry {
 	createdAt, fingerprint, err := approvalJournalOccurrence(ix)
 	if err != nil {
@@ -313,52 +311,21 @@ func (s *Service) approvalJournalFinished(ctx context.Context, ix proto.Interact
 		b.mu.Unlock()
 		return approvalJournalEntry{}
 	}
-	summary := safeInteractionSummary(ix)
-	prevSummary := ""
-	i := slices.IndexFunc(b.list, func(a approvalJournalEntry) bool { return approvalJournalMatches(a, ix) })
-	if i < 0 {
-		b.list = append(b.list, approvalJournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID,
-			CreatedAt: createdAt, Fingerprint: fingerprint, Kind: ix.Kind, Summary: summary, Private: ix.Private})
-		i = len(b.list) - 1
-	} else {
-		prevSummary = b.list[i].Summary
-		if ix.Private {
-			// Upgrade a legacy or recovered entry before its terminal delivery.
-			b.list[i].Private = true
-		}
-		if b.list[i].Summary == "" && summary != "" {
-			b.list[i].Summary = summary
-		}
-		if b.list[i].Kind == "" && ix.Kind != "" {
-			b.list[i].Kind = ix.Kind
-		}
-		if b.list[i].CreatedAt.IsZero() {
-			b.list[i].CreatedAt = createdAt
-		}
-		if b.list[i].Fingerprint == "" {
-			b.list[i].Fingerprint = fingerprint
-		}
-	}
-	if !b.list[i].Finalized {
+	a, prevSummary := b.upsertJournalOccurrenceLocked(ix, createdAt, fingerprint)
+	if !a.Finalized {
 		// The one live claim's honest execution result supersedes an unfinished
 		// journal's restart-generated cancellation. Without this, recovery could
 		// keep and deliver "cancelled" after the owner's operation already ran.
-		if b.list[i].CreatedAt.IsZero() {
-			b.list[i].CreatedAt = createdAt
-		}
-		if b.list[i].Fingerprint == "" {
-			b.list[i].Fingerprint = fingerprint
-		}
-		preserveRecorded := b.list[i].Result != "" && b.list[i].Status == status &&
-			b.list[i].Result == approvalResultTextWithSummary(ix.ID, status, prevSummary, text)
-		b.list[i].Status = status
+		preserveRecorded := a.Result != "" && a.Status == status &&
+			a.Result == approvalResultTextWithSummary(ix.ID, status, prevSummary, text)
+		a.Status = status
 		if !preserveRecorded {
-			b.list[i].Result = approvalResultTextWithSummary(ix.ID, status, b.list[i].Summary, text)
+			a.Result = approvalResultTextWithSummary(ix.ID, status, a.Summary, text)
 		}
-		b.list[i].Continuation = ix.Detachable && status == "approved"
-		b.list[i].UpdatedAt = time.Now().UTC()
+		a.Continuation = ix.Detachable && status == "approved"
+		a.UpdatedAt = time.Now().UTC()
 	}
-	b.list[i].Finalized = b.list[i].Finalized || finalized
+	a.Finalized = a.Finalized || finalized
 	if b.handled == nil {
 		b.handled = map[string]bool{}
 	}
@@ -366,7 +333,7 @@ func (s *Service) approvalJournalFinished(ctx context.Context, ix proto.Interact
 	if err := s.saveApprovalJournalLocked(ctx); err != nil {
 		s.logf("save approval result %s: %v", ix.ID, err)
 	}
-	entry := b.list[i]
+	entry := *a
 	deliver := !b.recovering
 	b.mu.Unlock()
 	if deliver {
@@ -383,6 +350,24 @@ func sameApprovalJournalOccurrence(a, b approvalJournalEntry) bool {
 		return a.Fingerprint == b.Fingerprint
 	}
 	return a.CreatedAt.Equal(b.CreatedAt)
+}
+
+func (a approvalJournalEntry) sameResult(b approvalJournalEntry) bool {
+	return sameApprovalJournalOccurrence(a, b) && a.CreatedAt.Equal(b.CreatedAt) &&
+		a.UpdatedAt.Equal(b.UpdatedAt) && a.Result == b.Result
+}
+
+func (s *Service) retireApprovalJournalResult(ctx context.Context, a approvalJournalEntry) {
+	b := &s.approvals
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	before := len(b.list)
+	b.list = slices.DeleteFunc(b.list, a.sameResult)
+	if len(b.list) != before {
+		if err := s.saveApprovalJournalLocked(ctx); err != nil {
+			s.logf("retire approval result %s: %v", a.ID, err)
+		}
+	}
 }
 
 func (s *Service) currentApprovalJournalEntry(ctx context.Context, entry approvalJournalEntry) (approvalJournalEntry, bool, error) {
@@ -555,18 +540,7 @@ func (s *Service) deliverApprovalResults() {
 				s.logf("retain uncertain approval result %s for recovery: %v", a.ID, err)
 				continue
 			}
-			b.mu.Lock()
-			before := len(b.list)
-			b.list = slices.DeleteFunc(b.list, func(x approvalJournalEntry) bool {
-				return x.ID == a.ID && x.CreatedAt.Equal(a.CreatedAt) && x.Fingerprint == a.Fingerprint &&
-					x.UpdatedAt.Equal(a.UpdatedAt) && x.Result == a.Result
-			})
-			if len(b.list) != before {
-				if err := s.saveApprovalJournalLocked(context.Background()); err != nil {
-					s.logf("remove handed-off approval result %s: %v", a.ID, err)
-				}
-			}
-			b.mu.Unlock()
+			s.retireApprovalJournalResult(context.Background(), a)
 		}
 		b.mu.Lock()
 		if failed {
@@ -614,8 +588,12 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 		// Serialize with grant consumption through the actual conversation/queue
 		// handoff. If another call consumed first, the late result must not tell
 		// the model to execute that same call again (especially under Always).
-		s.detached.mu.Lock()
-		defer s.detached.mu.Unlock()
+		s.approvals.detached.mu.Lock()
+		defer s.approvals.detached.mu.Unlock()
+		// An inline consumer can retire the result after the drain took its snapshot.
+		if _, found, err := s.findApprovalJournal(ctx, a.sameResult); err != nil || !found {
+			return err
+		}
 		pending, err := s.detachedContinuationPendingLocked(ctx, a.ID, a.Fingerprint, a.UpdatedAt)
 		if err != nil {
 			return fmt.Errorf("check detached continuation before delivery: %w", err)
@@ -707,8 +685,8 @@ func (s *Service) tryQueuedApprovalRelay(ctx context.Context, machine, to string
 		return s.tryQueuedRelay(ctx, machine, to, original)
 	}
 	msg := *original
-	s.detached.mu.Lock()
-	defer s.detached.mu.Unlock()
+	s.approvals.detached.mu.Lock()
+	defer s.approvals.detached.mu.Unlock()
 	id := strings.TrimPrefix(msg.From, approvalResultFrom)
 	pending, err := s.detachedContinuationPendingLocked(ctx, id, msg.ContinuationDigest, msg.At)
 	if err != nil {
@@ -719,6 +697,35 @@ func (s *Service) tryQueuedApprovalRelay(ctx context.Context, machine, to string
 		msg.ApprovalResultMarker = prompts.ApprovalResultMarker(id, "consumed", "approval", detachedApprovalResultSummary)
 	}
 	return s.tryQueuedRelayText(ctx, machine, to, original, msg)
+}
+
+// retireInlineApprovalResult holds detached.mu through both removals. The
+// journal and relay locks are acquired separately. A drain that already read
+// the queued head checks that head again under relays.mu before sending it.
+func (s *Service) retireInlineApprovalResult(ctx context.Context, to, id string, grant detachedGrant, a approvalJournalEntry) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), historyTimeout)
+	defer cancel()
+	if a.ID != "" {
+		s.retireApprovalJournalResult(ctx, a)
+	}
+	b := &s.relays
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.relayLocked(ctx) {
+		return
+	}
+	q := b.st.Queue[to]
+	kept := slices.DeleteFunc(q, func(m relayMsg) bool {
+		return m.Continuation && m.From == approvalResultFrom+id && grant.matchesContinuation(m.ContinuationDigest, m.At)
+	})
+	if len(kept) == len(q) {
+		return
+	}
+	b.st.Queue[to] = kept
+	if len(kept) == 0 {
+		delete(b.st.Queue, to)
+	}
+	s.saveRelayBestEffortLocked()
 }
 
 // queueApprovalResult deduplicates by the stable once_id before persisting.
@@ -855,6 +862,12 @@ func (a approvalJournalEntry) unansweredDetached() bool {
 	return a.Status == "" && a.Result == "" && !a.Finalized && !a.Accepted && a.Fingerprint != "" && !a.WaitingUntil.IsZero()
 }
 
+// unansweredWaiting matches either a detached command or a durable prepared card
+// retained past restart.
+func (a approvalJournalEntry) unansweredWaiting() bool {
+	return a.Status == "" && a.Result == "" && !a.Finalized && !a.Accepted && !a.WaitingUntil.IsZero()
+}
+
 // Unlike the original node hook, which may refresh its display timestamp, the
 // stored row and waiting journal carry the manager's canonical creation time.
 func (a approvalJournalEntry) matchesStored(ix proto.Interaction) bool {
@@ -930,9 +943,10 @@ func (s *Service) recoverManagerApprovalJournals() {
 	s.recoverApprovalJournals(ctx)
 }
 
-// recoverApprovalJournals leaves complete unanswered detachable cards for
-// interaction restore. An interrupted apply remains uncertain.
+// recoverApprovalJournals leaves complete unanswered detachable and durable
+// prepared cards for interaction restore. An interrupted apply remains uncertain.
 func (s *Service) recoverApprovalJournals(ctx context.Context) {
+	s.reconcileInterruptedPreparedApprovals(ctx)
 	b := &s.approvals
 	b.mu.Lock()
 	if b.recoverySeq != 0 && ctx.Err() != nil {
@@ -950,10 +964,15 @@ func (s *Service) recoverApprovalJournals(ctx context.Context) {
 	var recovered []approvalJournalEntry
 	changed := false
 	var needSummary []string
-	var candidates []approvalJournalEntry
+	var detachedCandidates []approvalJournalEntry
+	var durableCandidates []approvalJournalEntry
 	for i := range b.list {
-		if a := b.list[i]; !a.live && a.unansweredDetached() {
-			candidates = append(candidates, a)
+		if a := b.list[i]; !a.live {
+			if a.unansweredDetached() {
+				detachedCandidates = append(detachedCandidates, a)
+			} else if a.Status == "" && a.Result == "" && !a.Finalized && !a.Accepted {
+				durableCandidates = append(durableCandidates, a)
+			}
 		}
 		if b.list[i].Result == "" && !b.list[i].live && b.list[i].Summary == "" {
 			needSummary = append(needSummary, b.list[i].ID)
@@ -968,11 +987,24 @@ func (s *Service) recoverApprovalJournals(ctx context.Context) {
 		}
 	}
 
-	waiting := make(map[approvalJournalEntry]bool, len(candidates))
-	for _, a := range candidates {
+	waiting := make(map[approvalJournalEntry]bool, len(detachedCandidates)+len(durableCandidates))
+	for _, a := range detachedCandidates {
 		keep, err := s.retainDetachedWaiting(ctx, a)
 		if err != nil {
 			s.logf("read waiting detached approval %s: %v", a.ID, err)
+			b.mu.Lock()
+			if b.recoverySeq == seq {
+				s.retryApprovalRecoveryLocked()
+			}
+			b.mu.Unlock()
+			return
+		}
+		waiting[a] = keep
+	}
+	for _, a := range durableCandidates {
+		keep, err := s.retainDurableWaiting(ctx, a)
+		if err != nil {
+			s.logf("read waiting durable approval %s: %v", a.ID, err)
 			b.mu.Lock()
 			if b.recoverySeq == seq {
 				s.retryApprovalRecoveryLocked()
@@ -1083,7 +1115,7 @@ func (s *Service) finalizeRecoveredApprovals(ctx context.Context, seq uint64, re
 	b.recovering, b.recoveryDone = false, true
 	var waiting []approvalJournalEntry
 	for _, a := range b.list {
-		if !a.live && a.unansweredDetached() {
+		if !a.live && a.unansweredWaiting() {
 			waiting = append(waiting, a)
 		}
 	}
@@ -1093,7 +1125,7 @@ func (s *Service) finalizeRecoveredApprovals(ctx context.Context, seq uint64, re
 		// startup sweep and install the waiting cards before accepting answers.
 		s.restoreInteractions(ctx)
 		for _, a := range waiting {
-			if !s.ownsDetachedWaiting(a) {
+			if !s.ownsDetachedWaiting(a) && !s.ownsDurableWaiting(a) {
 				// Expiry or a transient restore failure may have left the journal
 				// without a live timer. Reconcile it, keeping delivery available.
 				b.mu.Lock()
@@ -1159,7 +1191,7 @@ func approvalJournalMatches(entry approvalJournalEntry, ix proto.Interaction) bo
 		return false
 	}
 	if entry.Fingerprint != "" {
-		fingerprint, err := detachedFingerprintDigest(ix)
+		fingerprint, err := commandgate.FingerprintDigest(ix)
 		return err == nil && fingerprint == entry.Fingerprint
 	}
 	if entry.CreatedAt.IsZero() {

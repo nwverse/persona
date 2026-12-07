@@ -1,7 +1,32 @@
 package persona.core.contracts.api
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import persona.core.contracts.GitReview
+import persona.core.contracts.GitReviewTargetSpec
+import java.io.File
+import java.io.OutputStream
+
+class InlineFileTooLarge : Exception()
+
+class InlineFileBudget(val maxBytes: Int, metadataBytes: Int = 16 * 1024) {
+    init { require(maxBytes >= 0 && metadataBytes >= 0) }
+    val maxEncodedChars = (maxBytes + 2L) / 3 * 4
+    val maxResponseBytes = maxEncodedChars + metadataBytes
+
+    fun check(content: SessionFileContent): SessionFileContent {
+        if ((content.data?.length ?: 0) > maxEncodedChars) throw InlineFileTooLarge()
+        return content
+    }
+
+    companion object {
+        val MarkdownImage = InlineFileBudget(20 shl 20)
+    }
+}
 
 /** Access to the machine hosting a session: reads and file changes where the hub offers them. */
 interface SessionFiles {
@@ -13,6 +38,8 @@ interface SessionFiles {
      * from [download]. An older hub ignores the flag and sends the base64 as before; transports without it read [file].
      */
     suspend fun filePreview(machineId: String, cwd: String, path: String): SessionFileContent = file(machineId, cwd, path)
+    suspend fun boundedFile(machineId: String, cwd: String, path: String, budget: InlineFileBudget, preview: Boolean): SessionFileContent =
+        budget.check(if (preview) filePreview(machineId, cwd, path) else file(machineId, cwd, path))
     suspend fun status(machineId: String, cwd: String): SessionGitStatus
     suspend fun diff(machineId: String, cwd: String, path: String, staged: Boolean): SessionGitDiff
     suspend fun log(machineId: String, cwd: String, skip: Int, limit: Int = 50): SessionGitLog
@@ -27,8 +54,55 @@ interface SessionFiles {
      * A file's whole bytes (file/download, not capped at the 2 MB of [file]) written to [into]; the byte count.
      * Transports that can't stream say so with [UnsupportedOperationException].
      */
-    suspend fun download(machineId: String, cwd: String, path: String, into: java.io.File): Long =
+    suspend fun download(machineId: String, cwd: String, path: String, into: File): Long =
         throw UnsupportedOperationException("download")
+
+    /**
+     * [download] with [onProgress] (`downloaded` bytes written so far, `total` bytes from `Content-Length` or `-1` when
+     * unknown). Transports that only implement the four-argument [download] fall back to it and report at the end.
+     */
+    suspend fun download(
+        machineId: String,
+        cwd: String,
+        path: String,
+        into: File,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ): Long = download(machineId, cwd, path, into).also { onProgress(it, it) }
+
+    /**
+     * Streams a file's whole bytes (`file/download`) directly into [into] without buffering the file in memory,
+     * reporting `(downloaded, total)` as chunks arrive (`total` is `-1` when the response carries no length).
+     */
+    suspend fun download(
+        machineId: String,
+        cwd: String,
+        path: String,
+        into: OutputStream,
+        onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
+    ): Long = withContext(Dispatchers.IO) {
+        val temp = File.createTempFile("persona-download-", ".part")
+        try {
+            val total = download(machineId, cwd, path, temp)
+            temp.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                var written = 0L
+                onProgress(0L, total)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    currentCoroutineContext().ensureActive()
+                    into.write(buffer, 0, read)
+                    written += read
+                    onProgress(written, total)
+                }
+                into.flush()
+                written
+            }
+        } finally {
+            val _ = temp.delete()
+        }
+    }
     /** The authenticated file stream's bounded text suffix for a background command's live output. */
     suspend fun readLogTail(machineId: String, cwd: String, path: String, manager: String?): SessionLogTail =
         throw UnsupportedOperationException("log tail")
@@ -80,6 +154,14 @@ interface SessionFiles {
         throw UnsupportedOperationException("trash")
     /** `POST …/files/restore` (Undo): what [trash] took put back where it was; the paths it is at again. */
     suspend fun restore(machineId: String, trashIds: List<String>): List<String> = throw UnsupportedOperationException("restore")
+    /** Whether [review] works for [machineId] (its hub's `git_review` feature): Compare Runs and Branch review. */
+    fun reviewsChanges(machineId: String): Boolean = false
+    /**
+     * `GET /api/v1/machines/{id}/git/review` (docs/web/review.md, #151): every file changed in [target]'s scope
+     * (`uncommitted`, `branch`, `commit`, `turn`), with its hunks.
+     */
+    suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec = GitReviewTargetSpec()): GitReview =
+        throw UnsupportedOperationException("review")
 }
 
 /** `POST …/files/rename` and each of `…/files/restore`'s answers: where the file is now. */

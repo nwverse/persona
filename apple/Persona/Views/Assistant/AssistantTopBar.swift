@@ -55,6 +55,8 @@ struct AssistantTopBar: View {
     @State private var typingFor: String?
     @State private var showModelSheet = false
     @State private var assistantModelPanel: AssistantModelPanelModel?
+    @State private var showShare = false
+    @State private var deleting = ConversationDeleteController()
 
     /// The bar's height below the status bar: what the conversation leaves free at its top so nothing hides under it.
     static let height: CGFloat = 70
@@ -85,7 +87,7 @@ struct AssistantTopBar: View {
         #endif
         bar
             #if os(iOS)
-            .onChange(of: showInfo || showDefaultPermissions || showBackgroundActivity || showLink || typingFor != nil || showModelSheet,
+            .onChange(of: showInfo || showDefaultPermissions || showBackgroundActivity || showLink || typingFor != nil || showModelSheet || showShare,
                       initial: true) { _, open in replySpeechContext?.titleSheetOpen = open }
             #endif
             // Session Info is a sheet, like the Agents chat's (SessionInfoSheet).
@@ -102,7 +104,10 @@ struct AssistantTopBar: View {
                 showBackgroundActivity = false
                 showModelSheet = false
                 assistantModelPanel = nil
+                showShare = false
+                deleting.dismissConfirmation()
             }
+            .confirmPermanentDelete(deleting)
             .onChange(of: showModelSheet) { _, on in
                 if on, let key, assistantModelPanel == nil {
                     let rule = AssistantModelChoice.defaultRule(
@@ -139,9 +144,25 @@ struct AssistantTopBar: View {
                                     note: String(localized: "This chat uses it from the next message.")) { id in pick(l, model: id) }
                 }
             }
+            .sheet(isPresented: Binding(get: { showShare && key != nil }, set: { showShare = $0 })) {
+                if let key {
+                    AgentSharingSheet(
+                        assistantKey: key,
+                        session: session,
+                        itemManager: model.assistantItemManagers[key]
+                    )
+                    .presentationDetents([.large])
+                    .stackSegment()
+                }
+            }
             #if DEBUG
             .task { // `-showInfo YES`: Session Info open, for screenshots (the Agents chat reads the same flag)
                 if UserDefaults.standard.bool(forKey: "showInfo") { try? await Task.sleep(for: .seconds(2)); showInfo = true }
+            }
+            .task(id: key) { // `-openAssistantSharing YES`: open the assistant share sheet for screenshots
+                guard UserDefaults.standard.bool(forKey: "openAssistantSharing"), key != nil, !model.isDemo else { return }
+                try? await Task.sleep(for: .seconds(1))
+                if key != nil, !Task.isCancelled { showShare = true }
             }
             #endif
         .task(id: "\(model.hubRef(machineID).path)|\(model.assistantLauncherRequestRevision)") {
@@ -154,7 +175,9 @@ struct AssistantTopBar: View {
 
     @ViewBuilder private var bar: some View {
         #if os(iOS)
-        if shell != nil { shellBar } else if drawerTitle { drawerRow } else { classicBar }
+        // The Tab Bar layout (#24480) has no switch: the places are along the foot, so the conversation's bar is the
+        // drawer row, as the Sidebar layout's on a phone.
+        if shell?.tabBar == true { drawerRow } else if shell != nil { shellBar } else if drawerTitle { drawerRow } else { classicBar }
         #else
         if shell != nil { shellBar } else { classicBar }
         #endif
@@ -187,14 +210,9 @@ struct AssistantTopBar: View {
             .accessibilityIdentifier("persona-avatar")
             .connectionDetails($showLink)
             Spacer(minLength: Theme.Space.s)
-            HStack(spacing: Theme.Space.xs) {
-                if let key {
-                    ConversationTopicsTopBarButton(key: key) { showInfo = true }
-                }
-                ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"), id: "assistant-new", action: newConversation)
-                    .disabled(key == nil)
-                    .opacity(key == nil ? 0.4 : 1)
-            }
+            ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"), id: "assistant-new", action: newConversation)
+                .disabled(key == nil)
+                .opacity(key == nil ? 0.4 : 1)
         }
         .shellTopBarScaled()
         .padding(.horizontal, Theme.Space.l)
@@ -222,9 +240,6 @@ struct AssistantTopBar: View {
         let link = model.connection.shown
         return ShellSideRail(edge: edge) {
             ShellPersonaButton(id: "assistant-sidebar-button", action: openSidebar)
-            if let key {
-                ConversationTopicsTopBarButton(key: key) { showInfo = true }
-            }
             ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"), id: "assistant-new", action: newConversation)
                 .disabled(key == nil)
                 .opacity(key == nil ? 0.4 : 1)
@@ -245,14 +260,9 @@ struct AssistantTopBar: View {
             Spacer(minLength: Theme.Space.s)
             ShellSwitch(tab: $model.selectedTab) { menuItems(link) }
             Spacer(minLength: Theme.Space.s)
-            HStack(spacing: Theme.Space.xs) {
-                if let key {
-                    ConversationTopicsTopBarButton(key: key) { showInfo = true }
-                }
-                ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"), id: "assistant-new", action: newConversation)
-                    .disabled(key == nil)
-                    .opacity(key == nil ? 0.4 : 1)
-            }
+            ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"), id: "assistant-new", action: newConversation)
+                .disabled(key == nil)
+                .opacity(key == nil ? 0.4 : 1)
         }
         .shellTopBarScaled()
         .padding(.horizontal, Theme.Space.l)
@@ -290,24 +300,14 @@ struct AssistantTopBar: View {
             Spacer(minLength: 8)
             if newChatInSidebar {
                 // Its room kept, empty, so the face stays in the middle.
-                ZStack {
-                    Color.clear.scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget).accessibilityHidden(true)
-                    if let key {
-                        ConversationTopicsTopBarButton(key: key) { showInfo = true }
-                    }
-                }
+                Color.clear.scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget).accessibilityHidden(true)
             } else {
                 GlassGroup {
-                    HStack(spacing: Theme.Space.xs) {
-                        if let key {
-                            ConversationTopicsTopBarButton(key: key) { showInfo = true }
-                        }
-                        Self.circle(Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"), id: "assistant-new") {
-                            Haptics.tap()
-                            newConversation()
-                        }
-                        .disabled(key == nil)
+                    Self.circle(Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"), id: "assistant-new") {
+                        Haptics.tap()
+                        newConversation()
                     }
+                    .disabled(key == nil)
                 }
             }
         }
@@ -568,6 +568,12 @@ struct AssistantTopBar: View {
         Section(menuTitle) {
             // A leader conversation's first item: the page of everything under its direction (#11516).
             DirectionPageMenuItem(key: key, showsPermissions: $showDefaultPermissions)
+            #if os(iOS)
+            if let key, let store = model.existingChat(key), model.assistantLeaders.contains(key.sessionID),
+               model.features(key.group).contains(DirectionClearAction.feature) {
+                DirectionClearMenu(action: store.directionClear)
+            }
+            #endif
             // The Agent SDK could not run here (#2455): it says so, and why.
             if session?.runtimeFallback?.isEmpty == false,
                let r = AssistantRuntime.status(runtime: session?.runtime, fallback: session?.runtimeFallback) {
@@ -579,6 +585,12 @@ struct AssistantTopBar: View {
             }
             Button(action: openKnowledge) { Label("Knowledge", systemImage: Theme.Icon.knowledge) }
             Button(action: openProfile) { Label("Details [Assistant Top Bar 1932da]", systemImage: Theme.Icon.person) }
+            if key != nil, !model.isDemo {
+                Button { showShare = true } label: {
+                    Label("Share conversation [Assistant Sharing]", systemImage: Theme.Icon.share)
+                }
+                .accessibilityIdentifier("assistant-share")
+            }
             if key != nil, key == model.assistantMain {
                 #if os(iOS)
                 if UIDevice.current.userInterfaceIdiom == .phone { ReplySpeechMenuToggle() }
@@ -666,6 +678,16 @@ struct AssistantTopBar: View {
                 }
                 if session?.status.isActive == true {
                     Button { Task { await model.interrupt(key) } } label: { Label("Interrupt [Composer Buttons f9d193]", systemImage: Theme.Icon.interrupt) }
+                }
+            }
+            if let session, model.canDeleteAssistantConversation(session) {
+                Section {
+                    Button(role: .destructive) {
+                        deleting.requestConfirmation(for: session, canDelete: true)
+                    } label: {
+                        Label(ConversationDeleteText.menuTitle, systemImage: Theme.Icon.delete)
+                    }
+                    .accessibilityIdentifier("assistant-delete-conversation")
                 }
             }
         }
@@ -775,6 +797,7 @@ extension AppModel {
         guard let key, let session = session(key) else { return .idle }
         if session.state == .needsYou || !interactions(for: key).isEmpty { return .needsYou }
         guard session.state == .working else { return .idle }
+        if session.isBackgroundWorking { return .working }
         let last = chats[key]?.items.last
         return last == nil || last?.role == "user" || last?.kind == .thinking ? .thinking : .working
     }

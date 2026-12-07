@@ -3,6 +3,11 @@
   "send_failed": "返信を送信できませんでした：{error}",
   "replied_as_you": "あなたの名前で返信しました",
   "draft_from_progress": "タスクの進捗をもとにした返信の下書き",
+  "draft_editable": "編集できます",
+  "draft_waiting": "返信待ち",
+  "draft_question": "この内容で返信しますか？",
+  "draft_they_said": "相手のメッセージ",
+  "draft_reply_label": "あなたの返信",
   "draft_blank": "下書きに未入力の「{blank}」があります。書き換えるか削除してから送信してください",
   "send": "送信",
   "later": "あとで",
@@ -22,5 +27,9 @@
   "auto_review_title": "独立レビュー",
   "auto_review_show": "レポートを表示",
   "auto_review_hide": "レポートを隠す",
-  "use_launcher_instead": "{launcher} で開始"
+  "use_launcher_instead": "{launcher} で開始",
+  "later_detail": "ここでいったん隠します。何も送信しません",
+  "dismiss_decision_detail": "タスクは開いたまま、どれも選びません。元に戻せます",
+  "dismiss_draft_detail": "この返信は送らず、タスクは開いたままにします",
+  "more_actions": "その他の操作"
 }

@@ -339,10 +339,17 @@ final class WatchModel {
     func canAnswer(_ ix: Interaction) -> Bool { ix.canAnswer(session: sessions.first { $0.key == ix.sessionKey }) }
 
     func resolve(_ ix: Interaction, _ r: Resolution) async {
+        let current = interactions.first { $0.uid == ix.uid } ?? ix
         // To the hub of the interaction's own group.
-        guard canAnswer(ix), let api = api(ix.group) else { return }
+        guard canAnswer(ix), !current.answerLocked, !current.hasQuestionBody, let api = api(ix.group) else { return }
         do {
-            _ = try await api.resolve(ix.id, r, occurrence: ix.createdAtWire)
+            let result = try await api.resolve(ix.id, r, occurrence: ix.createdAtWire, canQueue: ix.canQueueAnswer == true)
+            if result.status == AnswerDelivery.queued.rawValue {
+                interactions = markInteractionAnswerQueued(interactions, answered: ix)
+                petInteractions = markInteractionAnswerQueued(petInteractions, answered: ix)
+                WKInterfaceDevice.current().play(.click)
+                return
+            }
             interactions.removeAll { interactionRemovalMatches($0, resolved: ix) }
             petInteractions.removeAll { interactionRemovalMatches($0, resolved: ix) }
             forgetSeen(ix.uid)
@@ -714,8 +721,15 @@ struct WatchInteractionView: View {
     var interaction: Interaction
     @State private var picks: [String: Set<String>] = [:]
 
-    /// Why the page is greyed out (exactly when `.disabled(!model.canAnswer(interaction))` below holds); worded like
-    /// the phone's note (Android `approvalBlockedReason`).
+    private var currentInteraction: Interaction {
+        model.interactions.first { $0.uid == interaction.uid } ?? interaction
+    }
+
+    private var requiresQuestionReviewOnPhone: Bool {
+        interaction.hasQuestionBody || currentInteraction.hasQuestionBody
+    }
+
+    /// Why the session can't be answered here, worded like the phone's note (Android `approvalBlockedReason`).
     private var blockedReason: String? {
         guard !model.canAnswer(interaction) else { return nil }
         guard let session = model.sessions.first(where: { $0.key == interaction.sessionKey }) else {
@@ -726,14 +740,34 @@ struct WatchInteractionView: View {
             : String(localized: "This session can't be approved on the watch. Handle it on the computer.")
     }
 
+    private func answerDeliveryMessage(_ delivery: AnswerDelivery) -> LocalizedStringKey {
+        switch delivery {
+        case .queued: "The answer is queued. It will be delivered when the Agent is idle."
+        case .unconfirmed: "Codex did not confirm the answer. Check the conversation or terminal before trying again."
+        case .inputDraft: "The terminal has a draft. Send or clear it there, then submit your answer again."
+        case .dialogOpen: "The terminal is waiting for a choice. Resolve it there, then submit your answer again."
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Watch.blockSpacing) {
-                if let blockedReason {
+                if !requiresQuestionReviewOnPhone, let blockedReason {
                     Text(blockedReason).font(Theme.Font.caption).foregroundStyle(Theme.cautionText)
                 }
+                if let delivery = currentInteraction.answerDeliveryState {
+                    Text(answerDeliveryMessage(delivery)).font(Theme.Font.caption).foregroundStyle(.secondary)
+                }
                 switch interaction.kind {
+                case .question where requiresQuestionReviewOnPhone:
+                    ForEach(currentInteraction.questions ?? []) { question in
+                        Text(question.question).font(Theme.Font.heading)
+                    }
+                    Text("Open Persona on your iPhone to review and answer").font(Theme.Font.caption)
                 case .question:
+                    if let fallback = currentInteraction.contextView?.fallback {
+                        Text(verbatim: fallback).font(Theme.Font.secondary)
+                    }
                     ForEach(interaction.questions ?? []) { q in
                         Text(q.question).font(.headline)
                             .foregroundStyle(triedEarly && answer(q) == nil ? Theme.cautionText : Color.primary)
@@ -779,8 +813,11 @@ struct WatchInteractionView: View {
                 case .permission:
                     Text(interaction.summary ?? "").font(.caption2.monospaced())
                     if interaction.requiresInput {
-                        // The hub takes no values from the watch's answer-only credential (#1581).
-                        Text("Fill this in on your iPhone or computer to allow it").font(Theme.Font.caption)
+                        // The hub takes no values or sender selections from the watch's answer-only credential (#1581).
+                        Text(interaction.requiresInteractiveApproval
+                             ? String(localized: "Open Persona on your iPhone to review and allow")
+                             : String(localized: "Fill this in on your iPhone or computer to allow it"))
+                            .font(Theme.Font.caption)
                     } else {
                         Button { act(Resolution(allow: true)) } label: { Text("Allow [Notification Actions ce7ef2]").lineLimit(1) }
                             .buttonStyle(.borderedProminent).tint(Theme.accent)
@@ -833,7 +870,7 @@ struct WatchInteractionView: View {
                 case .elicitation: // an MCP form or link is answered on the phone, which keeps it off the watch: its message only
                     Text(interaction.watchSummary).font(.footnote)
                 }
-                if interaction.noHandBack != true {
+                if !requiresQuestionReviewOnPhone, interaction.noHandBack != true {
                     Button("Handle on Computer") { act(.dismissed) }
                         .lineLimit(1).minimumScaleFactor(0.8).font(.caption2).foregroundStyle(.secondary)
                 }
@@ -842,7 +879,7 @@ struct WatchInteractionView: View {
         .buttonStyle(.bordered)
         .tint(Theme.primaryText)
         .navigationTitle(interaction.kind.watchTitle)
-        .disabled(!model.canAnswer(interaction))
+        .disabled(!model.canAnswer(interaction) || currentInteraction.answerLocked)
     }
 
     /// Submit was tapped with a question left: say so under the button until every question has a pick.
@@ -872,7 +909,7 @@ struct WatchInteractionView: View {
     }
 
     private func act(_ r: Resolution) {
-        guard model.canAnswer(interaction) else { return }
+        guard !requiresQuestionReviewOnPhone, model.canAnswer(interaction), !currentInteraction.answerLocked else { return }
         Task {
             await model.resolve(interaction, r)
             dismiss()

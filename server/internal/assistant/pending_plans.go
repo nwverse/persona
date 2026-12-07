@@ -69,6 +69,30 @@ func (s *Service) mainPendingPlans(ctx context.Context) ([]*TaskPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.filterMainPendingPlans(ctx, plans)
+}
+
+func (s *Service) feedMainPendingPlans(ctx context.Context, tail bool, ids []string) ([]*TaskPlan, error) {
+	if !tail {
+		return s.mainPendingPlans(ctx)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := s.store().TaskPlansByID(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	plans := make([]*TaskPlan, 0, len(rows))
+	for _, row := range rows {
+		if row.State == planOpen {
+			plans = append(plans, planFromRow(row))
+		}
+	}
+	return s.filterMainPendingPlans(ctx, plans)
+}
+
+func (s *Service) filterMainPendingPlans(ctx context.Context, plans []*TaskPlan) ([]*TaskPlan, error) {
 	ids := make([]string, 0, len(plans))
 	for _, p := range plans {
 		ids = append(ids, p.Conversation)
@@ -120,20 +144,28 @@ func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
 	copied := false
 	s.todos.mu.RLock()
 	for i, task := range p.Tasks {
-		if task.TodoID == "" || task.Error == "" && task.ErrorCode == "" && task.WorkspaceError == nil && task.Start == nil {
+		changed := false
+		if task.Placement != nil {
+			norm := task.Placement.normalizedForView()
+			if norm.Status != task.Placement.Status || norm.Choice != task.Placement.Choice || norm.Target != task.Placement.Target {
+				task.Placement = norm
+				changed = true
+			}
+		}
+		if task.TodoID != "" && (task.Error != "" || task.ErrorCode != "" || task.WorkspaceError != nil || task.Start != nil) {
+			if todo := s.todos.todos[task.TodoID]; todo != nil {
+				closedClean := todo.DoneAt != nil && !todo.failedStart()
+				startedClean := todo.DoneAt == nil && todo.StartError == "" && todoHasStartedAgent(*todo)
+				if closedClean || startedClean {
+					task.Error, task.ErrorCode, task.ErrorArgs = "", "", nil
+					task.WorkspaceError, task.RetryWith, task.Start = nil, nil, nil
+					changed = true
+				}
+			}
+		}
+		if !changed {
 			continue
 		}
-		todo := s.todos.todos[task.TodoID]
-		if todo == nil {
-			continue
-		}
-		closedClean := todo.DoneAt != nil && !todo.failedStart()
-		startedClean := todo.DoneAt == nil && todo.StartError == "" && todoHasStartedAgent(*todo)
-		if !closedClean && !startedClean {
-			continue
-		}
-		task.Error, task.ErrorCode, task.ErrorArgs = "", "", nil
-		task.WorkspaceError, task.RetryWith, task.Start = nil, nil, nil
 		if !copied {
 			cp.Tasks = slices.Clone(p.Tasks)
 			copied = true
@@ -141,6 +173,7 @@ func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
 		cp.Tasks[i] = task
 	}
 	s.todos.mu.RUnlock()
+	s.populatePlanPrerequisites(ctx, &cp, &copied)
 	if space, known := s.conversationSpace(ctx, p.Conversation); known {
 		cp.Space = space
 	}
@@ -162,7 +195,7 @@ func (s *Service) planStartPresentation(ctx context.Context, p *TaskPlan) *assis
 			confirmedOverlap[ov.TaskIndex] = true
 		}
 	}
-	orchestrates := s.isLeader(ctx, p.Conversation) || (s.isMain(ctx, p.Conversation) && !s.mainPlansWait)
+	orchestrates := s.planSupervisorOrchestrates(ctx, "", p.Conversation, p.Tasks)
 	outbound := s.trackPolicy(ctx, p.Space).ConfirmOutbound || slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
 		return !task.Skipped && len(task.MemoryTopic) > 0
 	})

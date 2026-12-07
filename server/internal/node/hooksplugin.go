@@ -96,7 +96,9 @@ func (n *Node) setLiveReplies(on bool) {
 	if len(work) == 0 {
 		return
 	}
+	n.resumeWait.Add(1)
 	go func() {
+		defer n.resumeWait.Done()
 		for _, w := range work {
 			n.reportResume(context.Background(), h, w.pane, w.spec)
 		}

@@ -8,13 +8,13 @@ import (
 	"errors"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -26,12 +26,21 @@ import (
 // A concurrent change can cost a later full read. The per-process instance prevents a restarted manager from
 // reusing a token.
 type todoRevisionBook struct {
-	writes   atomic.Uint64
-	once     sync.Once
-	instance string
+	writes     atomic.Uint64
+	categories atomic.Uint64
+	once       sync.Once
+	instance   string
 }
 
 func (b *todoRevisionBook) changed() { b.writes.Add(1) }
+
+type todoListRevision struct {
+	rows, categories uint64
+}
+
+func (b *todoRevisionBook) listRevision() todoListRevision {
+	return todoListRevision{rows: b.writes.Load(), categories: b.categories.Load()}
+}
 
 func (b *todoRevisionBook) id() string {
 	b.once.Do(func() { b.instance = randomHex(16) })
@@ -41,6 +50,11 @@ func (b *todoRevisionBook) id() string {
 // todoRevisionChanged invalidates a list and schedules its refresh, including changes outside the to-do rows.
 func (s *Service) todoRevisionChanged() {
 	s.trevision.changed()
+	s.todosPushSoon()
+}
+
+func (s *Service) todoCategoriesChanged() {
+	s.trevision.categories.Add(1)
 	s.todosPushSoon()
 }
 
@@ -80,18 +94,8 @@ func todoReadMetadataOf(v Settings) assistantwire.TodoReadMetadata {
 	}
 }
 
-// todoCountRevision mints the opaque revision a board-count snapshot is named by. Besides the process instance,
-// the write counter and the effective settings fingerprint, it fingerprints the board totals themselves: a
-// clock-driven projection boundary (for example a seen external run aging out of the pending-review window) can
-// change the counts without any todo write, and the old three-segment revision stayed identical across that
-// boundary, so a client could apply a write delta computed against the new projection to its stale snapshot.
-// The count segment makes every distinct board total a distinct usable revision; the client's existing
-// base-revision mismatch path refreshes the board.
 func (s *Service) todoCountRevision(writes uint64, cfg Settings, counts assistantwire.TodoBoardCounts) string {
-	raw, _ := json.Marshal(counts)
-	sum := sha256.Sum256(raw)
-	return s.trevision.id() + "." + strconv.FormatUint(writes, 10) + "." + todoReadMetadataOf(cfg).SettingsRevision +
-		"." + hex.EncodeToString(sum[:16])
+	return todolist.CountRevision(s.trevision.id(), writes, todoReadMetadataOf(cfg).SettingsRevision, counts)
 }
 
 // todoBoardCountsAt projects the complete board at now and returns its canonical totals, the same counts the
@@ -129,17 +133,18 @@ func todoRevisionViewOf(id string, c todoClass) todoRevisionView {
 		Inactive: c.inactive, CanWait: c.canWait, Seen: c.seen, Steps: c.steps}
 }
 
-func (s *Service) todoRevisionFor(writes uint64, views []todoRevisionView, known bool, prefs todoRevisionPrefs, labels map[string]string) string {
+func (s *Service) todoRevisionFor(revision todoListRevision, views []todoRevisionView, known bool, prefs todoRevisionPrefs, labels map[string]string) string {
 	slices.SortFunc(views, func(a, b todoRevisionView) int { return strings.Compare(a.ID, b.ID) })
 	// JSON sorts map keys, so the fingerprint is stable across reads of the same direction labels.
 	raw, _ := json.Marshal(struct {
-		Instance string             `json:"instance"`
-		Writes   uint64             `json:"writes"`
-		Known    bool               `json:"known"`
-		Views    []todoRevisionView `json:"views"`
-		Prefs    todoRevisionPrefs  `json:"prefs"`
-		Labels   map[string]string  `json:"labels"`
-	}{Instance: s.trevision.id(), Writes: writes, Known: known, Views: views, Prefs: prefs, Labels: labels})
+		Instance   string             `json:"instance"`
+		Writes     uint64             `json:"writes"`
+		Categories uint64             `json:"categories,omitempty"`
+		Known      bool               `json:"known"`
+		Views      []todoRevisionView `json:"views"`
+		Prefs      todoRevisionPrefs  `json:"prefs"`
+		Labels     map[string]string  `json:"labels"`
+	}{Instance: s.trevision.id(), Writes: revision.rows, Categories: revision.categories, Known: known, Views: views, Prefs: prefs, Labels: labels})
 	sum := sha256.Sum256(raw)
 	return `W/"tr1-` + hex.EncodeToString(sum[:16]) + `"`
 }
@@ -161,22 +166,22 @@ func (s *Service) todoRevisionCurrent(ctx context.Context) string {
 	views, known := s.todoRevisionViews()
 	cfg, _ := s.settingsLastGood(ctx)
 	labels := s.todoDirectionLabels(ctx, cfg)
-	return s.todoRevisionFor(s.trevision.writes.Load(), views, known, todoRevisionPrefsOf(cfg), labels)
+	return s.todoRevisionFor(s.trevision.listRevision(), views, known, todoRevisionPrefsOf(cfg), labels)
 }
 
 // tagTodoRevision attaches a token only when the writes and stable view classes agree with the full answer.
 // Both hashes use the settings and labels that produced the answer.
-func (s *Service) tagTodoRevision(w http.ResponseWriter, writes uint64, p todoProjection, prefs todoRevisionPrefs, labels map[string]string) {
-	if writes != s.trevision.writes.Load() {
+func (s *Service) tagTodoRevision(w http.ResponseWriter, revision todoListRevision, p todoProjection, prefs todoRevisionPrefs, labels map[string]string) {
+	if revision != s.trevision.listRevision() {
 		return
 	}
 	views := make([]todoRevisionView, 0, len(p.facts))
 	for i := range p.facts {
 		views = append(views, todoRevisionViewOf(p.facts[i].ID, todoClassOf(p.views[i])))
 	}
-	tag := s.todoRevisionFor(writes, views, true, prefs, labels)
+	tag := s.todoRevisionFor(revision, views, true, prefs, labels)
 	current, known := s.todoRevisionViews()
-	if tag == s.todoRevisionFor(writes, current, known, prefs, labels) && writes == s.trevision.writes.Load() {
+	if tag == s.todoRevisionFor(revision, current, known, prefs, labels) && revision == s.trevision.listRevision() {
 		w.Header().Set(assistantwire.TodoRevisionHeader, tag)
 	}
 }

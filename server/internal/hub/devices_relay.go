@@ -196,6 +196,7 @@ func (h *Hub) relayLinkConn(w http.ResponseWriter, r *http.Request, a devicewire
 	if err != nil {
 		return
 	}
+	defer conn.CloseNow()
 	conn.SetReadLimit(limit)
 	l := &relayLink{conn: conn, tokenID: a.TokenID, stream: a.Kind == devicewire.AcceptLinkStream}
 	rs := &h.relay
@@ -382,6 +383,7 @@ func (h *Hub) serveRelay(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	defer conn.CloseNow()
 	conn.SetReadLimit(64 << 20)
 	t := &relayTaken{id: id, conn: conn, done: make(chan struct{}), handed: f}
 	rs.mu.Lock()
@@ -437,6 +439,7 @@ func (h *Hub) relayThroughHub(w http.ResponseWriter, r *http.Request, manager st
 	if err != nil {
 		return
 	}
+	defer conn.CloseNow()
 	conn.SetReadLimit(64 << 20)
 	t := &relayTaken{conn: conn, handed: relayFor{manager: manager, machine: mid}}
 	if !h.holdRelay(t, beforeAuth) {
@@ -598,6 +601,20 @@ func (h *Hub) linkEndpoints() link.Message {
 	for _, e := range h.linkEndpointList() {
 		if e.Scheme == "https" {
 			msg.Endpoints = append(msg.Endpoints, link.Endpoint{URL: e.URL, Kind: e.Kind})
+		}
+	}
+	if h.hasMeshMembers() {
+		if tunnelURL := h.linkTunnelURL(); tunnelURL != "" {
+			has := false
+			for _, e := range msg.Endpoints {
+				if e.URL == tunnelURL {
+					has = true
+					break
+				}
+			}
+			if !has {
+				msg.Endpoints = append(msg.Endpoints, link.Endpoint{URL: tunnelURL, Kind: "name"})
+			}
 		}
 	}
 	return msg

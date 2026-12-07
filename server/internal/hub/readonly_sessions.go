@@ -62,6 +62,7 @@ var readOnlyAllowedRoutes = map[string]bool{
 	"GET /api/v1/assistant/conversations/{id}/feed": true,
 	"GET /api/v1/assistant/directions/tree":         true,
 	"GET /api/v1/assistant/directions/{id}":         true,
+	assistantwire.RouteHandoffLatency:               true,
 	"GET /api/v1/assistant/leaders":                 true,
 	"GET /api/v1/assistant/north-star":              true,
 	"GET /api/v1/assistant/tracks":                  true,
@@ -178,7 +179,17 @@ func writeReadOnlyError(w http.ResponseWriter, status int, code, message, scope 
 }
 
 func (h *Hub) readOnlySessionsAllowed() bool {
+	h.readOnlyMu.RLock()
+	defer h.readOnlyMu.RUnlock()
 	return h.cfg != nil && h.cfg.Security.AllowReadOnlySessions
+}
+
+func (h *Hub) setAllowReadOnlySessions(allow bool) {
+	h.readOnlyMu.Lock()
+	defer h.readOnlyMu.Unlock()
+	if h.cfg != nil {
+		h.cfg.Security.AllowReadOnlySessions = allow
+	}
 }
 
 // readOnlyPrincipalAllowed reports whether a roleReadOnly credential of the given kind may currently

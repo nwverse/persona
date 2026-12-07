@@ -35,3 +35,34 @@ test('one refresh can insert history and live replies while retaining the visibl
  const observed=new Proxy(current,{get(target,key,receiver){if(key==='splice')return(...args)=>{mutations.push(args.slice(0,2));return Array.prototype.splice.apply(target,args);};return Reflect.get(target,key,receiver);}});
  const next=[{id:'a'},{id:'b'},{id:'c'},{id:'d'},{id:'e'}];reconcileTimelineRows(observed,next);assert.deepEqual(current,next);assert.deepEqual(mutations,[[0,0],[4,0]]);
 });
+
+test('new stream frames only rebind rows whose contents changed', () => {
+  const first={id:'prompt',body:{}}, tail={id:'reply',body:{}}, current=[first, tail];
+  const writes=[];
+  const observed=new Proxy(current,{set(target,key,value){writes.push(key);return Reflect.set(target,key,value);}});
+  const nextTail={...tail,body:{text:'new delta'}};
+  reconcileTimelineRows(observed,[{...first},nextTail],(a,b)=>a.body===b.body);
+  assert.deepEqual(writes,['1']);assert.equal(current[0],first);assert.equal(current[1],nextTail);
+});
+
+test('pruning a contiguous history window emits one native removal and retains surviving row objects',()=>{
+  const source=Array.from({length:6000},(_,i)=>({id:'m'+i}));
+  const rows=source.slice(), mutations=[];
+  const observed=new Proxy(rows,{get(target,key,receiver){if(key==='splice') return (...args)=>{
+    mutations.push(args.slice(0,2));return Array.prototype.splice.apply(target,args);
+  }; return Reflect.get(target,key,receiver);}});
+  const keep=source.slice(2650);
+  reconcileTimelineRows(observed, keep);
+  assert.deepEqual(mutations,[[0,2650]]);
+  assert.equal(rows[0],keep[0]);assert.equal(rows.at(-1),keep.at(-1));
+});
+
+test('large initial restoration and mixed prepend, delete and reorder match the requested timeline',()=>{
+  const source=Array.from({length:135000},(_,i)=>({id:'m'+i}));
+  const current=[];
+  reconcileTimelineRows(current,source);
+  assert.equal(current.length,source.length);assert.equal(current[131012],source[131012]);
+  const next=[{id:'history'},source[0],source[3],{id:source[2].id,updated:true},source.at(-1)];
+  reconcileTimelineRows(current,next);
+  assert.deepEqual(current,next);
+});

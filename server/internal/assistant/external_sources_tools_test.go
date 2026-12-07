@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -17,6 +19,12 @@ func TestGoldenExternalSourceTools(t *testing.T) {
 	s := newTestService(t, f)
 	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main" })
 	mcptoolgolden.CheckList(t, "testdata/prompts/external_sources", "main", s.externalSourceTools(t.Context(), "server", "main"))
+}
+
+func TestGoldenExternalWatchTool(t *testing.T) {
+	s, _ := externalSourceHTTPFixture(t)
+	s.hub.(*fakeHub).hello.Locale = "en"
+	mcptoolgolden.CheckList(t, "testdata/prompts/external_watches", "assistant", s.externalWatchTools(t.Context(), "server", "side"))
 }
 
 func TestExternalSourceToolsRequireMainConversationAndOwnerApproval(t *testing.T) {

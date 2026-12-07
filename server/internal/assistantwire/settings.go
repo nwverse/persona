@@ -4,9 +4,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+const RoutePatchAssistantSettings = "PATCH /api/v1/assistant"
+
+func init() { Routes = append(Routes, RoutePatchAssistantSettings) }
 
 // ---- the assistant's settings, and the conversations the hub's features start (docs/assistant/assistant.md "Boundary with hub") ----
 
@@ -249,6 +254,12 @@ type SendParams struct {
 	// OriginDeviceID is the hub-authenticated paired device ID (for example "dev_...") that sent this message, or
 	// "" when not sent by a paired user device. Set by the hub from verified credentials, never from request body.
 	OriginDeviceID wireids.DeviceID `json:"origin_device_id,omitempty"`
+	// Caller carries hub-verified device ownership metadata for enrolled-device
+	// human turns (never Submission). Older hubs omit it.
+	Caller *devicewire.Caller `json:"caller,omitempty"`
+	// ShareTurnToken is a center-hub-issued short-lived token bound to this
+	// conversation turn for pending-claim delegation verification.
+	ShareTurnToken string `json:"share_turn_token,omitempty"`
 }
 
 // KeepUndeliveredParams is assistant.keep_undelivered's params. Params are the app's message as it came (text, images,
@@ -268,6 +279,11 @@ type KeepUndeliveredParams struct {
 	// nothing was typed, so the message is simply sent again. The original start, not when the connection ended,
 	// covers a slow first attempt.
 	TriedAt time.Time `json:"tried_at,omitempty"`
+	// Blocker, BackgroundTasks and BackgroundTasksCount carry structured detail when CodeConversationBusy refused a
+	// message solely because background tasks or monitors remain running after the turn ended.
+	Blocker              proto.UndeliveredBlocker       `json:"blocker,omitempty"`
+	BackgroundTasks      []proto.BlockingBackgroundTask `json:"background_tasks,omitempty"`
+	BackgroundTasksCount int                            `json:"background_tasks_count,omitempty"`
 }
 
 // KeepUndeliveredResult carries the message kept for later delivery.
@@ -314,6 +330,9 @@ const (
 	// SettingsList: {} → {settings: [Setting]}: the hub's own settings persona_settings offers; app.tool persona_settings
 	// runs get / set / add / remove on them (a change waits for the user's approval on the phone).
 	SettingsList = "settings.list"
+	// SettingsListFiltered: SettingsFilter → SettingsCatalog: only the hub's own settings, as they are: the assistant
+	// matches and trims them with the filter (settingscatalog), as it does its local owners', which it asks separately.
+	SettingsListFiltered = "settings.list_filtered"
 )
 
 // Setting is one of the hub's settings persona_settings offers.
@@ -323,4 +342,19 @@ type Setting struct {
 	About   string   `json:"about"`
 	Value   string   `json:"value,omitempty"` // what set / add take, for the model
 	Actions []string `json:"actions"`
+	// Category is the owner's open category for filtered discovery. Legacy catalogs omit it.
+	Category string `json:"category,omitempty"`
+}
+
+// SettingsFilter selects entries in an owner's catalog by category and search text.
+type SettingsFilter struct {
+	Category string `json:"category,omitempty"`
+	Query    string `json:"query,omitempty"`
+}
+
+// SettingsCatalog is one owner's answer. Categories includes the matching categories even when entries were capped.
+type SettingsCatalog struct {
+	Settings   []Setting `json:"settings"`
+	Categories []string  `json:"categories,omitempty"`
+	Truncated  bool      `json:"truncated,omitempty"`
 }

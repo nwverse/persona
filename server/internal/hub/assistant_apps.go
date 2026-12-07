@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The hub's plain capabilities the assistant asks for its directory and its settings (app.call, assistantwire): the
@@ -20,17 +23,30 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 	var out any
 	var err error
 	switch p.AppID + " " + p.Method {
-	case assistantwire.AppSettings + " " + assistantwire.SettingsList:
-		list := []assistantwire.Setting{}
-		for _, s := range h.selfSettings() {
-			list = append(list, assistantwire.Setting{Key: s.key, Title: s.title, About: s.about, Value: s.value, Actions: s.actions()})
+	case assistantwire.AppSettings + " " + assistantwire.AppSettingsCopyTarget:
+		var req assistantwire.SettingsCopyRelay
+		if err := json.Unmarshal(p.Params, &req); err != nil {
+			return nil, true, err
 		}
+		out = h.forwardSettingsCopyTarget(ctx, from, req)
+	case assistantwire.AppSettings + " " + assistantwire.SettingsListFiltered:
+		// The hub's own settings as they are, whatever the filter: the manager matches and trims them with its own
+		// (settingscatalog). That is the manager's logic; the hub links none of it (#23437).
+		out = assistantwire.SettingsCatalog{Settings: h.selfCatalog()}
+	case assistantwire.AppSettings + " " + assistantwire.SettingsList:
+		list := h.selfCatalog()
 		for _, s := range h.managerSettings(ctx, from) { // the mail accounts, the sources' own rules (the caller's)
 			list = append(list, assistantwire.Setting{Key: s.Key, Title: s.Title, About: s.About, Value: s.Value, Actions: s.Actions})
 		}
-		out = map[string]any{"settings": list}
+		out = assistantwire.SettingsCatalog{Settings: list}
 	case assistantwire.AppNotify + " " + assistantwire.NotifyQuietGet:
 		out = map[string]bool{"quiet": h.push.quietNow()}
+	case assistantwire.AppDevices + " " + assistantwire.DevicesDescribeMethod:
+		var req assistantwire.DevicesDescribe
+		if err := json.Unmarshal(p.Params, &req); err != nil || len(req.Ids) > devicesDescribeMost {
+			return nil, true, fmt.Errorf("devices.describe takes at most %d ids", devicesDescribeMost)
+		}
+		out, err = h.describeDevices(ctx, req.Ids, time.Now())
 	case assistantwire.AppSettings + " " + assistantwire.AgentsDisplayGet:
 		owner := h.defaultOwner(ctx)
 		if from == owner {
@@ -45,6 +61,10 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 			return nil, true, fmt.Errorf("Agents display settings returned HTTP %d", res.Status)
 		}
 		return res.Body, true, nil
+	case assistantwire.AppSettings + " " + assistantwire.SettingsDevicePrefTargets:
+		out = h.devicePrefTargets()
+	case assistantwire.AppSettings + " " + assistantwire.SettingsDevicePref:
+		out, err = h.relayDevicePref(ctx, p.Params)
 	default:
 		return nil, false, nil
 	}
@@ -53,6 +73,35 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 	}
 	raw, err := json.Marshal(out)
 	return raw, true, err
+}
+
+// devicesDescribeMost is how many devices one devices.describe names.
+const devicesDescribeMost = 16
+
+// describeDevices names those of ids that are the owner's signed-in devices at now (#21320): a full or read-only
+// credential that is neither revoked nor expired, and not a computer's Persona Link. What it was made for is its
+// kind, "other" for any kind this hub does not name.
+func (h *Hub) describeDevices(ctx context.Context, ids []wireids.DeviceID, now time.Time) (assistantwire.DevicesDescribed, error) {
+	out := assistantwire.DevicesDescribed{Devices: []assistantwire.OwnerDevice{}}
+	if h.store == nil || len(ids) == 0 {
+		return out, nil
+	}
+	list, err := h.store.DeviceTokens(ctx)
+	if err != nil {
+		return out, err
+	}
+	for _, t := range list {
+		if !slices.Contains(ids, wireids.DeviceID(t.ID)) || t.RevokedAt != nil || (t.ExpiresAt != nil && !t.ExpiresAt.After(now)) ||
+			(t.Role != roleFull && t.Role != roleAnswer) {
+			continue
+		}
+		kind := assistantwire.OwnerDeviceKind(t.Kind)
+		if !kind.Valid() {
+			kind = assistantwire.OwnerDeviceKindOther
+		}
+		out.Devices = append(out.Devices, assistantwire.OwnerDevice{ID: wireids.DeviceID(t.ID), Name: t.Name, Kind: kind})
+	}
+	return out, nil
 }
 
 // noDevice is device.call's and app.call's error for a machine the hub does not have.

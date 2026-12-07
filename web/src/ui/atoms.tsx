@@ -88,10 +88,20 @@ export function Loading({ label = t("common.loading") }: { label?: string }) {
   );
 }
 
+/** A whole page or pane still loading: Loading in the middle of the room it fills (`className` sizes it, the parent's
+ *  height by default), shown only if loading takes a moment, so a quick load does not flash it. */
+export function PageLoading({ className = "h-full" }: { className?: string }) {
+  return (
+    <div className={cx("flex items-center justify-center", className)} style={{ animation: "fade-in 150ms ease-out 250ms both" }}>
+      <Loading />
+    </div>
+  );
+}
+
 /** A state as a word in a pill; `awaiting`: seen and awaiting the user's reply, a quiet pending mark (#5096). */
 export function StatePill({ state, awaiting = false, waiting = false, dot = true }: { state: StatusMarkState; awaiting?: boolean; /** working only on background commands that wait (#6045) */ waiting?: boolean; /** false beside a dot that already says the state (an Agent's header, #3956): the words alone */ dot?: boolean }) {
   const tone: Record<StatusMarkState, string> = {
-    needs_you: "bg-field text-attention",
+    needs_you: "bg-field text-status-needs-ink",
     working: "bg-field text-orange",
     done: "bg-green-tint text-green",
     error: "bg-danger-wash text-red",
@@ -181,7 +191,7 @@ export function Button({
 }: {
   children: React.ReactNode;
   tone?: BtnTone;
-  onClick?: () => void;
+  onClick?: (e: React.MouseEvent<HTMLElement>) => void;
   disabled?: boolean;
   type?: "button" | "submit";
   className?: string;
@@ -198,6 +208,8 @@ export function Button({
   "aria-controls"?: string;
   /** A fuller name for screen readers, starting with the visible words, as "Show 2 more in Export". */
   "aria-label"?: string;
+  /** The caller's own data-* attributes (a test's or a style's hook), kept on the button. */
+  [key: `data-${string}`]: string | boolean | undefined;
   /** `data-testid`, for the tests and screenshot scripts that press it. */
   testId?: string;
   /** "sm": 28 px tall (a row of actions inside a card, as the error notice's). A height in `className` does not win
@@ -267,17 +279,35 @@ export function Spinner({ size = 12 }: { size?: number }) {
   );
 }
 
-/** `animated`: crossfade tone changes (#2757). `wrap`: keep long explanatory chips inside a narrow row. */
-export function Pill({ children, tone, animated, wrap, size }: { children: React.ReactNode; tone?: "accent" | "green" | "red" | "orange"; animated?: boolean; wrap?: boolean; size?: "sm" }) {
+/** `outline`: a pill lighter than the filled ones, for a label that names something else (a row's source conversation,
+ *  a direction) rather than a state of its own; it carries no colour of its own, so what it says gives it one (#24888). */
+export type PillTone = "accent" | "green" | "red" | "orange" | "outline";
+
+/** The pill's size, shape and tone, without its display. Exported for the pills that are controls (a row's source
+ *  label, a fold's count), which draw it on their own element instead of nesting a span inside a button; everything
+ *  else uses `Pill`, so there is one pill in the product and not one per view. */
+export function pillClass({ tone, size, wrap }: { tone?: PillTone; size?: "sm"; wrap?: boolean } = {}): string {
+  return cx(
+    "items-center rounded-full text-[11px] font-medium",
+    size === "sm" ? "px-1" : "px-1.5",
+    wrap ? "min-h-5 max-w-full whitespace-normal break-words py-0.5" : "h-5 shrink-0 whitespace-nowrap",
+    tone === "accent" ? "bg-accent-tint text-accent-ink" : tone === "green" ? "bg-green-tint text-green" : tone === "red" ? "bg-red-tint text-red" : tone === "orange" ? "bg-orange-tint text-orange" : tone === "outline" ? "border border-line" : "bg-inset text-ink-2 shadow-hairline",
+  );
+}
+
+/** `animated`: crossfade tone changes (#2757). `wrap`: keep long explanatory chips inside a narrow row.
+ *  `className`: only the room the row gives it (how much width it may take, whether it is cut). */
+export function Pill({ children, tone, animated, wrap, size, className, title, ...rest }: { children: React.ReactNode; tone?: PillTone; animated?: boolean; wrap?: boolean; size?: "sm"; className?: string; title?: string } & { [key: `data-${string}`]: string | undefined }) {
   return (
     <span
+      {...rest}
+      title={title}
       style={animated ? { transitionTimingFunction: EASE } : undefined}
       className={cx(
         animated && "transition-[background-color,color,box-shadow] duration-300",
-        "inline-flex items-center rounded-full text-[11px] font-medium",
-        size === "sm" ? "px-1" : "px-1.5",
-        wrap ? "min-h-5 max-w-full whitespace-normal break-words py-0.5" : "h-5 shrink-0 whitespace-nowrap",
-        tone === "accent" ? "bg-accent-tint text-accent-ink" : tone === "green" ? "bg-green-tint text-green" : tone === "red" ? "bg-red-tint text-red" : tone === "orange" ? "bg-orange-tint text-orange" : "bg-inset text-ink-2 shadow-hairline",
+        "inline-flex",
+        pillClass({ tone, size, wrap }),
+        className,
       )}
     >
       {children}
@@ -701,6 +731,15 @@ export function Menu({
   );
 }
 
+/** The edge a placed menu grows from, next to what opened it, and the 2 px it comes in from (pop-in's `--pop-dy`):
+ *  above its opener it comes up from its bottom edge, below it down from its top; a submenu from the side its row is
+ *  on; otherwise from the side its opener's edge lines up with. */
+export function growFrom(at: { left: number; top: number; width: number }, height: number, opener: { left: number; right: number; top: number }, submenu = false): { origin: string; dy: string } {
+  const above = !submenu && at.top + height <= opener.top + 1;
+  const right = submenu ? at.left < opener.left : Math.abs(at.left + at.width - opener.right) < Math.abs(at.left - opener.left);
+  return { origin: `${above ? "bottom" : "top"} ${right ? "right" : "left"}`, dy: above ? "2px" : "-2px" };
+}
+
 /** The height of the fade a cut menu draws at an edge with more rows beyond it (`data-menu-more`, h-6). */
 const MENU_FADE = 24;
 
@@ -758,7 +797,17 @@ function MenuPanel({
   // only lines to read (#4054): a popover that explains something, not a menu to choose from
   const reading = items.length > 0 && items.every((it) => it.note);
   const root = place.rect === undefined;
-  const origin = root && place.point ? "top left" : root && place.side === "top" ? `bottom ${place.align}` : root ? `top ${place.align}` : "top left";
+  // It grows from the edge next to what opened it, on the side it ended up (#23823): a menu with no room below its
+  // button opens above it and comes up from its bottom edge, one with no room on the right grows from its right edge
+  // (set with its place, before it is first painted)
+  const [from, setFrom] = useState({ origin: "top left", dy: "-2px" });
+  // Closed, it goes back toward what opened it (#23823): its callers drop it at once, so a copy plays the exit
+  useLayoutEffect(() => {
+    const panel = ref.current;
+    return () => {
+      if (panel) leaveAsCopy(panel);
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const reposition = () => {
@@ -780,14 +829,22 @@ function MenuPanel({
       el.style.maxHeight = capped;
       el.scrollTop = scrollTop;
       let at: MenuPlace;
-      if (place.rect) at = placeSubmenu(place.rect, h, { width: place.width, screenW: innerWidth, screenH: innerHeight, view });
-      else if (place.point) {
+      let opener: { left: number; right: number; top: number };
+      if (place.rect) {
+        opener = place.rect;
+        at = placeSubmenu(place.rect, h, { width: place.width, screenW: innerWidth, screenH: innerHeight, view });
+      } else if (place.point) {
         const { x, y } = place.point;
+        opener = { left: x, right: x, top: y };
         const right = x + Math.min(place.width, innerWidth - 16) + 8 > innerWidth; // no room on the right: it opens leftwards
         at = placeMenu({ left: x, right: x, top: y, bottom: y }, h, { width: place.width, align: right ? "right" : "left", side: "bottom", screenW: innerWidth, screenH: innerHeight, view, gap: 0, beside: !narrow });
       } else if (place.anchor) {
-        at = placeMenu(place.anchor.getBoundingClientRect(), h, { width: place.width, align: place.align, side: place.side, screenW: innerWidth, screenH: innerHeight, view, beside: !narrow });
+        const r = place.anchor.getBoundingClientRect();
+        opener = r;
+        at = placeMenu(r, h, { width: place.width, align: place.align, side: place.side, screenW: innerWidth, screenH: innerHeight, view, beside: !narrow });
       } else return;
+      const grow = growFrom(at, Math.min(h, at.maxHeight ?? h), opener, Boolean(place.rect));
+      setFrom((was) => (was.origin === grow.origin && was.dy === grow.dy ? was : grow));
       const { maxHeight, ...rest } = at;
       // as tall as the window (or what the keyboard leaves) allows, 8px inside it, as placeMenu keeps it (the class's cap)
       setPos(maxHeight === undefined ? rest : { ...rest, maxHeight: `${maxHeight}px` });
@@ -831,7 +888,7 @@ function MenuPanel({
       data-menu={id}
       data-side-panel={inSidePanel ? "" : undefined}
       className="fixed z-50 max-h-[calc(100dvh-(--spacing(4)))] overflow-y-auto rounded-card bg-surface p-1 shadow-overlay"
-      style={{ ...pos, animation: "pop-in 180ms var(--ease-spring) both", transformOrigin: origin }}
+      style={{ ...pos, animation: "pop-in 180ms var(--ease-spring) both", transformOrigin: from.origin, ["--pop-dy" as string]: from.dy }}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
       onScroll={measureMore}
@@ -953,7 +1010,7 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
         <span className={cx("min-w-0 flex-1", it.wrap ? "break-all" : "truncate", it.mono && "font-mono")}>{label}{tag}</span>
       )}
       {it.state && <StatePill state={it.state} />}
-      {!working && !!it.badge && <span data-menu-badge aria-hidden={it.badgeLabel ? true : undefined} className="flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10.5px] font-semibold whitespace-nowrap text-attention tabular-nums">{it.badge > 99 ? "99+" : it.badge}</span>}
+      {!working && !!it.badge && <span data-menu-badge aria-hidden={it.badgeLabel ? true : undefined} className={cx("flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10.5px] font-semibold whitespace-nowrap tabular-nums", it.badgeTone === "neutral" ? "text-ink-2" : "text-status-needs-ink")}>{it.badge > 99 ? "99+" : it.badge}</span>}
       {!working && !!it.badge && it.badgeLabel && <span className="sr-only">{it.badgeLabel}</span>}
       {working ? <Spinner size={12} /> : it.hint && <span className="shrink-0 text-[11px] text-ink-3">{it.hint}</span>}
       {it.checked !== undefined && <Icon name="check" size={13} stroke={2.5} className={cx("shrink-0", it.checked ? "text-ink" : "invisible")} />}
@@ -1104,6 +1161,42 @@ export function useExit(open: boolean, ms: number, play: () => (Animation | unde
     return afterAll(play(), ms, () => setLeaving(false));
   }, [leaving]);
   return { mounted: open || leaving, leaving };
+}
+
+/** A menu panel's exit (#23823): its entrance played back, toward the edge it grew from (pop-in's `--pop-dy`), as the
+ *  all-chats panel leaves (views/assistant/AllChatsPopover.tsx). */
+export const MENU_OUT_MS = 140;
+
+/** Plays a closed menu panel's exit on a copy of it. Menus are dropped by their callers the moment they close (about
+ *  130 places), so the panel itself cannot stay while it leaves. The copy is taken while the panel is still on the page
+ *  (its layout effect's cleanup) and put in its place only once React has removed the panel, a microtask later, before
+ *  the next paint: a panel still on the page (React's development double run of effects) leaves no copy, and neither
+ *  does one whose layer went with it. The copy is inert, hidden from assistive tech and takes no pointer; it keeps no
+ *  ids, roles or menu markers (`data-menu…`), so nothing that looks for a menu finds it; it keeps the panel's scroll and
+ *  is removed when its animation ends. Where exits do not play (`exitsPlay`) the panel goes at once, as before. */
+function leaveAsCopy(panel: HTMLElement) {
+  if (!exitsPlay() || !panel.isConnected) return;
+  const parent = panel.parentNode;
+  const next = panel.nextSibling;
+  const scroll = panel.scrollTop;
+  const dy = panel.style.getPropertyValue("--pop-dy") || "-2px";
+  const copy = panel.cloneNode(true) as HTMLElement;
+  for (const el of [copy, ...copy.querySelectorAll<HTMLElement>("*")]) {
+    for (const { name } of [...el.attributes]) if (name === "id" || name === "role" || name.startsWith("data-menu")) el.removeAttribute(name);
+  }
+  copy.setAttribute("data-menu-leaving", "");
+  copy.setAttribute("aria-hidden", "true");
+  copy.inert = true;
+  copy.style.pointerEvents = "none";
+  copy.style.animation = "none";
+  queueMicrotask(() => {
+    if (panel.isConnected || !parent?.isConnected || !exitsPlay()) return;
+    parent.insertBefore(copy, next?.parentNode === parent ? next : null);
+    copy.scrollTop = scroll;
+    const out = copy.animate([{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateY(${dy}) scale(0.96)` }],
+      { duration: MENU_OUT_MS, easing: "cubic-bezier(0.4, 0, 1, 1)", fill: "forwards" });
+    afterAll([out], MENU_OUT_MS, () => copy.remove());
+  });
 }
 
 // ── modal dialog ────────────────────────────────────────
@@ -1270,6 +1363,11 @@ function dropToast(id: number) {
   setTimeout(() => removeToast(id), EXIT_MS.toast + 120); // the exit's end may never come (a hidden tab)
 }
 
+/** Takes off the toasts showing `text`: a later toast that says it and more replaces them instead of stacking on them. */
+export function dropToastsSaying(text: string) {
+  for (const t of toasts) if (t.text === text) dropToast(t.id);
+}
+
 /** Holds every toast's time while a mouse pointer or the focus is on one (WCAG 2.2.1), and lets it run on after. */
 function pauseToasts(on: boolean) {
   if (toastsPaused === on) return;
@@ -1289,9 +1387,10 @@ function pauseToasts(on: boolean) {
 
 const gate = new FeedbackGate();
 
-/** The least a toast with a button (Undo) stays (#18014, HIG-005): long enough to reach it with a keyboard or a screen
- *  reader. A caller's `durationMs` can lengthen it, never shorten it. Pointer or focus on it holds it (pauseToasts). */
-export const UNDO_TOAST_MS = 8000;
+/** The least a toast with a button (Undo) stays (HIG-005): five seconds, long enough to see it and press it without a
+ *  stack lingering after a run of removals. Keyboard and screen-reader users get more time from the hold: pointer or
+ *  focus on it stops the clock (pauseToasts). A caller's `durationMs` can lengthen it, never shorten it. */
+export const UNDO_TOAST_MS = 5000;
 
 /** Shows a line at the bottom. While the hub is out of reach an error that is about it (lib/feedback.ts
  *  isOfflineError) is one calm "didn't go through" at most every few seconds; any other error keeps its words. The
@@ -1422,11 +1521,11 @@ export function Toasts({ lift: Lift }: { lift?: ComponentType<ToastLiftProps> })
   );
 }
 
-/** Puts text on the clipboard and says so (`done` / `failed` replace the usual words); whether it got there. */
-export async function copyText(text: string, words: { done?: string; failed?: string } = {}): Promise<boolean> {
-  let ok = true;
+/** Puts text on the clipboard without saying so: whether it went (a browser may refuse one no tap asked for). */
+export async function writeClipboard(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
+    return true;
   } catch {
     // http (not a secure context) has no async clipboard
     const ta = document.createElement("textarea");
@@ -1436,13 +1535,18 @@ export async function copyText(text: string, words: { done?: string; failed?: st
     document.body.appendChild(ta);
     try {
       ta.select();
-      ok = document.execCommand("copy");
+      return document.execCommand("copy");
     } catch {
-      ok = false;
+      return false;
     } finally {
       ta.remove();
     }
   }
+}
+
+/** Puts text on the clipboard and says so (`done` / `failed` replace the usual words); whether it got there. */
+export async function copyText(text: string, words: { done?: string; failed?: string } = {}): Promise<boolean> {
+  const ok = await writeClipboard(text);
   if (ok) toast(words.done ?? t("ui-atoms.copied"), "ok");
   else toast(words.failed ?? t("ui-atoms.copy_failed"), "error");
   return ok;

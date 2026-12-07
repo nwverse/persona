@@ -126,7 +126,7 @@ func TestSanitizeOriginDeviceID(t *testing.T) {
 }
 
 func TestConversationOriginDeviceConcurrent(t *testing.T) {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -218,7 +218,7 @@ func TestScheduledTurnClearsOriginDeviceOnReusedConversation(t *testing.T) {
 	if got := s.connectorCallContext(ctx, "conv1"); got.OriginDeviceID != "dev_phone_a" {
 		t.Fatalf("setup OriginDeviceID = %q, want dev_phone_a", got.OriginDeviceID)
 	}
-	if err := s.resumeOwn(ctx, "server", "conv1", map[string]any{
+	if err := s.schedule().ResumeOwn(ctx, "server", "conv1", map[string]any{
 		"session_id": "conv1",
 		"text":       "scheduled follow-up",
 	}, false); err != nil {

@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -40,8 +39,9 @@ import (
 // What agy keeps of a conversation, under <agy data>/brain/<conversation>/.system_generated/:
 //
 //	tasks/task-N.log     the task's output as its pseudo-terminal wrote it, a prompt last and no newline after it
-//	messages/<id>.json   messages to the conversation: "Task id \"<conversation>/task-N\" finished with result: ..."
-//	                     from <conversation>/task-N when a task ends, a notice from "system" when a restart stopped them
+//	messages/<id>.json   messages to the conversation: "Task id \"<conversation>/task-N\" finished with result: ..." or
+//	                     "... was canceled with result: ..." from <conversation>/task-N when a task ends, a notice from
+//	                     "system" when a restart stopped them
 //	logs/transcript.jsonl the step that started a task ("... background task with task id: <conversation>/task-N",
 //	                     then "Task Description: <command>")
 
@@ -535,14 +535,7 @@ func (n *Node) agyLanguageServer(ctx context.Context, pane string) (agyLS, error
 // readAgyProcEnv reads the two variables from pid's environment as it was started: /proc/<pid>/environ on Linux,
 // ps -E on macOS (as readPaneEnv does).
 func readAgyProcEnv(pid int) map[string]string {
-	var env []byte
-	if runtime.GOOS == "linux" {
-		env, _ = os.ReadFile("/proc/" + strconv.Itoa(pid) + "/environ")
-	} else {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		env, _ = exec.CommandContext(ctx, "ps", "-E", "-ww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
-		cancel()
-	}
+	env := procEnviron(context.Background(), pid)
 	if len(env) == 0 {
 		return nil
 	}
@@ -571,23 +564,87 @@ func loopbackAddress(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// agyLSMethod is the path of the language server's method that sends a message to an agent or a task.
-const agyLSMethod = "/exa.language_server_pb.LanguageServerService/SendAgentMessage"
+const agyLSService = "/exa.language_server_pb.LanguageServerService/"
+const agyLSMethod = agyLSService + "SendAgentMessage"
 
 // sendTaskInput types line into task of conversation: a message to the task with the line and a newline, the way
 // manage_task send_input sends it (sender: the conversation). The request goes to a loopback address with no proxy and
 // no redirect; its body is cleared once sent. Errors say what failed, never the line or the token.
 func (ls agyLS) sendTaskInput(ctx context.Context, conversation, task, line string) error {
-	body, err := json.Marshal(struct {
+	return ls.call(ctx, agyLSMethod, struct {
 		Recipient string `json:"recipient"`
 		SenderID  string `json:"senderId"`
 		Content   string `json:"content"`
 	}{conversation + "/" + task, conversation, line + "\n"})
+}
+
+func (ls agyLS) sendCascadeMessage(ctx context.Context, conversation, text string) error {
+	items := []map[string]string{{"text": text}}
+	return ls.call(ctx, agyLSService+"SendUserCascadeMessage", map[string]any{"cascadeId": conversation, "items": items})
+}
+
+func (ls agyLS) cancelCascadeInvocation(ctx context.Context, conversation string) error {
+	return ls.call(ctx, agyLSService+"CancelCascadeInvocation", map[string]string{"cascadeId": conversation})
+}
+
+func (ls agyLS) handleCascadeInteraction(ctx context.Context, conversation string, interaction json.RawMessage) error {
+	return ls.call(ctx, agyLSService+"HandleCascadeUserInteraction", map[string]any{"conversationId": conversation, "interaction": interaction})
+}
+
+func (n *Node) agyTerminalDirectSend(ctx context.Context, id, text string) error {
+	return n.agyTerminalDirect(ctx, id, func(ls agyLS, ctx context.Context, conversation string) error {
+		return ls.sendCascadeMessage(ctx, conversation, text)
+	})
+}
+
+func (n *Node) agyTerminalDirectCancel(ctx context.Context, id string) error {
+	return n.agyTerminalDirect(ctx, id, agyLS.cancelCascadeInvocation)
+}
+
+func (n *Node) agyTerminalDirectInteraction(ctx context.Context, id string, interaction json.RawMessage) error {
+	return n.agyTerminalDirect(ctx, id, func(ls agyLS, ctx context.Context, conversation string) error {
+		return ls.handleCascadeInteraction(ctx, conversation, interaction)
+	})
+}
+
+func (n *Node) agyTerminalDirect(ctx context.Context, id string, call func(agyLS, context.Context, string) error) error {
+	a, ok := n.agent(id)
+	if !ok || a.Agent != agyAgent || a.PaneID == "" || a.AgentStatus == proto.StatusOffline || a.AgentStatus == proto.StatusInterrupted {
+		return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered"), nil)
+	}
+	conversation := n.agyConversation(id, a.PaneID)
+	if !uuidRe.MatchString(conversation) {
+		return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered"), nil)
+	}
+	ctx, cancel := context.WithTimeout(ctx, agyInputSendWait)
+	defer cancel()
+	ls, err := n.agyLanguageServer(ctx, a.PaneID)
 	if err != nil {
 		return err
 	}
+	if n.agyCompanionDriving(conversation) {
+		return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered"), map[string]any{"reason": "agy_acp_active"})
+	}
+	return call(ls, ctx, conversation)
+}
+
+// agyCompanionDriving: the Antigravity companion runs its own turn on conversation, or is within that turn's settle
+// window: nothing from a terminal's language server may go into it then (agy_acp_active).
+func (n *Node) agyCompanionDriving(conversation string) bool {
+	runtimeID := agyAgent + "-" + conversation
+	row, owner, listed := n.runtimes.rowOf(runtimeID)
+	now := agyPresenceNow()
+	return n.runtimes.agyCompanionOwnsWrite(conversation, now, now) ||
+		(listed && n.isBuiltinAgyRuntime(owner) && agyRuntimeRowActive(row) && !n.runtimes.agyNativeRows()[runtimeID])
+}
+
+func (ls agyLS) call(ctx context.Context, path string, payload any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return errors.New("invalid language server request")
+	}
 	defer clear(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+ls.addr+agyLSMethod, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+ls.addr+path, bytes.NewReader(body))
 	if err != nil {
 		return errors.New("the language server's address")
 	}
@@ -676,7 +733,8 @@ type agyMessageNote struct {
 }
 
 // readAgyMessage reads one message file of conversation: the task whose end it reports (from <conversation>/task-N,
-// "Task id … finished"), or the time of a restart notice (from system, "… stopped due to server restart").
+// "Task id … finished" or "Task id … was canceled"), or the time of a restart notice (from system,
+// "… stopped due to server restart").
 func readAgyMessage(path, conversation string) (m agyMessageNote) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -689,7 +747,7 @@ func readAgyMessage(path, conversation string) (m agyMessageNote) {
 	sender := agyMsgField(head, "sender")
 	content := agyMsgField(head, "content")
 	switch {
-	case strings.HasPrefix(sender, conversation+"/") && strings.HasPrefix(content, "Task id ") && strings.Contains(content, " finished"):
+	case strings.HasPrefix(sender, conversation+"/") && agyTaskEndedContent(content):
 		if task := strings.TrimPrefix(sender, conversation+"/"); agyTaskRe.MatchString(task) {
 			m.task = task
 		}
@@ -699,6 +757,18 @@ func readAgyMessage(path, conversation string) (m agyMessageNote) {
 		}
 	}
 	return m
+}
+
+// agyTaskEndedContent reports whether a task message's content announces that the task has ended (finished or
+// canceled). Only the first line is checked so command output after a newline cannot match.
+func agyTaskEndedContent(content string) bool {
+	if !strings.HasPrefix(content, "Task id ") {
+		return false
+	}
+	line, _, _ := strings.Cut(content, "\n")
+	return strings.Contains(line, " finished") ||
+		strings.Contains(line, " was canceled") ||
+		strings.Contains(line, " was cancelled")
 }
 
 // agyMsgField is a string field of a message file's first bytes, read up to the cut when the file is longer: its

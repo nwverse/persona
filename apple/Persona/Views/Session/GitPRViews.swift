@@ -1,3 +1,4 @@
+import PersonaKit
 import SwiftUI
 
 /// The branch's pull request in the Git tab (#7014): one row with its number and title, its state, checks and open
@@ -264,7 +265,7 @@ struct GitPRSheet: View {
                     VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                         HStack(spacing: Theme.Space.xs) {
                             Text(verbatim: "@\(c.author)").font(Theme.Font.labelStrong)
-                            if let at = c.at { Text("· " + Fmt.relative(at)).font(Theme.Font.label).foregroundStyle(.secondary) }
+                            if let at = c.at { Text("· " + WhenText.text(of: at)).font(Theme.Font.label).foregroundStyle(.secondary) }
                         }
                         .lineLimit(1)
                         Text(Self.markdown(c.body)).font(Theme.Font.secondary).textSelection(.enabled).readingContent()
@@ -390,7 +391,7 @@ struct GitPRSheet: View {
     }
 
     private static func markdown(_ s: String) -> AttributedString {
-        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+        (try? AttributedString(markdown: SingleTildeEscape.apply(s), options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
     }
 }
 

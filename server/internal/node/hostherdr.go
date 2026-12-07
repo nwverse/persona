@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
@@ -295,6 +294,18 @@ func (h *herdrHost) prompt(ctx context.Context, pane host.PaneRef, text string, 
 		return herdrPaneError(t.c.PaneSendKeys(ctx, t.id, "enter"))
 	}
 	err = t.c.AgentPrompt(ctx, t.id, text)
+	var he *herdr.Error
+	if errors.As(err, &he) && he.Code == "agent_not_ready" {
+		// herdr 0.9.5 uses the same pre-input refusal for an unknown label and a
+		// pending managed launch. Only the reported compatible CLI may take a paste.
+		if he.Message == "agent "+t.id+" is not an active named agent" {
+			a, getErr := t.c.AgentGet(ctx, t.id)
+			if getErr == nil && normalizeHerdrAgent(a.Agent) == traexAgent && !a.LaunchPending && a.AgentStatus != "blocked" {
+				err = host.Mark(err, host.ErrNoAgent)
+			}
+		}
+		return host.Mark(err, host.ErrNotDelivered)
+	}
 	if herdr.IsBlocked(err) {
 		return host.Mark(host.Mark(host.Mark(err, host.ErrAgentBlocked), host.ErrNotDelivered), host.ErrDialogOpen)
 	}
@@ -335,6 +346,32 @@ func (h *herdrHost) PaneForeground(ctx context.Context, pane host.PaneRef) ([]st
 		names = append(names, herdrProcessName(p))
 	}
 	return names, nil
+}
+
+// PaneForegroundArgv reports each foreground process's full argument vector when herdr provides it (0.9.5+), else a
+// one-word vector built from argv0/name. Exit detection uses it to recognise Persona's own start wrapper (#21297).
+func (h *herdrHost) PaneForegroundArgv(ctx context.Context, pane host.PaneRef) ([][]string, error) {
+	t, err := h.target(ctx, pane.ID)
+	if err != nil {
+		return nil, err
+	}
+	procs, err := t.c.PaneForeground(ctx, t.id)
+	if err != nil {
+		return nil, err
+	}
+	argvs := make([][]string, 0, len(procs))
+	for _, p := range procs {
+		if len(p.Argv) > 0 {
+			argvs = append(argvs, p.Argv)
+			continue
+		}
+		name := p.Argv0
+		if name == "" {
+			name = p.Name
+		}
+		argvs = append(argvs, []string{name})
+	}
+	return argvs, nil
 }
 
 // PaneShellAtRest reports whether pane holds only an interactive shell at rest: every foreground process is a shell
@@ -419,15 +456,11 @@ func (h *herdrHost) serverVersion(ctx context.Context, pane host.PaneRef) string
 	return t.c.ServerVersion(ctx)
 }
 
-// has runs `herdr <args> --help` once: whether this herdr knows the command.
-func (h *herdrHost) has(cache *struct {
-	once sync.Once
-	ok   bool
-}, args ...string) bool {
-	cache.once.Do(func() {
+// has runs `herdr <args> --help` once per herdr binary path: whether this herdr knows the command.
+func (h *herdrHost) has(cache *herdrSupportCache, args ...string) bool {
+	return cache.getOrProbe(h.c.Bin, func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cache.ok = exec.CommandContext(ctx, h.c.Bin, append(args, "--help")...).Run() == nil
+		return exec.CommandContext(ctx, h.c.Bin, append(args, "--help")...).Run() == nil
 	})
-	return cache.ok
 }

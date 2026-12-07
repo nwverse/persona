@@ -14,7 +14,7 @@ import (
 // answer (the assistant's last words, after its last tool call) back. The rules (docs/extensions/channels.md "Message flow"):
 // the message is found by its client_msg_id (or a piece of its text, from older nodes); a message queued behind a
 // running turn waits for its own turn; a turn that leaves background work answers now and again when that work
-// reports back; a message sent while one waits on the same conversation is answered with it.
+// reports back. Messages with a shared reply destination can be answered together.
 
 // Run is one turn a channel waits on, kept by the hub so a restart still answers it.
 type Run struct {
@@ -37,8 +37,8 @@ type Run struct {
 	// when the node does not tie items to their send.
 	MsgIDs []string `json:"msg_ids,omitempty"`
 	Probe  string   `json:"probe,omitempty"`
-	// Head: before its MsgIDs it answers a message the conversation has no id for, the first thing after Base (the
-	// message that started the conversation, folded in: node assistant.send ties no client_msg_id to it).
+	// Head: it answers the first message after Base, before any MsgIDs. The message that started the conversation has
+	// no client_msg_id because it was sent through assistant.send.
 	Head    bool      `json:"head,omitempty"`
 	Started time.Time `json:"started"`
 	// Seen: the conversation was seen working since (until then a quiet one may just not have started).
@@ -58,6 +58,10 @@ type Run struct {
 	Again time.Time `json:"again,omitempty"`
 	// Recalled: the owner recalled the one message it answers (#5248); it ends as EndRecalled, with no answer.
 	Recalled bool `json:"recalled,omitempty"`
+	// FollowContinuations: the caller knows this run's turn stopped (for example on a transient model error or an
+	// external wait) and later untagged continuation or wake inputs in the conversation belong to it rather than
+	// starting a separate request.
+	FollowContinuations bool `json:"follow_continuations,omitempty"`
 }
 
 // WaitFrom is when the turn being waited on was asked for: the message, the latest hold, or the ask for an answer.
@@ -81,7 +85,7 @@ func (r *Run) AskAgain(last int, msgID, probe string, now time.Time) {
 // move down when a renumbered transcript ended before the previous Base.
 func (r *Run) AskAgainIn(last int, history string, renumbered bool, msgID, probe string, now time.Time) {
 	r.advanceBase(last, history, renumbered)
-	r.MsgIDs, r.Probe, r.Head, r.Seen, r.Again = []string{msgID}, probe, false, false, now
+	r.MsgIDs, r.Probe, r.Head, r.Seen, r.Again, r.FollowContinuations = []string{msgID}, probe, false, false, now, false
 }
 
 func (r *Run) advanceBase(last int, history string, renumbered bool) {
@@ -118,6 +122,81 @@ func Placeholder(text string) bool {
 type Folded struct {
 	ReplyTo string            `json:"reply_to,omitempty"`
 	Ext     map[string]string `json:"ext,omitempty"`
+}
+
+// PluginRunExt keeps the message's reply routing with the run, including across admission retries and restarts.
+func (m Message) PluginRunExt(v View) map[string]string {
+	ext := map[string]string{
+		"chat": m.Chat, "thread": m.Topic, "chat_kind": string(m.ChatKind.Known()),
+		"chat_id": strings.TrimSpace(m.ChatID), "topic_id": strings.TrimSpace(m.TopicID),
+	}
+	for key, value := range ext {
+		if value == "" {
+			delete(ext, key)
+		}
+	}
+	if v.Kind == KindMention {
+		ext["public"] = "1"
+	}
+	if v.Capabilities.Threads {
+		thread := strings.TrimSpace(m.Thread)
+		switch {
+		case thread != "":
+			ext["reply_scope"] = "thread:" + thread
+		case ext["chat_id"] != "" && ext["topic_id"] != "" && m.ChatKind.Known() != ChatKindDirect:
+			ext["reply_scope"] = "topic"
+		default:
+			ext["reply_scope"] = "message:" + m.ID
+		}
+	}
+	return ext
+}
+
+// PrivateReply reports whether a run whose routing is ext (PluginRunExt) answers the owner alone: a direct chat, or a
+// message that names no chat kind and no chat, topic or thread either, as a channel of private chats only sends (a
+// personal WeChat bot). A mention in someone else's chat, a group, a topic, and a chat of unknown kind that has a name
+// or an id are not: what the answer carries is seen by others there (#14462). docs/extensions/channels.md ("Writing a
+// channel extension") states this default for extensions: one whose messages can come from a group or a topic names it.
+func PrivateReply(ext map[string]string) bool {
+	if ext["public"] != "" {
+		return false
+	}
+	switch ChatKind(ext["chat_kind"]) {
+	case ChatKindDirect:
+		return true
+	case ChatKindGroup, ChatKindTopic:
+		return false
+	}
+	return ext["chat"] == "" && ext["chat_id"] == "" && ext["thread"] == "" && ext["topic_id"] == "" &&
+		(ext["reply_scope"] == "" || strings.HasPrefix(ext["reply_scope"], "message:"))
+}
+
+// TrimAnswer is an answer's text without the blank space around it, as strings.TrimSpace has it, except that a first
+// line indented as code (four columns, or a tab) keeps its indent: trimmed, indented code would read as text, and a
+// Markdown picture in it as one to send (#14462).
+func TrimAnswer(text string) string {
+	rest := text
+	for {
+		line, after, more := strings.Cut(rest, "\n")
+		if strings.TrimSpace(line) != "" || !more {
+			break
+		}
+		rest = after
+	}
+	if strings.HasPrefix(rest, "\t") || strings.HasPrefix(rest, "    ") {
+		return strings.TrimRight(rest, " \t\r\n")
+	}
+	return strings.TrimSpace(text)
+}
+
+// SharesReplyDestination reports whether the channel routing metadata allows one reply to cover both runs.
+func (r *Run) SharesReplyDestination(o *Run) bool {
+	for _, key := range [...]string{"chat", "thread", "chat_id", "topic_id", "reply_scope"} {
+		if r.Ext[key] != o.Ext[key] {
+			return false
+		}
+	}
+	return true
 }
 
 // How long a run waits, and on what.
@@ -295,6 +374,9 @@ type Reading struct {
 	Stopped string
 	// Words: the turn's items end in the assistant's words (else its last words may not be written yet).
 	Words bool
+	// Completed: the last answered turn's items end in the assistant's words and carry a closing turn_duration
+	// marker belonging to that turn, proving it finished cleanly before a subsequent restart or offline blip.
+	Completed bool
 	// Unrelated: an ordinary user turn followed a held run, rather than the background wake it was waiting for.
 	Unrelated bool
 }
@@ -361,6 +443,9 @@ func endOf(rd Reading, l Look) End {
 	case strings.HasPrefix(rd.Stopped, transcript.APIErrorPrefix) || l.Failed:
 		return EndError
 	case l.Offline:
+		if rd.Completed && strings.TrimSpace(rd.Answer) != "" {
+			return EndDone // the turn already completed and wrote its answer before the machine went offline/restarted
+		}
 		return EndOffline // cut off by its machine going offline, words or not
 	}
 	return EndDone
@@ -380,7 +465,7 @@ func (r *Run) HoldIn(last int, history string, renumbered bool, now time.Time) {
 		r.Started = now
 	}
 	r.HeldAt = now
-	r.MsgIDs, r.Probe, r.Head, r.Seen, r.Held, r.Folded, r.Again = nil, "", false, false, true, nil, time.Time{}
+	r.MsgIDs, r.Probe, r.Head, r.Seen, r.Held, r.Folded, r.Again, r.FollowContinuations = nil, "", false, false, true, nil, time.Time{}, false
 }
 
 // Find is where the run's message is in items: by its client_msg_id, else by its probe (holds says whether a user
@@ -400,8 +485,10 @@ func (r *Run) Find(items []proto.Item, holds func(proto.Item) bool) (int, bool) 
 	if holds == nil {
 		holds = func(it proto.Item) bool { return strings.Contains(it.Text, r.Probe) }
 	}
+	waitFrom := r.WaitFrom()
 	for i, it := range items {
-		if it.Role == "user" && it.Kind == proto.KindText && (len(r.MsgIDs) == 0 || it.ClientMsgID == "") && holds(it) {
+		if it.Role == "user" && it.Kind == proto.KindText && (len(r.MsgIDs) == 0 || it.ClientMsgID == "") &&
+			(it.TS.IsZero() || !it.TS.Before(waitFrom)) && holds(it) {
 			return i, true
 		}
 	}

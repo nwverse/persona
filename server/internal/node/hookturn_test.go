@@ -214,7 +214,7 @@ func TestHookAgentFindsClaudeAmongAncestors(t *testing.T) {
 
 func TestSameProcess(t *testing.T) {
 	self := os.Getpid()
-	if !sameProcess(self, "") || sameProcess(0, "") || sameProcess(999999, "") {
+	if !sameProcess(self, "") || sameProcess(0, "") || sameProcess(deadPID, "") {
 		t.Fatal("liveness by pid alone")
 	}
 	prefix := map[string]string{"linux": "linux:", "windows": "windows:"}[runtime.GOOS]
@@ -231,7 +231,7 @@ func TestSameProcess(t *testing.T) {
 	if sameProcess(self, start+"1") {
 		t.Fatal("a pid whose start differs was taken for the same process (pid reuse)")
 	}
-	if sameProcess(999999, prefix+"1") {
+	if sameProcess(deadPID, prefix+"1") {
 		t.Fatal("a process that does not exist")
 	}
 	if claudeFileStart("123") != prefix+"123" || claudeFileStart("") != "" {
@@ -279,8 +279,6 @@ func TestClaudeStatusFromHooks(t *testing.T) {
 		interrupt = `{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"},"uuid":"u2","timestamp":"{{T}}"}`
 	)
 	now := time.Now()
-	oldAlive := processAlive
-	t.Cleanup(func() { processAlive = oldAlive })
 
 	for i, tc := range []struct {
 		name   string
@@ -331,7 +329,7 @@ func TestClaudeStatusFromHooks(t *testing.T) {
 			if tc.turn != nil {
 				n.hooks.m = map[string]*hookTurn{id: tc.turn}
 			}
-			processAlive = func(pid int, start string) bool { return !tc.dead }
+			t.Cleanup(swapProcessAlive(func(pid int, start string) bool { return !tc.dead }))
 			a := host.Agent{Agent: "claude", AgentStatus: tc.host, RawTitle: tc.title}
 			if got := n.claudeStatus(id, a, now); got != tc.wantSt {
 				t.Fatalf("%s, want %s", got, tc.wantSt)

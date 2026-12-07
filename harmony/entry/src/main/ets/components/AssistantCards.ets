@@ -4,7 +4,17 @@ import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { Symbols } from '../design/Symbols';
 import { AgentDecisionQueue, AgentDecisionCard } from '../models/AgentDecisionQueue';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
+import { OutboundSenderPicker } from './OutboundSenderPicker';
 import { RuleSuggestionBar } from './RuleSuggestionBar';
+import { SecondOpinionPanel } from './SecondOpinionPanel';
+import {
+  decisionContentHash,
+  decisionInputFromRawAsk,
+  draftTasksFromRawPlanTasks,
+  planContentHash,
+  supportsSecondOpinion
+} from '../core/CrossModelReview';
+import type { SecondOpinionDraftTask } from '../core/CrossModelReview';
 import { util } from '@kit.ArkTS';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { nativeSheetInset } from '../platform/NativeInsets';
@@ -27,7 +37,17 @@ import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Motion } from '../design/Motion';
 import { MotionTokens } from '../core/MotionTokens';
+import { projectCarryoverTask } from '../core/PinnedProgressModel';
+import {
+  AcceptVerificationItem,
+  acceptAllItems,
+  acceptVerificationErrorKey,
+  isAcceptAllEligibleCount,
+  summarizeAcceptVerificationCounts,
+  VerificationCandidate
+} from '../core/AcceptVerifications';
 import { Haptics } from '../platform/Haptics';
+import { toastCenter } from '../models/ToastCenter';
 import { assistantBoardRows, assistantTrayRows, TaskTrayRow, TrayRequest } from '../models/AssistantTrays';
 import { ButtonStyles } from '../design/Controls';
 import { tr } from '../design/Strings';
@@ -84,6 +104,7 @@ export struct AssistantCards {
   @Event onOpenInbox: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onOpenCard: (itemId: string, kind: string) => void = (_itemId: string, _kind: string) => {};
   @Event onLink: (address: string) => void = (_address: string) => {};
+  @Event onScopedLink?: (address: string, manager: string) => void;
 
   @Local environment: NativeEnvironment = nativeEnvironment;
   @Local editorInset: number = 0;
@@ -397,6 +418,85 @@ export struct AssistantCards {
   private trayLabel(bucket: string): string { return tr(bucket === 'needs' ? 'chat_tray_needs' : bucket === 'done' ? 'done' : 'chat_tray_progress'); }
   private trayColor(bucket: string): ResourceColor { return bucket === 'needs' ? Colors.needs : bucket === 'done' ? Colors.positive : Colors.working; }
 
+  private acceptAllCandidates(): AcceptVerificationItem[] {
+    if (!this.model.mainId || this.feed.conversationId !== this.model.mainId) return [];
+    const candidates: VerificationCandidate[] = [];
+    for (const row of this.trayRows) {
+      if (row.bucket !== 'needs' || row.kind !== 'todo') continue;
+      const agents = Wire.rows(row.data, 'agents').filter((a: Record<string, Object>) =>
+        !Wire.text(a, 'released_at') && !Wire.text(a, 'dismissed_at')
+      );
+      const asks = this.requests.cards.filter((c: AgentDecisionCard) => {
+        if (interactionIsDelegated(c.request)) return false;
+        const raw = Wire.parse(c.request.raw);
+        if (Wire.text(Wire.object(raw, 'todo'), 'id') === row.id || Wire.text(raw, 'todo_id') === row.id) {
+          return true;
+        }
+        return agents.some((a: Record<string, Object>) =>
+          Wire.text(a, 'machine_id') === c.machine && Wire.text(a, 'session_id') === c.session
+        );
+      }).length;
+      candidates.push({ todo: row.data, asks: asks });
+    }
+    return acceptAllItems(candidates);
+  }
+
+  private promptAcceptAll(items: AcceptVerificationItem[]): void {
+    if (!this.active || !items.length || this.feed.acceptingVerifications) return;
+    Haptics.tap();
+    const count = items.length;
+    const scope = this.trayScope();
+    const titleKey = count === 1 ? 'accept_all_title_one' : 'accept_all_title_other';
+    this.getUIContext().showAlertDialog({
+      title: tr(titleKey).replace('{count}', String(count)),
+      message: tr('accept_all_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('accept_all_confirm'),
+        action: () => {
+          if (!this.active || this.trayScope() !== scope) return;
+          void this.executeAcceptAll(items);
+        }
+      }
+    });
+  }
+
+  private async executeAcceptAll(items: AcceptVerificationItem[]): Promise<void> {
+    const scope = this.trayScope();
+    try {
+      const reply = await this.feed.acceptVerifications(items);
+      if (!reply || !this.active || this.trayScope() !== scope) return;
+      const summary = summarizeAcceptVerificationCounts(
+        reply.accepted,
+        reply.handled,
+        reply.skipped,
+        reply.failed,
+        reply.detailCode || ''
+      );
+      if (summary.kind === 'success') {
+        Haptics.success();
+        toastCenter.success(tr(summary.messageKey).replace('{count}', String(summary.acceptedCount)));
+      } else if (summary.kind === 'partial') {
+        Haptics.warning();
+        toastCenter.info(
+          tr(summary.messageKey)
+            .replace('{count}', String(summary.acceptedCount))
+            .replace('{left}', String(summary.leftCount))
+        );
+      } else {
+        Haptics.error();
+        toastCenter.error(tr(summary.messageKey));
+      }
+    } catch (error) {
+      if (!this.active || this.trayScope() !== scope) return;
+      Haptics.error();
+      const rec = error as Object as Record<string, Object>;
+      const status = typeof rec['status'] === 'number' ? rec['status'] as number : 0;
+      const code = typeof rec['code'] === 'string' ? rec['code'] as string : '';
+      toastCenter.error(tr(acceptVerificationErrorKey(status, code)));
+    }
+  }
+
   private editorReady: boolean = false;
   private editorNodeId: string = 'assistant.editor.' + util.generateRandomUUID();
   @Monitor('environment.safeBottomPx') editorBoundaryChanged(): void { this.measureEditor(); }
@@ -450,6 +550,57 @@ export struct AssistantCards {
   }
   private planTasks(item: Record<string, Object>): Record<string, Object>[] { return Wire.rows(this.plan(item), 'tasks'); }
   private planState(item: Record<string, Object>): string { return Wire.text(this.plan(item), 'state', 'unknown'); }
+  private planCardDraftTasks(item: Record<string, Object>): SecondOpinionDraftTask[] {
+    return draftTasksFromRawPlanTasks(this.planTasks(item));
+  }
+  private planEditDraftTasks(): SecondOpinionDraftTask[] {
+    return this.feed.editTasks.map((task: PlanEditTask): SecondOpinionDraftTask => ({
+      title: task.title,
+      prompt: task.prompt,
+      machine: task.machine,
+      cwd: task.cwd,
+      launcher: task.launcher,
+      model: task.model,
+      effort: task.effort,
+      permission: task.permission,
+      readonly: task.readonly
+    }));
+  }
+  private todoHasNeedsUserDecision(todo: Record<string, Object>): boolean {
+    if (Wire.text(todo, 'done_at') || Wire.text(todo, 'cancelled_at')) return false;
+    const ask = Wire.object(todo, 'ask');
+    if (Object.keys(ask).length === 0) return false;
+    return Wire.text(ask, 'verdict') === 'needs_user' ||
+      !!Wire.text(ask, 'question') ||
+      !!Wire.text(ask, 'headline');
+  }
+  private decisionHashFor(todoId: string, title: string, ask: Record<string, Object>, fallbackAskedAt: string = ''): string {
+    return decisionContentHash(decisionInputFromRawAsk(todoId, title, ask, fallbackAskedAt));
+  }
+  private reviewDecisionTodoId(item: Record<string, Object>): string {
+    return Wire.text(this.itemBody(item), 'todo_id') || Wire.text(item, 'ref');
+  }
+  private reviewHasTodoAsk(item: Record<string, Object>): boolean {
+    const todoId = this.reviewDecisionTodoId(item);
+    if (!todoId) return false;
+    return Object.keys(Wire.object(this.feed.todo(todoId), 'ask')).length > 0;
+  }
+  private reviewDecisionAsk(item: Record<string, Object>): Record<string, Object> {
+    const todoId = this.reviewDecisionTodoId(item);
+    const todo = todoId ? this.feed.todo(todoId) : Wire.payload([], []);
+    const ask = Wire.object(todo, 'ask');
+    return Object.keys(ask).length > 0 ? ask : Wire.payload([], []);
+  }
+  private reviewDecisionTitle(item: Record<string, Object>): string {
+    const todoId = this.reviewDecisionTodoId(item);
+    const todo = todoId ? this.feed.todo(todoId) : Wire.payload([], []);
+    return Wire.text(todo, 'title') || Wire.text(this.itemBody(item), 'title');
+  }
+  private reviewDecisionManager(item: Record<string, Object>): string {
+    const todoId = this.reviewDecisionTodoId(item);
+    const todo = todoId ? this.feed.todo(todoId) : Wire.payload([], []);
+    return Wire.text(todo, 'manager') || this.feed.owner;
+  }
   private planSummaryTitle(item: Record<string, Object>): string {
     const tasks = this.planTasks(item);
     return tasks.length > 0 ? Wire.text(tasks[0], 'title', tr('assistant_feed_plan_unavailable')) : tr('assistant_feed_plan_unavailable');
@@ -629,6 +780,19 @@ export struct AssistantCards {
               cardKey: 'plan|' + this.planId(item),
               manager: this.feed.owner,
               onSettled: () => { this.feed.refreshPlan(this.planId(item)); }
+            })
+          }
+          if (supportsSecondOpinion(this.model.features) && this.planId(item)) {
+            SecondOpinionPanel({
+              model: this.model,
+              kind: 'plan',
+              planId: this.planId(item),
+              planTasks: this.planCardDraftTasks(item),
+              sendDraftTasks: false,
+              currentHash: planContentHash(this.planId(item), this.planCardDraftTasks(item)),
+              manager: this.feed.owner,
+              readOnly: !this.active || !this.model.canApprove(),
+              idPrefix: 'assistant.plan.second_opinion.' + this.planId(item)
             })
           }
         }
@@ -851,6 +1015,27 @@ export struct AssistantCards {
         .onClick(() => { Haptics.tap(); this.activateTray(entry); })
       if (entry.kind==='todo' && entry.status==='failed' && entry.resource) TaskTrayStartActions({model:this.model,feed:this.feed,row:entry.resource!,
         visible:():boolean=>this.trayOpen && this.active && this.trayScope()===this.trayOwner})
+      if (entry.kind === 'todo' && this.todoHasNeedsUserDecision(entry.data) && supportsSecondOpinion(this.model.features)) {
+        Column() {
+          SecondOpinionPanel({
+            model: this.model,
+            kind: 'decision',
+            todoId: entry.id,
+            decisionTitle: entry.title || Wire.text(entry.data, 'title'),
+            decisionAsk: Wire.object(entry.data, 'ask'),
+            askedAt: Wire.text(Wire.object(entry.data, 'ask'), 'asked_at'),
+            currentHash: this.decisionHashFor(
+              entry.id,
+              entry.title || Wire.text(entry.data, 'title'),
+              Wire.object(entry.data, 'ask'),
+              Wire.text(Wire.object(entry.data, 'ask'), 'asked_at')
+            ),
+            manager: Wire.text(entry.data, 'manager') || this.feed.owner,
+            readOnly: !this.active || !this.model.canApprove(),
+            idPrefix: 'assistant.tray.second_opinion.' + entry.id
+          })
+        }.width('100%').padding({ left: 12, right: 12, bottom: 6 })
+      }
       if (this.expandedEntry===entry.key() && entry.kind==='message') this.message(entry.data)
       if (this.expandedEntry===entry.key() && entry.kind==='plan') this.planCard(entry.data,this.pinnedTrayPlan?.id===entry.id)
     }.width('100%').alignItems(HorizontalAlign.Start)
@@ -976,13 +1161,43 @@ export struct AssistantCards {
   }
   @Builder trayList() {
     Column() {
-      Row({space:8}) {
+      Flex({
+        wrap: FlexWrap.Wrap,
+        alignItems: ItemAlign.Center,
+        alignContent: FlexAlign.Center,
+        space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) }
+      }) {
         Text(this.trayLabel(this.trayBucket))
           .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontWeight(FontWeight.Medium)
-          .fontColor(Colors.secondary).layoutWeight(1)
+          .fontColor(Colors.secondary)
+          .flexGrow(1)
+          .flexShrink(1)
+        if (this.trayBucket === 'needs' && isAcceptAllEligibleCount(this.acceptAllCandidates().length)) {
+          Button({ type: ButtonType.Capsule }) {
+            if (this.feed.acceptingVerifications) {
+              LoadingProgress().width(16).height(16).color(Colors.onAction)
+            } else {
+              Text(tr('accept_all_button').replace('{count}', String(this.acceptAllCandidates().length)))
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.onAction)
+                .maxLines(1)
+            }
+          }
+            .constraintSize({ minHeight: 32 })
+            .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
+            .padding({ left: 10, right: 10 })
+            .backgroundColor(Colors.action)
+            .enabled(!this.feed.acceptingVerifications && this.model.connected)
+            .onClick(() => { this.promptAcceptAll(this.acceptAllCandidates()); })
+            .id('tray-accept-all')
+        }
         Button({type:ButtonType.Normal}) {
           Text(tr('all'))
             .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
@@ -1039,6 +1254,7 @@ export struct AssistantCards {
     const below = this.actionBarHeight + Tokens.page + 2 * Tokens.fine;
     const free = Math.max(44,this.mainDockSpace-below-Tokens.gap-(Tokens.gap+1));
     if (this.dockRoom < 680) {
+      if (this.environment && this.environment.fontScale >= 1.30) return free;
       return Math.min(free, Math.min(Math.round(this.dockRoom * 0.44), Math.max(180, free - 156)));
     }
     return Math.min(free,Math.max(this.dockRoom/2,free-72));
@@ -1049,7 +1265,7 @@ export struct AssistantCards {
     const rest=Math.max(0,this.composerHeight)+this.actionBarHeight+20+Tokens.gap*3;
     const free=Math.max(44,this.dockRoom-rest-Tokens.gap-1);
     const compactCap = this.dockRoom < 680
-      ? Math.min(Math.round(this.dockRoom * 0.44), Math.max(180, free - 156))
+      ? ((this.environment && this.environment.fontScale >= 1.30) ? free : Math.min(Math.round(this.dockRoom * 0.44), Math.max(180, free - 156)))
       : Math.max(this.dockRoom / 2, free - 72);
     const fallback=this.environment.keyboardHeightPx>0 ? free : Math.min(free,compactCap);
     if (this.environment.keyboardHeightPx>0) return fallback;
@@ -1135,7 +1351,12 @@ export struct AssistantCards {
         heightLimit:this.dockCardLimit,admission:this.decisionAdmission(request),
         onDockFold:() => this.decisionPager?.fold(this.decisionIds), onLater:() => this.decisionPager?.fold(this.decisionIds),
         onViewTask:() => { if (row) this.openQuestionSource(row,scope); },
-        onLink:(address:string) => { if (this.decisionVisible(request,scope)) this.onLink(address); }})
+        onLink:(address:string) => { if (this.decisionVisible(request,scope)) this.onLink(address); },
+        onScopedLink:(address:string, manager:string) => {
+          if (!this.decisionVisible(request,scope)) return;
+          if (this.onScopedLink) this.onScopedLink(address, manager || row?.card?.manager || this.feed.owner);
+          else this.onLink(address);
+        }})
     }.width('100%').id('chat.tasks.question.'+request.id)
       .onAreaChange((_before:Area,area:Area):void => {
         const h=Number(area.height)+(this.decisionIds.length>1 ? this.pagerHeight+4 : 0);
@@ -1522,6 +1743,29 @@ export struct AssistantCards {
             .fontColor($r('sys.color.font_secondary'))
         }.width('100%')
       }, (_check: Record<string, Object>, index: number) => String(index))
+      if (Wire.text(this.itemBody(item), 'verdict') === 'needs_user' &&
+        supportsSecondOpinion(this.model.features) &&
+        this.reviewDecisionTodoId(item)) {
+        SecondOpinionPanel({
+          model: this.model,
+          kind: 'decision',
+          todoId: this.reviewDecisionTodoId(item),
+          decisionTitle: this.reviewDecisionTitle(item),
+          decisionAsk: this.reviewDecisionAsk(item),
+          askedAt: this.reviewHasTodoAsk(item) ? Wire.text(this.reviewDecisionAsk(item), 'asked_at') : '',
+          currentHash: this.reviewHasTodoAsk(item)
+            ? this.decisionHashFor(
+                this.reviewDecisionTodoId(item),
+                this.reviewDecisionTitle(item),
+                this.reviewDecisionAsk(item),
+                Wire.text(this.reviewDecisionAsk(item), 'asked_at')
+              )
+            : '',
+          manager: this.reviewDecisionManager(item),
+          readOnly: !this.active || !this.model.canApprove(),
+          idPrefix: 'assistant.review.second_opinion.' + this.reviewDecisionTodoId(item)
+        })
+      }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
       .backgroundColor($r('sys.color.comp_background_tertiary'))
   }
@@ -1592,6 +1836,18 @@ export struct AssistantCards {
           .onChange((value: string) => this.feed.setMessageDraft(this.messageId(item), value)).id('assistant-feed.draft.' + this.messageId(item))
       }
       if (this.messageState(item) === 'open') {
+        if (this.feed.messageSenderState(item).hasOptions || this.feed.messageSenderState(item).loading || this.feed.messageSenderState(item).loadFailed) {
+          OutboundSenderPicker({
+            state: this.feed.messageSenderState(item),
+            forApproval: false,
+            disabled: this.feed.busyKeys.includes('message:' + this.messageId(item)),
+            compact: this.environment.isCompactSlab,
+            canRetry: true,
+            identityPrefix: 'assistant.message.sender.' + this.messageId(item),
+            onSelect: (key: string) => this.feed.selectMessageSender(this.messageId(item), key),
+            onRetry: () => { void this.feed.loadMessageSenders(item, true); }
+          })
+        }
         Row({ space: Tokens.gap }) {
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_feed_send')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_feed_send', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('assistant_feed_send')).bindTips(tr('assistant_feed_send')).enabled(this.feed.messageCanSend(item)).onClick(() => this.confirmSend(item))
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_feed_dismiss')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_feed_dismiss', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('assistant_feed_dismiss')).bindTips(tr('assistant_feed_dismiss')).enabled(this.feed.messageCanDismiss(item))
@@ -1626,8 +1882,11 @@ export struct AssistantCards {
 
   private confirmSend(item: Record<string, Object>): void {
     const id = Wire.text(item, 'id'), body = Wire.object(item, 'body'), draft = this.feed.messageDraft(item);
+    const senderState = this.feed.messageSenderState(item);
+    if (!this.feed.messageCanSend(item) || !senderState.canSend) return;
+    const senderLine = senderState.effectiveSelected ? tr('outbound_send_as') + ': ' + senderState.effectiveSelected.label : '';
     const destination = [Wire.text(body, 'source'), Wire.text(body, 'sender'), Wire.text(body, 'chat')].filter((value: string) => !!value).join(' · ');
-    const details = [destination, Wire.text(body, 'text'), draft].filter((value: string) => !!value).join('\n\n');
+    const details = [destination, senderLine, Wire.text(body, 'text'), draft].filter((value: string) => !!value).join('\n\n');
     this.getUIContext().showAlertDialog({ title: tr('assistant_feed_confirm_send'), message: details,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('assistant_feed_send'), action: () => this.feed.sendMessage(id, draft) } });
@@ -1660,11 +1919,120 @@ export struct AssistantCards {
       .backgroundColor($r('sys.color.comp_background_tertiary'))
   }
 
+  private carryoverTodos(): readonly Record<string, Object>[] {
+    return this.feed.directoryTodos.length > 0 ? this.feed.directoryTodos : this.feed.todos;
+  }
+
+  @Builder taskCarryover(item: Record<string, Object>) {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Row({ space: Tokens.spaceS }) {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph($r('sys.symbol.arrowshape_turn_up_right'))
+            .fontSize('14vp')
+            .fontColor([Colors.secondary])
+            .accessibilityLevel('no')
+        }
+        .width(28)
+        .height(28)
+        .backgroundColor(Colors.control)
+        .borderRadius(Tokens.radiusControl)
+
+        Column({ space: 2 }) {
+          Text(projectCarryoverTask(item, this.carryoverTodos()).title || tr('carryover_handover_title'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: Tokens.spaceXs }) {
+            Text(tr('carryover_handover_title'))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.tertiary)
+              .maxLines(1)
+            Text('·')
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.tertiary)
+            Text(tr(
+              projectCarryoverTask(item, this.carryoverTodos()).status === 'done'
+                ? 'carryover_handover_status_done'
+                : projectCarryoverTask(item, this.carryoverTodos()).status === 'failed'
+                  ? 'carryover_handover_status_failed'
+                  : projectCarryoverTask(item, this.carryoverTodos()).status === 'needs_you'
+                    ? 'carryover_handover_status_waiting'
+                    : projectCarryoverTask(item, this.carryoverTodos()).status === 'working'
+                      ? 'carryover_handover_status_running'
+                      : 'carryover_handover_status_starting'
+            ))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(
+                projectCarryoverTask(item, this.carryoverTodos()).status === 'failed'
+                  ? Colors.danger
+                  : projectCarryoverTask(item, this.carryoverTodos()).status === 'needs_you'
+                    ? Colors.needs
+                    : Colors.secondary
+              )
+              .maxLines(1)
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        SymbolGlyph($r('sys.symbol.arrow_up_right'))
+          .fontSize('13vp')
+          .fontColor([Colors.secondary])
+          .accessibilityLevel('no')
+      }
+      .width('100%')
+      .padding(Tokens.inset)
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding(0)
+    .backgroundColor(Colors.surface)
+    .borderRadius(Tokens.radiusCard)
+    .border({
+      width: PhoneStyle.surfaceEdgeWidth(0.5),
+      color: PhoneStyle.cardBorder(this.environment.dark),
+      radius: Tokens.radiusCard
+    })
+    .constraintSize({ minHeight: Tokens.touch })
+    .enabled(!!projectCarryoverTask(item, this.carryoverTodos()).todoId)
+    .accessibilityText(
+      (projectCarryoverTask(item, this.carryoverTodos()).title || tr('carryover_handover_title')) + ' · ' + tr('carryover_handover_title')
+    )
+    .onClick(() => {
+      const summary = projectCarryoverTask(item, this.carryoverTodos());
+      if (summary.machineId && summary.sessionId) {
+        const listed = this.model.sessions.find((row: ResourceRow) =>
+          row.machine === summary.machineId && (row.session || row.id) === summary.sessionId
+        );
+        if (listed) {
+          this.onOpenSession(listed);
+          return;
+        }
+      }
+      if (summary.todoId) {
+        const todoRow = this.feed.openTodo(summary.todoId);
+        if (todoRow) this.onOpenTodo(todoRow);
+      }
+    })
+    .id('assistant.carryover.task.' + Wire.text(item, 'id'))
+  }
+
   @Builder activity(item: Record<string, Object>) {
     if (Wire.text(item, 'kind') === 'view') AssistantViewCard({ model: this.model, feed: this.feed, item: item, cardKey: this.cardKey(item), active: this.active, onLink: (address: string) => this.onLink(address), onOpenResource: (address: string) => this.openCardResource(address) })
+    else if (Wire.text(item, 'kind') === 'task') this.taskCarryover(item)
     else if (Wire.text(item, 'kind') === 'plan') { if (this.detailOnly) this.planCard(item); else this.planSummary(item) }
     else if (Wire.text(item, 'kind') === 'receipt') { if (this.detailOnly) this.receipt(item); else this.receiptSummary(item) }
-    else if (Wire.text(item,'kind')==='brief') AssistantBriefCard({model:this.model,feed:this.feed,item:item,active:this.active,onOpenTriage:() => this.onOpenTriage(),onOpen:(row:ResourceRow) => this.onOpenResource(row)})
+    else if (Wire.text(item,'kind')==='brief') AssistantBriefCard({model:this.model,feed:this.feed,item:item,active:this.active,onOpenTriage:() => this.onOpenTriage(),onOpen:(row:ResourceRow) => this.onOpenResource(row),onLink:(address:string) => { if (address.startsWith('persona://') && assistantCardResource(address, this.model.profile.id, this.feed.owner, this.model.sessions.concat(this.model.conversations))) this.openCardResource(address); else if (this.onScopedLink) this.onScopedLink(address, this.feed.owner); else this.onLink(address); }})
     else if (Wire.text(item, 'kind') === 'answered') this.answered(item)
     else if (Wire.text(item, 'kind') === 'review') this.review(item)
     else if (Wire.text(item, 'kind') === 'routed') this.routed(item)
@@ -1738,6 +2106,19 @@ export struct AssistantCards {
         Column({ space: Tokens.section }) {
           ForEach(this.feed.editTasks, (task: PlanEditTask, index: number) => this.editTask(task, index, this.planEditMachineIds()),
             (_task: PlanEditTask, index: number) => String(index))
+          if (supportsSecondOpinion(this.model.features) && this.feed.editingPlanId) {
+            SecondOpinionPanel({
+              model: this.model,
+              kind: 'plan',
+              planId: this.feed.editingPlanId,
+              planTasks: this.planEditDraftTasks(),
+              sendDraftTasks: true,
+              currentHash: planContentHash(this.feed.editingPlanId, this.planEditDraftTasks()),
+              manager: this.feed.owner,
+              readOnly: !this.active || !this.model.canApprove(),
+              idPrefix: 'assistant.plan_editor.second_opinion.' + this.feed.editingPlanId
+            })
+          }
         }.width('100%').alignItems(HorizontalAlign.Start)
       }.layoutWeight(1).width('100%').align(Alignment.TopStart)
       if (this.feed.error) Text(tr(this.feed.error))

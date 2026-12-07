@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -209,7 +211,40 @@ func (n *Node) superviseRound(ctx context.Context, r *roundResult, id string, p 
 // init (readAssistant). A round goes in as before then (superviseRound), and so does a message that needs every tool
 // (assistantSend).
 func (p *assistantProc) workingLocked() bool {
-	return p.busy || len(p.tasks) > 0 || p.compacting || p.manual || slices.ContainsFunc(p.written, p.holdsLocked)
+	if p.busy || len(p.tasks) > 0 || p.compacting || p.manual || slices.ContainsFunc(p.written, p.holdsLocked) {
+		return true
+	}
+	if p.cx != nil {
+		p.cx.mu.Lock()
+		cxBusy := p.cx.turnID != "" || len(p.cx.asks) > 0
+		p.cx.mu.Unlock()
+		return cxBusy
+	}
+	return false
+}
+
+// workWord says, for a log line, what keeps p working (workingLocked): its turn, its background tasks, a compaction or
+// a message Claude Code holds.
+func (p *assistantProc) workWord() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var parts []string
+	if p.busy {
+		parts = append(parts, "a turn")
+	}
+	if len(p.tasks) > 0 {
+		parts = append(parts, strconv.Itoa(len(p.tasks))+" background task(s)")
+	}
+	if p.compacting || p.manual {
+		parts = append(parts, "a compaction")
+	}
+	if slices.ContainsFunc(p.written, p.holdsLocked) {
+		parts = append(parts, "a held message")
+	}
+	if len(parts) == 0 {
+		return "nothing now"
+	}
+	return strings.Join(parts, ", ")
 }
 
 // holdsLocked: Claude Code may hold message w, written to p (p.mu held): it said it queued it, or says what became of
@@ -332,7 +367,11 @@ func (n *Node) roundSettled(p *assistantProc) {
 		n.mu.Unlock()
 		if current && n.stopSettled(context.Background(), p) {
 			n.rememberTasks(p.id, nil) // settled: no background task
-			n.logf("assistant %s: the supervision round's process that took a message needing every tool settled: let go, the next message starts with every tool", short(p.id))
+			if p.round {
+				n.logf("assistant %s: the supervision round's process that took a message needing every tool settled: let go, the next message starts with every tool", short(p.id))
+			} else {
+				n.logf("assistant %s: the process with a revised supervision policy settled: let go, the next message starts with the updated policy", short(p.id))
+			}
 		}
 		unlock()
 	}
@@ -450,6 +489,7 @@ func (n *Node) stopAwaited(id string) bool {
 		return false
 	}
 	p.awaitStopped = true
+	p.forgetTaskInventoryLocked()
 	p.stop()
 	return true
 }
@@ -604,6 +644,7 @@ func (n *Node) noteRoundFork(forkID, baseID string) {
 				OriginKnown:             st.OriginKnown,
 				ConfigDir:               st.ConfigDir,
 				SupervisionInstructions: st.SupervisionInstructions,
+				SupervisionRole:         st.SupervisionRole,
 				FollowsSetting:          st.FollowsSetting,
 				AppMode:                 st.AppMode,
 				AppModeExplicit:         st.AppModeExplicit,

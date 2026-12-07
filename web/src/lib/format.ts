@@ -2,7 +2,7 @@ import { parseAgentPhase, type AgentPhase, type AgentView } from "./agent-view-w
 import { inferAgentView } from "./legacy-agent-view";
 import type { AgentState, StatusMarkState, Interaction, Session, SessionCapabilities } from "./types";
 import { formatDate, formatRelative, t } from "../i18n";
-import { normalizeTraeCliName, sessionAgentName } from "./agent-kind";
+import { agentId, normalizeTraeCliName, sessionAgent, sessionAgentName } from "./agent-kind";
 import { usageLimitLabel } from "./usage-limit";
 import { workLine } from "./work";
 import { closeoutLine, closeoutSuffix, shownCloseout } from "./closeout";
@@ -18,13 +18,25 @@ export function sessionCan(s: Session | undefined, operation: keyof SessionCapab
   return s.capabilities?.[operation] === true;
 }
 
-/** Rename (#6294): the node's `capabilities.rename` where it says (a runtime's session, which has no terminal), else as
- *  before: a row that can send and is the user's own Agent or a Persona conversation (no other source). */
-export function sessionCanRename(s: Session | undefined): boolean {
+export function sessionHasRenameTab(s: Pick<Session, "assistant" | "slot_id" | "tab_id">): boolean {
+  return !s.assistant && Boolean(s.slot_id || s.tab_id);
+}
+
+/** Whether the session's own title can be changed. Terminal agents need a supported CLI rename command. */
+export function sessionHasRenameTitle(s: Session | undefined): boolean {
   if (!s) return false;
+  if (s.assistant) return true;
+  if (s.source_kind === "runtime") return s.capabilities?.rename === true;
+  const agent = agentId(sessionAgent(s).agent);
+  return agent === "claude" || agent === "codex";
+}
+
+/** Respect the node's rename capability when present and offer the action only if there's a name to edit. */
+export function sessionCanRename(s: Session | undefined): boolean {
+  if (!s || !(sessionHasRenameTab(s) || sessionHasRenameTitle(s))) return false;
   const said = s.capabilities?.rename;
   if (typeof said === "boolean") return said;
-  return sessionCan(s, "send") && (Boolean(s.assistant) || !s.source_kind);
+  return (s.assistant || !s.source_kind) && sessionCan(s, "send");
 }
 
 /** A stopped Agent (#4754, docs/integrations/engines.md "Agents run in a terminal"): an Agent of a terminal engine that is
@@ -237,7 +249,7 @@ type SessionNameFields = Pick<Session, "title" | "cwd" | "assistant" | "slot_nam
 
 export function herdrTabName(s: SessionNameFields): string {
   const kind = s.space_kind || s.host;
-  if (s.assistant || !(s.slot_id || s.tab_id) || (kind && kind !== "herdr" && kind !== "herdr-core")) return "";
+  if (!sessionHasRenameTab(s) || (kind && kind !== "herdr" && kind !== "herdr-core")) return "";
   return s.slot_name?.trim() || "";
 }
 
@@ -356,6 +368,58 @@ export function shortTime(iso?: string, now = new Date()): string {
   if (now.getTime() - d.getTime() < 6 * 86400_000) return formatDate(d, { weekday: "short" });
   if (d.getFullYear() === now.getFullYear()) return formatDate(d, { month: "short", day: "numeric" });
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** How a past moment is written by the one time rule (docs/design/DESIGN_SYSTEM.md "5.8 Times", #23234), before
+ *  words: within today (the local calendar day) "just now" under 45 seconds, else whole minutes, else whole hours
+ *  (each rounded to the nearest, a unit stepping up once it reaches the next, hours stopping at 23); before today its
+ *  date, with the year when that is another year. A moment ahead of now (another computer's clock) is "just now". Days
+ *  split by the calendar, not by 24 hours: yesterday afternoon and yesterday early morning read the same date. Future
+ *  moments (deadlines, next runs) and durations are not this rule's. The cases are spec/fixtures/time-rule/cases.json. */
+export type WhenForm =
+  | { form: "just_now" }
+  | { form: "minutes" | "hours"; count: number }
+  | { form: "date"; showsYear: boolean };
+
+export function whenForm(at: number, now: number): WhenForm {
+  const s = (now - at) / 1000;
+  if (s < 45) return { form: "just_now" };
+  const a = new Date(at);
+  const n = new Date(now);
+  if (a.toDateString() !== n.toDateString()) return { form: "date", showsYear: a.getFullYear() !== n.getFullYear() };
+  const minutes = Math.round(s / 60);
+  if (minutes < 60) return { form: "minutes", count: minutes };
+  return { form: "hours", count: Math.min(23, Math.round(s / 3600)) };
+}
+
+/** A past moment in words by the one time rule (whenForm): "Just now", "18 minutes ago", "3 hours ago", "Dec 4",
+ *  "Dec 30, 2025". "" when there is no valid time (including Go's zero time "0001-01-01T00:00:00Z" and the Unix epoch
+ *  sentinel). The exact time goes in its hover text and spoken label (whenExact). */
+function validWhenMs(iso?: string): number {
+  const at = iso ? Date.parse(iso) : NaN;
+  return Number.isFinite(at) && at >= 86_400_000 ? at : NaN;
+}
+
+export function when(iso?: string, now = Date.now()): string {
+  const at = validWhenMs(iso);
+  if (!Number.isFinite(at)) return "";
+  const w = whenForm(at, now);
+  switch (w.form) {
+    case "just_now":
+      return t("lib-format.just_now");
+    case "minutes":
+      return t("lib-format.minutes_ago", { count: w.count });
+    case "hours":
+      return t("lib-format.hours_ago", { count: w.count });
+    case "date":
+      return formatDate(at, w.showsYear ? { year: "numeric", month: "short", day: "numeric" } : { month: "short", day: "numeric" });
+  }
+}
+
+/** The exact moment behind `when`, for its hover text and spoken label: "Dec 4, 2026, 14:41". */
+export function whenExact(iso?: string): string {
+  const at = validWhenMs(iso);
+  return Number.isFinite(at) ? formatDate(at, { dateStyle: "medium", timeStyle: "short" }) : "";
 }
 
 /** "512 B", "1.5 KB", "250 MB". The unit and the decimal follow the figure as it is shown, after rounding, as the

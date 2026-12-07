@@ -70,10 +70,15 @@ type meetingFixture struct {
 
 func newMeetingFixture(t *testing.T) *meetingFixture {
 	t.Helper()
+	return newMeetingFixtureWithOpts(t, Options{})
+}
+
+func newMeetingFixtureWithOpts(t *testing.T, opts Options) *meetingFixture {
+	t.Helper()
 	needsRecordingModule(t)
 	f := newFakeHub().withMachine()
 	// Background answers may log after a test returns: they log nowhere.
-	s := kbServiceOn(t, f, newKBStore(), t.TempDir(), func(string, ...any) {})
+	s := kbServiceOnOpts(t, f, newKBStore(), t.TempDir(), func(string, ...any) {}, opts)
 	applyShortRec(t, s)
 	setSettings(t, s, func(v *Settings) { v.Main = "c-main" })
 	model := &meetingModelFake{reply: `{"question":"","answer":"We kept the cap.","sources":[]}`}
@@ -256,14 +261,14 @@ func dayLines(base, revision int64) map[string]any {
 // setEvening sets the evening routine's time (enabled or not, it is the recap time's).
 func setEvening(t *testing.T, s *Service, at string, enabled bool) {
 	t.Helper()
-	sc, err := s.lockedSchedule(context.Background())
+	sc, err := s.schedule().LockedSchedule(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sc.mu.Unlock()
-	for i := range sc.tasks {
-		if sc.tasks[i].ID == "evening" {
-			sc.tasks[i].Time, sc.tasks[i].Enabled = at, enabled
+	defer sc.Mu.Unlock()
+	for i := range sc.Tasks {
+		if sc.Tasks[i].ID == "evening" {
+			sc.Tasks[i].Time, sc.Tasks[i].Enabled = at, enabled
 			return
 		}
 	}
@@ -349,7 +354,12 @@ type roomFixture struct {
 
 func newRoomFixture(t *testing.T) *roomFixture {
 	t.Helper()
-	m := newMeetingFixture(t)
+	return newRoomFixtureWithOpts(t, Options{})
+}
+
+func newRoomFixtureWithOpts(t *testing.T, opts Options) *roomFixture {
+	t.Helper()
+	m := newMeetingFixtureWithOpts(t, opts)
 	r := &roomFixture{meetingFixture: m}
 	// The feeder's looks wait for the test (look): each timer it sets is kept, never run by itself.
 	recAfter(m.s, func(_ time.Duration, fn func()) func() bool {

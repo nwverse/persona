@@ -23,18 +23,23 @@ var agyRunLsof = func(ctx context.Context, args ...string) ([]byte, int, error) 
 }
 
 func agyPresenceLocks(ctx context.Context, pid int) string {
-	out, code, err := agyRunLsof(ctx, "-p", strconv.Itoa(pid), "-Fn")
-	if err != nil || code != 0 {
-		return ""
-	}
+	files, _ := agyOpenFiles(ctx, pid)
+	return agyPresenceConversation(files)
+}
 
+// agyOpenFiles are the paths pid has open, from lsof; false when lsof cannot tell (it exits 1 for a process gone too).
+func agyOpenFiles(ctx context.Context, pid int) ([]string, bool) {
+	out, code, err := agyRunLsof(ctx, "-n", "-P", "-p", strconv.Itoa(pid), "-Fn")
+	if err != nil || code != 0 {
+		return nil, false
+	}
 	var files []string
 	for line := range strings.SplitSeq(string(out), "\n") {
 		if path, ok := strings.CutPrefix(line, "n"); ok {
 			files = append(files, path)
 		}
 	}
-	return agyPresenceConversation(files)
+	return files, true
 }
 
 // agyPresenceLockState tests presence/<conversation>.lock without taking flock (#14561). macOS keeps flock and fcntl
@@ -60,4 +65,13 @@ func agyPresenceLockState(path string) agyLockState {
 		return agyLockFree
 	}
 	return agyLockHeld
+}
+
+// agyPresenceLockStates is agyPresenceLockState for each of paths: F_GETLK asks one file at a time.
+func agyPresenceLockStates(paths []string) []agyLockState {
+	states := make([]agyLockState, len(paths))
+	for i, path := range paths {
+		states[i] = agyPresenceLockState(path)
+	}
+	return states
 }

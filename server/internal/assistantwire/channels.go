@@ -150,6 +150,9 @@ const (
 	// FeishuSave: {message_id, key, kind, name, machine_id} → {path}: a file (or a large image) of a message saved on
 	// a machine (its temp directory, like the apps' uploads), at most 50 MB.
 	FeishuSave = "feishu.save"
+	// FeishuUploadImage: {data, name?} → {image_key}: uploads a PNG/JPEG/WebP/GIF image (<= 5 MiB) to Feishu's
+	// message image store so a Card JSON 2.0 img component can reference it.
+	FeishuUploadImage = "feishu.upload_image"
 	// FeishuUserName: {open_id} → {name}: a user's name (the Chinese for "someone" when it can't be read; the owner's falls back to hub.json's).
 	FeishuUserName = "feishu.user_name"
 	// FeishuConfigure: {enabled?, features?: {id: on}} → {}: the bot switched, its feature switches changed (only
@@ -465,6 +468,9 @@ type FeishuFeatures struct {
 	// the Feishu bot DM (coalesced into a digest card). Off by default: pushes still deliver notify_user, reminders,
 	// failed/blocked/needs-reply agent cards, and scheduled mirrors without flooding the chat with routine completions.
 	AgentDone bool `json:"agent_done"`
+	// Meetings: allow the Feishu bot to accept meeting invitations from the paired owner and hand them to the
+	// meeting service. Off by default, and for settings saved before it.
+	Meetings bool `json:"meetings"`
 }
 
 // FeishuStatus is feishu.status's answer.
@@ -537,10 +543,15 @@ type InteractionEnded struct {
 }
 
 // SessionItems is session.items's params.
+// For EventInlineViewPage, History, SettledCount, and HasNewer carry page-level turn-boundary context
+// computed by the hub from the full unfiltered node page before extracting candidate assistant cards.
 type SessionItems struct {
-	MachineID string       `json:"machine_id"`
-	SessionID string       `json:"session_id"`
-	Items     []proto.Item `json:"items"`
+	MachineID    string       `json:"machine_id"`
+	SessionID    string       `json:"session_id"`
+	Items        []proto.Item `json:"items"`
+	History      string       `json:"history,omitempty"`
+	SettledCount int          `json:"settled_count,omitempty"`
+	HasNewer     bool         `json:"has_newer,omitempty"`
 }
 
 // SessionDelta is session.delta's params: the text the conversation is writing now.

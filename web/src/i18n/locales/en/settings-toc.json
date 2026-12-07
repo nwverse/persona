@@ -7,9 +7,10 @@
   "assistant_meetings_recordings": "Meetings & recordings",
   "assistant_memory_repos": "Memory & repositories",
   "hub_updates": "Version & updates",
-  "hub_recovery_mirrors": "Recovery & mirrors",
+  "hub_recovery_mirrors": "Data recovery",
   "general_basics": "Basics & navigation",
   "general_features": "Features & translation",
   "general_hub_about": "Hubs & about",
-  "agents_general": "Display & filters"
+  "agents_general": "Display & filters",
+  "detail_empty": "Point at a setting, or move the focus to it, to read here what it does."
 }

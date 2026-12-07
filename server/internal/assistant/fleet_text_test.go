@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -45,14 +47,14 @@ func TestLocalizedActivity(t *testing.T) {
 func TestLocalizeSession(t *testing.T) {
 	bg := []proto.BackgroundTask{{ID: "b1", Kind: "shell", Description: "超时转到后台的命令"}}
 	queued := []string{"【来自 另一个会话】look at this", "my own line"}
-	s := proto.Session{Activity: "在跑测试", Background: bg, Queued: queued}
-	zh := s
+	s := proto.Session{Activity: "在跑 Say hi", Background: bg, Queued: queued} // its words apart in either language (#24549); zh's are a newer node's, whole (#24758)
+	zh := proto.Session{Activity: s.Activity, Background: bg, Queued: queued, Hierarchy: &proto.SessionHierarchy{ActivityOriginal: "Say hi to the group"}}
 	localizeSession(i18n.ZhHans, &zh)
-	if zh.Activity != "在跑测试" || zh.Background[0].Description != "超时转到后台的命令" || zh.Queued[0] != queued[0] {
+	if zh.Activity != "在跑 Say hi" || zh.ActivitySummary() != "在跑命令" || zh.ActivityOriginal() != "Say hi to the group" || zh.Background[0].Description != "超时转到后台的命令" || zh.Queued[0] != queued[0] {
 		t.Fatalf("zh-Hans changed it: %+v", zh)
 	}
 	localizeSession(i18n.En, &s)
-	if s.Activity != "Running tests" || s.Background[0].Description != "Command moved to the background after a timeout" ||
+	if s.Activity != "Running Say hi" || s.ActivitySummary() != "Running a command" || s.ActivityOriginal() != "Say hi" || s.Background[0].Description != "Command moved to the background after a timeout" ||
 		!slices.Equal(s.Queued, []string{"[From Another session] look at this", "my own line"}) {
 		t.Fatalf("%+v", s)
 	}
@@ -240,6 +242,20 @@ func TestClaudeComputerAttentionSuggestsTmuxOrPersona(t *testing.T) {
 		localizeSession(lang, &current)
 		if legacy.AttentionReason != current.AttentionReason {
 			t.Errorf("%s: legacy attention %q, want the localized current guidance %q", lang, legacy.AttentionReason, current.AttentionReason)
+		}
+	}
+}
+
+// An older node still sends the agy terminal sentence used before #22853; a new hub localizes it as the current one. In
+// zh-Hans the node's own sentence is shown as it came, and the older one is right for an older node, which cannot deliver.
+func TestLegacyAgyTerminalReasonIsLocalized(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.Ja} {
+		legacy := proto.Session{ReadOnlyReason: proto.ReadOnlyAgyTerminalBefore22853}
+		current := proto.Session{ReadOnlyReason: proto.ReadOnlyAgyTerminal}
+		localizeSession(lang, &legacy)
+		localizeSession(lang, &current)
+		if legacy.ReadOnlyReason != current.ReadOnlyReason || legacy.ReadOnlyReason == proto.ReadOnlyAgyTerminalBefore22853 {
+			t.Errorf("%s: legacy reason %q, want the localized current one %q", lang, legacy.ReadOnlyReason, current.ReadOnlyReason)
 		}
 	}
 }

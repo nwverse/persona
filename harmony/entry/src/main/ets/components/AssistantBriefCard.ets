@@ -1,4 +1,6 @@
 import { i18n } from '@kit.LocalizationKit';
+import { LengthMetrics } from '@kit.ArkUI';
+import { interactionIsDelegated } from '../models/InteractionDecision';
 import { briefWaitDuration } from '../core/PhoneBrief';
 import {
   NeedsYouTimePart,
@@ -14,9 +16,28 @@ import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
 import { AssistantFeedModel } from '../models/AssistantFeed';
 import { BriefOpenButton, BriefRowActions } from './BriefRowActions';
+import { CardLinksView } from './CardLinksView';
+import type { CardDeliverableLink } from '../core/CardLinks';
+import { extractBriefRowDeliverables } from '../core/CardLinks';
 import { ClientModel } from '../models/ClientModel';
+import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
+import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import {
+  AcceptVerificationItem,
+  acceptAllItems,
+  acceptVerificationErrorKey,
+  isAcceptAllEligibleCount,
+  summarizeAcceptVerificationCounts,
+  VerificationCandidate
+} from '../core/AcceptVerifications';
+import {
+  parseVerifyDrawerEnabled,
+  subscribeVerifyDrawerChange,
+  VERIFY_DRAWER_STORAGE_KEY
+} from '../core/LabsSettings';
+import { VerifyDrawerSheet } from './VerifyDrawerSheet';
 
 const STAGES: string[] = ['plan', 'develop', 'review', 'merge', 'deploy', 'verify'];
 
@@ -28,23 +49,78 @@ export struct AssistantBriefCard {
   @Param active: boolean = false;
   @Event onOpen: (row: ResourceRow) => void = () => {};
   @Event onOpenTriage: () => void = () => {};
+  @Event onLink: (address: string) => void = (_address: string) => {};
+
+  private rowDeliverables(row: Record<string, Object>): CardDeliverableLink[] {
+    return extractBriefRowDeliverables(row, Wire.text(row, 'id'));
+  }
   @Local pastOpen: boolean = false;
   @Local stageWidth: number = 0;
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private needsTimeNow: number = Date.now();
+  @Local private verifyDrawerEnabled: boolean = false;
+  @Local private verifyDrawerOpen: boolean = false;
+  @Local private verifyDrawerRow: Record<string, Object> | undefined = undefined;
   private lastItemId: string = '';
   private needsTickTimer: number = -1;
+  private unsubscribeVerifyDrawer: (() => void) | undefined;
 
   aboutToAppear(): void {
     this.lastItemId = Wire.text(this.item, 'id');
     this.needsTimeNow = Date.now();
     this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
+    this.unsubscribeVerifyDrawer = subscribeVerifyDrawerChange((enabled: boolean) => {
+      this.verifyDrawerEnabled = enabled;
+    });
+    this.refreshVerifyDrawerPref();
   }
 
   aboutToDisappear(): void {
     if (this.needsTickTimer !== -1) {
       clearInterval(this.needsTickTimer);
       this.needsTickTimer = -1;
+    }
+    if (this.unsubscribeVerifyDrawer) {
+      this.unsubscribeVerifyDrawer();
+      this.unsubscribeVerifyDrawer = undefined;
+    }
+  }
+
+  @Monitor('active', 'model.profile')
+  onVerifyDrawerScopeChanged(): void {
+    this.refreshVerifyDrawerPref();
+  }
+
+  private refreshVerifyDrawerPref(): void {
+    if (!this.model?.profile?.id || typeof this.model.captureView !== 'function') return;
+    this.model.captureView(VERIFY_DRAWER_STORAGE_KEY).read().then((raw: string) => {
+      this.verifyDrawerEnabled = parseVerifyDrawerEnabled(raw);
+    }).catch(() => {});
+  }
+
+  private openVerifyDrawer(row: Record<string, Object>): void {
+    Haptics.selection();
+    this.verifyDrawerRow = row;
+    this.verifyDrawerOpen = true;
+  }
+
+  @Builder verifyDrawerSheetBuilder() {
+    if (this.verifyDrawerRow) {
+      VerifyDrawerSheet({
+        model: this.model,
+        feed: this.feed,
+        item: this.item,
+        row: this.verifyDrawerRow,
+        active: this.owned(),
+        showsOpen: !!this.destination('accept', this.verifyDrawerRow),
+        onLink: (address: string) => this.onLink(address),
+        onOpen: () => {
+          if (this.verifyDrawerRow) this.openRow('accept', this.verifyDrawerRow);
+        },
+        onClose: () => {
+          this.verifyDrawerOpen = false;
+        }
+      })
     }
   }
 
@@ -192,6 +268,116 @@ export struct AssistantBriefCard {
       .replace('{step}', String(index + 1)).replace('{total}', String(STAGES.length));
   }
 
+  private briefTodoAsks(row: Record<string, Object>, rawTodo: Record<string, Object>): number {
+    let asks = Array.isArray(row['asks'])
+      ? (row['asks'] as Object[]).length
+      : Wire.number(row, 'asks', 0);
+    asks += Array.isArray(rawTodo['asks'])
+      ? (rawTodo['asks'] as Object[]).length
+      : Wire.number(rawTodo, 'asks', 0);
+    const id = Wire.text(rawTodo, 'id');
+    const agents = Wire.rows(rawTodo, 'agents').filter((a: Record<string, Object>) =>
+      !Wire.text(a, 'released_at') && !Wire.text(a, 'dismissed_at')
+    );
+    const decisions = this.model.pendingDecisions.length
+      ? this.model.pendingDecisions
+      : this.model.decision ? [this.model.decision] : [];
+    for (const d of decisions) {
+      if (interactionIsDelegated(d)) continue;
+      const parsed = Wire.parse(d.raw);
+      const matchesId = id && (Wire.text(Wire.object(parsed, 'todo'), 'id') === id || Wire.text(parsed, 'todo_id') === id);
+      const matchesAgent = agents.some((a: Record<string, Object>) =>
+        Wire.text(a, 'machine_id') === d.machine && Wire.text(a, 'session_id') === d.session
+      );
+      if (matchesId || matchesAgent) asks++;
+    }
+    if (asks === 0 && agents.length > 0) {
+      const hasAskingSession = this.model.sessions.some((s: ResourceRow) =>
+        s.manager === this.feed.owner &&
+        s.state === 'needs_you' &&
+        agents.some((a: Record<string, Object>) =>
+          Wire.text(a, 'machine_id') === s.machine && Wire.text(a, 'session_id') === (s.session || s.id)
+        )
+      );
+      if (hasAskingSession) asks++;
+    }
+    return asks;
+  }
+
+  private briefScope(): string {
+    return JSON.stringify([this.model.scope(), this.model.connectionGeneration(), this.feed.conversationId]);
+  }
+
+  private briefAcceptAllCandidates(): AcceptVerificationItem[] {
+    if (!this.owned() || !this.model.mainId || this.feed.conversationId !== this.model.mainId) return [];
+    const candidates: VerificationCandidate[] = [];
+    for (const row of this.rows('accept')) {
+      if (this.feed.briefOutcome('accept', row) === 'completed') continue;
+      const id = Wire.text(row, 'id');
+      const rawTodo = this.feed.directoryTodos.find((t: Record<string, Object>) => Wire.text(t, 'id') === id);
+      if (rawTodo) {
+        candidates.push({ todo: rawTodo, asks: this.briefTodoAsks(row, rawTodo) });
+      }
+    }
+    return acceptAllItems(candidates);
+  }
+
+  private promptBriefAcceptAll(items: AcceptVerificationItem[]): void {
+    if (!this.owned() || !items.length || this.feed.acceptingVerifications) return;
+    Haptics.tap();
+    const count = items.length;
+    const scope = this.briefScope();
+    const titleKey = count === 1 ? 'accept_all_title_one' : 'accept_all_title_other';
+    this.getUIContext().showAlertDialog({
+      title: tr(titleKey).replace('{count}', String(count)),
+      message: tr('accept_all_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('accept_all_confirm'),
+        action: () => {
+          if (!this.owned() || this.briefScope() !== scope) return;
+          void this.executeBriefAcceptAll(items);
+        }
+      }
+    });
+  }
+
+  private async executeBriefAcceptAll(items: AcceptVerificationItem[]): Promise<void> {
+    const scope = this.briefScope();
+    try {
+      const reply = await this.feed.acceptVerifications(items);
+      if (!reply || !this.owned() || this.briefScope() !== scope) return;
+      const summary = summarizeAcceptVerificationCounts(
+        reply.accepted,
+        reply.handled,
+        reply.skipped,
+        reply.failed,
+        reply.detailCode || ''
+      );
+      if (summary.kind === 'success') {
+        Haptics.success();
+        toastCenter.success(tr(summary.messageKey).replace('{count}', String(summary.acceptedCount)));
+      } else if (summary.kind === 'partial') {
+        Haptics.warning();
+        toastCenter.info(
+          tr(summary.messageKey)
+            .replace('{count}', String(summary.acceptedCount))
+            .replace('{left}', String(summary.leftCount))
+        );
+      } else {
+        Haptics.error();
+        toastCenter.error(tr(summary.messageKey));
+      }
+    } catch (error) {
+      if (!this.owned() || this.briefScope() !== scope) return;
+      Haptics.error();
+      const rec = error as Object as Record<string, Object>;
+      const status = typeof rec['status'] === 'number' ? rec['status'] as number : 0;
+      const code = typeof rec['code'] === 'string' ? rec['code'] as string : '';
+      toastCenter.error(tr(acceptVerificationErrorKey(status, code)));
+    }
+  }
+
   @Builder note(value: string) {
     Text(value)
       .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -314,6 +500,20 @@ export struct AssistantBriefCard {
             onOpen: () => this.openRow(section, row)})
         }
       }.width('100%')
+      if (section === 'accept' && this.verifyDrawerEnabled) {
+        Button(tr('verify_drawer_open_action'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: 32 })
+          .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
+          .padding({ left: 12, right: 12 })
+          .backgroundColor(Colors.control)
+          .fontColor(Colors.link)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .accessibilityText(tr('verify_drawer_open_action') + ' ' + Wire.text(row, 'title'))
+          .onClick(() => { this.openVerifyDrawer(row); })
+          .id('assistant.brief.verify_drawer.' + Wire.text(row, 'id'))
+      }
       if (section === 'accept' && Wire.text(row, 'verdict')) {
         Text(Wire.text(row, 'verdict'))
           .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -322,6 +522,15 @@ export struct AssistantBriefCard {
           .fontColor(Colors.ink)
       }
       if (section === 'accept' && Wire.text(row, 'detail')) this.note(Wire.text(row, 'detail'))
+      if (section === 'accept' && this.rowDeliverables(row).length > 0) {
+        CardLinksView({
+          links: this.rowDeliverables(row),
+          todoId: Wire.text(row, 'id'),
+          idPrefix: 'assistant.brief.link.' + Wire.text(row, 'id', section),
+          compact: true,
+          onLink: (address: string) => this.onLink(address)
+        })
+      }
       if (section === 'accept' && Wire.text(row, 'recommend')) {
         this.note(tr('session_brief_recommended').replace('{value}', Wire.text(row, 'recommend')))
       }
@@ -345,7 +554,33 @@ export struct AssistantBriefCard {
 
   @Builder section(section: string, icon: Resource, tint: ResourceColor) {
     Column({ space: 4 }) {
-      this.heading(tr('session_brief_' + section + '_count').replace('{count}', String(this.count(section))), icon, tint)
+      Flex({
+        wrap: FlexWrap.Wrap,
+        alignItems: ItemAlign.Center,
+        alignContent: FlexAlign.Center,
+        justifyContent: FlexAlign.SpaceBetween,
+        space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) }
+      }) {
+        Row() {
+          this.heading(tr('session_brief_' + section + '_count').replace('{count}', String(this.count(section))), icon, tint)
+        }
+        .flexShrink(1)
+        if (section === 'accept' && isAcceptAllEligibleCount(this.briefAcceptAllCandidates().length)) {
+          Button(tr('accept_all_button').replace('{count}', String(this.briefAcceptAllCandidates().length)), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 32 })
+            .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
+            .padding({ left: 10, right: 10 })
+            .backgroundColor(Colors.action)
+            .fontColor(Colors.onAction)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .enabled(!this.feed.acceptingVerifications && this.model.connected)
+            .onClick(() => { this.promptBriefAcceptAll(this.briefAcceptAllCandidates()); })
+            .id('assistant.brief.accept_all')
+        }
+      }
+      .width('100%')
       if (!this.rows(section).length && (section === 'waiting' || section === 'accept')) this.note(tr('session_brief_empty'))
       ForEach(this.rows(section), (row: Record<string, Object>) => {
         if (section !== 'accept' || this.feed.briefOutcome(section, row) !== 'completed') this.itemRow(section, row)
@@ -428,5 +663,14 @@ export struct AssistantBriefCard {
       if (this.setupRows.length) { Divider().color(Colors.divider); this.setup() }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(PhoneStyle.page).backgroundColor(Colors.surface)
       .border({width: Tokens.divider, color: Colors.divider, radius: Tokens.card}).borderRadius(Tokens.card).id('assistant.brief.card')
+      .bindSheet($$this.verifyDrawerOpen, this.verifyDrawerSheetBuilder(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        dragBar: true,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: () => {
+          this.verifyDrawerOpen = false;
+        }
+      })
   }
 }

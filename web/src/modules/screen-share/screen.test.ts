@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { accountOf, keepLabel, keysymsOf, screenMachine, screenSocket, screenTarget } from "./screen";
+import { describe, expect, it, vi } from "vitest";
+import { accountOf, keepLabel, keysymsOf, screenMachine, screenSocket, screenTarget, toApp } from "./screen";
 
 describe("the live screen's page", () => {
   it("is /screen/<machine>", () => {
@@ -42,6 +42,15 @@ describe("the live screen's page", () => {
     expect(odd?.token).toBe("a+b/c=&d");
   });
 
+  // #22670: a chat's side panel frames the page with #panel=1 (views/machines/ScreenPanel.tsx); an app's web view never is one.
+  it("knows when it is drawn in the web app's side panel", () => {
+    const { target, rest } = screenTarget("http://hub.example/screen/macbook#panel=1&name=Mac%20Studio", () => "stored");
+    expect(target).toEqual({ mid: "macbook", token: "stored", embedded: false, name: "Mac Studio", keep: "", unlock: false, panel: true });
+    expect(rest).toBe("/screen/macbook");
+    expect(screenTarget("http://hub.example/screen/macbook#panel=1&embed=1&token=t", () => "stored").target?.panel).toBeUndefined();
+    expect(screenTarget("http://hub.example/screen/macbook", () => "stored").target?.panel).toBeUndefined();
+  });
+
   // #1322: the app that remembers the Mac's sign-in says so; a browser never does.
   it("knows when the app keeps the sign-in", () => {
     expect(screenTarget("http://h/screen/m#token=t&keep=phone&embed=1").target?.keep).toBe("phone");
@@ -60,6 +69,26 @@ describe("the live screen's page", () => {
     expect(keysymsOf("密")).toEqual([0x01000000 + 0x5bc6, 0xff0d]);
   });
 
+  // #21529: the Android headset app hears the page through a JavaScript interface that takes strings only.
+  it("tells the Apple apps the message and the Android app its JSON, and nothing in a browser", () => {
+    const apple: unknown[] = [];
+    const android: string[] = [];
+    try {
+      vi.stubGlobal("window", {});
+      expect(() => toApp({ phase: "live" })).not.toThrow();
+      vi.stubGlobal("window", {
+        webkit: { messageHandlers: { screen: { postMessage: (m: unknown) => apple.push(m) } } },
+        personaScreenAndroid: { postMessage: (json: string) => android.push(json) },
+      });
+      toApp({ phase: "live" });
+      toApp({ credentials: "wanted" });
+      expect(apple).toEqual([{ phase: "live" }, { credentials: "wanted" }]);
+      expect(android).toEqual(['{"phase":"live"}', '{"credentials":"wanted"}']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("uses the browser's own token without one", () => {
     expect(screenTarget("https://hub.example/screen/macbook", () => "stored").target).toEqual({ mid: "macbook", token: "stored", embedded: false, name: "macbook", keep: "", unlock: false });
     expect(screenTarget("https://hub.example/inbox#token=x", () => "stored").target).toBeNull();
@@ -72,9 +101,18 @@ describe("the live screen's page", () => {
     expect(screenSocket({ protocol: "https:", host: "hub.example" }, "m", "t")).toMatch(/^wss:\/\//);
   });
 
+  it("connects to the port a Linux desktop reported, not a fixed 5900 (#18142)", () => {
+    expect(screenSocket({ protocol: "https:", host: "hub.example" }, "box", "t", 5901)).toBe(
+      "wss://hub.example/api/v1/machines/box/ports/5901/connect?token=t",
+    );
+    expect(screenSocket({ protocol: "https:", host: "hub.example" }, "box", "t", 15900)).toContain("/ports/15900/connect");
+  });
+
   it("guesses the account from the home directory", () => {
     expect(accountOf("/Users/me")).toBe("me");
-    expect(accountOf("/home/me")).toBe("");
+    expect(accountOf("/home/me")).toBe("me");
+    expect(accountOf("/home/me/work")).toBe("");
+    expect(accountOf("/root")).toBe("");
     expect(accountOf(undefined)).toBe("");
   });
 });

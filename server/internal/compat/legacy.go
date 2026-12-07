@@ -39,6 +39,9 @@ const (
 	DBName              = "jarvis"
 	DaemonBinary        = "jarvisd"
 	ConnectorBinary     = "jarvis-link"
+	// ProductName is the product's name before the cutover, as the prompts of the time wrote it into the
+	// conversations' own text. Only for reading such text back (prompts.ParseRelaySource); never product copy.
+	ProductName = "Jarvis"
 )
 
 // EnvNames preserves canonical precedence, including explicitly empty values.
@@ -158,9 +161,15 @@ func Header(h http.Header, name string) string {
 	}
 	return h.Get(legacy)
 }
+
+// AdminCookieNames returns admin session cookie names in precedence order.
+// Over TLS the canonical name uses the __Host- prefix (Secure, Path=/, host-only)
+// so a sibling subdomain under the same registrable domain cannot toss a matching
+// parent-domain cookie; legacy names are read only when the canonical name is absent
+// and are cleared on sign-out.
 func AdminCookieNames(secure bool) []string {
 	if secure {
-		return []string{"persona_admin_tls", "jarvis_admin_tls"}
+		return []string{"__Host-persona_admin", "persona_admin_tls", "jarvis_admin_tls"}
 	}
 	return []string{"persona_admin", "jarvis_admin"}
 }

@@ -78,6 +78,28 @@ func TestMetricsBook(t *testing.T) {
 	}
 }
 
+func TestGPUMetricsOnlyInLatestSample(t *testing.T) {
+	d := New(Options{Store: &metricsMemStore{memStore: newMemStore()}})
+	d.onMetrics("m1", []byte(`{"sample":{"t":1000,"gpus":[{"index":0,"name":"NVIDIA GPU","utilization_percent":0,"memory_total_bytes":8589934592}]}}`))
+	latest := d.metrics.now("m1", time.Unix(1000, 0))
+	if latest == nil || len(latest.GPUs) != 1 {
+		t.Fatalf("latest = %+v", latest)
+	}
+	card := latest.GPUs[0]
+	if card.UtilizationPercent == nil || *card.UtilizationPercent != 0 || card.MemoryUsedBytes != nil ||
+		card.MemoryTotalBytes == nil || *card.MemoryTotalBytes != 8<<30 {
+		t.Fatalf("GPU metrics did not preserve measured and unavailable values: %+v", card)
+	}
+	select {
+	case queued := <-d.metricWrites:
+		if len(queued.Sample.GPUs) != 0 {
+			t.Fatalf("live GPU readings queued for storage: %+v", queued)
+		}
+	default:
+		t.Fatal("no metrics sample queued for storage")
+	}
+}
+
 // metricsMemStore records the machines of each write: one InsertMetric a sample, or (batchMetricsStore) several in one.
 type metricsMemStore struct {
 	*memStore
@@ -250,7 +272,7 @@ func TestUsageAndMetricsForgetARemovedMachine(t *testing.T) {
 	ids := func() []string {
 		var out []string
 		for _, m := range d.Usage().Machines {
-			out = append(out, m.ID)
+			out = append(out, string(m.ID))
 		}
 		return out
 	}
@@ -320,7 +342,7 @@ func newCancelledOnCleanup(t *testing.T) *Devices {
 func usageIDs(d *Devices) []string {
 	var out []string
 	for _, m := range d.Usage().Machines {
-		out = append(out, m.ID)
+		out = append(out, string(m.ID))
 	}
 	return out
 }

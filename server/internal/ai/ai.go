@@ -35,12 +35,13 @@ var errNotConfigured = errors.New("还没有能直接调用的模型：在 设�
 func IsNotConfigured(err error) bool { return errors.Is(err, errNotConfigured) }
 
 type Client struct {
-	cfg      Config
-	http     *http.Client
-	resolve  func(context.Context) (*Client, error)
-	run      func(context.Context, Request) (Reply, error)
-	onResult func(Reply, error)
-	onPanic  func()
+	cfg          Config
+	http         *http.Client
+	resolve      func(context.Context) (*Client, error)
+	run          func(context.Context, Request) (Reply, error)
+	onResult     func(Reply, error)
+	onCallResult func(Reply, error, bool)
+	onPanic      func()
 }
 
 // NewResolved resolves the execution configuration at the start of every request.
@@ -55,6 +56,14 @@ func (c *Client) Config() Config { return c.cfg }
 func (c *Client) WithResult(report func(Reply, error)) *Client {
 	copied := *c
 	copied.onResult = report
+	return &copied
+}
+
+// WithCallResult returns a client that reports each completed Chat call along with
+// whether ctx entered Chat with a short timeout budget (ShortTimeoutBudget).
+func (c *Client) WithCallResult(report func(reply Reply, err error, shortBudget bool)) *Client {
+	copied := *c
+	copied.onCallResult = report
 	return &copied
 }
 
@@ -102,6 +111,7 @@ func checkRedirectHeaders(req *http.Request, via []*http.Request, headers map[st
 		req.Header.Del("Authorization")
 		req.Header.Del("Proxy-Authorization")
 		req.Header.Del("X-Api-Key")
+		req.Header.Del("X-Goog-Api-Key")
 		req.Header.Del("Cookie")
 		req.Header.Del("Cookie2")
 		req.Header.Set("User-Agent", modelhttp.UserAgent())
@@ -188,6 +198,44 @@ const (
 	RoleAssistant = "assistant"
 )
 
+// Supported inline image MIME types for ContentPart.
+const (
+	ImageMIMEJPEG = "image/jpeg"
+	ImageMIMEPNG  = "image/png"
+	ImageMIMEWebP = "image/webp"
+	ImageMIMEGIF  = "image/gif"
+)
+
+// ContentPart is an immutable structured text or inline base64 image block attached to a turn in Request.MessageParts.
+type ContentPart struct {
+	isImage     bool
+	text        string
+	mime        string
+	imageBase64 string
+}
+
+// TextPart creates a plain-text ContentPart.
+func TextPart(text string) ContentPart {
+	return ContentPart{text: text}
+}
+
+// ImagePart creates an inline base64 image ContentPart (mime such as "image/jpeg").
+func ImagePart(mime, imageBase64 string) ContentPart {
+	return ContentPart{isImage: true, mime: mime, imageBase64: imageBase64}
+}
+
+// IsImage reports whether p carries an inline image block.
+func (p ContentPart) IsImage() bool { return p.isImage }
+
+// Text returns the text payload of a text ContentPart.
+func (p ContentPart) Text() string { return p.text }
+
+// MimeType returns the MIME type of an image ContentPart.
+func (p ContentPart) MimeType() string { return p.mime }
+
+// ImageBase64 returns the base64 payload of an image ContentPart.
+func (p ContentPart) ImageBase64() string { return p.imageBase64 }
+
 // Message is one turn of a conversation: the user's, or the model's own earlier answer.
 type Message struct {
 	Role    string `json:"role"`
@@ -196,9 +244,13 @@ type Message struct {
 
 // Request is a conversation to continue: a system prompt and turns that start and end with the user's.
 type Request struct {
-	System    string
-	Messages  []Message
-	MaxTokens int // output limit for Messages and Chat Completions
+	System   string
+	Messages []Message
+	// MessageParts optionally supplies structured multimodal content blocks for Messages[i]. When MessageParts[i]
+	// contains any image block, adapters serialize turn i as multimodal blocks instead of a plain string; text-only
+	// turns keep their exact string wire format.
+	MessageParts [][]ContentPart
+	MaxTokens    int // output limit for Messages and Chat Completions
 	// SessionID optionally scopes session-routed gateways (such as OpenCode Go) across turns; empty falls back to ctx
 	// (WithSessionID) or the client's stable session identifier.
 	SessionID string
@@ -218,6 +270,44 @@ type Request struct {
 	// caller reads Reply.Text. A stream that fails after some text has told that text, so a caller that shows it
 	// must be ready to take it back. It runs on the reading goroutine; a slow callback slows the read.
 	OnText func(text string)
+}
+
+// HasImages reports whether any turn in r carries an inline image block.
+func (r Request) HasImages() bool {
+	for _, parts := range r.MessageParts {
+		if partsHaveImages(parts) {
+			return true
+		}
+	}
+	return false
+}
+
+func partsHaveImages(parts []ContentPart) bool {
+	for _, part := range parts {
+		if part.isImage && part.imageBase64 != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// turnParts returns the structured parts for turn i, or nil when turn i has none.
+func (r Request) turnParts(i int) []ContentPart {
+	if i < 0 || i >= len(r.MessageParts) {
+		return nil
+	}
+	return r.MessageParts[i]
+}
+
+// effectiveTurnParts expands turn i into ordered text/image blocks.
+func effectiveTurnParts(m Message, parts []ContentPart) []ContentPart {
+	if len(parts) == 0 {
+		if m.Content == "" {
+			return nil
+		}
+		return []ContentPart{TextPart(m.Content)}
+	}
+	return parts
 }
 
 // effortForRequest is the reasoning effort to encode for one call. Request.DisableThinking forces the generic
@@ -252,10 +342,14 @@ func (c *Client) Chat(ctx context.Context, r Request) (Reply, error) {
 			}
 		}()
 	}
+	shortBudget := ShortTimeoutBudget(ctx)
 	reply, err := c.chat(ctx, r)
 	completed = true
 	if c.onResult != nil {
 		c.onResult(reply, err)
+	}
+	if c.onCallResult != nil {
+		c.onCallResult(reply, err, shortBudget)
 	}
 	return reply, err
 }
@@ -319,6 +413,8 @@ func (c *Client) chat(ctx context.Context, r Request) (Reply, error) {
 		reply, answered, err = c.respond(ctx, hc, key, r)
 	case "chat":
 		reply, answered, err = c.chatCompletions(ctx, hc, key, r)
+	case "gemini":
+		reply, answered, err = c.geminiGenerateContent(ctx, hc, key, r)
 	default:
 		reply, answered, err = c.messages(ctx, hc, key, r)
 	}
@@ -414,40 +510,118 @@ func (c *Client) setUserAgent(req *http.Request) {
 // answer a slow model needs longer for. A server that ignores "stream" and answers one JSON message is read as before.
 func (c *Client) messages(ctx context.Context, hc *http.Client, key string, r Request) (reply Reply, answered bool, err error) {
 	turns := make([]any, 0, len(r.Messages))
-	for _, m := range r.Messages {
-		turns = append(turns, map[string]any{"role": m.Role, "content": m.Content})
+	for i, m := range r.Messages {
+		turns = append(turns, map[string]any{"role": m.Role, "content": encodeMessagesContent(m, r.turnParts(i))})
 	}
 	bodyMap := map[string]any{"model": c.cfg.Model, "max_tokens": r.MaxTokens, "system": r.System, "messages": turns, "stream": true}
-	ApplyReasoningEffort(bodyMap, "messages", c.cfg.Model, effortForRequest(c.cfg.ReasoningEffort, r))
-	body, _ := json.Marshal(bodyMap)
-	req, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "messages"), bytes.NewReader(body))
-	if err != nil {
-		return reply, false, err
+	effort := messagesEffortForRequest(c.cfg, r)
+	droppedEffort := OmitMessagesEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort)
+	if !droppedEffort {
+		ApplyReasoningEffort(bodyMap, "messages", c.cfg.Model, effort)
 	}
-	c.setCustomHeaders(req)
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("accept", "text/event-stream")
-	if c.cfg.Bearer {
-		req.Header.Set("authorization", "Bearer "+key)
-	} else {
-		req.Header.Set("x-api-key", key)
+	for {
+		body, _ := json.Marshal(bodyMap)
+		req, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "messages"), bytes.NewReader(body))
+		if err != nil {
+			return reply, false, err
+		}
+		c.setCustomHeaders(req)
+		req.Header.Set("content-type", "application/json")
+		req.Header.Set("accept", "text/event-stream")
+		if c.cfg.Bearer {
+			req.Header.Set("authorization", "Bearer "+key)
+		} else {
+			req.Header.Set("x-api-key", key)
+		}
+		req.Header.Set("anthropic-version", "2023-06-01")
+		c.setGatewayHeaders(ctx, req, r)
+		resp, err := hc.Do(req)
+		if err != nil {
+			return reply, false, fmt.Errorf("ai: %w", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+			resp.Body.Close()
+			_, hasThinking := bodyMap["thinking"]
+			_, hasOutputConfig := bodyMap["output_config"]
+			// Compatible gateways translating Messages to other backends can reject thinking or output_config with 400.
+			// Strip the rejected fields and retry once, remembering the rejection for later calls. Recognized machine
+			// codes, policy ceilings, and unrelated 400s (such as prompt-too-long) are never retried.
+			if readErr == nil && !droppedEffort && (hasThinking || hasOutputConfig) && resp.StatusCode == http.StatusBadRequest && !HasRecognizedErrorCode(raw) {
+				if rejected, fieldOnly := MessagesRejectsEffort(raw); rejected {
+					RememberMessagesEffortRejection(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort, fieldOnly)
+					droppedEffort = true
+					delete(bodyMap, "thinking")
+					delete(bodyMap, "output_config")
+					logf("ai: messages: gateway rejected thinking/output_config; retrying once without it")
+					continue
+				}
+			}
+			return reply, false, c.newHTTPError(resp, raw, key)
+		}
+		defer resp.Body.Close()
+		in := bufio.NewReader(resp.Body)
+		if wholeMessage(in) {
+			return readMessage(in)
+		}
+		return readMessageStreamTo(in, r.OnText)
 	}
-	req.Header.Set("anthropic-version", "2023-06-01")
-	c.setGatewayHeaders(ctx, req, r)
-	resp, err := hc.Do(req)
-	if err != nil {
-		return reply, false, fmt.Errorf("ai: %w", err)
+}
+
+// encodeMessagesContent encodes one turn for the Anthropic Messages API: plain string when text-only (preserving
+// exact legacy wire format), or an array of text and base64 image blocks when inline images are present.
+func encodeMessagesContent(m Message, parts []ContentPart) any {
+	if !partsHaveImages(parts) {
+		return m.Content
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return reply, false, c.newHTTPError(resp, raw, key)
+	blocks := make([]any, 0, len(parts))
+	for _, part := range parts {
+		if part.isImage {
+			if part.imageBase64 == "" {
+				continue
+			}
+			blocks = append(blocks, map[string]any{
+				"type": "image",
+				"source": map[string]any{
+					"type":       "base64",
+					"media_type": part.mime,
+					"data":       part.imageBase64,
+				},
+			})
+			continue
+		}
+		if part.text == "" {
+			continue
+		}
+		blocks = append(blocks, map[string]any{"type": "text", "text": part.text})
 	}
-	in := bufio.NewReader(resp.Body)
-	if wholeMessage(in) {
-		return readMessage(in)
+	return blocks
+}
+
+// encodeResponsesContent encodes one turn for the OpenAI Responses API: plain string when text-only, or an array of
+// input_text and input_image blocks with data URIs when inline images are present.
+func encodeResponsesContent(m Message, parts []ContentPart) any {
+	if !partsHaveImages(parts) {
+		return m.Content
 	}
-	return readMessageStreamTo(in, r.OnText)
+	blocks := make([]any, 0, len(parts))
+	for _, part := range parts {
+		if part.isImage {
+			if part.imageBase64 == "" {
+				continue
+			}
+			blocks = append(blocks, map[string]any{
+				"type":      "input_image",
+				"image_url": "data:" + part.mime + ";base64," + part.imageBase64,
+			})
+			continue
+		}
+		if part.text == "" {
+			continue
+		}
+		blocks = append(blocks, map[string]any{"type": "input_text", "text": part.text})
+	}
+	return blocks
 }
 
 // wholeMessage says the answer is one JSON message rather than an event stream: its first byte past any white space
@@ -724,21 +898,22 @@ func DisabledThinking() map[string]any { return map[string]any{"type": "disabled
 // ApplyReasoningEffort keeps connection probes and runtime calls on the same wire format.
 // False means this protocol cannot express the requested effort; Chat and Responses validate model-specific levels upstream.
 func ApplyReasoningEffort(body map[string]any, api, model, effort string) bool {
-	if effort == "" {
+	trimmed := strings.TrimSpace(effort)
+	if trimmed == "" {
 		return true
 	}
-	normalized := strings.ToLower(strings.TrimSpace(effort))
+	normalized := strings.ToLower(trimmed)
 	switch api {
 	case "chat":
 		if normalized == "off" || normalized == "none" || normalized == "disabled" {
-			effort = "none"
+			trimmed = "none"
 		}
-		body["reasoning_effort"] = effort
+		body["reasoning_effort"] = trimmed
 	case "responses":
 		if normalized == "off" || normalized == "none" || normalized == "disabled" {
-			effort = "none"
+			trimmed = "none"
 		}
-		body["reasoning"] = map[string]any{"effort": effort}
+		body["reasoning"] = map[string]any{"effort": trimmed}
 	default:
 		switch normalized {
 		case "off", "none", "disabled":
@@ -752,7 +927,7 @@ func ApplyReasoningEffort(body map[string]any, api, model, effort string) bool {
 				body["thinking"] = DisabledThinking()
 			}
 		case "low", "medium", "high", "xhigh", "max":
-			body["output_config"] = map[string]any{"effort": effort}
+			body["output_config"] = map[string]any{"effort": normalized}
 		default:
 			return false
 		}
@@ -767,33 +942,47 @@ func ApplyReasoningEffort(body map[string]any, api, model, effort string) bool {
 // wrapping io.ErrUnexpectedEOF, not a short reply.
 func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Request) (reply Reply, answered bool, err error) {
 	input := []any{map[string]any{"role": "developer", "content": r.System}}
-	for _, m := range r.Messages {
-		input = append(input, map[string]any{"role": m.Role, "content": m.Content})
+	for i, m := range r.Messages {
+		input = append(input, map[string]any{"role": m.Role, "content": encodeResponsesContent(m, r.turnParts(i))})
 	}
 	req := map[string]any{"model": c.cfg.Model, "store": false, "stream": true, "input": input}
 	if r.BoundOutput && r.MaxTokens > 0 {
 		req["max_output_tokens"] = r.MaxTokens
 	}
-	ApplyReasoningEffort(req, "responses", c.cfg.Model, effortForRequest(c.cfg.ReasoningEffort, r))
-	body, _ := json.Marshal(req)
-	hreq, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "responses"), bytes.NewReader(body))
-	if err != nil {
-		return reply, false, err
+	effort := ""
+	if !c.cfg.ModelNoEffort {
+		effort = ConnectionReasoningEffort(c.cfg.BaseURL, "responses", c.cfg.Model, effortForRequest(c.cfg.ReasoningEffort, r))
+		ApplyReasoningEffort(req, "responses", c.cfg.Model, effort)
 	}
-	c.setCustomHeaders(hreq)
-	hreq.Header.Set("content-type", "application/json")
-	hreq.Header.Set("accept", "text/event-stream")
-	hreq.Header.Set("authorization", "Bearer "+key)
-	c.setGatewayHeaders(ctx, hreq, r)
-	resp, err := hc.Do(hreq)
-	if err != nil {
-		return reply, false, fmt.Errorf("ai: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	var resp *http.Response
+	for {
+		body, _ := json.Marshal(req)
+		hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, apiEndpoint(c.cfg.BaseURL, "responses"), bytes.NewReader(body))
+		if err != nil {
+			return reply, false, err
+		}
+		c.setCustomHeaders(hreq)
+		hreq.Header.Set("content-type", "application/json")
+		hreq.Header.Set("accept", "text/event-stream")
+		hreq.Header.Set("authorization", "Bearer "+key)
+		c.setGatewayHeaders(ctx, hreq, r)
+		resp, err = hc.Do(hreq)
+		if err != nil {
+			return reply, false, fmt.Errorf("ai: %w", err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			break
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		resp.Body.Close()
+		if readErr == nil && ctx.Err() == nil && resp.StatusCode == http.StatusBadRequest && ResponsesRejectsOff(raw, effort) {
+			delete(req, "reasoning")
+			effort = "" // a second rejection is final
+			continue
+		}
 		return reply, false, c.newHTTPError(resp, raw, key)
 	}
+	defer resp.Body.Close()
 	var b strings.Builder
 	refused := false // a refusal content part came: the model declined, whatever else the stream says
 	// partial keeps the model/usage any event has already reported, for the read-error return below.

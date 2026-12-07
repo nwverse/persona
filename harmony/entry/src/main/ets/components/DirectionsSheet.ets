@@ -27,6 +27,8 @@ import {
   resolveFiledSessionStanding,
   shownFiledSessions
 } from '../core/Directions';
+import type { AssistantLeaderInfo } from '../core/MultiComputerLaunch';
+import { indexLeaderMachines } from '../core/MultiComputerLaunch';
 import { ClientModel } from '../models/ClientModel';
 import { ResourceRow, Wire } from '../models/Wire';
 import { HttpFailure } from '../platform/HubTransport';
@@ -50,6 +52,7 @@ export struct DirectionsSheet {
   @Local private pressedDirId: string = '';
   @Local private loadError: string = '';
   @Local private directions: DirectionNode[] = [];
+  @Local private leaderMachines: Record<string, string> = {};
   @Local private selectedId: string = '';
 
   // Direction Detail state
@@ -89,6 +92,7 @@ export struct DirectionsSheet {
 
   @Monitor('model', 'model.connected', 'model.profile')
   onModelChanged(): void {
+    this.leaderMachines = {};
     void this.loadTree();
   }
 
@@ -99,6 +103,7 @@ export struct DirectionsSheet {
   private async loadTree(): Promise<void> {
     const owner = this.model;
     const rev = ++this.treeRevision;
+    this.leaderMachines = {};
     if (!owner.connected && !owner.demo) {
       this.loading = false;
       this.loadError = tr('offline');
@@ -119,6 +124,10 @@ export struct DirectionsSheet {
       if (!this.mounted || rev !== this.treeRevision || owner !== this.model || !owner.owns(generation, scope)) return;
       this.supported = true;
       this.directions = parseDirectionTreeResponse(res).directions;
+      owner.fetchAssistantLeaders().then((leaders: AssistantLeaderInfo[]) => {
+        if (!this.mounted || rev !== this.treeRevision || owner !== this.model || !owner.owns(generation, scope)) return;
+        this.leaderMachines = indexLeaderMachines(leaders);
+      }).catch(() => {});
       if (this.initialDirectionId && !this.selectedId && this.directions.some((d: DirectionNode) => d.id === this.initialDirectionId)) {
         this.openDirection(this.initialDirectionId);
       }
@@ -222,6 +231,10 @@ export struct DirectionsSheet {
       (!machineId || r.machine === machineId) && (r.session || r.id) === sessionId
     );
     return row ? (row.state || Wire.text(row.data(), 'status')) : '';
+  }
+
+  private directionMachineId(dir: DirectionNode): string {
+    return dir.machine_id || this.leaderMachines[dir.id] || '';
   }
 
   private dotColor(standing: DirectionStandingInfo): ResourceColor {
@@ -337,51 +350,64 @@ export struct DirectionsSheet {
               Row({ space: Tokens.spaceM }) {
                 Stack({ alignContent: Alignment.Center }) {
                   if (dir.running) {
-                    WorkingArcSpinner({ diameter: 16, tint: Colors.working, surface: Color.Transparent, showCoreDot: true })
+                    WorkingArcSpinner({ diameter: 20, tint: Colors.working, surface: Color.Transparent, showCoreDot: true })
                   } else {
-                    SymbolGlyph($r('sys.symbol.pin')).fontSize('18vp').fontColor([Colors.link])
+                    SymbolGlyph($r('sys.symbol.pin')).fontSize('20vp').fontColor([Colors.link])
                   }
                 }
-                .width(Tokens.controlBar)
-                .height(Tokens.controlBar)
+                .width(Tokens.avatar)
+                .height(Tokens.avatar)
                 .borderRadius(Tokens.radiusControl)
                 .backgroundColor(dir.running ? Colors.workingWash : Colors.needsWash)
                 .flexShrink(0)
 
-                Column({ space: Tokens.spaceXs }) {
+                Column({ space: Tokens.spaceSm }) {
                   Text(dir.secretary ? tr('directions_secretary') : (dir.name || dir.id))
-                    .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('bodyUi'))
-                    .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-                    .fontWeight(FontWeight.Medium)
+                    .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('cardTitle'))
+                    .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                    .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.env.fontScale, this.env.isCompactSlab))
+                    .fontWeight(600)
                     .fontColor(Colors.ink)
                     .maxLines(this.env.fontScale >= 1.25 ? 2 : 1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-                  Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
-                    if (dir.counts.needs_you > 0) {
-                      PersonaStatusPill({
-                        tone: 'needs',
-                        label: dir.counts.needs_you === 1
-                          ? tr('directions_count_needs_you_one')
-                          : tr('directions_count_needs_you').replace('{count}', String(dir.counts.needs_you)),
-                        showDot: true
-                      })
+                  if (dir.counts.needs_you > 0 || directionActiveCount(dir) > 0 || directionDoneCount(dir) > 0 || !!this.directionMachineId(dir)) {
+                    Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceSm), cross: LengthMetrics.vp(Tokens.spaceSm) } }) {
+                      if (this.directionMachineId(dir)) {
+                        PersonaStatusPill({
+                          tone: 'neutral',
+                          label: tr('launch_computer_leader_on').replace('{name}', this.model.machineName(this.directionMachineId(dir)))
+                        })
+                      }
+                      if (dir.counts.needs_you > 0) {
+                        PersonaStatusPill({
+                          tone: 'needs',
+                          label: dir.counts.needs_you === 1
+                            ? tr('directions_count_needs_you_one')
+                            : tr('directions_count_needs_you').replace('{count}', String(dir.counts.needs_you)),
+                          showDot: true
+                        })
+                      }
+                      if (directionActiveCount(dir) > 0) {
+                        PersonaStatusPill({
+                          tone: 'working',
+                          label: tr('directions_count_active').replace('{count}', String(directionActiveCount(dir)))
+                        })
+                      }
+                      if (directionDoneCount(dir) > 0) {
+                        PersonaStatusPill({
+                          tone: 'neutral',
+                          label: tr('directions_count_done').replace('{count}', String(directionDoneCount(dir)))
+                        })
+                      }
                     }
-                    PersonaStatusPill({
-                      tone: 'working',
-                      label: tr('directions_count_active').replace('{count}', String(directionActiveCount(dir)))
-                    })
-                    PersonaStatusPill({
-                      tone: 'neutral',
-                      label: tr('directions_count_done').replace('{count}', String(directionDoneCount(dir)))
-                    })
                   }
                 }
                 .layoutWeight(1)
                 .alignItems(HorizontalAlign.Start)
 
-                SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+                SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary]).opacity(0.65)
               }
               .width('100%')
               .constraintSize({ minHeight: Tokens.controlTouch })

@@ -62,6 +62,8 @@ redrawn.
 | `web/src/ui/brands/telegram.svg` | Telegram in the web client | Same file as `brand-telegram` | Telegram's trademark |
 | `os-*` | Ubuntu, Debian, Fedora, Red Hat, CentOS, Rocky Linux, AlmaLinux, Arch Linux, Alpine Linux, openSUSE, NixOS, Linux (Tux) | Simple Icons (CC0 for the files) | Debian CC-BY-SA-3.0, NixOS CC-BY-4.0, Rocky Linux CC-BY-SA-4.0; the others under each project's trademark policy |
 
+The HarmonyOS conversation uses the same Primer GitHub mark for links and the Figma, Google Drive, Linear and Notion marks from [Simple Icons 16.38.1](https://github.com/simple-icons/simple-icons/tree/16.38.1/icons) (CC0 for the files) as `reference_*.svg`. The marks identify links to their respective services. Its `agent_brand_*.svg` files are the same files as the web client's Claude, Codex, Gemini and OpenCode agent marks above.
+
 The HarmonyOS device directory identifies the signing-in browser with the single-color Google Chrome, Firefox and Safari marks from Simple Icons 16.38.1 (`googlechrome.svg`, `firefoxbrowser.svg`, `safari.svg`; CC0 for the files), used under each owner's trademark terms. Microsoft Edge is no longer in Simple Icons and is shown with a generic glyph.
 
 The Apple, Android and Windows system glyphs come from [Bootstrap Icons 1.13.1](https://github.com/twbs/icons/tree/v1.13.1). The Linux distribution marks are shared with the iOS app. The HAP includes attribution and the Bootstrap Icons license in `rawfile/device-mark-notices.txt`.
@@ -261,9 +263,9 @@ beside it.
 ## KaTeX, Mermaid and Phosphor Icons
 
 The apps draw formulas and diagrams offline with copies of KaTeX 0.16.22 (`katex.min.js`, `katex.min.css`) and Mermaid
-12.3.0 (`mermaid.min.js`) in `apple/Persona/Resources/Render` and `android/core/designsystem/src/main/assets/render`
-(the same files), each with its license beside it (`KaTeX-LICENSE.txt`, `mermaid-LICENSE.txt`). The web client takes
-the npm packages instead (see "Web client").
+12.3.0 (`mermaid.min.js`) in `apple/Persona/Resources/Render`, `android/core/designsystem/src/main/assets/render`, and
+`harmony/entry/src/main/resources/rawfile/render` (the same files), each with its license beside it (`KaTeX-LICENSE.txt`,
+`mermaid-LICENSE.txt`). The web client takes the npm packages instead (see "Web client").
 
 `mermaid.min.js` is Mermaid's own bundle and carries its dependencies, among them DOMPurify, used under Apache-2.0, and
 elkjs, used under EPL-2.0 (source at https://github.com/kieler/elkjs). The web client's generated notices list the same
@@ -582,7 +584,7 @@ SOFTWARE.
 
 ## cindy
 
-`server/internal/assistant/models_catalog.json` (the built-in model catalog that fills in what a gateway lists) is taken from
+`server/internal/assistant/models/models_catalog.json` (the built-in model catalog that fills in what a gateway lists) is taken from
 cindy's model registry (`packages/model-providers/catalog/model-registry.json`): for the Claude series and the GLM,
 Kimi, DeepSeek V4, Qwen3, MiniMax, Seed and MiMo models cindy runs on Claude Code, only the id, name, context window,
 thinking levels (low, medium, high, xhigh, max) and default level, as the registry states them, reformatted to a flat
@@ -666,6 +668,17 @@ the License. You may obtain a copy of the License at http://www.apache.org/licen
 applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language
 governing permissions and limitations under the License.
+
+## OpenRouter
+
+The hub prices models its built-in catalog has no price for (the reply bar's cost estimate, the model panel's figures)
+from OpenRouter's public model list (`https://openrouter.ai/api/v1/models`, `server/internal/assistant/models/models_reference_prices.go`).
+Each hub reads that list itself, at most a few times a day, without a key or anything of the user's, and keeps the
+prices in its own database for its own use; this repository holds none of that data except a few entries in a test
+fixture (`server/internal/assistant/models/testdata/openrouter_models.json`). The prices are OpenRouter's and are subject
+to OpenRouter's terms (`https://openrouter.ai/terms`). Persona shows them as estimates at list prices, never as a bill:
+what a model costs depends on the provider, plan and prompt size that serve it (`docs/integrations/launchers.md`,
+"Reference prices").
 
 ## Orca and T3 Code
 

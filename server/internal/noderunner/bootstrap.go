@@ -111,6 +111,12 @@ func Prepare(ctx context.Context, binary, dir, logs, conv string, resources runn
 	close(acceptDone)
 	<-watchDone
 	if err != nil {
+		select {
+		case <-done:
+			// The runner ended before it connected: say how, not only that the listener was closed under Accept.
+			return nil, fmt.Errorf("runner bootstrap: the runner exited before connecting (%s): %w", cmd.ProcessState, err)
+		default:
+		}
 		abort()
 		return nil, fmt.Errorf("runner bootstrap: %w", err)
 	}
@@ -202,8 +208,11 @@ func runBootstrap(ctx context.Context, socket, dir, conv, version string) error 
 		return errors.New("invalid runner child")
 	}
 	o := NewOptions(dir, conv, version, child.Argv)
-	o.environment, o.cwd, o.cache = child.Env, child.Cwd, cache
-	o.cachePolicy = resources.CachePolicy
+	o.environment, o.cwd, o.runtime = child.Env, child.Cwd, child.Runtime
+	if cache != nil { // a nil *cachewarm.Proxy must stay a nil capability
+		o.cache = cache
+		o.cachePolicy = resources.CachePolicy
+	}
 	o.commandLine = child.CommandLine
 	o.ready = func(m runnerproto.Metadata) error {
 		if err := json.NewEncoder(c).Encode(m); err != nil {
@@ -250,7 +259,11 @@ func resourceProxy(env map[string]string) func(*http.Request) (*url.URL, error) 
 		return nil, nil
 	}
 }
-func applyCache(p *cachewarm.Proxy, data []byte) error {
+
+// A conversation's cache proxy is the host's optional cache capability.
+var _ cacheCapability = (*cachewarm.Proxy)(nil)
+
+func applyCache(p cacheCapability, data []byte) error {
 	var control runnerproto.CacheControl
 	if json.Unmarshal(data, &control) != nil {
 		return errors.New("invalid cache control")
@@ -289,15 +302,17 @@ func (p *Prepared) Wait() {
 	if m.PID < 2 || (osproc.ProcIdentity{Start: m.StartTime}).StillIs(m.PID) {
 		return
 	}
-	socket, meta, err := paths(filepath.Dir(filepath.Dir(filepath.Dir(m.Socket))), m.Conv)
-	if err != nil || socket != m.Socket {
-		return
-	}
+	// Names share the socket's directory (conventional run/runners root or the deterministic short mirror).
+	root := filepath.Dir(m.Socket)
+	meta := filepath.Join(root, m.Conv+".json")
 	current, err := ReadMetadata(meta)
 	if err != nil || current.PID != m.PID || current.StartTime != m.StartTime {
 		return
 	}
-	_ = os.Remove(socket)
+	_ = os.Remove(m.Socket)
 	_ = os.Remove(meta)
-	_ = os.RemoveAll(filepath.Join(filepath.Dir(socket), m.Conv+".events"))
+	_ = os.RemoveAll(filepath.Join(root, m.Conv+".events"))
+	_ = os.Remove(filepath.Join(root, m.Conv+".ended"))
+	_ = os.Remove(filepath.Join(root, m.Conv+".gate"))
+	_ = os.Remove(m.Socket + ".boot")
 }

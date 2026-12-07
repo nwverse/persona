@@ -78,7 +78,7 @@ func (r run) since() time.Time {
 	return r.s.UpdatedAt
 }
 
-func (r run) reportStatus() string {
+func (r run) reportStatus() proto.CloseoutStatus {
 	if r.s.Work != nil && r.s.Work.Closeout != nil {
 		switch status := r.s.Work.Closeout.Status; status {
 		case proto.CloseoutDone, proto.CloseoutNotDone, proto.CloseoutBlocked:
@@ -193,7 +193,7 @@ func activeRuns(f *Facts, now time.Time) []run {
 			// Every pending card on this run (direct or folded) went to its supervising conversation (or Persona
 			// decides whether to answer it): Persona's work until that conversation passes it up, not the owner's.
 			r.kind = runPersona
-		} else if r.card == nil && r.kind == runAsks && r.s.Work != nil && r.s.Work.InteractionID == parkInteractionID(f, a) {
+		} else if r.card == nil && r.kind == runAsks && r.s.Work != nil && string(r.s.Work.InteractionID) == parkInteractionID(f, a) {
 			// The exact linked card is gone; this is its stale session state, not a new owner question.
 			r.kind = runIdle
 		}
@@ -225,10 +225,29 @@ func (r *reading) externalRunWorkLine(p *placement) {
 	p.Line, p.Since = line(assistantwire.TodoLineKeyWorking, "run", run.Source, "text", cmp.Or(run.Summary, string(run.Status))), utc(run.UpdatedAt)
 }
 
+// externalRunWaits: the bound external run waits on the owner (a choice or permission card in the outside runner).
+func externalRunWaits(f *Facts) bool {
+	return f.TodosV2 && f.ExternalRun != nil && f.ExternalRun.Status == assistantwire.TodoExternalRunStatusWaiting
+}
+
+// externalRunAsk files a waiting external run under Needs you as the asking Agent: reason and line agent_asks, with
+// the runner's summary (else its status) as what it asks. The ask itself lives in the outside runner, so no OwnerAsk.
+func (r *reading) externalRunAsk(p *placement) {
+	run := r.f.ExternalRun
+	p.Reason = assistantwire.TodoReasonAgentAsks
+	p.Line = line(assistantwire.TodoLineKeyAgentAsks, assistantwire.TodoLineArgRun, run.Source,
+		assistantwire.TodoLineArgText, cmp.Or(run.Summary, string(run.Status)))
+	p.Since = utc(run.UpdatedAt)
+}
+
+// externalRunEndLine: a failed or cancelled external run's line names the run and, when the runner gave one, why
+// (its summary, e.g. a usage limit or an offline computer) as reason.
 func (r *reading) externalRunEndLine(p *placement) {
 	if run := r.f.ExternalRun; r.f.TodosV2 && run != nil &&
 		(run.Status == assistantwire.TodoExternalRunStatusFailed || run.Status == assistantwire.TodoExternalRunStatusCancelled) {
-		p.Line, p.Since = line(assistantwire.TodoLineKeyFinished, "run", run.Source), utc(run.UpdatedAt)
+		p.Line = line(assistantwire.TodoLineKeyFinished, assistantwire.TodoLineArgRun, run.Source,
+			assistantwire.TodoLineArgReason, run.Summary)
+		p.Since = utc(run.UpdatedAt)
 	}
 }
 
@@ -245,7 +264,7 @@ func runReading(r run, now time.Time) runKind {
 		return runAsks
 	case s.Starting:
 		return runStarting
-	case st == proto.StateWorking && s.Assistant:
+	case st == proto.StateWorking && s.Assistant && !s.BackgroundWorking:
 		return runPersona
 	case st == proto.StateWorking && !s.BackgroundWorking:
 		return runRunning
@@ -329,8 +348,9 @@ func usageLimitReset(s proto.Session) *time.Time {
 	if s.TurnErrorResetsAt != nil {
 		return s.TurnErrorResetsAt
 	}
-	if s.Work != nil {
-		return s.Work.ResetsAt
+	if s.Work != nil && !s.Work.ResetsAt.IsZero() {
+		reset := s.Work.ResetsAt
+		return &reset
 	}
 	return nil
 }
@@ -371,7 +391,7 @@ func waitsOn(s proto.Session) string {
 	switch on := blockedOn(s); {
 	case on == proto.WaitAgent:
 		return on
-	case on == proto.WaitExternal && !wakesItself(s) && s.Work.ResetsAt == nil:
+	case on == proto.WaitExternal && !wakesItself(s) && s.Work.ResetsAt.IsZero():
 		return on
 	}
 	return ""
@@ -389,7 +409,7 @@ func wakesItself(s proto.Session) bool {
 // drops it from the list (retryGrace). The session keeps its turn_error meanwhile, but the hub writes no Interrupted
 // receipt until its retries run out, and neither does the view.
 func retrying(s proto.Session, now time.Time) bool {
-	return blockedOn(s) == proto.WaitTransient && s.Work.WakeAt != nil && now.Before(s.Work.WakeAt.Add(retryGrace))
+	return blockedOn(s) == proto.WaitTransient && !s.Work.WakeAt.IsZero() && now.Before(s.Work.WakeAt.Add(retryGrace))
 }
 
 // waitsByItself: something brings it back without the owner and with nothing named to wait for: background work
@@ -624,4 +644,22 @@ func dueEnd(f *Facts) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return day.AddDate(0, 0, 1), true
+}
+
+// DueMoments is when f falls due (at: dueEnd, its due_at or the midnight that ends its due day) and the midnight in
+// f's zone that starts the day at falls in for the owner (day: a due day's own start); allDay says f is due on a day
+// rather than at a moment. ok is false without a due. The board's due buckets read it (assistant/todo/duegroups).
+func DueMoments(f *Facts) (at, day time.Time, allDay, ok bool) {
+	if at, ok = dueEnd(f); !ok {
+		return time.Time{}, time.Time{}, false, false
+	}
+	if f.DueAt == nil {
+		return at, at.AddDate(0, 0, -1), true, true
+	}
+	loc := f.Loc
+	if loc == nil {
+		loc = time.UTC
+	}
+	y, m, d := at.In(loc).Date()
+	return at, time.Date(y, m, d, 0, 0, 0, 0, loc), false, true
 }

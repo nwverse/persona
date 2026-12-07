@@ -9,7 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
-const personalTodoLinkKind = "personal_todo"
+const personalTodoLinkKind = db.PersonalTodoLinkKind
 
 func (p personalTodoPort) Delegate(ctx context.Context, id modapi.PersonalTodoID) (modapi.PersonalTodoDelegation, error) {
 	if err := p.load(ctx); err != nil {
@@ -24,6 +24,7 @@ func (p personalTodoPort) Delegate(ctx context.Context, id modapi.PersonalTodoID
 	result, created, err := p.delegateLocked(ctx, store, id)
 	s.todos.writing.Unlock()
 	if created {
+		s.categoryAfterTodoWrite(ctx, string(result.TaskID))
 		s.todosChanged(ctx)
 	}
 	return result, err

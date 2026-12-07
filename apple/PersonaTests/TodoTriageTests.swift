@@ -208,6 +208,19 @@ struct TodoTriageTests {
         #expect(TodoSection.justDone.title(rules: []) == justFinished)
     }
 
+    /// The 48-hour section takes the web's words (#21668): Inactive / 「暂无进展」 / 「動きなし」, never 「搁置」 or 「保留」, which the
+    /// web uses for Parked; the tray's line says the same.
+    @Test func theInactiveSectionHasTheWebsName() {
+        #expect(TodoSection.shelved.title == StateName.todoInactive)
+        #expect(TodoSection.shelved.title(rules: [.stale]) == StateName.todoInactive)
+        let words = ["en": "Inactive", "zh-Hans": "暂无进展", "ja": "動きなし"]
+        for (language, expected) in words {
+            let bundle = Bundle.main.path(forResource: language, ofType: "lproj").flatMap(Bundle.init(path:))
+            #expect(bundle?.localizedString(forKey: "Inactive [State Names]", value: nil, table: nil) == expected, "\(language)")
+        }
+        #expect(!["搁置", "保留", "保留中", "Shelved"].contains(TodoSection.shelved.title))
+    }
+
     @Test func acceptedTaskReopenedByMoreWorkIsFinishedNotFollowUp() {
         let td = todo("t", agents: ["idle"]) {
             $0.reopenedAt = ago(4)
@@ -277,10 +290,10 @@ struct TodoTriageTests {
         #expect(superseded.section == .done && superseded.rule == .superseded)
     }
 
-    @Test func finishedTurnSeenSinceItLastMovedIsDoneUnlessItsPRIsOpen() {
+    @Test func finishedTurnSeenSinceItLastMovedWaitsInCheckAndCloseUnlessItsPRIsOpen() {
         // the unseen session last moved an hour ago
         let seen = at(todo("t", agents: ["unseen"]) { $0.seenAt = ago(0.5) })
-        #expect(seen.section == .done && seen.rule == .seen)
+        #expect(seen.section == .check && seen.rule == .seen)
         let movedSince = at(todo("t", agents: ["unseen"]) { $0.seenAt = ago(2) })
         #expect(movedSince.section == .justDone && movedSince.rule == .finishedUnseen)
         let pr = at(todo("t", agents: ["unseen"]) {
@@ -289,17 +302,23 @@ struct TodoTriageTests {
             $0.prStatus = prFacts("https://example.com/pull/1")
         })
         #expect(pr.section == .pr && pr.rule == .prOpen)
-        // seen, it is no longer open work: every count reads it the same way
-        #expect(TodoTriageLogic.bucket(todo("t", agents: ["unseen"]) { $0.seenAt = ago(0.5) }, lookup: lookup, now: now) == .closed)
+        // seen, nobody closed it: still open work, and every count reads it the same way (#19378)
+        let seenTodo = todo("t", agents: ["unseen"]) { $0.seenAt = ago(0.5) }
+        #expect(TodoTriageLogic.bucket(seenTodo, lookup: lookup, now: now) == .open)
+        #expect(TodoTriageLogic.countsAsOpen(seenTodo, seen))
+        #expect(TodoTriageLogic.checksAsOpen(seenTodo, seen))
         #expect(TodoTriageLogic.bucket(todo("t", agents: ["unseen"]), lookup: lookup, now: now) == .open)
+        // 48 hours without a move: shelved, as any task
+        let quiet = TodoTriageLogic.triage(seenTodo, lookup: lookup, now: now.addingTimeInterval(48 * 3600))
+        #expect(quiet.section == .shelved && quiet.rule == .stale)
     }
 
     @Test func unfinishedSectionsComeFirstAndOpenShelvedAndDoneFoldedDoneLast() {
-        #expect(TodoSection.allCases == [.waiting, .working, .pr, .other, .justDone, .shelved, .done, .cancelled])
+        #expect(TodoSection.allCases == [.waiting, .working, .pr, .other, .justDone, .check, .shelved, .done, .cancelled])
         #expect(TodoSection.allCases.filter(\.startsFolded) == [.shelved, .done, .cancelled])
     }
 
-    @Test func unfinishedTodosLeadARowAndComeBeforeJustFinishedSeenOnesAreDone() {
+    @Test func unfinishedTodosLeadARowAndComeBeforeJustFinishedSeenOnesWaitInCheckAndClose() {
         let look = TodosLogic.makeSessionLookup([session("unseen", state: .unread), session("unseen2", state: .unread),
                                                  session("idle", state: .idle, updatedHoursAgo: 2)])
         let list = [
@@ -312,8 +331,9 @@ struct TodoTriageTests {
         let r = TodoTriageLogic.triageTodos(list, lookup: look, now: now)
         #expect(r.groups(.other).map { $0.members.map(\.id) } == [["test", "fix"]])
         #expect(r.groups(.justDone).isEmpty)
-        #expect(r.groups(.done).map(\.lead.id) == ["speed", "logs", "notes"])
-        #expect(r.open == 2 && r.shelved == 0 && r.finished == 3)
+        #expect(r.groups(.check).map(\.lead.id) == ["speed"])
+        #expect(r.groups(.done).map(\.lead.id) == ["logs", "notes"])
+        #expect(r.open == 3 && r.shelved == 0 && r.finished == 2)
     }
 
     @Test func freshOpenPRIsPRToMergeHoweverOldMergedIsNot() {

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_approvals_asks
+
 package assistant
 
 import (
@@ -10,19 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
-
-// commandScreen is the terminal dialog Claude Code asked on its own screen in the case this follows (11-23): a command
-// approval with a warning and a countdown, which no PermissionRequest hook sees and bypassPermissions does not skip.
-func commandScreen(id, session string) proto.Interaction {
-	ix := askQuestion(id, session)
-	ix.Kind, ix.Questions = proto.IxScreen, nil
-	ix.Dialog = &screen.Dialog{Question: "Do you want to proceed?", Command: "rmdir ~/work/pext && echo removed",
-		Warning:        "Dangerous rmdir operation on working directory or its ancestor",
-		Deadline:       "Claude Code will automatically block this request in 1:29, to avoid holding up an unattended session",
-		DeadlineAction: screen.DeadlineDeny, Rev: "r1",
-		Options: []screen.Option{{Key: "1", Label: "Yes", Keys: []string{"1"}}, {Key: "2", Label: "No", Keys: []string{"2"}}}}
-	return ix
-}
 
 // A supervised Agent's terminal command approval goes to its supervisor only: no push, the card shown as delegating,
 // the supervisor told the command and the warning. The supervisor picks the option itself, kept as the assistant's
@@ -43,9 +32,10 @@ func TestSupervisedCommandScreenStaysWithItsSupervisor(t *testing.T) {
 	waitFor(t, "the unsupervised dialog routed to the main conversation", func() bool {
 		return hasRelayFrom(e.s, "conv1", cardAgentQuestion, "interaction_id="+plain.ID)
 	})
-	if !e.lastShown(plain.ID).Delegating {
-		t.Fatal("an unsupervised non-owner dialog was not marked delegating")
-	}
+	waitFor(t, "the unsupervised dialog shown as delegating", func() bool {
+		ix, ok := e.shown(plain.ID)
+		return ok && ix.Delegating
+	})
 
 	trust := commandScreen("trust-folder", "unrelated-session-2")
 	trust.Dialog.Command, trust.Dialog.Warning = "", ""

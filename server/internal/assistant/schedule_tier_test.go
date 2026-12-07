@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -7,33 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// routineTierFixture: one computer with launchers alpha and beta, Main chat on alpha, and two profiles. Economy (in
-// use) has only core, on alpha; performance has core on beta and deep.
-func routineTierFixture(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.ownModels = true
-	f.launcherList = []proto.Launcher{{Name: "alpha", Source: "zshrc", Agent: "claude"}, {Name: "beta", Source: "zshrc", Agent: "claude"}}
-	s := newTestService(t, f)
-	setTasks(s)
-	efforts := []string{"low", "medium", "high", "xhigh", "max"}
-	f.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
-		return proto.LauncherModels{Agent: "claude", Models: []proto.AgentModel{
-			{ID: "default", Resolved: "m-default", Default: true, Efforts: efforts},
-			{ID: "m-fast", Efforts: efforts},
-			{ID: "m-deep", Efforts: efforts},
-		}}, nil
-	})
-	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.alpha", Model: "m-fast", Effort: "low"})
-	putTierProfiles(t, s, "economy",
-		map[string]ModelTier{"core": {Launcher: "alpha", Model: "m-fast", Effort: "medium"}},
-		map[string]ModelTier{"core": {Launcher: "beta", Model: "m-deep", Effort: "high"}, "deep": {Launcher: "beta", Effort: "xhigh"}})
-	return s, f
-}
 
 func putTask(t *testing.T, s *Service, id string, body map[string]any) (int, string) {
 	t.Helper()
@@ -70,7 +49,7 @@ func sentModel(t *testing.T, f *fakeHub) [3]any {
 // task, with nothing of it edited (#20809).
 func TestRoutineTierFollowsTheProfileInUse(t *testing.T) {
 	s, f := routineTierFixture(t)
-	setTasks(s, Task{ID: "report", Title: "Report", Prompt: "Give the report", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true})
+	setTasks(s, schedule.Task{ID: "report", Title: "Report", Prompt: "Give the report", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
 	if code, body := putTask(t, s, "report", map[string]any{"tier": " core "}); code != http.StatusOK {
 		t.Fatalf("tier refused: %d %s", code, body)
 	}
@@ -91,8 +70,8 @@ func TestRoutineTierFollowsTheProfileInUse(t *testing.T) {
 	}
 
 	putTierProfiles(t, s, "performance",
-		map[string]ModelTier{"core": {Launcher: "alpha", Model: "m-fast", Effort: "medium"}},
-		map[string]ModelTier{"core": {Launcher: "beta", Model: "m-deep", Effort: "high"}, "deep": {Launcher: "beta", Effort: "xhigh"}})
+		map[string]models.ModelTier{"core": {Launcher: "alpha", Model: "m-fast", Effort: "medium"}},
+		map[string]models.ModelTier{"core": {Launcher: "beta", Model: "m-deep", Effort: "high"}, "deep": {Launcher: "beta", Effort: "xhigh"}})
 	if _, err := runNow(t, s, "report"); err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +96,7 @@ func TestRoutineTierOnCreate(t *testing.T) {
 	}
 	code, body := post("core")
 	var out struct {
-		Task Task `json:"task"`
+		Task schedule.Task `json:"task"`
 	}
 	if code != http.StatusOK || json.Unmarshal([]byte(body), &out) != nil || out.Task.Tier != "core" || out.Task.Execution == nil || out.Task.Execution.Launcher != "alpha" {
 		t.Fatalf("create: %d %s", code, body)
@@ -131,7 +110,7 @@ func TestRoutineTierOnCreate(t *testing.T) {
 // naming the tiers the profile has; nothing is started on another model in its place.
 func TestRoutineTierNotInProfile(t *testing.T) {
 	s, f := routineTierFixture(t)
-	setTasks(s, Task{ID: "report", Title: "Report", Prompt: "Give the report", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true})
+	setTasks(s, schedule.Task{ID: "report", Title: "Report", Prompt: "Give the report", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
 	code, body := putTask(t, s, "report", map[string]any{"tier": "kimi"})
 	if code != http.StatusBadRequest || !strings.Contains(body, "kimi") || !strings.Contains(body, "core") {
 		t.Fatalf("unknown tier: %d %s", code, body)
@@ -140,13 +119,13 @@ func TestRoutineTierNotInProfile(t *testing.T) {
 		t.Fatalf("refused tier saved: %q", task.Tier)
 	}
 
-	setTasks(s, Task{ID: "report", Title: "Report", Prompt: "Give the report", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true, Tier: "deep"})
+	setTasks(s, schedule.Task{ID: "report", Title: "Report", Prompt: "Give the report", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, Tier: "deep"})
 	_, err := runNow(t, s, "report")
 	if err == nil || !strings.Contains(err.Error(), "no tier deep") || !strings.Contains(err.Error(), "core") {
 		t.Fatalf("run on a tier the profile lacks: %v", err)
 	}
 	runs := waitRuns(t, s, 1)
-	if runs[len(runs)-1].Status != runFailed || f.sent() != 0 {
+	if runs[len(runs)-1].Status != schedule.RunFailed || f.sent() != 0 {
 		t.Fatalf("runs=%+v sends=%d", runs, f.sent())
 	}
 	if ex, _ := listedTask(t, s, "report")["execution_error"].(string); !strings.Contains(ex, "no tier deep") {
@@ -158,7 +137,7 @@ func TestRoutineTierNotInProfile(t *testing.T) {
 // and a launcher of its own replaces the tier.
 func TestRoutineTierReplacesItsOwnModel(t *testing.T) {
 	s, f := routineTierFixture(t)
-	setTasks(s, Task{ID: "report", Title: "Report", Prompt: "Give the report", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true})
+	setTasks(s, schedule.Task{ID: "report", Title: "Report", Prompt: "Give the report", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
 	if code, body := putTask(t, s, "report", map[string]any{"launcher": "beta", "model": "m-deep", "model_revision": 0}); code != http.StatusOK {
 		t.Fatalf("own model: %d %s", code, body)
 	}
@@ -189,7 +168,7 @@ func TestRoutineTierReplacesItsOwnModel(t *testing.T) {
 // A task without a tier runs exactly as before: Main chat's launcher, model and effort, or its own.
 func TestRoutineWithoutTierUnchanged(t *testing.T) {
 	s, f := routineTierFixture(t)
-	setTasks(s, Task{ID: "report", Title: "Report", Prompt: "Give the report", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true})
+	setTasks(s, schedule.Task{ID: "report", Title: "Report", Prompt: "Give the report", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
 	if _, ok := listedTask(t, s, "report")["tier"]; ok {
 		t.Fatal("a task without a tier lists one")
 	}
@@ -214,15 +193,22 @@ func TestRoutineWithoutTierUnchanged(t *testing.T) {
 func TestScheduleRoutineToolTakesTier(t *testing.T) {
 	s, _ := routineTierFixture(t)
 	ctx := context.Background()
+	attestScheduleOwner(t, s, "server", "main")
 	tool := func(args string) error {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(args), &m); err == nil {
+			m["user_requested"] = true
+			b, _ := json.Marshal(m)
+			args = string(b)
+		}
 		_, err := s.runTool(ctx, "server", "main", "schedule_routine", json.RawMessage(args))
 		return err
 	}
 	if err := tool(`{"title":"巡检","prompt":"看看","time":"09:00","tier":"core"}`); err != nil {
 		t.Fatal(err)
 	}
-	var rt Task
-	for _, task := range s.tasksView(ctx, nil) {
+	var rt schedule.Task
+	for _, task := range s.schedule().TasksView(ctx, nil) {
 		if task.Title == "巡检" {
 			rt = task
 		}
@@ -239,7 +225,7 @@ func TestScheduleRoutineToolTakesTier(t *testing.T) {
 	if err := tool(`{"title":"坏的","prompt":"看看","time":"10:00","tier":"kimi"}`); err == nil || !strings.Contains(err.Error(), "core") {
 		t.Fatalf("unknown tier: %v", err)
 	}
-	for _, task := range s.tasksView(ctx, nil) {
+	for _, task := range s.schedule().TasksView(ctx, nil) {
 		if task.Title == "坏的" {
 			t.Fatal("a routine on an unknown tier was left behind")
 		}
@@ -249,5 +235,127 @@ func TestScheduleRoutineToolTakesTier(t *testing.T) {
 	}
 	if got, _ := taskByID(s, rt.ID); got.Tier != "" || modelRecordOf(t, s, "task."+rt.ID).Binding.Provider != "launcher.beta" {
 		t.Fatalf("own launcher did not replace the tier: %+v", got)
+	}
+}
+
+func TestScheduleTierRequiresAssistantLauncher(t *testing.T) {
+	s, f := routineTierFixture(t)
+	f.launcherList = append(f.launcherList,
+		proto.Launcher{Name: "pi", Agent: "pi", Source: "zshrc"},
+		proto.Launcher{Name: "editor", Agent: "cursor", Source: "zshrc"},
+		proto.Launcher{Name: "traex", Agent: "traex", Source: "zshrc", Assistant: true})
+	putTierProfiles(t, s, "economy", map[string]models.ModelTier{
+		"terminal": {Launcher: "pi", Candidates: []models.TierCandidate{{Launcher: "pi"}, {Launcher: "editor"}, {Launcher: proto.ExternalLauncherName("fixture", "target")}}},
+		"mixed":    {Launcher: "pi", CandidatePolicy: "ordered", Candidates: []models.TierCandidate{{Launcher: "pi"}, {Launcher: "traex", Model: "m-fast", Effort: "high"}}},
+	}, nil)
+	ctx := t.Context()
+	setTasks(s, schedule.Task{ID: "report", Title: "Report", Prompt: "Review changes", Enabled: true, Repeat: schedule.RepeatInterval, EveryMinutes: 30})
+	for _, tool := range []string{"schedule_routine", "schedule_followup"} {
+		raw := json.RawMessage(`{"at":"30m","time":"09:00","title":"Check","prompt":"Review changes","new_conversation":true,"tier":"terminal"}`)
+		if _, err := s.runTool(ctx, "server", "main", tool, raw); err == nil || !strings.Contains(err.Error(), "terminal") || !strings.Contains(err.Error(), "pi") {
+			t.Errorf("%s accepted or obscured an incompatible tier: %v", tool, err)
+		}
+	}
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch} {
+		path := "/api/v1/assistant/tasks"
+		if method != http.MethodPost {
+			path += "/report"
+		}
+		r := request(s, method, path, `{"title":"Check","prompt":"Review changes","repeat":"interval","every_minutes":30,"tier":"terminal"}`)
+		if r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "terminal") {
+			t.Errorf("%s refusal: %d %s", method, r.Code, r.Body.String())
+		}
+	}
+	if tasks := s.schedule().TasksView(ctx, nil); len(tasks) != 1 || tasks[0].Title != "Report" || tasks[0].Tier != "" {
+		t.Errorf("refusals changed the schedule: %+v", tasks)
+	}
+	b, err := s.schedule().TaskTierBinding(ctx, "mixed", "server")
+	if err != nil || b.Provider != "launcher.traex" || b.Effort != "high" {
+		t.Fatalf("mixed tier: %+v, %v", b, err)
+	}
+	if _, err := s.runTool(ctx, "server", "main", "schedule_followup", json.RawMessage(`{"at":"30m","title":"Follow up","prompt":"Review changes later","new_conversation":true,"tier":"mixed"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range s.schedule().TasksView(ctx, nil) {
+		if task.Title == "Follow up" && task.Tier == "mixed" && task.Execution != nil && task.Execution.Launcher == "traex" {
+			if code, body := putTask(t, s, task.ID, map[string]any{"permission_mode": "plan"}); code != http.StatusOK {
+				t.Fatalf("set the task permission mode: %d %s", code, body)
+			}
+			if _, err := runNow(t, s, task.ID); err != nil {
+				t.Fatal(err)
+			}
+			send := f.lastSend(t)
+			for k, want := range map[string]any{"launcher": "traex", "model": "m-fast", "effort": "high", "permission_mode": "plan", "origin": OriginTask, "origin_known": true} {
+				if send[k] != want {
+					t.Errorf("scheduled assistant.send %s = %v, want %v", k, send[k], want)
+				}
+			}
+			return
+		}
+	}
+	t.Fatal("follow-up did not keep and resolve its tier")
+}
+
+func TestScheduleTierWithUnreadableLauncherCatalog(t *testing.T) {
+	s, f := routineTierFixture(t)
+	f.answerNode(DeviceLaunchersList, func(string, json.RawMessage) (any, error) {
+		return map[string]any{}, nil
+	})
+	ctx := models.WithLauncherRefresh(t.Context())
+	if _, err := s.schedule().ResolveTaskTier(ctx, "core", "server", true); err == nil || !strings.Contains(err.Error(), "core") {
+		t.Fatalf("binding a new tier without a launcher catalog: %v", err)
+	}
+	if got, err := s.schedule().TaskTierBinding(ctx, "core", "server"); err != nil || got.Provider != "launcher.alpha" {
+		t.Fatalf("running the saved tier with temporarily unavailable discovery: %+v, %v", got, err)
+	}
+}
+
+func TestFollowupReschedulesWithTier(t *testing.T) {
+	s, _ := routineTierFixture(t)
+	ctx := t.Context()
+	task := schedule.Task{ID: "follow", Title: "Review", Prompt: "Review changes", Repeat: schedule.RepeatOnce, MachineID: "server"}
+	setTasks(s, task)
+	sc := s.schedule().LoadSchedule(ctx)
+	sc.Mu.Lock()
+	sc.Runs = append(sc.Runs, schedule.ScheduleRun{RefID: task.ID, SessionID: "previous", Status: schedule.RunOK})
+	sc.Mu.Unlock()
+	update := func(tier string) error {
+		raw, _ := json.Marshal(map[string]string{"at": "30m", "title": task.Title, "prompt": task.Prompt, "tier": tier})
+		_, err := s.runTool(ctx, "server", "previous", "schedule_followup", raw)
+		return err
+	}
+	if err := update("missing"); err == nil {
+		t.Fatal("rescheduled onto a missing tier")
+	}
+	if got, _ := taskByID(s, task.ID); got.Enabled || got.Tier != "" {
+		t.Fatalf("refused reschedule changed the task: %+v", got)
+	}
+	for _, tier := range []string{"core", ""} {
+		if _, err := withConsentApproved(t, s, func() (string, error) {
+			raw, _ := json.Marshal(map[string]string{"at": "30m", "title": task.Title, "prompt": task.Prompt, "tier": tier})
+			return s.runTool(ctx, "server", "previous", "schedule_followup", raw)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := taskByID(s, task.ID); got.Tier != tier || !got.Enabled {
+			t.Fatalf("rescheduled follow-up: %+v", got)
+		}
+	}
+}
+
+func TestTraexAssistantLauncherScope(t *testing.T) {
+	s, _ := routineTierFixture(t)
+	for _, tc := range []struct {
+		id            string
+		capable, want bool
+	}{
+		{"assistant", true, true}, {"schedule", true, true}, {"task.report", true, true},
+		{"assistant", false, false}, {models.PurposeAgent, false, true}, {purposeMeetingRoom, true, false}, {models.PurposeLarkAgent, true, false},
+	} {
+		p := models.ModelPurpose{ID: tc.id, Kind: "launcher", MachineID: "server"}
+		l := ConfiguredLauncher{Launcher: proto.Launcher{Name: "traex", Agent: "traex", Source: "zshrc", Assistant: tc.capable}}
+		if got := s.models().ModelLauncherCompatible(p, l, nil); got != tc.want {
+			t.Errorf("%s capable=%v: got %v", tc.id, tc.capable, got)
+		}
 	}
 }

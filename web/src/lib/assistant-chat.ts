@@ -120,7 +120,7 @@ export function pickModel(key: string, model: string | undefined) {
 }
 
 export function usePickedModel(key: string): string | undefined {
-  return useSyncExternalStore(subscribe, () => models.get(key));
+  return useSyncExternalStore(subscribe, () => models.get(key), () => models.get(key));
 }
 
 /** The reasoning effort picked for key (the new-conversation page's, sent with its start); absent: the default's. */
@@ -142,6 +142,8 @@ export function usePickedEffort(key: string): string | undefined {
 
 /** Native tier picked for the new-conversation draft; absent means the runtime's default. */
 let startTier: string | undefined;
+/** Target computer picked for a new side conversation; absent means the assistant's default computer. */
+let startMachine: string | undefined;
 
 export function pickedServiceTier(): string | undefined {
   return startTier;
@@ -156,8 +158,32 @@ export function usePickedServiceTier(): string | undefined {
   return useSyncExternalStore(subscribe, pickedServiceTier);
 }
 
-// A speed was validated against one manager's catalog and start capability; never carry it to another, even with no pill mounted.
-onManagerChoice(() => pickServiceTier(undefined));
+export function pickedStartMachine(): string | undefined {
+  return startMachine;
+}
+
+export function pickStartMachine(machineId: string | undefined) {
+  const next = machineId?.trim() || undefined;
+  if (startMachine === next) return;
+  startMachine = next;
+  // Drop draft launcher/model/effort/speed validated against the previous computer's catalog.
+  executionRoutes.delete(NEW_CONVERSATION);
+  picks.delete(NEW_CONVERSATION);
+  models.delete(NEW_CONVERSATION);
+  efforts.delete(NEW_CONVERSATION);
+  startTier = undefined;
+  listeners.forEach((l) => l());
+}
+
+export function usePickedStartMachine(): string | undefined {
+  return useSyncExternalStore(subscribe, pickedStartMachine, pickedStartMachine);
+}
+
+// A speed or target computer was validated against one manager's catalog; never carry it to another, even with no pill mounted.
+onManagerChoice(() => {
+  pickServiceTier(undefined);
+  pickStartMachine(undefined);
+});
 
 /** Drop key's whole pick, launcher, model, effort and speed together: none of it outlives the others (the
  *  new-conversation page's would go with the start, and a hub that keeps picks would keep what nobody chose). */

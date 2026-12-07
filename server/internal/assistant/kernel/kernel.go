@@ -83,6 +83,7 @@ type Kernel struct {
 	jobs       map[string]modapi.BackgroundJob
 	jobOrder   []string
 	check      func(routes, tools []string) error
+	ports      modapi.Ports
 }
 
 // LoadOptions are the host's load-time rules beyond the module contract.
@@ -112,7 +113,7 @@ func NewWithOptions(mods []modapi.Module, o LoadOptions) *Kernel {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	k := &Kernel{skipped: map[string]string{}, settings: map[string]modapi.Setting{}, routes: map[string]http.HandlerFunc{}, tools: map[string]modapi.MCPTool{}, jobs: map[string]modapi.BackgroundJob{}, check: o.Check}
+	k := &Kernel{skipped: map[string]string{}, settings: map[string]modapi.Setting{}, routes: map[string]http.HandlerFunc{}, tools: map[string]modapi.MCPTool{}, jobs: map[string]modapi.BackgroundJob{}, check: o.Check, ports: o.Ports}
 	skip := func(id, why string) {
 		k.skipped[id] = why
 		if why != "switched off" {
@@ -333,6 +334,16 @@ func (k *Kernel) HubRoute(pattern string) (http.HandlerFunc, bool) {
 	return handler, ok
 }
 
+// OwnerWordsProgress is the progress conversation over the queue of the owner's words the kernel hands its modules
+// (modapi.Ports.OwnerUtterances), for the core's own calls into it (the presence signal, the progress card's form);
+// modapi.NoOwnerWordsProgress without a queue, or without a kernel.
+func (k *Kernel) OwnerWordsProgress() modapi.OwnerWordsProgressPort {
+	if k == nil || k.ports.OwnerUtterances == nil {
+		return modapi.NoOwnerWordsProgress{}
+	}
+	return k.ports.OwnerUtterances.OwnerWordsProgress()
+}
+
 // MCPTools are the loaded modules' tools in registration order.
 func (k *Kernel) MCPTools() []modapi.MCPTool {
 	if k == nil {
@@ -352,6 +363,22 @@ func (k *Kernel) MCPTool(name string) (modapi.MCPTool, bool) {
 	}
 	tool, ok := k.tools[name]
 	return tool, ok
+}
+
+// SecondOpinion returns the wired SecondOpinionPort when available.
+func (k *Kernel) SecondOpinion() modapi.SecondOpinionPort {
+	if k == nil {
+		return nil
+	}
+	return k.ports.SecondOpinion
+}
+
+// WebPublish returns the wired WebPublishPort when available.
+func (k *Kernel) WebPublish() modapi.WebPublishPort {
+	if k == nil {
+		return nil
+	}
+	return k.ports.WebPublish
 }
 
 // BackgroundJobs are the loaded modules' loops in registration order.
@@ -394,6 +421,9 @@ func (h *host) Prompts() modapi.PromptPort      { return h.ports.Prompts }
 func (h *host) WeeklyReview() modapi.WeeklyReviewPort {
 	return h.ports.WeeklyReview
 }
+func (h *host) OwnerUtterances() modapi.OwnerUtterancePort { return h.ports.OwnerUtterances }
+func (h *host) SecondOpinion() modapi.SecondOpinionPort    { return h.ports.SecondOpinion }
+func (h *host) WebPublish() modapi.WebPublishPort          { return h.ports.WebPublish }
 
 func (h *host) AddSetting(s modapi.Setting) error {
 	switch {

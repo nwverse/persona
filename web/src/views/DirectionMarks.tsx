@@ -19,14 +19,14 @@ export const DirectionCountsText = memo(function DirectionCountsText({ direction
   return (
     <span title={title} data-direction-counts data-running={direction.running || undefined} className={cx("flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-ink-3 tabular-nums", className)}>
       {direction.running && <StatusMark state="working" size="sm" />}
-      {needsYou && <span className="font-semibold text-attention">{needsYou}</span>}
+      {needsYou && <span className="font-semibold text-status-needs-ink">{needsYou}</span>}
       {needsYou && toVerify && <span aria-hidden>·</span>}
       {toVerify && <span data-direction-user-check className="text-ink-3">{toVerify}</span>}
     </span>
   );
 });
 
-/** A task's state word in its tone: 等你 / 待验收 / 卡住 / 在做. */
+/** The task's projected state, in the same words as To-dos. */
 export const DirectionStateText = memo(function DirectionStateText({ state }: { state: DirectionTaskState }) {
   return <span data-task-state={state} className={cx("shrink-0 text-[11px] font-semibold whitespace-nowrap", DIRECTION_STATE_TONE[state])}>{directionStateName(state)}</span>;
 });

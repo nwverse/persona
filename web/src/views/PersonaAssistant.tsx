@@ -5,20 +5,27 @@ import { api, errorText } from "../lib/api";
 // message on `/` starts it.
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MentionSource } from "./chat/ComposerPanel";
-import { startConversation } from "../lib/assistant-start";
+import { startConversation, type StartRetry } from "../lib/assistant-start";
 import { feedCacheScope, mainConversationMachine, readFeedCache } from "../lib/feed-cache";
+import { openFirstScreenGate, startFirstScreenItemsCap } from "../lib/first-screen-gate";
 import { startOfDay } from "../lib/feed";
 import { uuid } from "../lib/format";
 import { codedFailure, helpTopic, passesBySelf, refreshReadiness, type CodedFailure } from "../lib/readiness";
-import { conversationPage } from "../lib/conversation-page";
+import { conversationPage, spacePage } from "../lib/conversation-page";
+import { healthModuleOff, healthReadOnly } from "../lib/health-archive";
 import { navigate } from "../lib/router";
+import { stripBase } from "../lib/base";
+import { sendLinkText } from "../lib/drafts";
+import { LINK_TEXT_MAX, LINK_TEXT_PAGE, linkTextParam, readLinkText, withoutLinkText } from "../lib/link-text";
 import { hubHas, refreshAssistant, useStore } from "../lib/store";
-import { effectiveLauncher, NEW_CONVERSATION, pickedExecutionRoute, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, pickEffort, pickLauncher, pickServiceTier, usePickedLauncher } from "../lib/assistant-chat";
+import { effectiveLauncher, NEW_CONVERSATION, pickedExecutionRoute, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, pickedStartMachine, pickEffort, pickLauncher, pickServiceTier, pickStartMachine, usePickedLauncher, usePickedStartMachine } from "../lib/assistant-chat";
 import { ASSISTANT_START_SERVICE_TIER_FEATURE } from "../lib/assistant-models";
 import { adoptedConversation, noteSent, outboxMessage } from "../lib/outbox";
 import { CLEAR_MAIN_FEATURE, isClearCommand, mainCommands, useMainCleared } from "../lib/main-clear";
-import { Button, cx, EASE, IconButton, Loading } from "../ui/atoms";
+import { cx, EASE, IconButton, Loading, toast } from "../ui/atoms";
 import { Icon } from "../ui/icons";
+import { warmMarkdown } from "../ui/MarkdownOnDemand";
+import { whenIdle } from "../ui/stream/idle";
 import { ChatView, Header } from "./chat/ChatView";
 import { MainRotationNotice } from "./assistant/MainRotationNotice";
 import { MainRuntimeSlot } from "./assistant/MainRuntimeSlot";
@@ -34,10 +41,12 @@ import { conversationTitle } from "./assistant/conversations";
 import { t } from "../i18n";
 import { useAssistantTitle, useShownOffline } from "./ManagerParts";
 import { chosenManager, defaultManager, noteConversation, noteRoutedConversation, ownerHeaders, sameManager, shownManager, useShownManager } from "../lib/manager-choice";
+import { rosterMain, useRoster } from "../lib/managers";
 import type { AssistantInfo, Session } from "../lib/types";
 
 /** Every computer's tokens a day under the things to ask (#9506): a lazy chunk, not on the first screen. */
 const TokenCalendar = lazy(() => import("./assistant/TokenCalendar"));
+const LoadFailed = lazy(() => import("./assistant/AssistantLoadFailed"));
 
 /** The example questions of a hub without readiness (its `suggestions` replace them, docs/assistant/onboarding.md 4.7). */
 const SUGGESTIONS = [t("personaassistant.suggestion_meetings"), t("personaassistant.suggestion_agents"), t("personaassistant.suggestion_lark"), t("personaassistant.suggestion_projects")];
@@ -116,6 +125,23 @@ function useAssistantMachine(manager: string | undefined): { machine: string; er
   return manager && state.manager === manager ? state : { machine: "", error: "" };
 }
 
+/** Applies the address's `text` (lib/link-text.ts) to the box with this draft key once, then takes it off the address
+ *  so a reload or Back does not fill the box again. It only fills the box: nothing is sent. */
+function useLinkText(key: string | null) {
+  const raw = typeof location !== "undefined" && LINK_TEXT_PAGE.test(stripBase(location.pathname)) ? linkTextParam(location.search) : null;
+  useEffect(() => {
+    if (raw === null || key === null) return;
+    navigate(withoutLinkText(stripBase(location.pathname), location.search), true);
+    const link = readLinkText(raw);
+    if (!link) return;
+    if ("tooLong" in link) {
+      toast(t("chat-composer.link_text_too_long", { max: LINK_TEXT_MAX }), "error");
+      return;
+    }
+    if (sendLinkText(key, link.text)) toast(t("chat-composer.link_text_added"), "ok");
+  }, [raw, key]);
+}
+
 export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { sid?: string; fresh?: boolean; routed?: RoutedConversation; at?: string; onToggleSidebar: () => void }) {
   const assistant = useStore((s) => s.assistant);
   const assistantError = useStore((s) => s.assistantError);
@@ -149,18 +175,58 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
   useEffect(() => {
     if (sid && !fresh && !assistant && !assistantError) void refreshAssistant({ coalesce: true }).catch(() => {});
   }, [sid, fresh, assistant, assistantError, manager]);
+  // A stored Health conversation whose module is off is the read-only archive, not this writer chat: a `/persona/<id>`
+  // link (a starred message's `?at=` one included) moves there once the session list says it is Health's, target kept.
+  // With the module on the selector does no scanning. Off, summary rows count too (a paged hub lists a conversation
+  // only there), and before the first list arrives a cold start waits instead of mounting the writer chat.
+  const healthArchive = useStore((s) => {
+    if (!sid || fresh || !healthModuleOff()) return "";
+    let row: Session | undefined;
+    for (const list of Object.values(s.sessions)) {
+      row = list.find((x) => x.session_id === sid);
+      if (row) break;
+    }
+    row ??= s.sessionSummaries.find((x) => x.session_id === sid) ?? s.assistant?.conversations.find((x) => x.session_id === sid);
+    if (row?.assistant && row.space && healthReadOnly(row.space)) return row.space;
+    return !row && !s.loaded && healthModuleOff(true) ? "wait" : "";
+  });
+  useEffect(() => {
+    if (healthArchive && healthArchive !== "wait" && sid) navigate(spacePage(healthArchive, sid, at), true);
+  }, [healthArchive, sid, at]);
   const cached = useMemo(() => {
     if (sid || fresh || assistant) return null;
     const page = readFeedCache(scope);
     return page && (page.manager ?? "") === manager ? page : null;
   }, [scope, manager, sid, fresh, assistant]);
-  const main = assistant?.main ?? cached?.sessionID;
+  const roster = useRoster();
+  const hinted = !sid && !fresh && !assistant && !cached ? rosterMain(roster, manager) : null;
+  const main = assistant?.main ?? cached?.sessionID ?? hinted?.sessionID;
   // this tab cleared the main conversation's context (/clear, lib/main-clear.ts): until the next one starts, its page
   // keeps the conversation's layout
   const cleared = useMainCleared(manager);
-  const machine = home ? homeMachine || read.machine : ((sid && sid !== main ? assistant?.machine_id : mainConversationMachine(assistant)) ?? cached?.machineID);
-  if (fresh) return <Starter onToggleSidebar={onToggleSidebar} />;
+  const ownConvMachine = sid ? assistant?.conversations.find((c) => c.session_id === sid)?.machine_id : undefined;
+  const machine = home ? homeMachine || read.machine : ((sid && sid !== main ? (ownConvMachine || assistant?.machine_id) : mainConversationMachine(assistant)) ?? cached?.machineID ?? hinted?.machineID);
   const id = sid ?? main;
+  const mainPage = !fresh && !sid;
+  const waitingForAssistant = !loaded && !assistant && !assistantError;
+  // Start the renderer while the hub is still resolving the main conversation and its first messages.
+  useEffect(() => {
+    if (import.meta.env.PROD && mainPage) return whenIdle(warmMarkdown);
+  }, [mainPage]);
+
+  useEffect(() => {
+    if (mainPage && !id && !waitingForAssistant) openFirstScreenGate();
+  }, [mainPage, id, waitingForAssistant]);
+  // a link's prefilled text (?text=, lib/link-text.ts) goes to the box this page shows, once it is on screen: the
+  // conversation's, or the new-conversation box when there is none yet
+  const linkKey = healthArchive ? null
+    : fresh ? "persona-new"
+    : id ? (machine ? `${machine}/${id}` : null)
+    : waitingForAssistant || (!sid && assistantError && !assistant && !offline) ? null
+    : "persona-new";
+  useLinkText(linkKey);
+  if (healthArchive) return <Centered><Loading /></Centered>;
+  if (fresh) return <Starter onToggleSidebar={onToggleSidebar} />;
   if (id) {
     if (home && !machine) {
       // another assistant's, its computer being read
@@ -186,6 +252,8 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
         onToggleSidebar={onToggleSidebar}
         topCenter={topCenter}
         mainCache={id === main && scope ? { scope, manager } : undefined}
+        onNewestItemsRequested={mainPage ? startFirstScreenItemsCap : undefined}
+        onFirstItemsRead={mainPage ? openFirstScreenGate : undefined}
         refreshError={id === main ? assistantError ?? undefined : undefined}
         onRefresh={id === main ? () => void refreshAssistant().catch(() => {}) : undefined}
         offline={offline?.composer}
@@ -193,38 +261,15 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
       />
     );
   }
-  if (!loaded && !assistant && !assistantError) return <Centered><Loading /></Centered>;
+  if (waitingForAssistant) return <Centered><Loading /></Centered>;
   if (!sid && assistantError && !assistant && !offline) {
     return <AssistantLoadFailed error={assistantError} onToggleSidebar={onToggleSidebar} />;
   }
   return <Starter main cleared={cleared} onToggleSidebar={onToggleSidebar} />;
 }
 
-function AssistantLoadFailed({ error, onToggleSidebar }: { error: string; onToggleSidebar: () => void }) {
-  const [retrying, setRetrying] = useState(false);
-  const retry = async () => {
-    setRetrying(true);
-    try {
-      await refreshAssistant();
-    } catch {
-      // Keep the failure displayed with the latest error
-    } finally {
-      setRetrying(false);
-    }
-  };
-  return (
-    <div className="flex h-full flex-col">
-      <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
-        <ShellHeaderSlots page="assistant" onToggleSidebar={onToggleSidebar} end={<IconButton icon="info" label={t("personaassistant.profile")} onClick={() => navigate({ name: "profile" })} />} />
-      </header>
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-5 text-center">
-        <p className="text-[13px] text-ink-2">{t("personaassistant.load_failed", { error })}</p>
-        <Button onClick={retry} busy={retrying} icon="retry">
-          {t("personaassistant.retry")}
-        </Button>
-      </div>
-    </div>
-  );
+function AssistantLoadFailed(props: { error: string; onToggleSidebar: () => void }) {
+  return <Suspense fallback={<Centered><Loading /></Centered>}><LoadFailed {...props} /></Suspense>;
 }
 
 function Centered({ children }: { children: React.ReactNode }) {
@@ -253,6 +298,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   const mainTitle = useAssistantTitle();
   // the first message while its start is on its way (#1697): the page is the conversation's already, the message at its
   // top and "Preparing" under it, the box at the bottom, so nothing moves when the conversation itself takes over
+  const startRetry = useRef<StartRetry["current"]>(null);
   const [sending, setSending] = useState<{ out: Outgoing; launcher: string; at: number } | null>(null);
   const slow = useSlowStart(Boolean(sending));
   // the conversation's layout (its header, the box docked at the bottom): while the first message's start is on its
@@ -306,16 +352,18 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
     // what the model pill picked for this new chat (#5033): launcher, model, effort and native speed stay independent
     const launcher = pickedLauncher(NEW_CONVERSATION);
     const route = pickedExecutionRoute(NEW_CONVERSATION);
+    const targetMachine = !main ? pickedStartMachine() : undefined;
+    const machine_id = targetMachine && targetMachine !== assistant?.machine_id ? targetMachine : undefined;
     // written for the manager shown now: its retries go there even if the switcher moves meanwhile
     const chosen = chosenManager() ?? undefined;
-    const body = { ...route, prompt: out.text, images: out.images.length ? out.images : undefined, launcher, model: launcher || route ? pickedModel(NEW_CONVERSATION) : undefined, effort: pickedEffort(NEW_CONVERSATION), service_tier: startServiceTier && !chosen ? pickedServiceTier() : undefined, main: main || undefined };
+    const body = { ...route, prompt: out.text, images: out.images.length ? out.images : undefined, launcher, model: launcher || route ? pickedModel(NEW_CONVERSATION) : undefined, effort: pickedEffort(NEW_CONVERSATION), service_tier: startServiceTier && !chosen ? pickedServiceTier() : undefined, ...(machine_id ? { machine_id } : {}), main: main || undefined };
     const headers = ownerHeaders(chosen);
     const from = shownManager();
     // one op id for this message, its quiet retries included (#1382); sent again after a refusal, it gets a new one
     const opId = uuid();
     for (let attempt = 0; ; attempt++) {
       try {
-        const r = await startConversation(body, headers, opId);
+        const r = await startConversation(body, headers, opId, startRetry);
         // its own requests (feed, stop…) go to the manager it started with, whatever the page shows later
         noteConversation(r.session.session_id, chosen);
         starting.add(r.session.session_id);
@@ -324,8 +372,9 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
         if (launcher || route) pickLauncher(NEW_CONVERSATION, undefined);
         pickEffort(NEW_CONVERSATION, undefined);
         pickServiceTier(undefined);
+        pickStartMachine(undefined);
         void refreshAssistant().catch(() => {});
-        navigate(conversationPage(r.session.session_id, r.session.machine_id, from));
+        navigate(conversationPage(r.session.session_id, r.session.machine_id, from, undefined, Boolean(r.session.machine_id && r.session.machine_id !== assistant?.machine_id)));
         return true;
       } catch (e) {
         // the assistant restarting: a few seconds, tried again without a word (docs/assistant/onboarding.md 4.6)
@@ -360,8 +409,9 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
         onClick: () => (x.local ? gate.help(helpTopic(x.id)) : fill(x.prompt || x.title)),
       }))
     : SUGGESTIONS.map((x) => ({ key: x, title: x, onClick: () => fill(x) }));
+  const pickedStartMid = usePickedStartMachine();
   const setup = Boolean(gate.step);
-  const mid = assistant?.machine_id ?? "";
+  const mid = (!main && pickedStartMid) || assistant?.machine_id || "";
   return (
     // data-new-conversation: the page the shared sync scenarios start a conversation from (spec/fixtures/sync, #1382)
     <div className="flex h-full flex-col" data-new-conversation>
@@ -444,7 +494,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
           {gate.dialog}
           {/* the box: in the page's middle, or docked at the bottom as the conversation's (ChatView's dock) while the start is on its way */}
           <div ref={box} className={docked ? "mx-auto flex w-full max-w-[880px] flex-col justify-end gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2" : undefined}>
-            <Composer key={seed} blocked={offline ? undefined : gate.blocked} disabled={Boolean(offline) || Boolean(sending)} draftKey="persona-new" placeholder={offline ? offline.composer : t("personaassistant.ask_placeholder", { name: persona.name })} machineId={assistant?.machine_id} mention={mention} onSend={start} autoFocus commands={commands} trailing={assistant && !sending ? <AssistantModelPill mainStart={main} /> : undefined} />
+            <Composer key={seed} blocked={offline ? undefined : gate.blocked} disabled={Boolean(offline) || Boolean(sending)} draftKey="persona-new" placeholder={offline ? offline.composer : t("personaassistant.ask_placeholder", { name: persona.name })} machineId={mid || undefined} mention={mention} onSend={start} autoFocus commands={commands} trailing={assistant && !sending ? <AssistantModelPill mainStart={main} /> : undefined} />
           </div>
           {!docked && (
           <div className="mt-4 grid grid-cols-1 gap-1.5 sm:grid-cols-2">

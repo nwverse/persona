@@ -13,6 +13,9 @@ export interface Manager {
   id: string;
   name: string;
   online: boolean;
+  main?: string;
+  main_machine_id?: string;
+  module_features?: string[];
   default?: boolean;
   /** The assistant the hub runs itself. */
   builtin?: boolean;
@@ -40,6 +43,8 @@ export interface Manager {
   pending_restart?: boolean;
   /** This connected assistant publishes a canonical counts view. Absent on older assistants. */
   counts_view?: boolean;
+  /** This connected assistant supports reading a conversation's feed from its newest end. */
+  feed_tail?: boolean;
   /** Its open inbox items that need the user (the inbox page's badge). Absent: not known (offline, installing, an
    *  older hub), counted as none. The hub pushes `managers` when it changes. */
   inbox_needs_you?: number;
@@ -51,6 +56,8 @@ export interface Manager {
   tasks_contracts_v1?: boolean;
   /** The connected assistant advertises the Core Task Kernel write routes (#19908). */
   tasks_write_routes_v1?: boolean;
+  /** The connected assistant advertises the Task Kernel's Inbox commands (#22810). */
+  tasks_inbox_v1?: boolean;
 }
 
 export interface ManagerList {
@@ -58,6 +65,13 @@ export interface ManagerList {
   default: string;
   /** Matching bot identities across managers, without exposing account identifiers or secrets. */
   bot_conflicts?: BotConflict[];
+}
+
+/** The main conversation hint from the current manager's online roster row. */
+export function rosterMain(roster: ManagerList | null, page: string): { sessionID: string; machineID: string } | null {
+  const manager = roster?.managers.find((m) => m.id === (page || roster.default));
+  if (!manager?.online || !manager.main || !manager.main_machine_id) return null;
+  return { sessionID: manager.main, machineID: manager.main_machine_id };
 }
 
 export interface BotConflict {
@@ -250,6 +264,11 @@ export function currentRoster(): ManagerList | null {
   return roster;
 }
 
+/** The initial roster read, if already started. Joining it does not queue another read. */
+export function initialRosterRead(): Promise<void> | null {
+  return roster ? null : rosterLoad;
+}
+
 /** Forgets the roster and any read waiting to be tried again (tests). */
 export function resetRoster() {
   if (rosterRetry) clearTimeout(rosterRetry);
@@ -305,10 +324,15 @@ export function watchRoster() {
   void loadRoster();
 }
 
-export function subscribeRoster(l: () => void) {
-  watchRoster();
+/** Observes roster updates without starting a read. */
+export function onRoster(l: () => void) {
   rosterListeners.add(l);
   return () => void rosterListeners.delete(l);
+}
+
+export function subscribeRoster(l: () => void) {
+  watchRoster();
+  return onRoster(l);
 }
 
 /** The roster, or null until (and unless) the hub has one. */

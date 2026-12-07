@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -8,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -415,13 +418,13 @@ func TestReportedNextStepBelongsToLatestAnswer(t *testing.T) {
 	assistantText := func(text string) proto.Item { return proto.Item{Kind: proto.KindText, Role: "assistant", Text: text} }
 	reply := assistantText("The list is ready.\n" + report)
 	owner := proto.Item{Kind: proto.KindText, Role: "user", Text: "Another question"}
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	for _, tc := range []struct {
 		name  string
 		items []proto.Item
 		want  string
 	}{
-		{"terminal report", []proto.Item{owner, reply, {Kind: turnDurationKind}}, step},
+		{"terminal report", []proto.Item{owner, reply, {Kind: schedule.TurnDurationKind}}, step},
 		{"plain question", []proto.Item{owner, assistantText("Shall I draft a summary?")}, ""},
 		{"later answer", []proto.Item{reply, assistantText("That suggestion is withdrawn.")}, ""},
 		{"later user", []proto.Item{reply, owner}, ""},

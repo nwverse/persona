@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,7 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -34,10 +33,36 @@ func TestTaskWorkspaceRouteScopes(t *testing.T) {
 	off := taskWorkspaceEnv(t, st)
 	enableTaskWorkspaceConfig(t, st)
 	on := taskWorkspaceEnv(t, st)
+	compiled := taskWorkspaceCompiled()
+	if compiled {
+		t.Run("retired repository routes", func(t *testing.T) {
+			registered := on.s.Routes()
+			for _, pattern := range []string{
+				"GET /repositories",
+				"GET /repositories/{id}",
+				"GET /repositories/providers",
+				"POST /repositories/preview",
+				"POST /repositories",
+				"PUT /repositories/{id}",
+				"DELETE /repositories/{id}",
+				"POST /repositories/{id}/restore",
+			} {
+				method, suffix, _ := strings.Cut(pattern, " ")
+				fullPattern := method + " " + taskWorkspacePrefix + suffix
+				if slices.Contains(registered, fullPattern) || slices.Contains(assistantwire.Routes, fullPattern) {
+					t.Errorf("%s is still registered", fullPattern)
+				}
+				path := taskWorkspacePrefix + strings.ReplaceAll(suffix, "{id}", "repo_example")
+				if w := on.do(method, path+"?manager=assistant", "{}"); w.Code != http.StatusNotFound {
+					t.Errorf("%s %s = %d %s, want 404", method, path, w.Code, w.Body)
+				}
+			}
+		})
+	}
 	for _, pattern := range assistantwire.Routes {
 		method, path, _ := strings.Cut(pattern, " ")
 		suffix, ok := strings.CutPrefix(path, taskWorkspacePrefix)
-		if !ok || slices.Contains([]string{"/board", "/health", "/capabilities"}, suffix) {
+		if !ok || slices.Contains([]string{"/board", "/history", "/health", "/capabilities"}, suffix) {
 			continue
 		}
 		t.Run(pattern, func(t *testing.T) {
@@ -54,7 +79,7 @@ func TestTaskWorkspaceRouteScopes(t *testing.T) {
 				}
 			}
 			check(off, roleFull, "assistant", "", http.StatusNotFound)
-			if !taskWorkspaceCompiled() {
+			if !compiled {
 				check(on, roleFull, "assistant", "", http.StatusNotFound)
 				return
 			}
@@ -89,8 +114,8 @@ func TestTaskWorkspaceConfigUsesTheExistingStoresPostgres(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.hello.KB = &KBSettings{}
 	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t),
-		KB: &KBOptions{Dir: t.TempDir()}, ModulesOff: ReadModuleSwitch(t.Context(), st, t.Logf)}))
-	t.Cleanup(s.kbEnd)
+		KB: &knowledge.Options{Dir: t.TempDir()}, ModulesOff: ReadModuleSwitch(t.Context(), st, t.Logf)}))
+	t.Cleanup(s.knowledge.End)
 	e := &todoEnv{t: t, s: s, f: f}
 	const target = "?manager=assistant"
 
@@ -136,35 +161,6 @@ func TestTaskWorkspaceConfigUsesTheExistingStoresPostgres(t *testing.T) {
 	}
 	if w := e.must("POST", dirPath+"/end"+target, ""); !strings.Contains(w.Body.String(), `"ended":true`) {
 		t.Fatalf("end direction = %s", w.Body)
-	}
-
-	checks := 0
-	s.repositoryCheck = func(_ context.Context, _ repository.Identity) error { checks++; return nil }
-	type repositoryReply struct {
-		Repository modapi.WorkspaceRepository
-	}
-	const repositories = taskWorkspacePrefix + "/repositories"
-	if preview := workspaceConfigJSON[repositoryReply](t, e, "POST", repositories+"/preview"+target, repoExample); preview.Repository.ID != "" || checks != 0 {
-		t.Fatalf("repository preview wrote or verified: %+v, checks %d", preview, checks)
-	}
-	binding := workspaceConfigJSON[repositoryReply](t, e, "POST", repositories+target, repoExample).Repository
-	if binding.ID == "" || binding.VerificationStatus != modapi.WorkspaceRepositoryVerified || checks != 1 {
-		t.Fatalf("saved repository = %+v, checks %d", binding, checks)
-	}
-	repoPath := repositories + "/" + string(binding.ID)
-	e.must("PUT", repoPath+target, strings.Replace(repoExample, "Example", "Release project", 1))
-	legacyRepoPath := repoBase + "/" + string(binding.ID)
-	if w := e.must("GET", legacyRepoPath, ""); checks != 1 || !strings.Contains(w.Body.String(), "Release project") {
-		t.Fatalf("compatibility repository = %s, checks %d", w.Body, checks)
-	}
-	removed := workspaceConfigJSON[struct{ Receipt string }](t, e, "DELETE", repoPath+target, "")
-	if w := e.do("GET", legacyRepoPath, ""); w.Code != 404 {
-		t.Fatalf("removed repository remains visible: %d %s", w.Code, w.Body)
-	}
-	e.must("POST", legacyRepoPath+"/restore", `{"receipt":"`+removed.Receipt+`"}`)
-	catalog := workspaceConfigJSON[modapi.WorkspaceRepositoryCatalog](t, e, "GET", repositories+target, "")
-	if len(catalog.Repositories) != 1 || catalog.Repositories[0].ID != binding.ID || catalog.CatalogRevision != 4 {
-		t.Fatalf("shared repository catalog = %+v", catalog)
 	}
 
 	const profiles = taskWorkspacePrefix + "/workspace-profiles" + target

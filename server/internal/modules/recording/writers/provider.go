@@ -164,6 +164,9 @@ func (w *Writers) PhotoNote(rawID string, n int, text string) error {
 func (w *Writers) RenameRecording(rawID, title string, now time.Time) (*Recording, error) {
 	return w.engine().RenameRecording(rawID, title, now)
 }
+func (w *Writers) StopRecording(rawID string, now time.Time) (*Recording, bool, error) {
+	return w.engine().StopRecording(rawID, now)
+}
 func (w *Writers) AudioOpen(rawID string) (*AudioWriter, error) { return w.engine().AudioOpen(rawID) }
 func (w *Writers) AudioHeld(rawID string) ([][2]float64, error) { return w.engine().AudioHeld(rawID) }
 func (w *Writers) AudioPut(rawID string, at float64, pcm []byte) ([][2]float64, error) {
@@ -239,6 +242,12 @@ func (w *Writers) SetPrivate(rawID string, private bool) (Meeting, error) {
 	return w.engine().SetPrivate(rawID, private)
 }
 func (w *Writers) RoomMeetings() []Recording { return w.engine().RoomMeetings() }
+func (w *Writers) UpdateCapturePageToken(rawID, pageToken string) error {
+	return w.engine().UpdateCapturePageToken(rawID, pageToken)
+}
+func (w *Writers) ActiveCaptures(kind recordingwire.CaptureKind) []recordingwire.ActiveCapture {
+	return w.engine().ActiveCaptures(kind)
+}
 func (w *Writers) MeetingMaterial(rawID, question string) (MeetingMaterial, error) {
 	return w.engine().MeetingMaterial(rawID, question)
 }

@@ -5,7 +5,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -132,7 +134,7 @@ func admissionLoadSide(v *float64, fallback admissionSide) admissionSide {
 
 func admissionLoadText(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
-// admissionSwapSide is the swap line; like percentOr, a value outside (0, 100] is not the setting's own.
+// admissionSwapSide is the swap line; like admissionline.PercentOr, a value outside (0, 100] is not the setting's own.
 func admissionSwapSide(v *float64, fallback admissionSide) admissionSide {
 	if v != nil && *v > 0 && *v <= 100 {
 		return admissionOwn(admissionSwapText(*v))
@@ -152,20 +154,25 @@ type admissionLines struct {
 	swap                   admissionSide
 	memory, working        admissionSide
 	hubMemory, hubWorking  admissionSide
+	runtimeBusyWait        admissionSide
 	machines               map[string]MachineAdmission
 	byDirection, byProject map[string]int
-	groups                 map[string]LauncherGroup // by trimmed name
+	groups                 map[string]models.LauncherGroup // by trimmed name
 	hubMachine             string
 	lang                   i18n.Lang
 }
 
 func resolveAdmissionLines(l i18n.Lang, cfg AdmissionSettings, hubMachine string) admissionLines {
 	builtIn := func(value string) admissionSide { return admissionBuiltIn(l, value) }
+	directionDefault := builtIn(i18n.T(l, "assistant-settings_tool.admission_unlimited"))
+	if admissionDirectionCap > 0 {
+		directionDefault = builtIn(strconv.Itoa(admissionDirectionCap))
+	}
 	v := admissionLines{
 		gate:        builtIn(i18n.T(l, "assistant-settings_tool.on")),
 		load:        admissionLoadSide(cfg.LoadPerCore, builtIn(admissionLoadText(admissionLoadPerCore))),
 		swap:        admissionSwapSide(cfg.MaxSwapPercent, builtIn(admissionSwapText(admissionMaxSwapPercent))),
-		direction:   admissionCountSide(cfg.DirectionCap, builtIn(strconv.Itoa(admissionDirectionCap))),
+		direction:   admissionCountSide(cfg.DirectionCap, directionDefault),
 		memory:      admissionBytesSide(cfg.MinMemoryBytes, admissionBuiltInBytes(l, admissionMinMemoryBytes)),
 		working:     admissionCountSide(cfg.MaxClaudeProcs, builtIn(strconv.Itoa(admissionMaxClaudeProcs))),
 		hubMemory:   admissionBytesSide(cfg.HubMinMemoryBytes, admissionBuiltInBytes(l, admissionHubMinMemory)),
@@ -173,10 +180,11 @@ func resolveAdmissionLines(l i18n.Lang, cfg AdmissionSettings, hubMachine string
 		machines:    cfg.Machines,
 		byDirection: cfg.DirectionCapByDirection,
 		byProject:   cfg.DirectionCapByProject,
-		groups:      map[string]LauncherGroup{},
+		groups:      map[string]models.LauncherGroup{},
 		hubMachine:  hubMachine,
 		lang:        l,
 	}
+	v.runtimeBusyWait = admissionCountSide(cfg.RuntimeBusyMaxWaitMinutes, builtIn(strconv.Itoa(int(runtimeBusyMaxWaitDefault/time.Minute))))
 	if cfg.Enabled != nil {
 		v.gate = admissionOwn(i18n.T(l, "assistant-settings_tool.on"))
 		if !*cfg.Enabled {
@@ -273,6 +281,7 @@ func admissionChangeCard(l i18n.Lang, before, after AdmissionSettings, hubMachin
 	line(i18n.T(l, "assistant-settings_tool.admission_working"), was.working, now.working)
 	line(i18n.T(l, "assistant-settings_tool.admission_hub_memory"), was.hubMemory, now.hubMemory)
 	line(i18n.T(l, "assistant-settings_tool.admission_hub_working"), was.hubWorking, now.hubWorking)
+	line(i18n.T(l, "assistant-settings_tool.admission_runtime_busy_wait"), was.runtimeBusyWait, now.runtimeBusyWait)
 	for _, id := range both(slices.Collect(maps.Keys(was.machines)), slices.Collect(maps.Keys(now.machines))) {
 		wasMemory, wasWorking, wasLoad, wasSwap := was.machine(id)
 		nowMemory, nowWorking, nowLoad, nowSwap := now.machine(id)

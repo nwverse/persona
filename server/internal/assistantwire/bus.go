@@ -1,6 +1,10 @@
 package assistantwire
 
-import "github.com/nwverse/persona/server/internal/devicewire"
+import (
+	"context"
+
+	"github.com/nwverse/persona/server/internal/devicewire"
+)
 
 // ---- the bus ----
 
@@ -9,6 +13,8 @@ const AssistantID = "assistant"
 
 // Capabilities a manager names in manager.hello's capabilities (stable names: never renamed or reused).
 const (
+	// CapabilityBusLanes: the manager can switch the bus to RPC lanes after the hub confirms it.
+	CapabilityBusLanes = "bus_lanes"
 	// CapabilityConfigOwn: the manager reads its own sections of the configuration from its manager.json (owner,
 	// notes, Agents, the knowledge base, the models, a card's wait): the hello does not carry them any more, and a
 	// manager without it runs on its built-in defaults (docs/assistant/managers.md "Configuration").
@@ -86,6 +92,8 @@ const (
 	// (#6282, docs/protocol/protocol.md "Assistant chat search"). The hub lists the assistant_search feature only while
 	// the default manager names it; the apps keep filtering titles and last messages without it.
 	CapabilityAssistantSearch = "assistant_search"
+	// CapabilityFeedTail advertises bounded conversation tail reads in this manager's roster entry.
+	CapabilityFeedTail = "feed_tail"
 	// CapabilityAssistantPages: the manager keeps the assistant's pages (Dashboards, #15017,
 	// docs/assistant/dashboards.md): the reserved extension -pages in GET /api/v1/extensions/-/ui and its pages, the
 	// dashboards switch in GET/PUT /api/v1/assistant and the assistant_pages event. Only the built-in manager names
@@ -139,6 +147,8 @@ const (
 	// only while every manager whose to-dos it merges names it; until then clients answer through the accept,
 	// decision-dismiss and retry routes. It gates the route alone: the to-do count unit rides on its own payload.
 	CapabilityTodoAsks = "todo_asks"
+	// CapabilityCriterionReview names revision-guarded per-item owner review.
+	CapabilityCriterionReview = "todo_criterion_review"
 	// CapabilityTodoTimeline: the manager answers GET /api/v1/todos/{id}/timeline, a to-do's conversation grouped into
 	// rounds (#10465, TodoTimeline), and GET /api/v1/todos/{id} carries the rounds the paper shows, how many there are,
 	// the to-do's results and what changed since the owner looked (TodoItemDetail). The hub lists the todo_timeline
@@ -149,6 +159,11 @@ const (
 	// image create it would silently drop. Existing image metadata and byte reads remain available on capable managers.
 	CapabilityTodoImages = "todo_images"
 )
+
+// BusLanesHello is the hub's matching opt-in, returned only to a manager that offered lanes.
+type BusLanesHello struct {
+	BusLanes bool `json:"bus_lanes,omitempty"`
+}
 
 // ManagerStatus is EventManagerStatus's params: live runtime status a connected manager reports to the hub's roster.
 type ManagerStatus struct {
@@ -200,12 +215,18 @@ const (
 	EventUpdated             = "manager.updated" // Hello again: hub.json's assistant section or the machines changed
 	EventResync              = "manager.resync"  // {}: report the whole snapshot again
 
-	// EventStartEnded (StartEnded): how an app's start the node ran before answering went (POST /api/v1/sessions).
+	// EventStartEnded (StartEnded): how an app's start the node ran before answering went (POST /api/v1/sessions), and
+	// the session it made in Claude's desktop app, to name.
 	EventStartEnded = "session.start_ended"
 
 	// EventConversationSent (ConversationSent): how an app's message to one of the assistant's conversations went, as
 	// the hub sent it (the north star's availability, docs/assistant/north-star.md). An older manager ignores it.
 	EventConversationSent = "session.assistant_sent"
+
+	// EventPushDeliveryFailed (PushDeliveryFailed): an alert push targeted at least one APNs/relay device, finished
+	// with zero devices accepting (every device refused or unknown), and no live WebSocket or Web Push delivery took it.
+	// An older manager ignores it.
+	EventPushDeliveryFailed = "push.delivery_failed"
 )
 
 // DispatchGuardTools are the assistant tools an opt-in dispatch guard may hide and refuse for an explicitly named
@@ -263,13 +284,20 @@ type HTTPRequest struct {
 	ModeActor *devicewire.Actor `json:"mode_actor,omitempty"`
 	// OwnerAnswer is the hub's verified full-device provenance for a relayed card answer.
 	// It never comes from HTTP headers or the resolution body.
-	OwnerAnswer     bool                       `json:"owner_answer,omitempty"`
-	Caller          *devicewire.Caller         `json:"caller,omitempty"`
-	ShareAuthority  *devicewire.ShareAuthority `json:"share_authority,omitempty"`
-	HandoffApprover *HandoffApprover           `json:"handoff_approver,omitempty"`
+	OwnerAnswer             bool                                `json:"owner_answer,omitempty"`
+	Caller                  *devicewire.Caller                  `json:"caller,omitempty"`
+	ShareAuthority          *devicewire.ShareAuthority          `json:"share_authority,omitempty"`
+	AssistantShareAuthority *devicewire.AssistantShareAuthority `json:"assistant_share_authority,omitempty"`
+	HandoffApprover         *HandoffApprover                    `json:"handoff_approver,omitempty"`
 	// ClarificationProof is the hub-issued opaque, one-time proof for this exact
 	// authenticated question. Older managers ignore it and keep unmarked delivery.
 	ClarificationProof string `json:"clarification_proof,omitempty"`
+	// ShareTurnStartProof is the hub-issued one-time proof for a newly opened
+	// user conversation started from an enrolled device on the center hub.
+	ShareTurnStartProof string `json:"share_turn_start_proof,omitempty"`
+	// SharePlanStartProof is the hub-issued one-time proof for a task-plan
+	// Start click from an enrolled device on the center hub.
+	SharePlanStartProof string `json:"share_plan_start_proof,omitempty"`
 	// Human is the hub's word that a person's own app opens this conversation (POST /api/v1/assistant/conversations
 	// with a full device's credential, decided as for SendParams.Human): its first message counts as theirs
 	// (WithHumanStart). Set by the hub on that route only, never from the request; an older hub never sends it.
@@ -280,18 +308,59 @@ type HTTPRequest struct {
 	Path       string              `json:"path"`
 	Query      string              `json:"query,omitempty"`
 	Header     map[string][]string `json:"header,omitempty"`
+	// AcceptBodyGzip is set by the hub for buffered replies it can pass through to a gzip-capable app.
+	AcceptBodyGzip bool `json:"accept_body_gzip,omitempty"`
 	// BodyStream is set on MethodHTTPStreamed only, in place of Body: where the body comes from.
 	BodyStream *BodyStream `json:"body_stream,omitempty"`
 	// Body stays the last field: hub/bus_forward.go httpParams appends it to the rest as written.
 	Body []byte `json:"body,omitempty"`
 }
 
-// HTTPResponse is http.request's answer, written back to the app unchanged.
+// WithContext applies the trusted hub-authenticated fields of p onto ctx.
+func (p HTTPRequest) WithContext(ctx context.Context) context.Context {
+	if p.Caller != nil {
+		ctx = devicewire.WithCaller(ctx, *p.Caller)
+	}
+	if p.ShareAuthority != nil {
+		ctx = devicewire.WithShareAuthority(ctx, *p.ShareAuthority)
+	}
+	if p.AssistantShareAuthority != nil {
+		ctx = devicewire.WithAssistantShareAuthority(ctx, *p.AssistantShareAuthority)
+	}
+	if p.ModeActor != nil {
+		ctx = devicewire.WithModeActor(ctx, p.ModeActor)
+	}
+	if p.OwnerAnswer {
+		ctx = devicewire.WithOwnerAnswer(ctx)
+	}
+	if p.ClarificationProof != "" {
+		ctx = WithClarificationProof(ctx, p.ClarificationProof)
+	}
+	if p.HandoffApprover != nil {
+		ctx = WithHandoffApprover(ctx, *p.HandoffApprover)
+	}
+	if p.Human {
+		ctx = WithHumanStart(ctx)
+	}
+	if p.ReplyInput {
+		ctx = WithReplyInput(ctx)
+	}
+	if p.ShareTurnStartProof != "" {
+		ctx = WithShareTurnStartProof(ctx, p.ShareTurnStartProof)
+	}
+	if p.SharePlanStartProof != "" {
+		ctx = WithSharePlanStartProof(ctx, p.SharePlanStartProof)
+	}
+	return ctx
+}
+
+// HTTPResponse is http.request's answer. Body uses the coding declared in Header, if any.
 type HTTPResponse struct {
-	ShareAuthority *devicewire.ShareAuthority `json:"share_authority,omitempty"`
-	Status         int                        `json:"status"`
-	Header         map[string][]string        `json:"header,omitempty"`
-	Body           []byte                     `json:"body,omitempty"`
+	ShareAuthority          *devicewire.ShareAuthority          `json:"share_authority,omitempty"`
+	AssistantShareAuthority *devicewire.AssistantShareAuthority `json:"assistant_share_authority,omitempty"`
+	Status                  int                                 `json:"status"`
+	Header                  map[string][]string                 `json:"header,omitempty"`
+	Body                    []byte                              `json:"body,omitempty"`
 }
 
 const (

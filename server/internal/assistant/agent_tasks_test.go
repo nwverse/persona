@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -12,12 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// agentTasksOn turns assistant.agent_tasks on.
-func agentTasksOn(t *testing.T, s *Service) {
-	t.Helper()
-	setSettings(t, s, func(v *Settings) { v.AgentTasks = new(true) })
-}
 
 // appAgent is agent s1 on box as an app's New Agent leaves it after its turn: started by Persona (or not), stopped.
 func appAgent(f *fakeHub, byPersona bool, tools ...string) {
@@ -242,7 +238,7 @@ func TestReportFromAnUnsupervisedTodoReachesTheMainConversation(t *testing.T) {
 	report := json.RawMessage(`{"kind":"done","text":"做完了，PR 在这","evidence":["https://github.com/o/r/pull/7"]}`)
 	nobody := func(sid string) {
 		t.Helper()
-		if res := s.agentTool(ctx, "box", sid, "report_to_supervisor", report); res.IsError || !strings.Contains(res.Content[0].Text, "Nobody receives this") {
+		if res := s.agentTool(ctx, "box", sid, "report_to_supervisor", report); res.IsError || pendingSignals(s) != 0 {
 			t.Fatalf("%s: %+v", sid, res)
 		}
 	}
@@ -253,7 +249,7 @@ func TestReportFromAnUnsupervisedTodoReachesTheMainConversation(t *testing.T) {
 
 	agentTasksOn(t, s)
 	nobody("s9abcdef") // on no todo
-	if res := s.agentTool(ctx, "box", "s1abcdef", "report_to_supervisor", report); res.IsError || !strings.Contains(res.Content[0].Text, "Sent to your supervisor") {
+	if res := s.agentTool(ctx, "box", "s1abcdef", "report_to_supervisor", report); res.IsError {
 		t.Fatalf("report: %+v", res)
 	}
 	got := todoNow(s, own.ID)

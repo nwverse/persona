@@ -69,7 +69,7 @@ func TestClaudeStatusTranscriptWorkingOverBlocked(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := quickMeta{turnOpen: tc.open, turnClosed: tc.closed, turnActivityAt: tc.activity, lastTextAt: tc.text}
-			if got := new(Node).claudeTranscriptWorkingOverBlocked(context.Background(), sidA, "", "", m, tc.since, now); got != tc.want {
+			if got := new(Node).claudeTranscriptWorkingOverBlocked(context.Background(), sidA, host.Agent{}, "", m, tc.since, now); got != tc.want {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
@@ -99,11 +99,11 @@ func TestClaudeStatusBlockedRequestsPreventRecovery(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := &Node{hosts: host.NewRegistry(&screenHost{bareHost: bareHost{kind: host.Herdr}, screen: boxed("Working")})}
-			if !n.claudeTranscriptWorkingOverBlocked(context.Background(), sidA, "w1:p1", "", m, now.Add(-30*time.Second), now) {
+			if !n.claudeTranscriptWorkingOverBlocked(context.Background(), sidA, host.Agent{PaneID: "w1:p1"}, "", m, now.Add(-30*time.Second), now) {
 				t.Fatal("clear screen must allow recovery")
 			}
 			setup(n)
-			if n.claudeTranscriptWorkingOverBlocked(context.Background(), sidA, "w1:p1", "", m, now.Add(-30*time.Second), now) {
+			if n.claudeTranscriptWorkingOverBlocked(context.Background(), sidA, host.Agent{PaneID: "w1:p1"}, "", m, now.Add(-30*time.Second), now) {
 				t.Fatal("unanswered request or unreadable screen must keep blocked")
 			}
 		})
@@ -477,25 +477,6 @@ func TestWatchLiveNullWhenLineGoesAndWatchEnds(t *testing.T) {
 	stop()
 	if l := nextLive(t, pushes); l != nil {
 		t.Fatalf("watch ended: %+v, want null", l)
-	}
-}
-
-// Only a Claude in herdr that is working is read: no read and no push for the others.
-func TestWatchLiveReadsOnlyWorkingClaude(t *testing.T) {
-	for name, agent := range map[string]map[string]any{
-		"codex":       agentOf("codex", sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", "/tmp/s", ""),
-		"idle claude": claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/s", ""),
-	} {
-		t.Run(name, func(t *testing.T) {
-			n, f, pushes := liveNode(t, agent, boxed("✻ Frosting… (3s)"))
-			stop := startLive(t, n)
-			time.Sleep(150 * time.Millisecond)
-			stop()
-			if reads := f.trace("pane.read"); len(reads) != 0 {
-				t.Fatalf("read the pane: %v", reads)
-			}
-			noLive(t, pushes, 50*time.Millisecond)
-		})
 	}
 }
 

@@ -3,6 +3,8 @@
 // its next run is; iOS still writes it in 12-hour time, #7499), what the editor checks, and the body it saves.
 // Pure functions of their arguments (`now` passed in), so they are tested without a DOM.
 import { formatDate, t } from "../i18n";
+import { agentName } from "./agent-kind";
+import { shortPath } from "./format";
 import { launcherTitle, type Named } from "./provider-names";
 import { splitSkillDraft } from "./skill-mentions";
 
@@ -117,6 +119,10 @@ export interface Task {
    *  ("machine|folder|read" or "…|edit", as Settings › Assistant's remembered rules). Only the owner adds to it, by
    *  ticking it on one of its runs' cards; the editor shows it and removes kinds (DELETE …/start-grant), never saves it. */
   start_grant?: StartGrant | null;
+  /** The domain space (track slug) the task runs in (#13529): "" is the assistant's own space, "health" the health
+   *  space, any other slug a track with a directory. Sent on POST/PUT as `space`; `topic_policy` (`new`/`continue`) is
+   *  the write-only name for `fresh_each_run`. */
+  space?: string;
 }
 
 export interface StartGrant {
@@ -369,7 +375,22 @@ export function taskExecutionSummary(ex: Pick<TaskExecution, "launcher" | "agent
   const title = launcherTitle(ex.launcher, names);
   const known = names?.find((l) => l.name === ex.launcher);
   const agent = ex.agent || known?.agent_type || known?.agent || (["claude", "codex"].includes(ex.launcher) ? ex.launcher : "");
-  return [title || fallback, agent !== title ? agent : "", ex.model || fallback, ex.effort || fallback].filter(Boolean).join(" · ");
+  // the engine once: not after a launcher title that already names it ("Claude Code · RelayGate" runs claude)
+  const shownTitle = (title || "").toLowerCase();
+  const named = Boolean(agent) && [agent, agentName(agent)].some((w) => w && shownTitle.includes(w.toLowerCase()));
+  return [title || fallback, named ? "" : agent, ex.model || fallback, ex.effort || fallback].filter(Boolean).join(" · ");
+}
+
+/** What a run ran with, for its Details fold (DESIGN_SYSTEM 3.10.1, the original as the second layer): `plain` in
+ *  words — the launcher or engine by its display name with the model (or the provider's default) and effort, the
+ *  computer by its name with the folder shortened, the permission mode by its name when not the default — and `raw`,
+ *  the values as recorded (machine id, full path, mode id) for its Original fold. */
+export function runExecutionLines(ex: TaskExecution, names: readonly TaskLauncherName[] | undefined, machineName: string): { plain: string[]; raw: string } {
+  const runs = taskExecutionSummary({ launcher: ex.launcher, agent: ex.agent, model: ex.model || t("settings-modelconfiguration.provider_default"), effort: effortLabel(ex.effort) }, names, "");
+  const where = [machineName, shortPath(ex.cwd)].filter(Boolean).join(" · ");
+  const plain = [runs, where, modeLabel(ex.permission_mode)].filter(Boolean);
+  const raw = [ex.agent, ex.launcher, ex.model, ex.effort, ex.machine_id, ex.cwd, ex.permission_mode].filter(Boolean).join(" · ");
+  return { plain, raw };
 }
 
 /** The effective execution context, or a legacy task's explicit settings; `danger` for "Allow all".

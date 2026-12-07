@@ -1,13 +1,12 @@
-import { cloneElement, createContext, isValidElement, memo, startTransition, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { cloneElement, isValidElement, memo, startTransition, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "./remark-gfm-parse";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import type { PluggableList } from "unified";
 import { clickLink, linkHref, linkRoute, prefetchLink } from "../lib/links";
-import { fileDownloadURL } from "../lib/api";
 import { isMachineRef, isWindowsDrivePath, linkLine, resolveRef } from "../lib/files";
 import { useLinkManager } from "../lib/manager-choice";
-import { openPanel, useReadOnlyFile } from "../lib/panel";
+import { useReadOnlyFile } from "../lib/panel";
 import remarkMath from "remark-math";
 import { copyText, toast } from "./atoms";
 import { tableHtml, tableToTsv, writeTableClipboard } from "./tableCopy";
@@ -15,10 +14,11 @@ import { t } from "../i18n";
 import { Icon } from "./icons";
 import { lazyPage } from "../lib/lazy-page";
 import { ExternalImage } from "./ExternalImage";
+import { outwardPlace } from "./outward-place";
 import { ReplyPicturesContext } from "./reply-pictures-context";
 import { LocalImageRun, ReplyImagesRun, useReplyImages } from "./reply-images-lazy";
 import { AssistantCard, CARD_LANGUAGES } from "./AssistantCard";
-import { rehypePathLinks, textPaths, writtenText } from "./PathLinks";
+import { MachinePathLink, rehypePathLinks, textPaths, writtenText } from "./PathLinks";
 import { usePathLinks } from "../lib/path-presence";
 import { StreamChunk } from "./stream/Chunk";
 import { splitChunks } from "./stream/chunks";
@@ -31,8 +31,11 @@ import { useThrottledText } from "./stream/throttle";
 import { whenIdle } from "./stream/idle";
 import { createWordFadeState, rememberShown, remainingMs, shownBefore, type WordFadeState } from "./stream/wordFade";
 import { cachedMarkdown, markdownCache, markdownKey } from "./markdown-cache";
+import { MarkdownFileLinks, MarkdownOverride } from "./markdown-context";
+import { MarkdownText } from "./markdown-text";
 import "./stream/stream.css";
 import { ReplyQuote, ReplyStreaming, rehypeLinkedCode } from "./ReplyBlocks";
+import { CodeTerminal, isShellLanguage } from "./code-terminal";
 
 // A link ends at whitespace or any non-ASCII character (Chinese text, full-width punctuation), without trailing
 // .,;:!? or an unbalanced ) ] (docs/lessons/ios.md: where a link ends). GFM's autolinks only end at whitespace, so
@@ -343,12 +346,10 @@ export function markdownUrl(url: string): string {
   return kind === "session" || kind === "app" ? url : defaultUrlTransform(url);
 }
 
-export const MarkdownFileLinks = createContext<((ref: string) => void) | null>(null);
-
 // A web link opens where it belongs (lib/links.ts): Feishu documents in the side panel (read as the chat's manager),
 // conversations in place, pages in a new tab. ⌘ / Ctrl / middle click is always the browser's new tab.
 // `line`: a path a message names at a line (src/a.ts:12, PathLinks.tsx, or `#L12` in a Markdown link) opens there.
-function Link({ href, children, mid, cwd, line, title: hover, readOnly }: { href?: string; children?: React.ReactNode; mid?: string; cwd?: string; line?: number; title?: string; readOnly?: boolean }) {
+function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly }: { href?: string; children?: React.ReactNode; mid?: string; cwd?: string; line?: number; title?: string; detected?: boolean; readOnly?: boolean }) {
   const openFile = useContext(MarkdownFileLinks);
   const manager = useLinkManager();
   if (!mid && openFile && href && isMachineRef(href)) {
@@ -372,20 +373,16 @@ function Link({ href, children, mid, cwd, line, title: hover, readOnly }: { href
     );
   }
   const title = textOf(children).trim();
-  const path = mid && href && isMachineRef(href) ? resolveRef(cwd ?? "", href) : "";
-  const targetLine = line ?? (path && href ? linkLine(href) : undefined);
+  if (mid && href && resolveRef(cwd ?? "", href)) {
+    return <MachinePathLink mid={mid} cwd={cwd} path={href} line={line ?? linkLine(href)} title={hover} detected={detected} readOnly={readOnly}>{children}</MachinePathLink>;
+  }
   return (
     <a
-      href={path && mid ? fileDownloadURL(mid, path, cwd, { inline: true }) : href ? linkHref(href) : undefined}
+      href={href ? linkHref(href) : undefined}
       title={hover}
       target="_blank"
       rel="noreferrer noopener"
-      onClick={(e) => {
-        if (path && mid && !e.defaultPrevented && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
-          e.preventDefault();
-          openPanel({ kind: "file", mid, path, cwd, line: targetLine, ...(readOnly ? { readOnly: true } : {}) });
-        } else clickLink(e, href, title && title !== href ? title : undefined, manager);
-      }}
+      onClick={(e) => clickLink(e, href, title && title !== href ? title : undefined, manager)}
       onPointerEnter={() => prefetchLink(href, manager)}
     >
       {children}
@@ -464,6 +461,28 @@ export const markdownComponents: Components = {
     </td>
   ),
 };
+/** A link in outward words (`outward`): its words, then where it really goes, so link text cannot hide its address
+ *  (the whole of it on hover). A bare address already shows itself. */
+function OutwardLink({ href, children }: { href?: string; children?: React.ReactNode }) {
+  const place = outwardPlace(href);
+  const bare = !href || textOf(children).trim() === href || textOf(children).trim() === place;
+  return (
+    <>
+      <a href={href ? linkHref(href) : undefined} title={href} target="_blank" rel="noreferrer noopener" data-outward-link>{children}</a>
+      {!bare && <span className="text-ink-3" data-outward-host>{` (${place})`}</span>}
+    </>
+  );
+}
+
+// A picture in outward words is never loaded: a link naming its host, in its own chunk with its words (OutwardImage.tsx).
+const OutwardImage = lazyPage(() => import("./OutwardImage").then((m) => m.OutwardImage));
+
+/** What `outward` puts over the components: links that show where they go, pictures that are not loaded. */
+const OUTWARD_COMPONENTS: Components = {
+  a: ({ href, children }) => <OutwardLink href={href}>{children}</OutwardLink>,
+  img: ({ src, alt }) => <Suspense fallback={null}><OutwardImage src={src} alt={alt} /></Suspense>,
+};
+
 // A run of a reply's pictures (#9475), drawn by its own chunk; Components' type lists HTML's elements only.
 (markdownComponents as Record<string, unknown>)["reply-images"] = ({ node }: { node?: never }) => <Suspense fallback={null}><ReplyImagesRun node={node} /></Suspense>;
 
@@ -547,6 +566,12 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | undefined>(undefined);
   const label = lang || codeLanguage(children);
+  // a chat's Put in terminal (ui/code-terminal.ts) on a shell's block, once the reply is written: after Copy and Wrap in
+  // the DOM (drawn left of them, so neither moves when it comes), saying what happened under the bar
+  const chat = useContext(CodeTerminal);
+  const streaming = useContext(ReplyStreaming);
+  const terminal = chat && !streaming && isShellLanguage(label) ? chat : null;
+  const [notice, setNotice] = useState<HTMLDivElement | null>(null);
 
   useEffect(() => () => window.clearTimeout(timerRef.current), []);
 
@@ -557,42 +582,52 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
     timerRef.current = window.setTimeout(() => setCopied(false), 1500);
   };
 
-  // a title bar on top, as Telegram draws it (#2984): the language, line-wrap toggle, and Copy
+  // a title bar on top, as Telegram draws it (#2984): the language, line-wrap toggle, and Copy. The bar and the notice
+  // under it are the block's head, which stays at the top of the scrolling area while a long block passes under it
+  // (#25133, styles.css `[data-code-head]`), so Copy is in reach wherever the block is read and a notice shows by the bar
   return (
     <div
       className="code-block group/code"
       data-code-block=""
       data-wrap={wrapped ? "true" : undefined}
     >
-      <div className="flex h-8 items-center gap-2 bg-ink/[0.05] pr-1.5 pl-3 text-xs text-ink-3 select-none" data-code-bar>
-        {label && <span className="min-w-0 truncate font-mono font-medium">{label}</span>}
-        <div className="ml-auto flex shrink-0 flex-row-reverse items-center gap-1">
-          <button
-            type="button"
-            aria-label={t("ui-markdown.copy_code")}
-            title={t("ui-markdown.copy_code")}
-            onClick={handleCopy}
-            className={`touch-hit inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 transition-colors duration-150 ${
-              copied ? "text-green" : "text-ink-3 hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
-            }`}
-          >
-            <Icon name={copied ? "check" : "copy"} size={12.5} stroke={copied ? 2.4 : 1.9} />
-            {copied ? t("ui-atoms.copied") : t("ui-markdown.copy")}
-          </button>
-          <button
-            type="button"
-            aria-label={t("ui-markdown.toggle_wrap")}
-            title={t("ui-markdown.toggle_wrap")}
-            aria-pressed={wrapped}
-            onClick={() => setWrapped((w) => !w)}
-            className={`touch-hit inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 transition-colors duration-150 ${
-              wrapped ? "bg-hover-2 text-ink" : "text-ink-3 hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
-            }`}
-          >
-            <Icon name="wrap" size={12.5} />
-            {t("ui-markdown.wrap")}
-          </button>
+      <div data-code-head="">
+        <div className="flex h-8 items-center gap-2 bg-ink/[0.05] pr-1.5 pl-3 text-xs text-ink-3 select-none" data-code-bar>
+          {label && <span className="min-w-0 truncate font-mono font-medium">{label}</span>}
+          <div className="ml-auto flex shrink-0 flex-row-reverse items-center gap-1">
+            <button
+              type="button"
+              aria-label={t("ui-markdown.copy_code")}
+              title={t("ui-markdown.copy_code")}
+              onClick={handleCopy}
+              className={`touch-hit inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 transition-colors duration-150 ${
+                copied ? "text-green" : "text-ink-3 hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
+              }`}
+            >
+              <Icon name={copied ? "check" : "copy"} size={12.5} stroke={copied ? 2.4 : 1.9} />
+              {copied ? t("ui-atoms.copied") : t("ui-markdown.copy")}
+            </button>
+            <button
+              type="button"
+              aria-label={t("ui-markdown.toggle_wrap")}
+              title={t("ui-markdown.toggle_wrap")}
+              aria-pressed={wrapped}
+              onClick={() => setWrapped((w) => !w)}
+              className={`touch-hit inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 transition-colors duration-150 ${
+                wrapped ? "bg-hover-2 text-ink" : "text-ink-3 hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
+              }`}
+            >
+              <Icon name="wrap" size={12.5} />
+              {t("ui-markdown.wrap")}
+            </button>
+            {terminal && (
+              <Suspense fallback={null}>
+                <terminal.Action chat={terminal} text={textOf(children)} lang={label} notice={notice} />
+              </Suspense>
+            )}
+          </div>
         </div>
+        {terminal && <div ref={setNotice} data-code-notice="" />}
       </div>
       <pre ref={pre}>{lit && isValidElement(code) ? cloneElement(code as ReactElement<{ className?: string }>, lit) : children}</pre>
     </div>
@@ -686,7 +721,7 @@ function componentsFor(mid: string, cwd: string | undefined, readOnly = false): 
       a: ({ href, children, node }) => {
         const line = Number(node?.properties?.dataLine) || undefined;
         const title = typeof node?.properties?.title === "string" ? node.properties.title : undefined;
-        return <Link href={href} mid={mid} cwd={cwd} line={line} title={title} readOnly={readOnly || undefined}>{children}</Link>;
+        return <Link href={href} mid={mid} cwd={cwd} line={line} title={title} detected={node?.properties?.dataPathLink === true} readOnly={readOnly || undefined}>{children}</Link>;
       },
       img: (props) => {
         const src = typeof props.src === "string" ? props.src : "";
@@ -716,29 +751,35 @@ function componentsFor(mid: string, cwd: string | undefined, readOnly = false): 
 // "Reply animation" off or reduced motion; once streaming ends it is plain Markdown again, without the fade's spans.
 // `lineBreaks`: a reply, read line by line as it was written (#2088, `reply-breaks.ts`): a single line break is one,
 // and steps numbered on from 5 right under a line of text are a list.
-/**
- * Another text for the Markdown inside it that would draw `source` (a reply's Bilingual translation,
- * views/chat/ReplyTranslationView.tsx): drawn the same way, with `rehype` after the usual plugins and `components` over
- * the usual ones; `key` names them for the tree cache. Any other Markdown inside draws its own text.
- */
-export const MarkdownOverride = createContext<{ source: string; text: string; rehype: PluggableList; components: Components; key: string } | null>(null);
+// `outward`: words a card will send for others to read once allowed (a GitHub comment, #24195): drawn so that nothing
+// that goes out is hidden. A link shows where it really goes beside its words, a picture is never loaded (it would
+// tell its host who looked) and shows as a link instead, and raw HTML stays literal text, as everywhere here.
+export type MarkdownProps = { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; skipFade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean; replyItem?: string; outward?: boolean };
+const MAX_RICH_TEXT_CHARS = 250_000;
 
-export const Markdown = memo(function Markdown({ text: own, small, compact, mid, cwd, streaming, fade, lineBreaks, askImages, readOnly, replyItem }: { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean; replyItem?: string }) {
+export const Markdown = memo(function Markdown(props: MarkdownProps) {
   const override = useContext(MarkdownOverride);
-  const over = override?.source === own ? override : null;
-  const raw = over ? over.text : own;
+  const over = override?.source === props.text ? override : null;
+  const text = useThrottledText(over?.text ?? props.text, Boolean(props.streaming));
+  if (text.length > MAX_RICH_TEXT_CHARS) {
+    return <MarkdownText text={text} small={props.small} compact={props.compact} />;
+  }
+  return <RichMarkdown {...props} text={text} over={over} />;
+});
+
+function RichMarkdown({ text, small, compact, mid, cwd, streaming, fade, skipFade, lineBreaks, askImages, readOnly, replyItem, outward, over }: MarkdownProps & { over: React.ContextType<typeof MarkdownOverride> }) {
   const inheritedReadOnly = useReadOnlyFile();
   const ro = Boolean(readOnly || inheritedReadOnly);
   const components = useMemo<Components>(() => {
     const base = mid ? componentsFor(mid, cwd, ro) : markdownComponents;
-    return over ? { ...base, ...over.components } : base;
-  }, [mid, cwd, ro, over]);
-  const text = useThrottledText(raw, Boolean(streaming));
-  const motion = useReplyMotion();
+    const merged = over ? { ...base, ...over.components } : base;
+    return outward ? { ...merged, ...OUTWARD_COMPONENTS } : merged;
+  }, [mid, cwd, ro, over, outward]);
+  const motion = useReplyMotion() && !skipFade;
   const wordFade = useWordFade(Boolean(streaming) && motion, Boolean(fade && !streaming) && motion, text);
   const settled = streaming ? writtenText(text) : text;
   const paths = useMemo(() => (mid ? textPaths(settled) : []), [settled, mid]);
-  const { linkable, key } = usePathLinks(mid, cwd, paths);
+  const { linkable, key, stat } = usePathLinks(mid, cwd, paths);
   // Code is highlighted by its blocks (CodeBlock), or with the switch off by rehype-highlight over the whole reply.
   const fenced = useMemo(() => hasLanguageFence(text), [text]);
   const inBlock = codeHighlight.inBlock;
@@ -752,13 +793,14 @@ export const Markdown = memo(function Markdown({ text: own, small, compact, mid,
   const wantsMath = useMemo(() => hasMath(md), [md]);
   const katex = useMath(wantsMath);
   // The step that lifts block pictures into runs, once the text names a web or (with `mid`) local picture (#9475, #12288).
-  const wantsReplyImages = useMemo(() => (mid ? /!\[[^\]\n]*\]\(/.test(text) : /!\[[^\]\n]*\]\(\s*<?https?:/i.test(text)), [text, mid]);
+  const wantsReplyImages = useMemo(() => !outward && (mid ? /!\[[^\]\n]*\]\(/.test(text) : /!\[[^\]\n]*\]\(\s*<?https?:/i.test(text)), [text, mid, outward]);
   const images = useReplyImages(wantsReplyImages)?.rehypeReplyImages;
   const picturesContext = useMemo(() => ({ text, ask: Boolean(askImages), mid, cwd, replyItem }), [text, askImages, mid, cwd, replyItem]);
+  // Streaming parses independent chunks. Keep the full labels until the whole message can disambiguate them.
   const rehypePlugins = useMemo<PluggableList>(
-    () => [...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...(key ? [rehypePathLinks(linkable)] : []), rehypeTableBreaks, rehypeLinkedCode, ...(over ? over.rehype : [])],
+    () => [...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...(key ? [rehypePathLinks(linkable, (path) => !streaming && stat(path)?.kind === "file")] : []), rehypeTableBreaks, rehypeLinkedCode, ...(over ? over.rehype : [])],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [key, highlight, katex, images, Boolean(mid), over],
+    [key, highlight, katex, images, Boolean(mid), streaming, over],
   );
   // Keep the first parser (and its paragraph/selection) mounted when a stream settles. Parse the
   // finished text as a whole document so cross-block references and footnotes still resolve.
@@ -808,7 +850,7 @@ export const Markdown = memo(function Markdown({ text: own, small, compact, mid,
       </ReplyPicturesContext.Provider>
     </HighlightWanted.Provider>
   );
-});
+}
 
 // remark-cjk-friendly: **bold** right next to full-width CJK punctuation is still emphasis (CommonMark's flanking rules miss it).
 const REMARK: PluggableList = [remarkGfm, remarkMath, remarkCjkFriendly];

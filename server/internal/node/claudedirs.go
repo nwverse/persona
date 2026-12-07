@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -70,6 +71,9 @@ type procEnv struct {
 	// is then each --mcp-config value it was started with, NUL-separated ("" for none).
 	Cmd       bool
 	MCPConfig string
+	// Settings is the last file-path --settings argument on the command line, resolved against the process's cwd when
+	// relative and canonicalized ("" for none or inline JSON). Used by inferLauncher to attribute PATH wrappers.
+	Settings string
 }
 
 func newClaudeDirs() *claudeDirs {
@@ -118,7 +122,10 @@ func (n *Node) claudeConfigDirs() []string {
 }
 
 func (n *Node) existingClaudeDirs() []string {
-	return n.discoverClaudeDirs(filepath.EvalSymlinks)
+	deadline := time.Now().Add(n.dirProbes.listBudget())
+	return n.discoverClaudeDirs(func(dir string) (string, error) {
+		return n.resolveReadableDir(dir, deadline)
+	})
 }
 
 type claudeDirCandidate struct {
@@ -264,6 +271,7 @@ func (n *Node) discoverClaudeDirState(resolve func(string) (string, error)) clau
 	var defaultReal string
 	seen := make(map[string]bool)
 	expired := map[string][]string{}
+	own := n.lazyOwnPersona()
 	for i, candidate := range snapshot.candidates {
 		dir := candidate.dir
 		real, err := resolve(dir)
@@ -274,6 +282,8 @@ func (n *Node) discoverClaudeDirState(resolve func(string) (string, error)) clau
 			defaultReal = real
 		} else if n.blockedBy(dir, real, snapshot.candidates[0].dir, defaultReal, snapshot.blocked) {
 			continue
+		} else if !candidate.sources["profile"] && (otherPersonaProfile(dir, own) || otherPersonaProfile(real, own)) {
+			continue // another Persona's private profile, found through its claudes or remembered by the hub (#22961)
 		}
 		if snapshot.fresh && n.expiredTemporaryClaudeDir(candidate.dir, real, candidate.sources, snapshot.explicit,
 			snapshot.explicitKnown, snapshot.byPID, snapshot.scanComplete) {
@@ -353,7 +363,10 @@ func (n *Node) projectDirs() []string {
 // healthProjectDirs includes roots expiry removes from discovery. Expiry only affects session, usage and memory
 // discovery; it must not remove the health chat's transcript/memory deny rules from the main conversation.
 func (n *Node) healthProjectDirs() []string {
-	discovery := n.discoverClaudeDirState(filepath.EvalSymlinks)
+	deadline := time.Now().Add(n.dirProbes.listBudget())
+	discovery := n.discoverClaudeDirState(func(dir string) (string, error) {
+		return n.resolveReadableDir(dir, deadline)
+	})
 	roots := slices.Clone(discovery.roots)
 	expired := make([]string, 0, len(discovery.expired))
 	for real := range discovery.expired {
@@ -368,7 +381,7 @@ func (n *Node) healthProjectDirs() []string {
 	var out []string
 	for _, root := range roots {
 		projects := filepath.Join(root, "projects")
-		if _, err := os.Stat(projects); err != nil || slices.Contains(out, projects) {
+		if _, ok := n.dirReadable(projects, deadline); !ok || slices.Contains(out, projects) {
 			continue
 		}
 		out = append(out, projects)
@@ -377,10 +390,11 @@ func (n *Node) healthProjectDirs() []string {
 }
 
 func (n *Node) projectDirsFor(roots []string) []string {
+	deadline := time.Now().Add(n.dirProbes.listBudget())
 	var out, seen []string
 	for _, d := range roots {
 		p := filepath.Join(d, "projects")
-		real, err := filepath.EvalSymlinks(p)
+		real, err := n.resolveReadableDir(p, deadline)
 		if err != nil {
 			continue
 		}
@@ -764,13 +778,17 @@ func (n *Node) refreshClaudeDirsOnce(force bool, afterGeneration *uint64) (scann
 	runs := map[string]claudeRun{}
 	twice := map[string]bool{}
 	for pid, e := range envs {
-		launcher := e.BaseURL != "" || e.Model != "" || e.ConfigDir != "" || e.FastUnavailable || e.Vertex
+		launcher := e.BaseURL != "" || e.Model != "" || e.ConfigDir != "" || e.Settings != "" || e.FastUnavailable || e.Vertex
 		if !launcher && !e.Cmd {
 			continue
 		}
-		id := readClaudeSessionID(n.claudeSessionFile(pid))
+		sf := n.claudeSessionFile(pid)
+		id := readClaudeSessionID(sf)
 		if id == "" {
 			continue
+		}
+		if e.Settings != "" {
+			e.Settings = resolveSessionSettingsPath(e.Settings, n.claudeSessionCwd(sf), n.home)
 		}
 		if launcher {
 			bySession[id] = e
@@ -785,6 +803,14 @@ func (n *Node) refreshClaudeDirsOnce(force bool, afterGeneration *uint64) (scann
 			delete(runs, id)
 		}
 	}
+	// Another Persona's claudes (#22961): its node lists their conversations to its own hub. Told before the lock, as
+	// it may stat.
+	own, others := n.lazyOwnPersona(), map[string]bool{}
+	for _, dir := range byPID {
+		if otherPersonaProfile(dir, own) {
+			others[dir] = true
+		}
+	}
 	d.mu.Lock()
 	d.bySession = bySession
 	d.runs = runs
@@ -793,6 +819,9 @@ func (n *Node) refreshClaudeDirsOnce(force bool, afterGeneration *uint64) (scann
 	d.scanFresh = force
 	var added []string
 	for _, dir := range byPID {
+		if others[dir] {
+			continue
+		}
 		if !slices.Contains(d.found, dir) {
 			d.found = append(d.found, dir)
 			added = append(added, dir)
@@ -924,6 +953,9 @@ func scanClaudeProcessesCheckedMode(fresh bool) (map[int]procEnv, bool) {
 			}
 			pe := parseProcEnv(env)
 			pe.Cmd, pe.MCPConfig = true, claudeMCPConfigs(argv)
+			if s := claudeSettingsFlag(argv); s != "" {
+				pe.Settings = resolveProcSettingsPath(s, procCwd(pid))
+			}
 			out[pid] = pe
 		}
 		return out, complete
@@ -974,6 +1006,9 @@ func parsePSEnvChecked(s string) (map[int]procEnv, bool) {
 		}
 		pe := parseProcEnv(line)
 		pe.Cmd, pe.MCPConfig = true, psMCPConfigs(line)
+		if s := psSettingsFlag(line); s != "" {
+			pe.Settings = resolveProcSettingsPath(s, procCwd(pid))
+		}
 		out[pid] = pe
 	}
 	return out, complete
@@ -993,10 +1028,125 @@ func isClaudeCmd(argv []string) bool {
 	return false
 }
 
+// claudeSettingsFlag returns the last file-path --settings argument on a claude command line before "--".
+// Inline JSON objects (starting with "{") are ignored so secret values are never stored or matched.
+func claudeSettingsFlag(argv []string) string {
+	var out string
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == "--settings" && i+1 < len(argv):
+			i++
+			out = argv[i]
+		case strings.HasPrefix(a, "--settings="):
+			out = strings.TrimPrefix(a, "--settings=")
+		}
+	}
+	out = strings.TrimSpace(out)
+	if out == "" || strings.HasPrefix(out, "{") {
+		return ""
+	}
+	return out
+}
+
+var psEnvAssignRe = lazyre.New(`\s[A-Za-z_][A-Za-z0-9_]*=`)
+
+// psSettingsFlag extracts the last file-path --settings value from a `ps -E -o pid=,command=` line.
+func psSettingsFlag(line string) string {
+	if before, _, ok := strings.Cut(line, " -- "); ok {
+		line = before
+	}
+	var out string
+	for rest := line; ; {
+		iSp := strings.Index(rest, " --settings ")
+		iEq := strings.Index(rest, " --settings=")
+		var idx, step int
+		switch {
+		case iSp >= 0 && (iEq < 0 || iSp < iEq):
+			idx, step = iSp, len(" --settings ")
+		case iEq >= 0:
+			idx, step = iEq, len(" --settings=")
+		default:
+			out = strings.TrimSpace(out)
+			if out == "" || strings.HasPrefix(out, "{") {
+				return ""
+			}
+			return out
+		}
+		rest = rest[idx+step:]
+		end := len(rest)
+		if j := strings.Index(rest, " -"); j >= 0 && j < end {
+			end = j
+		}
+		if loc := psEnvAssignRe.FindStringIndex(rest); loc != nil && loc[0] < end {
+			end = loc[0]
+		}
+		if v := strings.TrimSpace(rest[:end]); v != "" {
+			out = v
+		}
+		rest = rest[end:]
+	}
+}
+
+// procCwd returns the live process's working directory on Linux via /proc/<pid>/cwd, or "" when unavailable.
+func procCwd(pid int) string {
+	if runtime.GOOS != "linux" || pid <= 0 {
+		return ""
+	}
+	cwd, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/cwd")
+	if err != nil {
+		return ""
+	}
+	return cwd
+}
+
+func (n *Node) claudeSessionCwd(path string) string {
+	if path == "" {
+		return ""
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	p, ok := n.cfiles.parse(path, st)
+	if !ok {
+		return ""
+	}
+	return p.Cwd
+}
+
+// resolveProcSettingsPath resolves a relative --settings path against cwd (if known) and cleans it.
+// Symlink resolution and ~/$HOME expansion are applied in canonicalSettingsPath when matching.
+func resolveProcSettingsPath(path, cwd string) string {
+	path = strings.TrimSpace(path)
+	if path == "" || strings.HasPrefix(path, "{") {
+		return ""
+	}
+	if !filepath.IsAbs(path) && !strings.HasPrefix(path, "~") && !strings.HasPrefix(path, "$HOME") && !strings.HasPrefix(path, "${HOME}") && cwd != "" {
+		path = filepath.Join(cwd, path)
+	}
+	return filepath.Clean(path)
+}
+
+func resolveSessionSettingsPath(path, cwd, home string) string {
+	resolved := resolveProcSettingsPath(path, cwd)
+	if resolved == "" {
+		return ""
+	}
+	return canonicalSettingsPath(resolved, home)
+}
+
 // listClaudeDirs: every config directory the node knows of (default, found in running claudes, from the hub),
 // existing, each once, blocked ones marked: what the settings page offers to block and unblock.
 func (n *Node) listClaudeDirs() []proto.ClaudeDir {
-	discovery := n.discoverClaudeDirState(filepath.EvalSymlinks)
+	deadline := time.Now().Add(n.dirProbes.listBudget())
+	resolve := func(dir string) (string, error) {
+		return n.resolveReadableDir(dir, deadline)
+	}
+	discovery := n.discoverClaudeDirState(resolve)
 	snapshot := discovery.snapshot
 	type cand struct{ dir, source string }
 	cands := []cand{{n.defaultClaudeDir(), "default"}}
@@ -1007,14 +1157,14 @@ func (n *Node) listClaudeDirs() []proto.ClaudeDir {
 		}
 	}
 	for _, dir := range snapshot.byPID {
-		if real, err := filepath.EvalSymlinks(n.expandClaudeDir(dir)); err == nil {
+		if real, err := resolve(n.expandClaudeDir(dir)); err == nil {
 			running[real]++
 		}
 	}
 	var out []proto.ClaudeDir
 	var seen []string
 	for i, c := range cands {
-		real, err := filepath.EvalSymlinks(n.expandClaudeDir(c.dir))
+		real, err := resolve(n.expandClaudeDir(c.dir))
 		if err != nil || slices.Contains(seen, real) {
 			continue
 		}

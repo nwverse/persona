@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type Hub struct {
@@ -51,11 +52,12 @@ type Hub struct {
 	// tests: replaces os.Hostname
 	hostname func() (string, error)
 
-	cfg      *Config
-	version  string
-	build    update.Build    // channel, build number, where updates come from (docs/operations/hub-update.md)
-	upd      *updater        // updating itself to the publisher's release (selfupdate.go)
-	recovery recoveryService // read-only whole-install Recovery inventory (recovery_routes.go)
+	cfg        *Config
+	readOnlyMu sync.RWMutex // leaf lock guarding runtime toggles of cfg.Security.AllowReadOnlySessions
+	version    string
+	build      update.Build    // channel, build number, where updates come from (docs/operations/hub-update.md)
+	upd        *updater        // updating itself to the publisher's release (selfupdate.go)
+	recovery   recoveryService // read-only whole-install Recovery inventory (recovery_routes.go)
 	// quiesce and assistantProc pause the hub's own writers for a Web
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
@@ -95,8 +97,9 @@ type Hub struct {
 	terms terminals  // the terminal tab's live streams (terminal.go)
 	fulls fullRelays // the web's full herdr views (herdrclient.go)
 
-	devices devicesState // the manager's machines as it reports them (devices_link.go)
-	trust   machineTrust // the computers waiting to be confirmed (machine_trust.go)
+	devices      devicesState     // the manager's machines as it reports them (devices_link.go)
+	backfillGate readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
+	trust        machineTrust     // the computers waiting to be confirmed (machine_trust.go)
 	// machineAdd: one computer is added for a pairing code at a time (machines_add.go), so two get different ids.
 	machineAdd sync.Mutex
 	// linkSwitch: the switches of ssh computers to Persona Link under way (link_switch.go).
@@ -106,15 +109,17 @@ type Hub struct {
 	// (outbox_relay.go).
 	handedOver seenItems
 
-	mutesMu   sync.Mutex
-	mutesSend sync.Mutex // one send of the mutes to the managers at a time (fleet_link.go)
-	mutes     *Pins      // muted spaces / agents (no pushes); loaded from settings on first use
-	pinsMu    sync.Mutex
-	pinsSend  sync.Mutex // one send of the pins to the managers at a time (fleet_link.go)
-	pins      *Pins      // pinned spaces / agents; loaded from settings on first use
+	mutesMu     sync.Mutex
+	mutesSend   sync.Mutex // one send of the mutes to the managers at a time (fleet_link.go)
+	mutes       *Pins      // muted spaces / agents (no pushes); loaded from settings on first use
+	pinsMu      sync.Mutex
+	pinsSend    sync.Mutex // one send of the pins to the managers at a time (fleet_link.go)
+	pins        *Pins      // pinned spaces / agents; loaded from settings on first use
+	deletedSend sync.Mutex // one send of the hub's deleted-session notes to the managers at a time (fleet_link.go)
 
 	todoOwnersMu sync.RWMutex
 	todoOwners   map[string]string // todo id -> manager id
+	todoAnswers  todoAnswers       // manager-tagged to-do lists, revalidated on each read
 
 	inboxForms   inboxForms   // the inbox lists' items as localized lately (inbox_forms.go)
 	inboxAnswers inboxAnswers // the merged inbox answer, reused while no manager's inbox moved (inbox_answers.go)
@@ -152,13 +157,17 @@ type Hub struct {
 	slot *hubedge.Slot
 	// deltas: the live text of each session's message being generated, as last relayed (machine, session -> text): a
 	// client subscribing in the middle of it gets it after the backlog instead of waiting for the next token.
-	deltas     map[[2]string]string
-	ttft       hubTTFTTracker
-	phoneTools map[string]db.PhoneToolRegistration
-	clientOS   map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
-	calls      map[string]chan proto.ToolResult
-	wokeAt     map[string]time.Time // device -> last silent push to wake it for a tool call
-	live       *liveActivities      // the lock screen / Dynamic Island activity (liveactivity.go)
+	deltas              map[[2]string]string
+	ttft                hubTTFTTracker
+	phoneTools          map[string]db.PhoneToolRegistration
+	clientOS            map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
+	calls               map[string]chan proto.ToolResult
+	deviceRelayCalls    map[string]*deviceRelayPending
+	deviceRelaySeen     map[wireids.DeviceID]bool
+	deviceRelayByExt    map[string]int
+	deviceRelayByDevice map[wireids.DeviceID]int
+	wokeAt              map[string]time.Time // device -> last silent push to wake it for a tool call
+	live                *liveActivities      // the lock screen / Dynamic Island activity (liveactivity.go)
 	// primaryPhone: the device the owner chose to take phone calls first (phone_primary.go); the zero value is
 	// Automatic. Under mu; primaryPhoneMu keeps one choice written at a time.
 	primaryPhone   phonePrimary
@@ -195,22 +204,25 @@ type Hub struct {
 
 	deletedConversationContent map[[2]string]bool // Manager/conversation transport tombstones; guarded by mu.
 
-	secret       secretState   // secretkey.go
-	devtok       devTokens     // device token lookups (devicetokens.go)
-	readonlyMu   sync.Mutex    // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
-	viewLinks    viewLinkStore // short-lived read-only view link tokens (view_links.go)
-	shareIngress shareIngress  // anonymous admission limits; no sharing business state
-	public       publicState   // TLS identity, listener and advertised addresses (public.go)
-	sends        sendLog       // messages being / just sent, by client_msg_id (send.go)
-	fresh        freshStarts   // agents started for a todo without a prompt, until their first message (assistant_todos.go)
+	secret          secretState           // secretkey.go
+	devtok          devTokens             // device token lookups (devicetokens.go)
+	readonlyMu      sync.Mutex            // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
+	viewLinks       viewLinkStore         // short-lived read-only view link tokens (view_links.go)
+	shareIngress    shareIngress          // anonymous admission limits; no sharing business state
+	artifacts       artifactsRuntimeState // published static pages runtime state (artifacts_*.go)
+	shareTurnProofs turnStartProofBook    // short-lived one-time start proofs for delegated sharing claims
+	public          publicState           // TLS identity, listener and advertised addresses (public.go)
+	sends           sendLog               // messages being / just sent, by client_msg_id (send.go)
+	fresh           freshStarts           // agents started for a todo without a prompt, until their first message (assistant_todos.go)
 	// ext is what the hub keeps of the extensions, connectors and bots, the manager's (extensions_link.go).
 	ext   extLink
 	admin adminState // the admin UI (admin.go, docs/operations/admin.md)
 
 	apiMux *http.ServeMux // the API's routes: the one a request goes to decides what an extension's token may do
 
-	mesh  meshState // the other hubs of the mesh group (mesh.go)
-	fleet fleet     // guards machines and byID (machines.go)
+	mesh   meshState       // the other hubs of the mesh group (mesh.go)
+	tunnel linkTunnelState // raw-TLS Persona Link tunnels over the mesh (peer_tunnel.go)
+	fleet  fleet           // guards machines and byID (machines.go)
 	// historyReads are the history rows an extension's or scoped token was given lately, which it may read though
 	// the live list does not have them (sessions_history.go).
 	historyReads historyReads
@@ -329,12 +341,19 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		slot: slot,
 	}
 	defer func() { h.flushTraffic(time.Now(), true) }()
+	h.bus.stats = newBusStats(h.logf)
+	if h.bus.stats != nil {
+		defer h.bus.stats.flush(true)
+	}
 	h.extLost.started = time.Now() // managers' extensions may call before their managers are back (extensions_proof.go)
 	h.teeErrors()                  // the log's error lines become reports while an extension takes them (error_reports.go)
 	h.builtinLooks = builtinPersonaFS()
 	h.live = newLiveActivities(h)
 	if err := cfg.checkPrivateNetworkOnly(); err != nil {
 		return err // before anything starts that could reach past the private network
+	}
+	if err := cfg.checkArtifacts(); err != nil {
+		return err
 	}
 	h.upd = newUpdater(h)
 	h.upd.controlledBoot = controlled
@@ -344,7 +363,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	var replayCutover func()
 	if controlled != nil {
 		var err error
-		replayCutover, err = h.upd.executeControlled(*controlled)
+		replayCutover, err = h.upd.executeControlled(stop, *controlled)
 		if err != nil {
 			return err
 		}
@@ -405,8 +424,11 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.attention = h.attentionMode
 	h.push.privateOnly = cfg.Security.PrivateNetworkOnly          // own APNs key only, sealed (push.go relayed, push_send.go)
 	h.push.devicesChanged = func() { go h.fleetClientsChanged() } // a phone that takes MCP forms by push (fleet_link.go)
+	h.push.onZeroAccepted = h.pushZeroAccepted                    // zero-acceptance alert push report to originating manager
 	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
+	h.loadArtifactPause(ctx)
+	go h.artifactsMaintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
 	h.loadMachineTrust(ctx) // before the manager connects them and the assistant asks (machine_trust.go)
@@ -416,6 +438,9 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	go h.terminalKeepalive(ctx)
 	go h.fullKeepalive(ctx)
 	go h.live.run(ctx)
+	// A deploy's one-shot SIGHUP can land while this slot is still accepting the
+	// resident. Ask again, throttled, while that process is still the previous executable.
+	startResidentHandoverWatch(ctx, h.version, h.build.Number, h.logf)
 	h.sayMovedSections()
 	h.sayRetiredKeys()
 	// The assistant, its own process on the bus (assistant_process.go); it carries the machines, so the hub's stop
@@ -448,7 +473,7 @@ func (h *Hub) closeDatabaseAfterWorkers(cancel context.CancelFunc, closeDatabase
 		h.stopHelloWriters()
 		return nil
 	})
-	nodes := h.shutdown.step(h, "node connections", func(context.Context) error {
+	nodes := h.shutdown.stepWithin(h, "node connections", shutdownWorkersTimeout, func(context.Context) error {
 		h.nodeWorkers.Wait()
 		return nil
 	})

@@ -8,6 +8,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -49,7 +53,7 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 	sctx = context.WithValue(sctx, placementTaskKey{}, t.ID)
 	agent := last.Agent
 	if agent == "" {
-		agent = s.launcherAgent(sctx, last.MachineID, last.Launcher)
+		agent = s.models().LauncherAgent(sctx, last.MachineID, last.Launcher)
 	}
 	successor := prompts.TaskSuccessor{Previous: agentLabel(last), PreviousID: last.SessionID,
 		LastReply: clip(last.LastText, 2000), Files: prompts.RenderTaskFiles(answerLanguage(s.hello(ctx).Locale))}
@@ -69,19 +73,39 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 		prompt = prompts.RenderTaskSuccessor(successor)
 		prompt = s.withTodoDecisions(sctx, t.ID, prompt)
 	}
-	params := map[string]any{"cwd": last.Cwd, "launcher": last.Launcher, "model": "", "effort": "", "tab_name": t.Title,
-		"prompt": prompt}
-	if last.PermissionMode != "" {
-		params["permission_mode"] = last.PermissionMode
+	params := map[string]any{"cwd": last.Cwd, "tab_name": t.Title, "prompt": prompt}
+	var prevDefs *assistantwire.LaunchDefaultsInput
+	if prev, ok := s.resolvedLaunchFor(sctx, last.MachineID, last.SessionID); ok {
+		d := prev.DefaultsInput()
+		prevDefs = &d
 	}
-	if err := s.applyModel(sctx, "agent.new", params); err != nil {
+	resolved, _, err := s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
+		Draft: assistantwire.LaunchDraftInput{
+			Machine: m.ID, Workdir: last.Cwd, Launcher: last.Launcher,
+			LegacyPermissionMode: last.PermissionMode, Todo: t.ID,
+		},
+		DraftFn:       launchadapt.DraftFromTaskSuccessor,
+		SpaceDefaults: prevDefs,
+		Caller:        assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+	})
+	if err != nil {
 		return proto.Session{}, err
 	}
-	dispatchAllowAll(sctx, s, m, last.Launcher, params)
-	var res struct {
-		Session proto.Session `json:"session"`
+	if last.PermissionMode != "" {
+		params["permission_mode"] = last.PermissionMode
+	} else {
+		s.models().ApplyResolvedToParams(sctx, resolved, params)
+		delete(params, "permission_mode")
+		dispatchAllowAll(sctx, s, m, cmp.Or(resolved.LegacyLauncher, last.Launcher), params)
 	}
-	if err := s.call(sctx, m.ID, DeviceSessionStart, params, &res); err != nil {
+	sup := ""
+	if t.Supervision != nil {
+		sup = t.Supervision.Supervisor
+	}
+	c, err := s.startResolved(sctx, resolved, params, launchCustodyMeta{
+		ParentKind: db.CustodyParentConversation, ParentSession: sup, Origin: "task_successor", TodoID: t.ID,
+	})
+	if err != nil {
 		if sendUnknown(err) {
 			return proto.Session{}, &uncertainTaskStart{Message: i18n.Message{
 				Key: "assistant-tasks.route_start_unconfirmed", Args: i18n.Args{"reason": err},
@@ -89,7 +113,6 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 		}
 		return proto.Session{}, err
 	}
-	c := res.Session
 	c.MachineID = cmp.Or(c.MachineID, m.ID)
 	link := s.linkTodoAgent
 	if t.DoneAt != nil {
@@ -134,6 +157,26 @@ func (s *Service) claimTaskStart(id string) (cur *taskStart, ok bool) {
 func (s *Service) claimTaskStartLocked(id string) (cur *taskStart, ok bool) {
 	if cur := s.tasks.retrying[id]; cur != nil {
 		return cur, false
+	}
+	st := &taskStart{done: make(chan struct{})}
+	s.tasks.retrying[id] = st
+	return st, true
+}
+
+// claimRouteTaskStart is claimTaskStart for a message routed to a task. Besides a successor/Retry start it returns an
+// in-flight plan takeover (tasks.taking), whose start is held separately until its Agent links: a decision answer
+// arriving in that gap waits for the replacement instead of being recorded as undeliverable. claimed says this caller
+// owns a new start and must end it.
+func (s *Service) claimRouteTaskStart(id string) (cur *taskStart, claimed bool) {
+	s.tasks.mu.Lock()
+	defer s.tasks.mu.Unlock()
+	if cur := s.tasks.retrying[id]; cur != nil {
+		return cur, false
+	}
+	if s.tasks.reusing[id] {
+		if cur := s.tasks.taking[id]; cur != nil {
+			return cur, false
+		}
 	}
 	st := &taskStart{done: make(chan struct{})}
 	s.tasks.retrying[id] = st

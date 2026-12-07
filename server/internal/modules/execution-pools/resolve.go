@@ -133,6 +133,34 @@ func (s *Service) releaseExecutionPoolSlot(id assistantwire.ExecutionPoolReserva
 	return true
 }
 
+// poolCandidateLaunchers resolves the declared launchers for a channel-scoped candidate (c.Launcher == "" and
+// c.Spec.Channel != ""). Declared channel aliases are narrowed to c.Spec.Runtime when set; if none match, only
+// self-identifying native ("native:<rt>") and shell ("shell:<name>") channels fall back to their implied launcher
+// name, so a non-native gateway channel never falls back to a bare runtime name.
+func poolCandidateLaunchers(decl execDecl, c proto.ExecutionPoolCandidate) []string {
+	var out []string
+	if decl != nil {
+		for _, name := range decl.LaunchersForChannel(c.Spec.Channel) {
+			if c.Spec.Runtime != "" {
+				if aliasSpec, ok := decl.Alias(name); ok && aliasSpec.Runtime != "" && aliasSpec.Runtime != c.Spec.Runtime {
+					continue
+				}
+			}
+			out = append(out, name)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if nativeRT, isNative := proto.NativeChannelRuntime(c.Spec.Channel); isNative && (c.Spec.Runtime == "" || c.Spec.Runtime == nativeRT) {
+		return []string{nativeRT}
+	}
+	if shellLauncher, isShell := proto.ShellChannelLauncher(c.Spec.Channel); isShell {
+		return []string{shellLauncher}
+	}
+	return nil
+}
+
 // AdmissionLimit returns the synthetic admission launcher group (name, launchers, cap) for poolID when it is a capped
 // node pool, or ok=false when no pool cap applies.
 func (s *Service) AdmissionLimit(ctx context.Context, poolID, launcher string) (string, []string, int, bool) {
@@ -151,11 +179,28 @@ func (s *Service) AdmissionLimit(ctx context.Context, poolID, launcher string) (
 			launchers = append(launchers, name)
 		}
 	}
+	var (
+		decl       execDecl
+		declLoaded bool
+	)
 	for _, c := range poolCandidates(ep.config) {
-		add(c.Launcher)
-		if c.Launcher == "" {
-			add(c.Spec.Runtime)
+		if c.Launcher != "" {
+			add(c.Launcher)
+			continue
 		}
+		if c.Spec.Channel != "" {
+			if !declLoaded {
+				if s.h != nil {
+					decl = s.h.ExecDecl(ctx)
+				}
+				declLoaded = true
+			}
+			for _, name := range poolCandidateLaunchers(decl, c) {
+				add(name)
+			}
+			continue
+		}
+		add(c.Spec.Runtime)
 	}
 	add(launcher)
 	if len(launchers) == 0 {
@@ -315,10 +360,25 @@ func (s *Service) countPoolActiveTasks(ctx context.Context, p proto.ExecutionPoo
 	launchers := map[string]bool{}
 	runtimes := map[string]bool{}
 	models := map[string]bool{}
-	var decl execDecl
+	var (
+		decl       execDecl
+		declLoaded bool
+	)
 	for _, c := range cands {
 		if c.Launcher != "" {
 			launchers[c.Launcher] = true
+			continue
+		}
+		if c.Spec.Channel != "" {
+			if !declLoaded {
+				if s.h != nil {
+					decl = s.h.ExecDecl(ctx)
+				}
+				declLoaded = true
+			}
+			for _, name := range poolCandidateLaunchers(decl, c) {
+				launchers[name] = true
+			}
 			continue
 		}
 		if c.Spec.Runtime != "" {
@@ -327,14 +387,6 @@ func (s *Service) countPoolActiveTasks(ctx context.Context, p proto.ExecutionPoo
 		}
 		if c.Spec.Model != "" {
 			models[c.Spec.Model] = true
-		}
-		if c.Spec.Channel != "" {
-			if decl == nil {
-				decl = s.h.ExecDecl(ctx)
-			}
-			for _, name := range decl.LaunchersForChannel(c.Spec.Channel) {
-				launchers[name] = true
-			}
 		}
 	}
 	var machineIDs []string
@@ -705,5 +757,11 @@ func (s *Service) ResolveTask(ctx context.Context, pool, project, cwd, machine, 
 	if explicit != "" && res.Machine != explicit {
 		return "", "", "", "", "", "", "", fmt.Errorf("pool %q: %s", poolID, i18n.T(i18n.Lang("en"), "assistant-execution.err_pool_no_ready_machine", i18n.Args{"pool": poolID}))
 	}
-	return res.Machine, res.ResolvedCwd, res.Launcher, res.Spec.Model, res.Spec.Effort, res.Speed, res.PermissionMode, nil
+	resolvedModel = cmp.Or(res.Verdict.WireModel, res.Spec.Model)
+	if res.Verdict.WireModel != "" && res.Verdict.WireModel != res.Spec.Model {
+		resolvedEffort = res.Verdict.WireEffort
+	} else {
+		resolvedEffort = cmp.Or(res.Verdict.WireEffort, res.Spec.Effort)
+	}
+	return res.Machine, res.ResolvedCwd, res.Launcher, resolvedModel, resolvedEffort, res.Speed, res.PermissionMode, nil
 }

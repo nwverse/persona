@@ -604,7 +604,7 @@ struct KBRow: View {
                     Text(entry.name).font(Theme.Font.heading).lineLimit(2)
                     Spacer(minLength: 4)
                     if let d = entry.updated, d.realDate != nil {
-                        Text(Fmt.relative(d)).font(Theme.Font.label).foregroundStyle(.tertiary).lineLimit(1).fixedSize()
+                        Text(WhenText.text(of: d)).font(Theme.Font.label).foregroundStyle(.tertiary).lineLimit(1).fixedSize()
                     }
                 }
                 if let line = entry.oneLine, !line.isEmpty {
@@ -859,7 +859,7 @@ struct KnowledgeDetailView: View {
                     }
                 } else if let sum = d.summary, case let profile = Self.profile(sum, oneLine: shown.oneLine), !profile.isEmpty {
                     Section("Profile") {
-                        Markdown(Links.markdown(MathMarkdown.rewrite(profile))).markdownTheme(.persona).readingContent().textSelection(.enabled)
+                        Markdown(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(profile)))).markdownTheme(.persona).readingContent().textSelection(.enabled)
                             .textLookupSurface("knowledge")
                             .padding(.vertical, Theme.Space.sm)
                     }
@@ -1422,7 +1422,7 @@ struct KBMomentRow: View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             HStack(spacing: Theme.Space.sm) {
                 Text(moment.author).font(Theme.Font.labelStrong).lineLimit(1)
-                if let at = moment.at { Text(Fmt.relative(at)).font(Theme.Font.label).foregroundStyle(.tertiary).lineLimit(1) }
+                if let at = moment.at { Text(WhenText.text(of: at)).font(Theme.Font.label).foregroundStyle(.tertiary).lineLimit(1) }
                 Spacer(minLength: 0)
                 if moment.comments > 0 {
                     HStack(spacing: Theme.Space.xxs) {
@@ -1486,7 +1486,7 @@ struct KBMomentView: View {
         do {
             let post = try await api.kbMoment(ref.id)
             if let f = post.post?.feed, !f.isEmpty { feed = f }
-            chunks = MarkdownChunks.split(Links.markdown(KBMomentView.dropTitle(post.markdown)), lines: 40)
+            chunks = MarkdownChunks.split(SingleTildeEscape.apply(Links.markdown(KBMomentView.dropTitle(post.markdown))), lines: 40)
             error = nil
         } catch {
             if let shown = error.shown { self.error = shown }

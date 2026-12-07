@@ -1,20 +1,17 @@
 package assistant
 
 import (
-	"bytes"
+	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"sort"
-	"strings"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -44,114 +41,8 @@ type detachedGrantBook struct {
 	grants map[string]detachedGrant // authoritative interaction id -> one unused approval
 }
 
-// detachedFingerprint compares the complete canonical input value, not a parsed
-// command or a route. Object key order and formatting are not identity: a
-// PostgreSQL JSONB round trip may change both. The command and every other value
-// still must match, so a changed call stays behind a fresh card.
-func detachedFingerprint(ix proto.Interaction) (string, error) {
-	input, err := canonicalDetachedInput(ix.ToolInput)
-	if err != nil {
-		return "", err
-	}
-	return detachedFingerprintInput(ix, input)
-}
-
-// legacyDetachedFingerprint is the PR1 on-disk grant representation. Its raw
-// JSON bytes remain accepted so an upgrade cannot strand an already approved
-// one-time continuation. New grants use detachedFingerprint above.
-func legacyDetachedFingerprint(ix proto.Interaction) (string, error) {
-	return detachedFingerprintInput(ix, ix.ToolInput)
-}
-
-func detachedFingerprintInput(ix proto.Interaction, input json.RawMessage) (string, error) {
-	b, err := json.Marshal(struct {
-		Machine string          `json:"machine"`
-		Session string          `json:"session"`
-		Cwd     string          `json:"cwd"`
-		Kind    string          `json:"kind"`
-		Tool    string          `json:"tool"`
-		Input   json.RawMessage `json:"input"`
-	}{ix.MachineID, ix.SessionID, ix.ExecutionCwd, ix.Kind, ix.ToolName, input})
-	return string(b), err
-}
-
-// canonicalStoredDetachedFingerprint upgrades PR1's raw-JSON envelope without
-// trusting malformed, trailing or unknown data. The destination, tool and call
-// kind remain exact; only the input value is canonicalized.
-func canonicalStoredDetachedFingerprint(raw string) (string, error) {
-	var envelope struct {
-		Machine string          `json:"machine"`
-		Session string          `json:"session"`
-		Cwd     string          `json:"cwd"`
-		Kind    string          `json:"kind"`
-		Tool    string          `json:"tool"`
-		Input   json.RawMessage `json:"input"`
-	}
-	dec := json.NewDecoder(strings.NewReader(raw))
-	dec.DisallowUnknownFields()
-	dec.UseNumber()
-	if err := dec.Decode(&envelope); err != nil {
-		return "", err
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		if err == nil {
-			err = errors.New("multiple fingerprint values")
-		}
-		return "", err
-	}
-	input, err := canonicalDetachedInput(envelope.Input)
-	if err != nil {
-		return "", err
-	}
-	return detachedFingerprintInput(proto.Interaction{MachineID: envelope.Machine, SessionID: envelope.Session,
-		ExecutionCwd: envelope.Cwd, Kind: envelope.Kind, ToolName: envelope.Tool}, input)
-}
-
-func detachedFingerprintMatches(stored, canonical string) bool {
-	if stored == canonical {
-		return true
-	}
-	upgraded, err := canonicalStoredDetachedFingerprint(stored)
-	return err == nil && upgraded == canonical
-}
-
-func detachedStoredFingerprintDigest(fingerprint string) (string, bool) {
-	canonical, err := canonicalStoredDetachedFingerprint(fingerprint)
-	if err != nil {
-		return "", false
-	}
-	sum := sha256.Sum256([]byte(canonical))
-	return hex.EncodeToString(sum[:]), true
-}
-
-func canonicalDetachedInput(raw json.RawMessage) (json.RawMessage, error) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		// A journal tombstone intentionally omits the executable call. Treat its
-		// absent input as JSON null so two identical tombstones can be finalized;
-		// live detachable requests still require non-empty input at ingress.
-		return json.RawMessage("null"), nil
-	}
-	canonical, err := proto.CanonicalJSON(raw)
-	if err != nil {
-		return nil, fmt.Errorf("canonicalize the exact tool input: %w", err)
-	}
-	return canonical, nil
-}
-
-// detachedFingerprintDigest binds a journal without persisting the command or
-// other tool arguments that the fingerprint contains.
-func detachedFingerprintDigest(ix proto.Interaction) (string, error) {
-	fingerprint, err := detachedFingerprint(ix)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256([]byte(fingerprint))
-	return hex.EncodeToString(sum[:]), nil
-}
-
 func (s *Service) loadDetachedGrantsLocked(ctx context.Context) error {
-	b := &s.detached
+	b := &s.approvals.detached
 	if b.loaded {
 		return nil
 	}
@@ -175,19 +66,11 @@ func (s *Service) saveDetachedGrantsLocked(ctx context.Context, grants map[strin
 	return nil
 }
 
-func cloneDetachedGrants(grants map[string]detachedGrant) map[string]detachedGrant {
-	out := make(map[string]detachedGrant, len(grants))
-	for id, grant := range grants {
-		out[id] = grant
-	}
-	return out
-}
-
 // putDetachedGrant persists the grant before the approved result is journalled.
 // A repeated Apply of the same card is idempotent; a different grant under the
 // same card id is refused rather than replacing an unused owner decision.
 func (s *Service) putDetachedGrant(ctx context.Context, ix proto.Interaction, r proto.Resolution) error {
-	fingerprint, err := detachedFingerprint(ix)
+	fingerprint, err := commandgate.Fingerprint(ix)
 	if err != nil {
 		return err
 	}
@@ -195,7 +78,7 @@ func (s *Service) putDetachedGrant(ctx context.Context, ix proto.Interaction, r 
 	editedFrom := ""
 	if r.EditedText != "" && ix.EditableText != "" {
 		if _, canonEdited, ok := detachedEditedToolInput(ix.ToolInput, ix.EditableText, r.EditedText); ok {
-			if fp, err := detachedFingerprintInput(ix, canonEdited); err == nil && fp != "" {
+			if fp, err := commandgate.FingerprintWithInput(ix, canonEdited); err == nil && fp != "" {
 				editedFingerprint = fp
 			}
 		}
@@ -203,7 +86,7 @@ func (s *Service) putDetachedGrant(ctx context.Context, ix proto.Interaction, r 
 			editedFrom = ix.EditableText
 		}
 	}
-	b := &s.detached
+	b := &s.approvals.detached
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := s.loadDetachedGrantsLocked(ctx); err != nil {
@@ -212,14 +95,14 @@ func (s *Service) putDetachedGrant(ctx context.Context, ix proto.Interaction, r 
 	if old, ok := b.grants[ix.ID]; ok {
 		sameEditedFP := old.EditedFingerprint == editedFingerprint ||
 			old.EditedFingerprint == "" && old.EditedFrom == "" ||
-			old.EditedFingerprint != "" && editedFingerprint != "" && detachedFingerprintMatches(old.EditedFingerprint, editedFingerprint)
-		if detachedFingerprintMatches(old.Fingerprint, fingerprint) && old.EditedText == r.EditedText && sameEditedFP {
+			old.EditedFingerprint != "" && editedFingerprint != "" && commandgate.FingerprintMatches(old.EditedFingerprint, editedFingerprint)
+		if commandgate.FingerprintMatches(old.Fingerprint, fingerprint) && old.EditedText == r.EditedText && sameEditedFP {
 			return nil
 		}
 		return errors.New("the approval already has a different continuation grant")
 	}
 	now := time.Now().UTC()
-	grants := cloneDetachedGrants(b.grants)
+	grants := maps.Clone(b.grants)
 	for id, grant := range grants {
 		if !grant.ExpiresAt.After(now) {
 			delete(grants, id)
@@ -254,26 +137,18 @@ func (s *Service) putDetachedGrant(ctx context.Context, ix proto.Interaction, r 
 // is not allowed; a later attempt cannot execute twice on a partially consumed
 // approval. A changed input or a second retry creates no Allow.
 func (s *Service) consumeDetachedGrant(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
-	fingerprint, err := detachedFingerprint(ix)
+	fingerprint, err := commandgate.Fingerprint(ix)
 	if err != nil {
 		return proto.Resolution{}, false, err
 	}
-	b := &s.detached
+	b := &s.approvals.detached
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := s.loadDetachedGrantsLocked(ctx); err != nil {
 		return proto.Resolution{}, false, err
 	}
-	ids := make([]string, 0, len(b.grants))
-	for id := range b.grants {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool {
-		a, c := b.grants[ids[i]].CreatedAt, b.grants[ids[j]].CreatedAt
-		if a.Equal(c) {
-			return ids[i] < ids[j]
-		}
-		return a.Before(c)
+	ids := slices.SortedFunc(maps.Keys(b.grants), func(i, j string) int {
+		return cmp.Or(b.grants[i].CreatedAt.Compare(b.grants[j].CreatedAt), cmp.Compare(i, j))
 	})
 	now := time.Now().UTC()
 	var (
@@ -288,19 +163,19 @@ func (s *Service) consumeDetachedGrant(ctx context.Context, ix proto.Interaction
 		if !grant.ExpiresAt.After(now) {
 			continue
 		}
-		matchedOriginal := detachedFingerprintMatches(grant.Fingerprint, fingerprint)
+		matchedOriginal := commandgate.FingerprintMatches(grant.Fingerprint, fingerprint)
 		matchedEdited := false
 		if !matchedOriginal && grant.EditedFingerprint != "" {
 			if !candComputed {
 				candComputed = true
 				if canonInput, ok := canonicalizeDetachedEditedCandidate(ix.ToolInput); ok {
-					if fp, err := detachedFingerprintInput(ix, canonInput); err == nil {
+					if fp, err := commandgate.FingerprintWithInput(ix, canonInput); err == nil {
 						candFingerprint = fp
 					}
 				}
 			}
 			if candFingerprint != "" {
-				matchedEdited = detachedFingerprintMatches(grant.EditedFingerprint, candFingerprint)
+				matchedEdited = commandgate.FingerprintMatches(grant.EditedFingerprint, candFingerprint)
 			}
 		}
 		if !matchedOriginal && !matchedEdited {
@@ -316,12 +191,20 @@ func (s *Service) consumeDetachedGrant(ctx context.Context, ix proto.Interaction
 			return proto.Resolution{Dismiss: true, ApprovalID: id,
 				Message: "This approval did not complete with an approved outcome; its continuation cannot execute."}, true, nil
 		}
-		grants := cloneDetachedGrants(b.grants)
+		inline := ix.ContinueApprovalID != ""
+		if inline && journaled && !entry.Finalized {
+			// Recovery still needs this record to close the original interaction.
+			return proto.Resolution{Dismiss: true, ApprovalID: id}, true, nil
+		}
+		grants := maps.Clone(b.grants)
 		delete(grants, id)
 		if err := s.saveDetachedGrantsLocked(ctx, grants); err != nil {
 			return proto.Resolution{}, false, fmt.Errorf("consume detached approval grant: %w", err)
 		}
 		b.grants = grants
+		if inline {
+			s.retireInlineApprovalResult(ctx, ix.SessionID, id, grant, entry)
+		}
 		allow := true
 		res := proto.Resolution{
 			Allow:      &allow,
@@ -452,7 +335,7 @@ func (s *Service) detachedOriginalReplay(ctx context.Context, ix proto.Interacti
 	if !ix.Resumable {
 		return false, nil
 	}
-	b := &s.detached
+	b := &s.approvals.detached
 	b.mu.Lock()
 	if err := s.loadDetachedGrantsLocked(ctx); err != nil {
 		b.mu.Unlock()
@@ -502,12 +385,12 @@ func detachedGrantMatchesJournal(grant detachedGrant, entry approvalJournalEntry
 			return true
 		}
 	}
-	digest, ok := detachedStoredFingerprintDigest(grant.Fingerprint)
+	digest, ok := commandgate.StoredFingerprintDigest(grant.Fingerprint)
 	return ok && digest == entry.Fingerprint
 }
 
 func (s *Service) revokeDetachedGrant(ctx context.Context, entry approvalJournalEntry) error {
-	b := &s.detached
+	b := &s.approvals.detached
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	id := entry.ID
@@ -525,7 +408,7 @@ func (s *Service) revokeDetachedGrant(ctx context.Context, entry approvalJournal
 		if err := s.loadDetachedGrantsLocked(ctx); err != nil {
 			return err
 		}
-		grants = cloneDetachedGrants(b.grants)
+		grants = maps.Clone(b.grants)
 	}
 	if grants == nil {
 		grants = map[string]detachedGrant{}
@@ -558,7 +441,7 @@ func (s *Service) revokeDetachedGrant(ctx context.Context, entry approvalJournal
 }
 
 // detachedContinuationPendingLocked reports whether the exact retry is still
-// available. s.detached.mu is held across the result handoff too, so a matching
+// available. s.approvals.detached.mu is held across the result handoff too, so a matching
 // call either consumes first (and the message becomes a no-retry notice) or the
 // continuation reaches the conversation first. New relays carry the journal's
 // canonical digest; legacy relays use their result timestamp as a conservative
@@ -567,18 +450,16 @@ func (s *Service) detachedContinuationPendingLocked(ctx context.Context, id, dig
 	if err := s.loadDetachedGrantsLocked(ctx); err != nil {
 		return false, err
 	}
-	grant, ok := s.detached.grants[id]
-	if !ok || !grant.ExpiresAt.After(time.Now()) {
-		return false, nil
-	}
+	grant, ok := s.approvals.detached.grants[id]
+	return ok && grant.ExpiresAt.After(time.Now()) && grant.matchesContinuation(digest, cutoff), nil
+}
+
+func (grant detachedGrant) matchesContinuation(digest string, cutoff time.Time) bool {
 	if digest != "" {
-		candidate, ok := detachedStoredFingerprintDigest(grant.Fingerprint)
-		return ok && candidate == digest, nil
+		candidate, ok := commandgate.StoredFingerprintDigest(grant.Fingerprint)
+		return ok && candidate == digest
 	}
-	if cutoff.IsZero() {
-		return false, nil
-	}
-	return !grant.CreatedAt.After(cutoff), nil
+	return !cutoff.IsZero() && !grant.CreatedAt.After(cutoff)
 }
 
 // A late release acknowledgement can arrive while the manager still has only

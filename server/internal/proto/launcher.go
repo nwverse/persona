@@ -12,7 +12,7 @@ type Launcher struct {
 	QuotaScope string `json:"quota_scope,omitempty"`
 	BaseURL    string `json:"base_url"`
 	Model      string `json:"model"`
-	// Source: "zshrc" (a function in the machine's ~/.zshrc), "path" (a wrapper script on its PATH, node/pathlaunchers.go), "persona" (managed in Settings › Models, the manager's assistant/models_launchers.go) "claude_desktop" (claude-desktop, a new session in Claude's desktop app, node/claudedesktop_new.go) or "codex_app" (codex-app, a new chat in the Codex App, node/codexapp_new.go). Empty
+	// Source: "zshrc" (a function in the machine's ~/.zshrc), "path" (a wrapper script on its PATH, node/pathlaunchers.go), "persona" (managed in Settings › Models, the manager's assistant/models/models_launchers.go) "claude_desktop" (claude-desktop, a new session in Claude's desktop app, node/claudedesktop_new.go) or "codex_app" (codex-app, a new chat in the Codex App, node/codexapp_new.go). Empty
 	// from an older node: zshrc.
 	Source string `json:"source,omitempty"`
 	// Path is where a launcher of source "path" is, from "~" under the home directory: the wrapper script the shell
@@ -34,6 +34,8 @@ type Launcher struct {
 	// PromptOptional: a Codex launcher this node starts with no first message too (docs/integrations/codex.md
 	// "Starting without a first message"). Older nodes leave it out: their Codex starts need the first message.
 	PromptOptional bool `json:"prompt_optional,omitempty"`
+	// ReadonlyUnsupported reports a Codex launcher whose arguments conflict with a read-only start.
+	ReadonlyUnsupported bool `json:"readonly_unsupported,omitempty"`
 	// RunHere: a Codex launcher this node starts in a shell pane the user picked (Run Agent Here) and never closes or
 	// queues that pane for cleanup when the start fails (#5504; docs/integrations/terminal.md, section 21). Older
 	// nodes leave it out: Run Agent Here offers them Claude Code only.
@@ -70,6 +72,12 @@ type Launcher struct {
 	// BuiltinCompanion: this runtime launcher is backed by the node's own built-in Antigravity companion (wrapping the
 	// local `agy` CLI), not an external runtime. Set only by the node when the verified built-in companion registers.
 	BuiltinCompanion bool `json:"builtin_companion,omitempty"`
+	// RemoteAgent: an Antigravity CLI launcher whose conversations run on remote agents (`agy --remote-agent`): the
+	// node's built-in agy-remote-cli row, or a wrapper or alias that passes the flag (docs/integrations/launchers.md
+	// "Work agents: pi, the Cursor CLI, the Antigravity CLI"). It starts only in a terminal pane: never on a companion,
+	// and the node runs no model request or usage probe through it (its check asks for its models instead). Not the companion's remote instance (agy-remote).
+	// Older nodes leave it out.
+	RemoteAgent bool `json:"remote_agent,omitempty"`
 	// InboxPolicy: this verified built-in companion enforces Persona's Inbox origin attestation and isolation policy
 	// on origin:inbox. Set only by the node when all built-in companion and local environment requirements hold.
 	InboxPolicy bool `json:"inbox_policy,omitempty"`
@@ -125,8 +133,9 @@ type LauncherDetail struct {
 
 // LauncherCheck is one "Test" run: a real one-word request through the launcher.
 type LauncherCheck struct {
-	QuotaScope string `json:"quota_scope,omitempty"`
-	OK         bool   `json:"ok"`
+	QuotaRefreshed bool   `json:"quota_refreshed,omitempty"` // explicit native quota read completed; absent on older runtimes
+	QuotaScope     string `json:"quota_scope,omitempty"`
+	OK             bool   `json:"ok"`
 	// NotLoggedIn reports that a native sign-in channel has no local login credentials (zero-request local probe).
 	NotLoggedIn bool   `json:"not_logged_in,omitempty"`
 	Agent       string `json:"agent,omitempty"`
@@ -244,14 +253,14 @@ type AgentModel struct {
 	// ServiceTiers: the speed choices this model natively advertises (Codex's serviceTiers), unchanged.
 	ServiceTiers []ServiceTier `json:"service_tiers,omitempty"`
 	// Custom: an id the user typed that the agent's own list does not have, remembered on the hub for this machine
-	// and launcher after it ran (#1644, assistant/models_custom.go); listed after the agent's own, most recent first.
+	// and launcher after it ran (#1644, assistant/models/models_custom.go); listed after the agent's own, most recent first.
 	// Its efforts are not known, so none are given.
 	Custom bool `json:"custom,omitempty"`
 	// Price is the built-in catalog's exact-entry reference price; nil when unknown or inherited from another model.
 	Price *ModelPrice `json:"price,omitempty"`
 	// Aliases: the other spellings the manager folded into this row because they run the same model with the same
 	// context window on this launcher (Claude Code's tier aliases on a gateway whose tiers name one model, #10365,
-	// assistant/models_launchers_fold.go). Each still picks this row: a saved pick of one keeps working.
+	// assistant/models/models_launchers_fold.go). Each still picks this row: a saved pick of one keeps working.
 	Aliases []string `json:"aliases,omitempty"`
 	// EffortModels: the upstream takes this model's effort as a model id suffix, and the manager folded those ids into
 	// this one row (docs/assistant/model-config.md "One row per model"): the id each effort runs as, by effort. They
@@ -260,6 +269,9 @@ type AgentModel struct {
 	EffortModels map[string]string `json:"effort_models,omitempty"`
 	// Orchestrator advertises default planner and executor model IDs when this entry is an Antigravity Orchestrator.
 	Orchestrator *OrchestratorSpec `json:"orchestrator,omitempty"`
+	// EdgeTier is set when a multi-protocol channel serves this model to the launcher's runtime over a cross-protocol
+	// bridge ("bridged_stable" or "bridged_experimental"); empty for native or undeclared paths.
+	EdgeTier EdgeTier `json:"edge_tier,omitempty"`
 }
 
 type LauncherEnv struct {
@@ -423,6 +435,11 @@ type ProviderModel struct {
 	InheritedFrom string `json:"inherited_from,omitempty"`
 	// Price is the exact catalog entry's reference price. It is never inherited from an earlier generation.
 	Price *ModelPrice `json:"price,omitempty"`
+	// Manual is wizard provenance: the row was typed by hand through the add-by-id row rather than returned by a
+	// gateway discovery. The web catalog reconciliation keeps such rows when a fresh complete discovery no longer
+	// lists the id (#22753); persisting the marker with the model list makes that protection survive save and
+	// reopen. It is metadata only and never changes how the model is resolved or launched.
+	Manual bool `json:"manual,omitempty"`
 }
 
 // BearerAuth: the launcher's key goes as Authorization: Bearer (ANTHROPIC_AUTH_TOKEN) rather than x-api-key.
@@ -531,7 +548,7 @@ func APIBaseURL(base, api string) string {
 
 // MessagesBaseURL is a gateway address as ANTHROPIC_BASE_URL takes it. Unlike APIBaseURL for "chat" and "responses",
 // MessagesBaseURL produces an ANTHROPIC_BASE_URL without a trailing /v1: Claude Code (node/launcherenv.go) and
-// connection probes (assistant/models_probe.go) unconditionally append /v1/messages themselves, and saving plus
+// connection probes (assistant/models/models_probe.go) unconditionally append /v1/messages themselves, and saving plus
 // launch-time re-application require strict idempotence (MessagesBaseURL(got) == got; a run of /v1 goes whole).
 //
 // Normalization runs in two ordered phases: first strip a pasted /v1/messages endpoint suffix (only /messages
@@ -600,7 +617,7 @@ func trimBasePathSuffix(base, suffix string) string {
 }
 
 // The agents the node starts without Claude Code's permission mode and effort (Codex takes its own sandbox and
-// effort): the hub matches what the node does with one a start names (assistant/launcher_modes.go), and node
+// effort): the hub matches what the node does with one a start names (assistant/models/launcher_modes.go), and node
 // TestStartModeAgentTypesMatchTheNode keeps these lists and the node's together.
 //
 // WorkAgentTypes are the work agents (docs/integrations/launchers.md "Work agents"): pi, the Cursor CLI and the

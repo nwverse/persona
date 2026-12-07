@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -340,7 +342,7 @@ func TestLegacyOwnerPriorityRetriesWritesAndReloads(t *testing.T) {
 }
 
 type legacyDecisionReadDown struct {
-	*db.DB
+	DB   *db.DB
 	down atomic.Bool
 }
 
@@ -353,7 +355,7 @@ func (d *legacyDecisionReadDown) ListTodoDecisions(ctx context.Context, id strin
 
 func TestLegacyOwnerPriorityWaitsForDecisionLookupRecovery(t *testing.T) {
 	database := &legacyDecisionReadDown{DB: taskRecoveryDatabase(t)}
-	s, _, task := newSupervisedServiceOn(t, database)
+	s, _, task := newSupervisedServiceOn(t, overrideDB(database.DB, database))
 	holdDigest(s)
 	ctx := context.Background()
 	legacyOwnerPark(t, s, task.ID)
@@ -369,7 +371,7 @@ func TestLegacyOwnerPriorityWaitsForDecisionLookupRecovery(t *testing.T) {
 
 func TestLegacyOwnerPriorityDoesNotRestateUnknownStoredAnswer(t *testing.T) {
 	database := &legacyDecisionReadDown{DB: taskRecoveryDatabase(t)}
-	s, _, task := newSupervisedServiceOn(t, database)
+	s, _, task := newSupervisedServiceOn(t, overrideDB(database.DB, database))
 	holdDigest(s)
 	ctx := context.Background()
 	legacyOwnerPark(t, s, task.ID)

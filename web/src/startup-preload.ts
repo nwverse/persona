@@ -1,10 +1,10 @@
 // The inline <head> script vite.config.ts's startup-preload plugin writes into index.html, the brotli copies it
 // writes of the files that script and the page load, and its checks of the startup namespaces and the first screen's
-// size. It lives here, with no imports of the client code, so the config
-// can load it and a test can check it against src/i18n/index.ts: the languages it has catalogs for (LANGS) and how it
+// size. The config can load it without pulling in the client runtime. A test checks it against src/i18n/index.ts:
+// the languages it has catalogs for (LANGS) and how it
 // picks one (preferredLanguage) must stay the same as the client's.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -13,6 +13,7 @@ import { brotliCompress, constants, gzip as gzipCompress } from "node:zlib";
 import { startupMatcher } from "./i18n/startup-keys";
 import { MODULE_SWITCH_KEY } from "./core/module-switch";
 import { MODULE_HUB_KEY_PREFIX } from "./core/module-hub-storage";
+import { CLIENT_FEATURES, CLIENT_HEADERS, CLIENT_PLATFORM, CLIENT_VERSION, DEV_MODE_KEY, MANAGER_CHOICE_KEY, MANAGER_HEADER, READ_TIMEOUT_MS } from "./lib/early-contract";
 
 /** The languages under `dir` (src/i18n/locales): code → the language subtags its _meta.json matches. Build time only. */
 export function localeDirs(dir: string): Record<string, string[]> {
@@ -52,8 +53,71 @@ export function standalonePages(dir = fileURLToPath(new URL("./modules/", import
     });
 }
 
-/** The script: it adds a modulepreload (or style preload) link for the preferred language's catalog and the page's files. */
-export function preloadScript(files: PreloadFiles): string {
+/** Keep the hub's <base> verbatim and run the classic script before any stylesheet can block it. */
+export function preloadAfterBase(html: string, script: string): string {
+  const base = /<base(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/i.exec(html);
+  if (!base) throw new Error("startup-preload: index.html is missing a <base> tag");
+  const end = base.index + base[0].length;
+  return `${html.slice(0, end)}\n    <script>${script}</script>${html.slice(end)}`;
+}
+
+/** Start the main conversation's read while the document is still being parsed. The module checks the inputs again. */
+export function earlyAssistantScript(): string {
+  const client = JSON.stringify(CLIENT_PLATFORM + "/" + CLIENT_VERSION);
+  const clients = CLIENT_HEADERS.map((header) => JSON.stringify(header) + ": " + client).join(", ");
+  return `(function () {
+    if (own) return;
+    var apiBase = base.replace(/\\/+$/, "");
+    var pathname = location.pathname;
+    if (apiBase && (pathname === apiBase || pathname.indexOf(apiBase + "/") === 0)) {
+      pathname = pathname.slice(apiBase.length) || "/";
+    }
+    if (apiBase.indexOf("//") === 0 || !/^\\/(?:persona\\/?)?$/.test(pathname) ||
+        /^#\\/?authorize-browser(?:\\?|$)/.test(location.hash) ||
+        new URLSearchParams(location.search).has("token") ||
+        new URLSearchParams(location.hash.slice(1)).has("token")) return;
+    try {
+      var token = localStorage.getItem("persona.token");
+      if (!token || localStorage.getItem(${JSON.stringify(DEV_MODE_KEY)}) !== null) return;
+      var manager = localStorage.getItem(${JSON.stringify(MANAGER_CHOICE_KEY)} + (apiBase ? ":" + apiBase : "")) || "";
+      var instance = crypto.randomUUID?.() ?? Math.random().toString(36).slice(2);
+      var headers = {
+        "Authorization": "Bearer " + token,
+        "Accept-Language": lang,
+        ${clients},
+        ${JSON.stringify(CLIENT_HEADERS[0] + "-Instance")}: instance,
+        "X-Persona-Features": ${JSON.stringify(CLIENT_FEATURES.join(","))}
+      };
+      if (manager) headers[${JSON.stringify(MANAGER_HEADER)}] = manager;
+      var url = apiBase + "/api/v1/assistant";
+      var controller = new AbortController();
+      var abort = function () { controller.abort(); };
+      var at = Date.now();
+      var timer = setTimeout(abort, ${READ_TIMEOUT_MS});
+      var answer = (async function () {
+        try {
+          var res = await fetch(url, { headers: headers, redirect: "manual", cache: "no-store", signal: controller.signal });
+          var text = await res.text();
+          return {
+            status: res.status, type: res.type, redirected: res.redirected,
+            contentType: res.headers.get("Content-Type") || "", etag: res.headers.get("ETag"), text: text
+          };
+        } catch (e) {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
+      })();
+      window.__personaEarlyReads = {
+        v: 1, instance: instance, token: token, lang: lang, manager: manager, base: apiBase,
+        assistant: { url: url, at: at, answer: answer, abort: abort }
+      };
+    } catch (e) {}
+  })();`;
+}
+
+/** Add a modulepreload (or style preload) link for the preferred language's catalog and the page's files. */
+export function preloadScript(files: PreloadFiles, { earlyAssistant = false } = {}): string {
   return `(function () {
   var files = ${JSON.stringify(files)};
   function add(href) {
@@ -90,6 +154,7 @@ export function preloadScript(files: PreloadFiles): string {
       if (valid && kept.indexOf("module." + own.module) < 0) own = null;
     } catch (e) {}
   }
+  ${earlyAssistant ? earlyAssistantScript() : ""}
   [files.catalogs[lang]].concat(files.shared, own ? own.files : files.app).forEach(add);
 })();`;
 }
@@ -145,6 +210,19 @@ export async function brotliCopies(dir: string, files: string[]): Promise<{ file
     out.after += br.length;
   }));
   return out;
+}
+
+// The largest early catalog is about 12.8 KB br. 14.7 KB leaves about 15% room for first-screen copy and
+// translation growth while keeping most of the catalog off the main conversation's critical path.
+export const EARLY_CATALOG_BUDGET = 14_700;
+
+/** The actual transfer size of each early catalog, using the Brotli copy when the build wrote one. */
+export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Promise<[string, number][]> {
+  return Promise.all(catalogs.map(async ([lang, file]) => {
+    const path = join(dir, file);
+    const compressed = `${path}.br`;
+    return [lang, (await stat(existsSync(compressed) ? compressed : path)).size];
+  }));
 }
 
 /**
@@ -759,12 +837,16 @@ export function placeholderLocalNames(code: string): string {
     ts.forEachChild(node, visit);
   };
   visit(source);
-  let out = code;
-  for (let i = replacements.length - 1; i >= 0; i--) {
-    const r = replacements[i];
-    out = out.slice(0, r.start) + LOCAL_NAME_PLACEHOLDER + out.slice(r.end);
+  // One forward pass (the visit finds them in source order): splicing the whole file once per name took minutes on
+  // one large chunk (#24981).
+  const parts: string[] = [];
+  let at = 0;
+  for (const r of replacements) {
+    parts.push(code.slice(at, r.start), LOCAL_NAME_PLACEHOLDER);
+    at = r.end;
   }
-  return out;
+  parts.push(code.slice(at));
+  return parts.join("");
 }
 
 /** The hashes in the build's file names (`names`); a name without one (sw.js, index.html) has none. */
@@ -913,7 +995,23 @@ export function firstScreenOverBudget(bytes: [string, number][], budget = FIRST_
 // copy live strictly in intent-loaded AssistantPlanCard/PlanEdit and lazy assistant-tasks locales), while lazy chunk
 // updates shifted shared chunk hashes imported by idle chunks, measuring 46,415 B (normal) and 46,565 B (core-only);
 // 31 B of room on top of the measured 46,565 B.
-export const IDLE_TIER_BUDGET = 46_596;
+// And +426 B of Windows-hosted minify/gzip drift (#24868): at the identical source a51c291197 with Node v24.22.3 and
+// the same 4,720 transformed modules, the Linux build measures 46,463 B (133 B room, rc 0) and the ubuntu full-CI
+// build at the pre-#24853 commit 4bffca94ab measured 46,508 B, while the windows-latest desktop release run 47728108382
+// measures 46,991 B and fails the old 46,596 ceiling; 742 of 804 shared chunk base names carry different content
+// hashes across the two platforms, so the excess is platform output drift, not idle-tier growth (#24853's CardReplyNote
+// lives in the first-screen/intent chat closure and the Linux idle count did not rise). Raise to the measured Windows
+// maximum plus the standard 31 B room: 46,991 + 31 = 47,022.
+// And +43 B of recurring Windows chunk-hash gzip drift (#25001): between the
+// #24873 merge (583c20f) and the v0.11.0-beta.1 source fef5ada the idle closure
+// sources (Palette, the extensions ViewBody/ViewSections/ExtensionChart,
+// ImageViewer/ImageEditor, this file, vite.config, lazy-page) had zero commits
+// and no new idle sites, yet the windows-latest beta.1 run 47753890678 measures
+// 47,034 B and fails 47,022 by 12 B as shared chunk hashes shifted across the
+// ~37 intervening main commits. Raise to the measured Windows maximum plus the
+// standard 31 B room: 47,034 + 31 = 47,065. The repeated same-day Windows-only
+// trips are tracked for a platform-aware budget in #25001.
+export const IDLE_TIER_BUDGET = 47_065;
 
 const gzip = promisify(gzipCompress);
 
@@ -996,4 +1094,37 @@ export function startupGaps(code: string[], keys: Iterable<string>, startup: rea
   // An entry another one already takes ("ns" over "ns.a", "ns.a" over "ns.ab") is left out.
   const covers = (wider: string, entry: string) => wider !== entry && (wider.includes(".") ? entry.startsWith(wider) : entry.startsWith(`${wider}.`));
   return [...gaps].filter((entry) => ![...gaps].some((wider) => covers(wider, entry))).sort();
+}
+
+/**
+ * The mirror of startupGaps (#23435): the entries of the startup list that hold no key the first screen's chunks
+ * (`code`) could read, by the same rule (a key literal reads every key that begins with it), so that the first screen
+ * carries their words for nothing: the code that reads them runs only after the rest of the catalog is in. A bare
+ * namespace literal ("ns") counts as reading the whole namespace, since code could put a name after it at run time
+ * (client keys begin with a literal namespace, src/i18n/key-literals.test.ts, so nothing else can). An entry whose
+ * namespace has no key among `keys` (a module's, which loads with its code) is not judged. Build time only.
+ */
+export function startupSurplus(code: string[], keys: Iterable<string>, startup: readonly string[]): string[] {
+  const byNamespace = new Map<string, string[]>();
+  for (const key of keys) {
+    const ns = key.slice(0, key.indexOf("."));
+    const list = byNamespace.get(ns);
+    if (list) list.push(key);
+    else byNamespace.set(ns, [key]);
+  }
+  const read = new Set<string>();
+  const whole = new Set<string>();
+  for (const c of code) {
+    for (const [, ns, name] of c.matchAll(/["'`]([a-z0-9][a-z0-9-]*)\.(\w*)/g)) {
+      for (const key of byNamespace.get(ns) ?? []) if (key.startsWith(`${ns}.${name}`)) read.add(key);
+    }
+    for (const [, ns] of c.matchAll(/["'`]([a-z0-9][a-z0-9-]*)["'`]/g)) if (byNamespace.has(ns)) whole.add(ns);
+  }
+  return startup.filter((entry) => {
+    const ns = entry.includes(".") ? entry.slice(0, entry.indexOf(".")) : entry;
+    const own = byNamespace.get(ns);
+    if (!own || whole.has(ns)) return false;
+    const holds = startupMatcher([entry]);
+    return !own.some((key) => holds(key) && read.has(key));
+  });
 }
