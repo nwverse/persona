@@ -23,6 +23,10 @@ import (
 // commandInputLangWait bounds reading the owner's language for a card's words.
 const commandInputLangWait = 2 * time.Second
 
+// commandInputGone is the node's refusal of an answer to a command that waits for nothing any more (it ended, or the
+// Agent answered the prompt itself): nothing was typed and the card ends, as with prompt_changed (codexPending).
+const commandInputGone = "command_input_gone"
+
 // commandInputCard is a node's command-input card as the owner reads it: what it asks in their language, the prompt
 // as the field's label, the tool's name for people. Nothing the node sent decides what the card may do: its one field
 // stays secret and required (proto.IsCommandInputCard checked it).
@@ -105,6 +109,8 @@ func commandInputError(err error) error {
 		return commandInputRefused(re.Code, "command-input.refused_plain")
 	case "command_input_unconfirmed":
 		return commandInputRefused(re.Code, "command-input.unconfirmed")
+	case commandInputGone:
+		return commandInputRefused(re.Code, "command-input.gone")
 	}
 	return err
 }

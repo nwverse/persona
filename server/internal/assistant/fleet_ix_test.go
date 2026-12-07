@@ -1394,6 +1394,22 @@ func TestCommandInputRefusals(t *testing.T) {
 	if len(pendingIDs(ft.s)) != 0 {
 		t.Fatalf("a prompt that moved on stayed: %v", pendingIDs(ft.s))
 	}
+	// A command that waits for nothing any more (it ended, or the Agent answered it): said in the answerer's language,
+	// its code kept, and the card ends.
+	ft, n = newCardFleet(t, false)
+	listCodex(ft.s, commandInputCardOf("ci_0123456789abcdef"))
+	n.mu.Lock()
+	n.err = &rpc.Error{Code: commandInputGone, Message: "node words"}
+	n.mu.Unlock()
+	err := ft.s.resolve("ci_0123456789abcdef", answer)
+	var m *i18n.Message
+	var refusal *commandInputRefusal
+	if !errors.As(err, &m) || m.Key != "command-input.gone" || !errors.As(err, &refusal) || refusal.code != commandInputGone {
+		t.Fatalf("gone: err %v", err)
+	}
+	if len(pendingIDs(ft.s)) != 0 {
+		t.Fatalf("the card of a command that is gone stayed: %v", pendingIDs(ft.s))
+	}
 }
 
 // A refusal the resolve route answers keeps the node's code: a line that typed nothing is a 409 the app may answer
@@ -1405,6 +1421,7 @@ func TestCommandInputRefusalKeepsItsCodeOnTheRoute(t *testing.T) {
 		"command_input_refused":     http.StatusConflict,
 		"command_input_line":        http.StatusConflict,
 		"command_input_unconfirmed": http.StatusBadGateway,
+		commandInputGone:            http.StatusConflict,
 	} {
 		t.Run(code, func(t *testing.T) {
 			ft, n := newCardFleet(t, false)
