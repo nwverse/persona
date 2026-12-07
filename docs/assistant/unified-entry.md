@@ -77,7 +77,7 @@ An explicit `new` on that older node requires engine checkout support.
 A Git source with no starting commit cannot produce a checkout (#5548). An inferred `new` then reuses
 a free source directory and refuses an occupied one. An explicit `new` returns the missing-commit error.
 An explicit `workspace` overrides inference. When a caller knows a particular checkout, it should name it with `existing`.
-When an explicit `existing` workspace is occupied by another open task and the caller either sets `workspace.queue: true` or names that occupying task in `after`, the hub parks the task in a durable workspace queue (`TaskQueue` with key `workspace_occupied`) instead of failing into a start-error card (#13142). When the occupying task completes, is accepted/cancelled, or otherwise releases the workspace, the hub deterministically dequeues and auto-starts the next FIFO waiter on that `(machine, workspace)` whose `after` prerequisites are satisfied, without polling timers. Without `queue: true` or a matching `after` prerequisite, occupancy still refuses immediately naming the occupying task.
+When an explicit `existing` workspace is occupied by another open task and the caller either sets `workspace.queue: true` or names that occupying task in `after`, the hub parks the task in a durable workspace queue (`TaskQueue` with key `workspace_occupied`) instead of failing into a start-error card (#13142). When the occupying task completes, is accepted/cancelled, or otherwise releases the workspace, the hub deterministically dequeues and auto-starts the next FIFO waiter on that `(machine, workspace)` whose `after` prerequisites are satisfied, without polling timers. Since occupancy is folder overlap (#22426), a release also wakes waiters queued on a folder inside or around the released one, and an Agent whose session ends while its to-do stays open wakes them on the session list that shows it ended. Without `queue: true` or a matching `after` prerequisite, occupancy still refuses immediately naming the occupying task.
 Saved repository bindings may also declare an optional `task_workflow` preference (`"isolated"` / unset by default, or `"shared_branch"`, #13204). When `workspace` is omitted on a writable task targeting a `"shared_branch"` repository, default resolution reuses the checkout with `queue: true` (cooperating with #13142 instead of splitting to `new` or failing on occupancy) and uses a `container` workspace when a to-do binds multiple repositories (cooperating with #13143); `"isolated"` or unset preserves the existing defaults unchanged, and any explicit `workspace` overrides inference.
 For an explicit `new.branch`, admission first asks the node whether that branch already has a checkout in the same repository.
 It reuses that checkout only after a successful clean-tree check, complete live-Agent inventory, and the hub's unfinished-task
@@ -94,6 +94,13 @@ task directories with the two spellings folded (`taskDirKey` in `server/internal
 occupied under one spelling is occupied under the other. The leftover a refusal names for `{"existing": "<path>"}` gets portable
 git links before the refusal, and any linked worktree `workspace.resolve` hands to a terminal gets them too, so git works
 there in a terminal that sees only the home's spelling.
+Occupancy is a folder overlap, not a string match (#22426, `taskWorkspaceOwner`): a writer in a folder occupies that folder,
+every folder inside it and every folder it is inside, while siblings stay free. The filesystem root, the home and the folders
+above the home are containers, not workspaces: an Agent there does not occupy the projects below, and a project does not
+occupy the home. The hold follows the run, not the stored row: an Agent occupies its folder while its to-do is open and not
+cancelled, its link is neither released nor dismissed, it has no start error, and its session is not confirmed ended
+(listed stopped or archived, or its computer gone from the hub). An Agent waiting on its owner keeps the folder, and one
+whose state is unknown stays fail-closed as occupying it.
 Inference uses the node's `worktree.status`; if the node cannot answer, the plan reports the error and asks for an explicit choice.
 The same preference is available through `persona_settings` as `assistant.task_workspace_preference`.
 
@@ -147,7 +154,7 @@ inside active work. Each thing is one row in exactly one entry, Needs you first;
 rule below. Native clients keep their existing two-entry presentation until they adopt this grouping:
 
 - **Needs you**: a task whose current agent asks something (one row, its cards under the task's name), a task waiting
-  for a decision that is the owner's (an `ask` on an open task; `needs_user` on an open task; on Android and Apple also a
+  for a decision that is the owner's (an `ask` on an open task; `needs_user` on an open task; on Apple also a
   `pending_review` that is overdue, next bullet), one whose turn broke off on a model error (`interrupted`) or whose start failed while it is
   still the user's to retry; in the main chat, an Agent opened by hand (no task) that asks something; a plan waiting
   for Start (one row per plan); a message card waiting for Send; the conversation's own cards. A finished task is never
@@ -172,16 +179,16 @@ rule below. Native clients keep their existing two-entry presentation until they
     reviewing" (zh 督办验收中, ja 監督の確認待ち) and open the task. A task under
     review whose PR is open and waits for a maintainer is here, not in Parked (`supervisor_review_with_open_pr`). A
     review whose agent is at work again is In progress with it. Until #8678 the web put a review overdue by an hour
-    (or with no `pending_since`) in Needs you, as Android and Apple still do: users opened such a row, found only the
+    (or with no `pending_since`) in Needs you, as Apple still does: users opened such a row, found only the
     Agent's finished conversation and nothing to answer, and could not tell what was wanted of them. The entry keeps a
     stalled or missing supervisor's review in sight without making it the owner's.
-  - **Android and Apple** (until they adopt the entry): the task is **In progress**, its row saying "Supervisor
-    reviewing", for the first hour of the review, and in Needs you after that (`supervision.pending_since`; the
-    threshold is `REVIEW_OVERDUE_MS` on Android, `AssistantEntries.reviewOverdueAfter` on Apple), or at once from a hub
-    that does not send `pending_since`. The row stays in In progress whatever the To-dos page files the task under,
-    each client re-reads the clock once a minute, and a task under review with an open PR is In progress, not Waiting
-    for merge, until the review is overdue. `spec/fixtures/entries` pins this split and, in `web_review`, the rows the
-    web lists under Persona reviewing instead.
+  - **Android** (#11917): a task waiting on its supervisor stays in **In progress**. Its resting row reads
+    “Supervisor reviewing” regardless of the review's age, whether an older hub supplies its start time, or whether
+    a PR is open. An Agent question, a delivery approval, an explicit verification request or a decision for the owner
+    takes precedence and puts the task in Needs you.
+  - **Apple**: the review stays in **In progress** for its first hour. At one hour, or when the hub omits
+    `supervision.pending_since`, it moves to Needs you (`AssistantEntries.reviewOverdueAfter`). The app rechecks
+    the clock once a minute. The shared examples in `spec/fixtures/entries` cover each client's placement.
 - **Parked** (web only, #9325): explicit supervisor holds and ready review/merge waits share one peer group. A fresh,
   matching open non-draft PR with nothing active or awaiting the owner keeps the existing `pr_open` rule, now displayed
   inside Parked. Generic person-reply holds do not become merge waits. The To-dos status list and All board use the
@@ -304,6 +311,14 @@ all three trays in #2878; web implements the unique Progress row, dispatch hint 
 retaining its existing turn-source presentation. Apple's independent client work can consume the same additive contract.
 The older card-oriented descriptions below document
 the legacy presentation and the retained detail actions; they do not require duplicate cards in the simplified chat.
+
+**A row opens onto its steps; the Agent's own words stay there (web, #24551).** The web's In progress tray is one list
+(the Overview / Details switch of #18327 is gone). A row with subtasks or an Agent checklist, or with the Agent's own words
+(its checklist's current step, what its session is running, what it last said), opens in place onto them, marked as the
+original, with Open task and the row's Agent; the folded row's second line says only the step count ("Step 2/4", once,
+the bar keeping no label of its own) until the hub sends a line in the owner's language for the Agent's step. Persona's
+own words (the report line, a wait, a limit, a stop reason) stay on the line as before. Steps: `buildRowSteps` in
+`web/src/lib/assistant-overview.ts`; the opened part: `web/src/views/assistant/RowSteps.tsx`.
 
 **A stopped task says why it is still open (#3180).** When a task's Agents all stop, the hub's completion check keeps its
 verdict and reason on the to-do (`check`, [To-dos](todos.md#automatic-completion)). While the task is neither working nor
@@ -660,7 +675,7 @@ The planning direction lead or live side conversation **supervises its own dispa
   expire after two hours. A legacy background round fork uses its base supervisor's hold.
 - **Its Agents' turns are not pushed either** (#8270): a turn of an Agent on a supervised to-do (one whose ledger names a supervisor: the main chat, followed up by the background supervisor or not, a leader, a task leader, another chat that supervises what it hands out, or the main chat through `agent_supervise`) gets no "finished" push and no Lark card, a failed or cut-off turn neither: the supervisor follows the stop up (the done judge, its signals) and tells the owner what is theirs with `notify_user`, `ask_user`, the decision push and the conclusion card, as for quiet tasks. A turn whose to-do was closed while the push waited for its delay counts too (`supervisedTurn`, `server/internal/assistant/fleet_push.go`). The to-do's bound topic still gets its line (`docs/assistant/todos.md`, "Posting into the thread"); the extensions hear no `agent.finished` for the turn, which goes with the push. An Agent on no to-do, or on one nobody supervises (such as a New Agent started from the Agents page), is pushed as before.
 - **Review**: MCP tool `task_review {todo_id, verdict, checks:[{criterion, met, evidence}], note, outcome?, reason?, link?, recommend?, why_owner?, options?, cost_of_waiting?, can_wait?, user_check?, deadline?, reversible?, until?, waiting_on?}`. `accepted` closes the to-do (then closes the Agent according to "Close Agents for finished tasks"), except `user_check: true`: the to-do stays open in `user_check` (**Awaiting your verification**) with its Agent available until the owner's Pass. A newer owner instruction in a linked Agent session blocks a bare acceptance until a later complete `done` report or a `task_scope` criteria revision; `user_check` is the explicit owner-confirmation path. Change feedback returns to that same Agent as ongoing work; see [todos.md](todos.md) "Waiting for the owner".
-  `accepted` and `needs_user` send the owner one conclusion card (`docs/extensions/bots.md` ("Conclusions")): `outcome` done / cannot, `reason` one sentence, `link` one link, and for `needs_user` the `recommend`ed option, which "OK" takes.
+  `accepted` and `needs_user` send the owner one conclusion card (`docs/extensions/bots.md` ("Conclusions")): `outcome` done / cannot, `reason` one sentence, `links` labeled deliverable URLs (legacy `link` remains accepted), and for `needs_user` the `recommend`ed option, which "OK" takes.
   `rework` sends the itemized gaps and instructions (`prompts/assistant/supervise_rework.md`) to the task's Agent (`session.send`, first restoring a closed Agent with its original launcher), leaves a `routed` entry in the chat, and judges again when the Agent stops. **At most 2 rounds**; a third `rework` is refused unless it carries a decision for the owner (below), and then becomes `needs_user`.
   **`needs_user` is a decision the owner can answer, or it is refused** (#3804, `docs/assistant/todos.md` "Decisions the owner can answer"): `why_owner`, `reason`, `recommend`, `options` (2 to 4, each `{label, leads_to}`) and `cost_of_waiting` are required; the hub adds where the task came from and where it stands; a reversible one is taken by default after 24 hours, and `irreversible` / `visible_to_others` never are.
   Three signals keep a decision from rotting, each told to the task's supervisor once: **`recheck`** (it waited 24 hours: confirm its facts and re-issue it, or close it), **`undecidable`** (a `needs_user` task with no ask or no recommendation: restate it, or close it) and **`owner_cannot_answer`** (the owner answered "You decide", "This isn't what I asked for" or "Tell me the background first" instead of an option). While a recheck or undecidable hand-back is current, the stale round leaves every owner queue and cannot be answered or pushed; a fresh `needs_user` review makes a new answerable round.
@@ -735,6 +750,11 @@ Just me question remains ineligible afterwards. A refusal uses no relay allowanc
 
 The hub keeps the verified words for 14 days, up to 64 entries in `assistant.quotes`, keyed by sender and the id
 in the receiver's `<persona-context kind="owner-request" message_id="…">` block. A whole message keeps its id.
+Whoever reads the receiving chat reads the line that block opens with, so it says only that the words are the owner's
+own and when and where they wrote them: their own clock, written out, and the conversation by the name it is called
+(the main conversation by its own name). With no name for it the place goes unsaid rather than as an id, and no tool
+name belongs in that line (#24746, the card audit's P6): how to pass the quote on is in the `conversation_send` tool
+description, and the quote's id stays in the block's attribute, where the hub reads it back.
 Each passage has its own stable reference so different receivers can pass on their own passage using the id in
 their block. A source message's id selects the whole message when the receiver has it. The receiver's brief takes
 the stored words by that reference and the relay item's source. On upgrade, the manager discards retained quote

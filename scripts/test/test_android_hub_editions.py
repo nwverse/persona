@@ -53,11 +53,12 @@ class AndroidHubEditionOracleTests(unittest.TestCase):
         self.assertNotIn("personal-todos", expected)
         self.assertNotIn("task-workspace", expected)
         self.assertNotIn("execution-pools", expected)
-        # The modules the r6-r8 cloud runs observed loaded on a fresh full hub.
+        # The modules the r6-r8 cloud runs observed loaded on a fresh full hub, plus second-opinion (#24418) and
+        # web-publishing (#24819), built-ins that load by default and stay idle until configured.
         observed = {
             "briefing", "engines-extra", "github", "health", "imessage", "knowledge-history",
-            "lark", "mail", "office", "phone-extra", "recording", "screen-share",
-            "voice", "volc", "weekly-review",
+            "lark", "mail", "office", "phone-extra", "recording", "screen-share", "second-opinion",
+            "voice", "volc", "web-publishing", "weekly-review",
         }
         self.assertEqual(expected, observed)
 

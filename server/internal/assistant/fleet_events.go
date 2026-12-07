@@ -279,6 +279,16 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 	// These ids name a direction and its optional coding Agent, not a Persona conversation on the calling node; do not
 	// run conversation-tombstone validation over them.
 	switch method {
+	case assistantwire.NodeGoalWait:
+		var q assistantwire.GoalWaitQuery
+		if err := json.Unmarshal(params, &q); err != nil {
+			return nil, true, err
+		}
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return nil, true, err
+		}
+		t, ok := s.openTodoOfAgent(machine, q.SessionID.String())
+		return assistantwire.GoalWaitReply{Waiting: ok && t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil}, true, nil
 	case "direction.create":
 		if !s.fleetOn() {
 			return nil, false, nil
@@ -334,11 +344,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if mid == "" {
 			mid = machine
 		}
-		out, refusal, err := s.fileDirectionSessionInput(ctx, fileDirectionSessionInput{
-			Machine: mid,
-			Session: in.SessionID,
-			Target:  target,
-		})
+		out, refusal, err := s.fileDirectionSessionInput(ctx, fileDirectionSessionInput{Machine: mid, Session: in.SessionID, Target: target})
 		return directionFileNodeReply(out, refusal, err), true, nil
 	}
 	if err := s.conversationParamsAvailable(ctx, machine, params); err != nil {
@@ -538,7 +544,10 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		})
 		return res, true, err
 	}
-	return nil, false, nil
+	if reply, ok, err := s.kernel.Answer(ctx, method, params); ok { // module node methods (kb.cli_put_doc)
+		return reply, true, err
+	}
+	return nil, false, nil // a nil any, not a nil json.RawMessage in one: the passOn-to-hub fallback takes it (notify, #24499)
 }
 
 // FleetUp: the connection to the hub is (again) up: it gets every pending interaction, every session list and the
@@ -633,6 +642,13 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		var p assistantwire.FleetInteractionSeen
 		if json.Unmarshal(params, &p) == nil && p.InteractionID != "" {
 			s.markInteractionSeen(ctx, string(p.InteractionID))
+		}
+	case assistantwire.EventArtifactDraftSettled:
+		var ev assistantwire.ArtifactDraftSettledEvent
+		if json.Unmarshal(params, &ev) == nil {
+			if wp := s.modules.WebPublish(); wp != nil {
+				wp.OnDraftSettled(ev)
+			}
 		}
 	default:
 		return false

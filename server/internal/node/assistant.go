@@ -608,6 +608,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if launcher != "" && !shellcmd.NameRe.MatchString(launcher) {
 		return "", fmt.Errorf("invalid launcher %q", launcher)
 	}
+	if id != "" || newIDFrom(ctx) != "" {
+		if err := n.awaitStateLoaded(ctx); err != nil {
+			return "", err
+		}
+	}
 	strictRuntime := n.strictRuntimeSession(id, executionOption(options).Strict)
 	if id != "" && !validID(id) && !n.runtimeAssistant(id) && !strictRuntime {
 		return "", fmt.Errorf("invalid session id %q", id)
@@ -751,21 +756,63 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	// A guest conversation (assistant_guest.go): a new one asked for, or one that is.
 	guest, guestKind := st.Guest, st.GuestKind
+	guestIsRoom := false
 	if !resume {
 		guest, guestKind = guestFrom(ctx), guestKindFrom(ctx)
-	} else if n.roomState(st) {
-		// A meeting's room: never resumed without its tools (its record lost them: refused), nor without its kind
-		// (lost by a manager that did not keep it: its directory says, and the record has it again).
-		if guest == nil {
-			return "", errRoomRecord
+		if guest == nil && guestKind == "" {
+			// Refuse starting an unisolated (non-guest) assistant (Claude, Codex, etc.) inside a guest/room directory
+			// or colliding with an existing guest/meeting-room session ID via new_session_id.
+			if newID := newIDFrom(ctx); newID != "" {
+				if isGuest, isRoom, _, _, _ := n.guestSessionInfo(newID, cwd); isGuest {
+					if isRoom {
+						return "", errRoomRecord
+					}
+					return "", errGuestAgent
+				}
+			}
+			if n.roomCwd(cwd) {
+				return "", errRoomRecord
+			}
+			if n.guestExtensionCwd(cwd) {
+				return "", errGuestAgent
+			}
+		} else {
+			guestIsRoom = guestKind == guestMeeting || n.roomCwd(cwd)
+			if checkGuestTools(guest) != nil {
+				if guestIsRoom {
+					return "", errRoomRecord
+				}
+				return "", errGuestAgent
+			}
 		}
-		if guestKind != guestMeeting {
-			guestKind, st.GuestKind = guestMeeting, guestMeeting
-			n.state.update(id, func(v *sessionState) bool {
-				v.GuestKind = guestMeeting
-				return true
-			})
+	} else {
+		isGuest, isRoom, infoKind, infoTools, _ := n.guestSessionInfo(id, cwd)
+		if isGuest {
+			guestIsRoom = isRoom
+			// A guest (including a meeting's room or corrupted .persona/guest record) is never resumed without its
+			// validated tool list: without it its process would run with the owner assistant's built-in tools and setup.
+			if checkGuestTools(infoTools) != nil {
+				if isRoom {
+					return "", errRoomRecord
+				}
+				return "", errGuestAgent
+			}
+			guest = infoTools
+			if guestKind == "" {
+				guestKind = infoKind
+			}
+			if isRoom && st.GuestKind != guestMeeting {
+				guestKind, st.GuestKind = guestMeeting, guestMeeting
+				n.state.update(id, func(v *sessionState) bool {
+					v.GuestKind = guestMeeting
+					return true
+				})
+			}
 		}
+	}
+	if guest != nil && mode != "" && mode != proto.ModeDefault {
+		// Guests (both Claude and runtime) never escalate permission mode or inherit persisted/cached non-default modes.
+		mode = ""
 	}
 	origin, originKnown := assistantInputOrigin(st, requested, resume)
 	if resume && requested.OriginDecisionRequired && !originKnown && guest == nil {
@@ -891,7 +938,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 	}
 	if onRuntime, runs := n.assistantRuntimeRoute(id, rl, strictRuntime); onRuntime != nil || runs {
-		isGuest := guest != nil || (id != "" && n.guestOf(id) != nil)
+		infoGuest := false
+		if id != "" {
+			infoGuest, _, _, _, _ = n.guestSessionInfo(id, cwd)
+		}
+		isGuest := guest != nil || infoGuest
 		if isGuest {
 			targetRuntime := onRuntime
 			if targetRuntime == nil && id != "" {
@@ -1118,7 +1169,14 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	// Validate the file scope before taking a spare or persisting a conversation.
 	fileCwd := cwd
-	if fileCwd == "" {
+	if guest != nil {
+		if fileCwd == "" {
+			fileCwd = strings.TrimSpace(st.Cwd)
+		}
+		if err := n.checkGuestCwd(guestIsRoom, fileCwd); err != nil {
+			return "", err
+		}
+	} else if fileCwd == "" {
 		fileCwd = n.storedCwd(st.Cwd)
 	}
 	files, err := n.selectedFiles(ctx, text, fileCwd, launcher, execution.Runtime)
@@ -1408,6 +1466,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			if categoriesStale && n.categoriesStricterFor(p, cwd) {
 				// Do not kill active work, or deliver a turn onto a process whose PERSONA_CATEGORIES
 				// lacks newly accumulated categories or stays known while categories are unknown.
+				// The send_timing trace stops at lifecycle_locked: this line says why (#13246).
+				n.logf("assistant %s: refused a message: its information categories %s while the process works (%s)",
+					short(id), n.categoriesChangeWord(p, cwd), p.workWord())
 				return "", refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_categories_busy"), nil)
 			}
 			if execution.Strict && executionChanged {
@@ -1466,7 +1527,12 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				p.stop()
 				n.rememberTasks(id, nil)
 			} else {
+				old := p
 				n.stopAssistantProcessAndForgetTasks(id)
+				// Runner hosting guards one launch per conversation in this process; the old runner releases that
+				// slot only once its event loop has reaped it, so wait before the replacement spawns (window,
+				// permission, tool-set, instruction or category restarts all go through this branch).
+				waitRunnerRetiredForRestart(old)
 			}
 			p = nil
 			if proto.IsExternalLauncher(launcher) {

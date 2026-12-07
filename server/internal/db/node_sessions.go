@@ -35,8 +35,10 @@ func normalizeSegmentInputs(ids []string) []string {
 // rows without a launcher or directory; newer nodes ignore those rows when loading
 // and write no rows for sessions they did not start (#5510).
 type NodeSession struct {
+	CodexGoalPause   json.RawMessage `json:"codex_goal_pause,omitempty"`
 	ModelSource      json.RawMessage `json:"model_source,omitempty"`
 	CreationID       string          `json:"creation_id,omitempty"`
+	TodoCreationID   string          `json:"todo_creation_id,omitempty"`
 	Incarnation      string          `json:"incarnation,omitempty"`
 	Model            string          `json:"model,omitempty"`
 	ModelFingerprint string          `json:"model_fingerprint,omitempty"`
@@ -74,9 +76,10 @@ type NodeSession struct {
 	// Guest and GuestKind: a guest conversation's tools and kind (node/assistant_guest.go), kept with the model: every
 	// process it runs in, a resume after the node started again too, has only those, and a meeting's room none of
 	// the owner's Claude Code setup.
-	Guest       []string `json:"guest,omitempty"`
-	GuestKind   string   `json:"guest_kind,omitempty"`
-	GuestRoomID string   `json:"guest_room_id,omitempty"`
+	Guest              []string `json:"guest"`
+	GuestKind          string   `json:"guest_kind,omitempty"`
+	GuestRoomID        string   `json:"guest_room_id,omitempty"`
+	RevokedGuestRoomID string   `json:"revoked_guest_room_id,omitempty"`
 	// PendingSwitch: a switch to another launcher waiting for the next message (node/launcher_switch.go), opaque here
 	// like UltracodeProcess, kept with the model so a node restart neither loses it nor carries it out by itself.
 	PendingSwitch json.RawMessage `json:"pending_switch,omitempty"`
@@ -127,6 +130,13 @@ type NodeSession struct {
 	SegmentOperation string `json:"segment_operation,omitempty"`
 	// SegmentInputs holds bounded accepted logical client_msg_id receipts for assistant.segment.input reconciliation.
 	SegmentInputs []string `json:"segment_inputs,omitempty"`
+	// SegmentRetired marks a physical segment retired by a logical switch so it stops accepting new turns or idle recovery.
+	SegmentRetired bool `json:"segment_retired,omitempty"`
+	// RecoveryPending / RecoveryHookPending: the compaction checkpoint whose recovery block the conversation's next
+	// input still has to carry (node/session_state.go), node-owned. Every put carries the node's whole record, so the
+	// newest wins and an empty one clears it; kept so a node restart before that input does not drop it (#24652).
+	RecoveryPending     string `json:"recovery_pending,omitempty"`
+	RecoveryHookPending bool   `json:"recovery_hook_pending,omitempty"`
 }
 
 // startedAtUnknown is the effective unknown-start projection for a state, including the private override set by
@@ -137,6 +147,122 @@ func (s NodeSession) startedAtUnknown() bool {
 	}
 	return s.StartedAt.IsZero() && len(s.UltracodeProcess) > 0
 }
+
+const putNodeSessionSQL = `WITH saved AS (
+		INSERT INTO node_sessions (machine_id, session_id, pane, launcher, cwd, started_at, tasks, updated_at, creation_id, incarnation)
+		VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, now()), $7, now(), $15, $16)
+		ON CONFLICT (machine_id, session_id) DO UPDATE SET pane = EXCLUDED.pane,
+		launcher = COALESCE(NULLIF(EXCLUDED.launcher, ''), node_sessions.launcher),
+		cwd = COALESCE(NULLIF(EXCLUDED.cwd, ''), node_sessions.cwd),
+		started_at = COALESCE($6::timestamptz, node_sessions.started_at), tasks = EXCLUDED.tasks, updated_at = now(),
+		creation_id = CASE WHEN node_sessions.creation_id = '' THEN EXCLUDED.creation_id ELSE node_sessions.creation_id END,
+		incarnation = CASE WHEN node_sessions.incarnation = '' THEN EXCLUDED.incarnation ELSE node_sessions.incarnation END
+		RETURNING machine_id, session_id
+	) INSERT INTO settings (key, value, updated_at)
+		SELECT 'node_model.' || machine_id || '.' || session_id,
+		jsonb_build_object('model', $8::text, 'model_fingerprint', $9::text, 'model_effort', $10::text,
+			'app_mode', $11::text, 'app_effort', $12::text, 'ultracode_process', $13::jsonb,
+			'started_at_unknown', $14::bool, 'guest', $17::jsonb,
+			'guest_kind', CASE WHEN jsonb_typeof($17::jsonb) = 'array' AND jsonb_array_length($17::jsonb) = 0
+				THEN COALESCE(NULLIF($18::text, ''), 'revoked') ELSE $18::text END, 'config_dir', $19::text,
+			'pending_switch', $20::jsonb, 'engine_history', $21::jsonb, 'pending_handoff', $22::jsonb,
+			'model_recovery', $23::jsonb, 'follows_setting', $24::boolean,
+			'stop_cause', $25::text, 'stop_cause_at', $26::bigint,
+			'awaiting_first_message', $27::boolean, 'idle_compaction', $28::jsonb, 'origin', $29::text,
+			'origin_known', $30::boolean, 'engine_runtime', $31::text, 'model_source', $32::jsonb,
+			'desktop_pending_model', $33::text, 'desktop_pending_effort', $34::text,
+			'app_mode_explicit', $35::boolean, 'ran_at', $36::bigint, 'start_op_id', $37::text, 'remote_agent', $38::boolean,
+			'segment_inputs', $39::jsonb, 'orca_terminal', $40::jsonb, 'runtime_assistant', $41::boolean,
+			'agy_idle_uncompactable', $42::jsonb, 'external_resume', $43::boolean, 'launch_transcript', $44::text,
+			'app_mode_at', $45::bigint, 'agy_idle_compacted', $46::jsonb, 'is_subagent', $47::boolean,
+			'parent_session_id', $48::text, 'parent_machine_id', $49::text, 'subagent_origin', $50::text,
+			'guest_room_id', CASE WHEN jsonb_typeof($17::jsonb) = 'array' AND jsonb_array_length($17::jsonb) = 0
+				THEN '' ELSE $51::text END,
+			'revoked_guest_room_id', CASE WHEN jsonb_typeof($17::jsonb) = 'array' AND jsonb_array_length($17::jsonb) = 0
+				THEN COALESCE(NULLIF($57::text, ''), NULLIF($51::text, ''), '') ELSE $57::text END,
+			'segment_operation', $52::text, 'automatic_compacts', $53::jsonb,
+			'fresh_fork', $54::boolean, 'inherited_title', $55::text, 'todo_creation_id', $56::text,
+			'codex_goal_pause', $58::jsonb)
+			-- a function takes at most 100 arguments: fields past that go in a second object.
+			|| jsonb_build_object('recovery_pending', $59::text, 'recovery_hook_pending', $60::boolean,
+				'segment_retired', $61::boolean), now() FROM saved
+		ON CONFLICT (key) DO UPDATE SET value = (CASE
+			WHEN COALESCE((settings.value->>'stop_cause_at')::bigint, 0) > $26
+				OR (COALESCE((settings.value->>'stop_cause_at')::bigint, 0) = $26
+					AND settings.value->>'stop_cause' = 'user' AND $25 <> 'user')
+			THEN EXCLUDED.value || jsonb_build_object('stop_cause', settings.value->'stop_cause',
+				'stop_cause_at', settings.value->'stop_cause_at')
+			ELSE EXCLUDED.value END)
+			-- ran_at only moves forward; an older node omitting a role cannot clear it.
+			-- automatic_compacts preserves an older node's omission, but accepts explicit JSON null or [].
+			|| jsonb_build_object('ran_at', GREATEST(COALESCE((settings.value->>'ran_at')::bigint, 0), $36::bigint),
+				'started_at_unknown', CASE WHEN $6::timestamptz IS NULL
+					THEN COALESCE(settings.value->'started_at_unknown', 'false'::jsonb) ELSE 'false'::jsonb END,
+				'guest', CASE
+					WHEN jsonb_typeof(settings.value->'guest') = 'array' AND jsonb_array_length(settings.value->'guest') = 0
+						THEN '[]'::jsonb
+					WHEN jsonb_typeof($17::jsonb) = 'array'
+						THEN $17::jsonb
+					WHEN jsonb_typeof(settings.value->'guest') = 'array'
+						THEN settings.value->'guest'
+					ELSE $17::jsonb END,
+				'guest_kind', CASE
+					WHEN (jsonb_typeof(settings.value->'guest') = 'array' AND jsonb_array_length(settings.value->'guest') = 0)
+						OR (jsonb_typeof($17::jsonb) = 'array' AND jsonb_array_length($17::jsonb) = 0)
+						THEN COALESCE(NULLIF(NULLIF(settings.value->>'guest_kind', ''), 'revoked'), NULLIF(NULLIF($18::text, ''), 'revoked'), 'revoked')
+					ELSE COALESCE(NULLIF(NULLIF(settings.value->>'guest_kind', ''), 'revoked'), NULLIF($18::text, ''), settings.value->>'guest_kind', '') END,
+				'guest_room_id', CASE
+					WHEN (jsonb_typeof(settings.value->'guest') = 'array' AND jsonb_array_length(settings.value->'guest') = 0)
+						OR (jsonb_typeof($17::jsonb) = 'array' AND jsonb_array_length($17::jsonb) = 0)
+						THEN ''
+					ELSE COALESCE(NULLIF(settings.value->>'guest_room_id', ''), $51::text, '') END,
+				'revoked_guest_room_id', CASE
+					WHEN (jsonb_typeof(settings.value->'guest') = 'array' AND jsonb_array_length(settings.value->'guest') = 0)
+						OR (jsonb_typeof($17::jsonb) = 'array' AND jsonb_array_length($17::jsonb) = 0)
+						THEN COALESCE(NULLIF(settings.value->>'revoked_guest_room_id', ''), NULLIF(settings.value->>'guest_room_id', ''), NULLIF($57::text, ''), NULLIF($51::text, ''), '')
+					ELSE COALESCE(NULLIF(settings.value->>'revoked_guest_room_id', ''), $57::text, '') END,
+				'remote_agent', COALESCE((settings.value->>'remote_agent')::boolean, false) OR $38::boolean,
+				'runtime_assistant', COALESCE((settings.value->>'runtime_assistant')::boolean, false) OR $41::boolean,
+				'external_resume', COALESCE((settings.value->>'external_resume')::boolean, $43::boolean),
+				'launch_transcript', COALESCE(NULLIF(settings.value->>'launch_transcript', ''), $44::text),
+				'is_subagent', COALESCE((settings.value->>'is_subagent')::boolean, false) OR $47::boolean,
+				'parent_session_id', COALESCE(NULLIF(settings.value->>'parent_session_id', ''), $48::text),
+				'parent_machine_id', COALESCE(NULLIF(settings.value->>'parent_machine_id', ''), $49::text),
+				'subagent_origin', COALESCE(NULLIF(settings.value->>'subagent_origin', ''), $50::text),
+				'segment_operation', COALESCE(NULLIF(settings.value->>'segment_operation', ''), $52::text),
+				'automatic_compacts', COALESCE($53::jsonb, settings.value->'automatic_compacts'),
+				'codex_goal_pause', COALESCE($58::jsonb, settings.value->'codex_goal_pause'),
+				'inherited_title', COALESCE(NULLIF($55::text, ''), settings.value->>'inherited_title', ''),
+				'todo_creation_id', COALESCE(NULLIF(settings.value->>'todo_creation_id', ''), $56::text))
+			-- start_op_id is immutable once recorded: any later update keeps the original op id.
+			|| CASE WHEN COALESCE(settings.value->>'start_op_id', '') <> ''
+				THEN jsonb_build_object('start_op_id', settings.value->'start_op_id')
+				ELSE '{}'::jsonb END
+			-- segment_inputs are bounded accepted receipts (last 64 kept): merge existing and incoming
+			-- so pre-load or partial puts never wipe persisted receipts.
+			|| CASE WHEN jsonb_typeof(settings.value->'segment_inputs') = 'array'
+				AND jsonb_array_length(settings.value->'segment_inputs') > 0
+				THEN jsonb_build_object('segment_inputs', (
+					SELECT COALESCE(jsonb_agg(val ORDER BY ord), '[]'::jsonb) FROM (
+						SELECT val, ord FROM (
+							SELECT val, MAX(ord) AS ord FROM (
+								SELECT elem AS val, idx AS ord
+								FROM jsonb_array_elements_text(settings.value->'segment_inputs') WITH ORDINALITY AS a(elem, idx)
+								UNION ALL
+								SELECT elem AS val, 1000000 + idx AS ord
+								FROM jsonb_array_elements_text(
+									CASE WHEN jsonb_typeof($39::jsonb) = 'array' THEN $39::jsonb ELSE '[]'::jsonb END
+								) WITH ORDINALITY AS b(elem, idx)
+							) u
+							WHERE val <> ''
+							GROUP BY val
+							ORDER BY ord DESC
+							LIMIT 64
+						) latest
+					) kept
+				))
+				ELSE '{}'::jsonb END,
+			updated_at = now()`
 
 func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSession) error {
 	ctx = Background(ctx) // the node state writer's: the background pool (#18578)
@@ -166,93 +292,15 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 			return err
 		}
 	}
-	_, err = d.pool.Exec(ctx, `WITH saved AS (
-		INSERT INTO node_sessions (machine_id, session_id, pane, launcher, cwd, started_at, tasks, updated_at, creation_id, incarnation)
-		VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, now()), $7, now(), $15, $16)
-		ON CONFLICT (machine_id, session_id) DO UPDATE SET pane = EXCLUDED.pane,
-		launcher = COALESCE(NULLIF(EXCLUDED.launcher, ''), node_sessions.launcher),
-		cwd = COALESCE(NULLIF(EXCLUDED.cwd, ''), node_sessions.cwd),
-		started_at = COALESCE($6::timestamptz, node_sessions.started_at), tasks = EXCLUDED.tasks, updated_at = now(),
-		creation_id = CASE WHEN node_sessions.creation_id = '' THEN EXCLUDED.creation_id ELSE node_sessions.creation_id END,
-		incarnation = CASE WHEN node_sessions.incarnation = '' THEN EXCLUDED.incarnation ELSE node_sessions.incarnation END
-		RETURNING machine_id, session_id
-	) INSERT INTO settings (key, value, updated_at)
-		SELECT 'node_model.' || machine_id || '.' || session_id,
-		jsonb_build_object('model', $8::text, 'model_fingerprint', $9::text, 'model_effort', $10::text,
-			'app_mode', $11::text, 'app_effort', $12::text, 'ultracode_process', $13::jsonb,
-			'started_at_unknown', $14::bool, 'guest', $17::jsonb, 'guest_kind', $18::text, 'config_dir', $19::text,
-			'pending_switch', $20::jsonb, 'engine_history', $21::jsonb, 'pending_handoff', $22::jsonb,
-			'model_recovery', $23::jsonb, 'follows_setting', $24::boolean,
-			'stop_cause', $25::text, 'stop_cause_at', $26::bigint,
-			'awaiting_first_message', $27::boolean, 'idle_compaction', $28::jsonb, 'origin', $29::text,
-			'origin_known', $30::boolean, 'engine_runtime', $31::text, 'model_source', $32::jsonb,
-			'desktop_pending_model', $33::text, 'desktop_pending_effort', $34::text,
-			'app_mode_explicit', $35::boolean, 'ran_at', $36::bigint, 'start_op_id', $37::text, 'remote_agent', $38::boolean,
-			'segment_inputs', $39::jsonb, 'orca_terminal', $40::jsonb, 'runtime_assistant', $41::boolean,
-			'agy_idle_uncompactable', $42::jsonb, 'external_resume', $43::boolean, 'launch_transcript', $44::text,
-			'app_mode_at', $45::bigint, 'agy_idle_compacted', $46::jsonb, 'is_subagent', $47::boolean,
-			'parent_session_id', $48::text, 'parent_machine_id', $49::text, 'subagent_origin', $50::text,
-			'guest_room_id', $51::text, 'segment_operation', $52::text, 'automatic_compacts', $53::jsonb,
-			'fresh_fork', $54::boolean, 'inherited_title', $55::text), now() FROM saved
-		ON CONFLICT (key) DO UPDATE SET value = (CASE
-			WHEN COALESCE((settings.value->>'stop_cause_at')::bigint, 0) > $26
-				OR (COALESCE((settings.value->>'stop_cause_at')::bigint, 0) = $26
-					AND settings.value->>'stop_cause' = 'user' AND $25 <> 'user')
-			THEN EXCLUDED.value || jsonb_build_object('stop_cause', settings.value->'stop_cause',
-				'stop_cause_at', settings.value->'stop_cause_at')
-			ELSE EXCLUDED.value END)
-			-- ran_at only moves forward; an older node omitting a role cannot clear it.
-			-- automatic_compacts preserves an older node's omission, but accepts explicit JSON null or [].
-			|| jsonb_build_object('ran_at', GREATEST(COALESCE((settings.value->>'ran_at')::bigint, 0), $36::bigint),
-				'started_at_unknown', CASE WHEN $6::timestamptz IS NULL
-					THEN COALESCE(settings.value->'started_at_unknown', 'false'::jsonb) ELSE 'false'::jsonb END,
-				'remote_agent', COALESCE((settings.value->>'remote_agent')::boolean, false) OR $38::boolean,
-				'runtime_assistant', COALESCE((settings.value->>'runtime_assistant')::boolean, false) OR $41::boolean,
-				'external_resume', COALESCE((settings.value->>'external_resume')::boolean, $43::boolean),
-				'launch_transcript', COALESCE(NULLIF(settings.value->>'launch_transcript', ''), $44::text),
-				'is_subagent', COALESCE((settings.value->>'is_subagent')::boolean, false) OR $47::boolean,
-				'parent_session_id', COALESCE(NULLIF(settings.value->>'parent_session_id', ''), $48::text),
-				'parent_machine_id', COALESCE(NULLIF(settings.value->>'parent_machine_id', ''), $49::text),
-				'subagent_origin', COALESCE(NULLIF(settings.value->>'subagent_origin', ''), $50::text),
-				'segment_operation', COALESCE(NULLIF(settings.value->>'segment_operation', ''), $52::text),
-				'automatic_compacts', COALESCE($53::jsonb, settings.value->'automatic_compacts'),
-				'inherited_title', COALESCE(NULLIF($55::text, ''), settings.value->>'inherited_title', ''))
-			-- start_op_id is immutable once recorded: any later update keeps the original op id.
-			|| CASE WHEN COALESCE(settings.value->>'start_op_id', '') <> ''
-				THEN jsonb_build_object('start_op_id', settings.value->'start_op_id')
-				ELSE '{}'::jsonb END
-			-- segment_inputs are bounded accepted receipts (last 64 kept): merge existing and incoming
-			-- so pre-load or partial puts never wipe persisted receipts.
-			|| CASE WHEN jsonb_typeof(settings.value->'segment_inputs') = 'array'
-				AND jsonb_array_length(settings.value->'segment_inputs') > 0
-				THEN jsonb_build_object('segment_inputs', (
-					SELECT COALESCE(jsonb_agg(val ORDER BY ord), '[]'::jsonb) FROM (
-						SELECT val, ord FROM (
-							SELECT val, MAX(ord) AS ord FROM (
-								SELECT elem AS val, idx AS ord
-								FROM jsonb_array_elements_text(settings.value->'segment_inputs') WITH ORDINALITY AS a(elem, idx)
-								UNION ALL
-								SELECT elem AS val, 1000000 + idx AS ord
-								FROM jsonb_array_elements_text(
-									CASE WHEN jsonb_typeof($39::jsonb) = 'array' THEN $39::jsonb ELSE '[]'::jsonb END
-								) WITH ORDINALITY AS b(elem, idx)
-							) u
-							WHERE val <> ''
-							GROUP BY val
-							ORDER BY ord DESC
-							LIMIT 64
-						) latest
-					) kept
-				))
-				ELSE '{}'::jsonb END,
-			updated_at = now()`,
+	_, err = d.pool.Exec(ctx, putNodeSessionSQL,
 		machine, id, s.Pane, s.Launcher, s.Cwd, startedAt, tasks, s.Model, s.ModelFingerprint, s.ModelEffort, s.AppMode, s.AppEffort,
 		s.UltracodeProcess, unknownStart, s.CreationID, s.Incarnation, guest, s.GuestKind, s.ConfigDir, pendingSwitch, engineHistory, pendingHandoff,
 		modelRecovery, s.FollowsSetting, string(s.StopCause), s.StopCauseAt, s.AwaitingFirstMessage, jsonOrNil(s.IdleCompaction), s.Origin, s.OriginKnown,
 		s.EngineRuntime, jsonOrNil(s.ModelSource), s.DesktopPendingModel, s.DesktopPendingEffort, s.AppModeExplicit, s.RanAt, s.StartOpID, s.RemoteAgent,
 		jsonOrNil(segmentInputs), jsonOrNil(s.OrcaTerminal), s.RuntimeAssistant, jsonOrNil(s.AgyIdleUncompactable), s.ExternalResume, s.LaunchTranscript, s.AppModeAt,
 		jsonOrNil(s.AgyIdleCompacted), s.IsSubagent, s.ParentSessionID, s.ParentMachineID, s.SubagentOrigin, s.GuestRoomID, s.SegmentOperation, s.AutomaticCompacts,
-		s.FreshFork, s.InheritedTitle)
+		s.FreshFork, s.InheritedTitle, s.TodoCreationID, s.RevokedGuestRoomID, jsonOrNil(s.CodexGoalPause), s.RecoveryPending,
+		s.RecoveryHookPending, s.SegmentRetired)
 	return err
 }
 
@@ -268,7 +316,9 @@ const nodeSessionsSQL = `SELECT n.session_id, n.pane, n.launcher, n.cwd, n.start
 
 // nodeModel is the node_model.<machine>.<session> settings value PutNodeSession writes.
 type nodeModel struct {
+	CodexGoalPause       json.RawMessage `json:"codex_goal_pause"`
 	Model                string          `json:"model"`
+	TodoCreationID       string          `json:"todo_creation_id"`
 	ModelFingerprint     string          `json:"model_fingerprint"`
 	ModelEffort          string          `json:"model_effort"`
 	InheritedTitle       string          `json:"inherited_title"`
@@ -291,6 +341,7 @@ type nodeModel struct {
 	Guest                []string        `json:"guest"`
 	GuestKind            string          `json:"guest_kind"`
 	GuestRoomID          string          `json:"guest_room_id"`
+	RevokedGuestRoomID   string          `json:"revoked_guest_room_id"`
 	PendingSwitch        json.RawMessage `json:"pending_switch"`
 	EngineHistory        json.RawMessage `json:"engine_history"`
 	PendingHandoff       json.RawMessage `json:"pending_handoff"`
@@ -319,7 +370,11 @@ type nodeModel struct {
 	RuntimeAssistant bool            `json:"runtime_assistant"`
 	SegmentOperation string          `json:"segment_operation"`
 	SegmentInputs    []string        `json:"segment_inputs"`
+	SegmentRetired   bool            `json:"segment_retired"`
 	OrcaTerminal     json.RawMessage `json:"orca_terminal"`
+	// The pending compaction checkpoint; a row written before it was kept has none (#24652).
+	RecoveryPending     string `json:"recovery_pending"`
+	RecoveryHookPending bool   `json:"recovery_hook_pending"`
 }
 
 // jsonOrNil is raw, or nil when it holds nothing (empty, or a JSON null).
@@ -346,6 +401,7 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 			return nil, err
 		}
 		s.Model, s.ModelFingerprint, s.ModelEffort, s.AppMode, s.AppEffort = m.Model, m.ModelFingerprint, m.ModelEffort, m.AppMode, m.AppEffort
+		s.TodoCreationID = m.TodoCreationID
 		s.InheritedTitle = m.InheritedTitle
 		s.AppModeExplicit = m.AppModeExplicit
 		s.AppModeAt = m.AppModeAt
@@ -355,13 +411,14 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.ExternalResume = m.ExternalResume
 		s.LaunchTranscript = m.LaunchTranscript
 		s.ModelSource = jsonOrNil(m.ModelSource)
-		s.Guest, s.GuestKind, s.GuestRoomID = m.Guest, m.GuestKind, m.GuestRoomID
+		s.Guest, s.GuestKind, s.GuestRoomID, s.RevokedGuestRoomID = m.Guest, m.GuestKind, m.GuestRoomID, m.RevokedGuestRoomID
 		s.ConfigDir = m.ConfigDir
 		s.UltracodeProcess, s.PendingSwitch, s.EngineHistory = jsonOrNil(m.UltracodeProcess), jsonOrNil(m.PendingSwitch), jsonOrNil(m.EngineHistory)
 		s.PendingHandoff = jsonOrNil(m.PendingHandoff)
 		s.ModelRecovery = jsonOrNil(m.ModelRecovery)
 		s.IdleCompaction = jsonOrNil(m.IdleCompaction)
 		s.AutomaticCompacts = jsonOrNil(m.AutomaticCompacts)
+		s.CodexGoalPause = jsonOrNil(m.CodexGoalPause)
 		s.AgyIdleUncompactable = jsonOrNil(m.AgyIdleUncompactable)
 		s.AgyIdleCompacted = jsonOrNil(m.AgyIdleCompacted)
 		s.IsSubagent = m.IsSubagent
@@ -377,7 +434,9 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.RuntimeAssistant = m.RuntimeAssistant
 		s.SegmentOperation = m.SegmentOperation
 		s.SegmentInputs = m.SegmentInputs
+		s.SegmentRetired = m.SegmentRetired
 		s.OrcaTerminal = jsonOrNil(m.OrcaTerminal)
+		s.RecoveryPending, s.RecoveryHookPending = m.RecoveryPending, m.RecoveryHookPending
 		s.StopCause, s.StopCauseAt = m.StopCause, m.StopCauseAt
 		s.RanAt = m.RanAt
 		if m.StartedAtUnknown {

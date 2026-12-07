@@ -8,15 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -1083,55 +1083,20 @@ const (
 	reportWindow = 10 * time.Minute
 )
 
-// reportRate counts each session's recent reports.
-type reportRate struct {
-	mu   sync.Mutex
-	seen map[[2]string][]time.Time
-}
-
-// allow records a report of mid/sid at now, false when it has reportLimit within reportWindow already.
-func (r *reportRate) allow(mid, sid string, now time.Time) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.seen == nil {
-		r.seen = map[[2]string][]time.Time{}
-	}
-	k := [2]string{mid, sid}
-	kept := r.seen[k][:0]
-	for _, at := range r.seen[k] {
-		if now.Sub(at) < reportWindow {
-			kept = append(kept, at)
-		}
-	}
-	if len(kept) >= reportLimit {
-		r.seen[k] = kept
-		return false
-	}
-	r.seen[k] = append(kept, now)
-	for other, list := range r.seen { // sessions that reported long ago are forgotten
-		if other != k && (len(list) == 0 || now.Sub(list[len(list)-1]) >= reportWindow) {
-			delete(r.seen, other)
-		}
-	}
-	return true
-}
-
 // joinReports is two reports of the same kind waiting together (cur first, then g): what both said and showed, so
 // a second question does not push the first one out.
 func joinReports(cur, g superviseSignal) superviseSignal {
+	g.LatestReportAt = supervisequeue.FoldReportTime(cur.Key, g.Key, cur.LatestReportAt, g.LatestReportAt)
+	if g.Key != "" && cur.Key == g.Key {
+		return g
+	}
 	g.At = cur.At
 	// A call's permission observation cannot vouch for a report made by another call.
 	g.SourcePermission = proto.SourcePermission{}
 	if cur.Detail != "" && cur.Detail != g.Detail {
 		g.Detail = clipMiddle(cur.Detail+"\n—\n"+g.Detail, 3000)
 	}
-	ev := slices.Clone(cur.Evidence)
-	for _, e := range g.Evidence {
-		if !slices.Contains(ev, e) && len(ev) < 12 {
-			ev = append(ev, e)
-		}
-	}
-	g.Evidence = ev
+	g.Evidence = supervisequeue.JoinReportEvidence(cur.Evidence, g.Evidence)
 	if g.Step == 0 {
 		g.Step, g.Steps = cur.Step, cur.Steps
 	}
@@ -1178,6 +1143,9 @@ func (s *Service) agentTool(ctx context.Context, machine, session, name string, 
 // for: in the next Supervision message (a question, a block or a finish soon: they are urgent). A question with urgent
 // false is no signal: it goes into the queue of questions that can wait (later.go) when a briefing will list it.
 func (s *Service) reportToSupervisor(ctx context.Context, machine, session string, args json.RawMessage, now time.Time) (string, error) {
+	if err := codereview.RejectWorkerReviewSkip(args); err != nil {
+		return "", err
+	}
 	var a struct {
 		Kind     string                       `json:"kind"`
 		Text     string                       `json:"text"`
@@ -1297,7 +1265,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if err != nil {
 		return "", err
 	}
-	if !s.upReports.allow(machine, session, now) {
+	if !s.upReports.Allow(machine, session, now, reportLimit, reportWindow) {
 		return "", fmt.Errorf("too many reports: at most %d in %d minutes; put what is left into one report later", reportLimit, int(reportWindow.Minutes()))
 	}
 	if a.Findings != nil {
@@ -1534,6 +1502,21 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	if !immediate && effectiveKind != upReportProgress && s.reportsMidTurn(ctx, machine, session) {
 		g.NotBefore = now.Add(reportStopHold) // it waits for its Agent's stop, to go out with it (releaseReportsLocked)
 	}
+	autoReviewSuffix := ""
+	if effectiveKind == upReportDone && current.Supervision != nil && current.Supervision.AutoReview != nil {
+		a := current.Supervision.AutoReview
+		fallback := codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration
+		if codereview.IsActivelyRunning(a.State, a.StartedAt, a.DeadlineAt, now.UTC(), fallback) {
+			until := a.DeadlineAt
+			if until.IsZero() {
+				until = a.StartedAt.Add(fallback)
+			}
+			if g.NotBefore.Before(until) {
+				g.NotBefore = until
+			}
+			autoReviewSuffix = codereview.FormatReportDoneSuffix(a.viewInput(t.ID, now.UTC()), fallback)
+		}
+	}
 	if !s.deliverReportingReport(ctx, t, g) {
 		s.signal(g)
 	}
@@ -1571,7 +1554,7 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 		return "Noted for your supervisor: it reads it with its next supervision message. Go on with the work.", nil
 	}
 	return "Sent to your supervisor: it reads it within minutes and answers you by message. Don't wait idle for it if there is " +
-		"other work in the task; stop when you cannot go on.", nil
+		"other work in the task; stop when you cannot go on." + autoReviewSuffix, nil
 }
 
 // reportsMidTurn: the Agent that reports is in the middle of a turn, so the turn's end signal follows its report

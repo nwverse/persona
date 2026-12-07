@@ -38,7 +38,7 @@ import {
   type Level,
   type MetricRange,
 } from "../../lib/machine-detail";
-import { alertLabel, launcherFailing, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
+import { alertLabel, launcherFailing, launcherHealthStale, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
 import { channelLabel, executionHealth } from "../../lib/execution";
 import { hubLabel, routeText } from "../../lib/mesh";
 import { machineDeployment } from "../../lib/machine-deploy";
@@ -69,6 +69,10 @@ import { IPhoneSection } from "./IPhoneSection";
 import { EngineSection } from "./EngineSection";
 import { openNewAgent } from "../../lib/new-agent";
 import { openMachineTerminal } from "../../lib/machine-terminal";
+import { useHomeShells } from "../../lib/shell-entry";
+import { machineShellTarget } from "../../lib/home-terminal";
+import type { PanesResponse } from "../../lib/terminals";
+import { noteHomeListing } from "../../lib/space-name";
 import { sessionWorkspace } from "../../lib/agent-repos";
 import { useWorkspaceCatalog, type HostWorkspace } from "../../lib/workspace-catalog";
 import { boardAgentPreset } from "../../lib/workspace-agent-preset";
@@ -259,6 +263,16 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const ownHub = !m?.hub_id || !selfHub || m.hub_id === selfHub; // one of this hub's own computers
   const connFailure = m && !expectedDisconnect && !goneWith ? classifyConnection(m) : null;
   const panesOn = useStore(s => s.features.includes("terminal_panes"));
+  const homeShells = useHomeShells();
+  // whether this computer keeps My terminals: its terminal listing, read once here where the hub opens them
+  const [listed, setListed] = useState<{ mid: string; data: PanesResponse } | null>(null);
+  useEffect(() => {
+    if (!panesOn || !homeShells || !online) return;
+    const ctrl = new AbortController();
+    api<PanesResponse>(`/machines/${enc(mid)}/panes`, { signal: ctrl.signal }).then((data) => { noteHomeListing(mid, data); setListed({ mid, data }); }, () => {});
+    return () => ctrl.abort();
+  }, [mid, panesOn, homeShells, online]);
+  const shellTarget = machineShellTarget(homeShells, listed?.mid === mid ? listed.data : undefined);
   const catalog = useWorkspaceCatalog(Boolean(work && m && ownHub));
   const inventory = useMemo(() => ownHub ? catalog.workspaces.filter(w => w.machine_id === mid && w.source !== "session-directory") : [], [catalog.workspaces, mid, ownHub]);
   const groups = useMemo(() => {
@@ -349,7 +363,11 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
           </div>
           {online && <div className="flex flex-wrap items-center gap-2">
             <Button tone="primary" className="[@media(pointer:coarse)]:min-h-11" icon="plus" onClick={() => openNewAgent({ machineId: mid })}>{t("space-page.new_agent")}</Button>
-            {panesOn && <Button className="[@media(pointer:coarse)]:min-h-11" icon="terminal" onClick={() => openMachineTerminal({ mid })}>{t("sidebar.nav_terminal")}</Button>}
+            {/* the Terminal page where this computer keeps My terminals (lib/home-terminal.ts machineShellTarget), else its
+                shells, as before the listing is read */}
+            {panesOn && (shellTarget === "shell"
+              ? <Button className="[@media(pointer:coarse)]:min-h-11" icon="terminal" onClick={() => navigate({ name: "shell", mid })}>{t("sidebar.nav_shell")}</Button>
+              : <Button className="[@media(pointer:coarse)]:min-h-11" icon="terminal" onClick={() => openMachineTerminal({ mid })}>{t("sidebar.nav_terminal")}</Button>)}
           </div>}
           {!online && !expectedDisconnect && !goneWith && (
             <Button tone="secondary" icon="retry" busy={reconnecting} onClick={() => void reconnect()}>
@@ -561,11 +579,14 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         {m.iphone && <IPhoneSection mid={mid} iphone={m.iphone} online={online} mac={osFamily(m) === "macos"} />}
 
         {/* channel health (channel × computer) */}
-        {online && channelHealth.length > 0 && (
+        {(() => {
+          const visibleChannelHealth = channelHealth.filter((r) => !launcherHealthStale(r));
+          if (!online || visibleChannelHealth.length === 0) return null;
+          return (
           <section data-testid="machine-channel-health">
-            <Heading title={t("machines-machinedetail.channel_health")} count={channelHealth.length} />
+            <Heading title={t("machines-machinedetail.channel_health")} count={visibleChannelHealth.length} />
             <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
-              {channelHealth.map((r) => {
+              {visibleChannelHealth.map((r) => {
                 const name = r.channel || r.launcher;
                 const label = r.channel_kind === "native" ? channelLabel(undefined, name) : name;
                 const notLoggedIn = launcherNotLoggedIn(r);
@@ -591,21 +612,26 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                     {failing && r.error && (
                       <p className="line-clamp-2 break-words font-mono text-submeta text-ink-3" title={r.error}>{r.error}</p>
                     )}
-                    {(r.endpoints?.length ?? 0) > 0 && (
-                      <div className="flex flex-wrap gap-1 pt-0.5">
-                        {r.endpoints!.map((ep) => (
-                          <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherFailing(ep) ? "red" : undefined}>
-                            {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : t("machines-machinedetail.channel_failing")}
-                          </Pill>
-                        ))}
-                      </div>
-                    )}
+                    {(() => {
+                      const eps = (r.endpoints ?? []).filter((ep) => r.kind === "usage_limit" || !launcherHealthStale(ep));
+                      if (!eps.length) return null;
+                      return (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {eps.map((ep) => (
+                            <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherFailing(ep) ? "red" : undefined}>
+                              {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : t("machines-machinedetail.channel_failing")}
+                            </Pill>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}
             </div>
           </section>
-        )}
+          );
+        })()}
 
         {/* launchers */}
         <section>

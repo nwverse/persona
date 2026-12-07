@@ -1412,11 +1412,14 @@ extension AssistantSidebar {
     @ViewBuilder private func actions(_ all: [Session]) -> some View {
         if let openInbox, let onMachines {
             // The shell's: the places to go (the main conversation is the row above them, `mainItem`).
+            #if os(iOS) && canImport(PersonaNavigationSchedules)
+            // Each its own row of the host's list (#24252): a page's long press lifts that page, not every place at once
+            // (one row's context menu belongs to the whole row, with the first page's preview).
+            meetingRow
+            shellSyncedPages(openInbox: openInbox, onMachines: onMachines)
+            #else
             VStack(alignment: .leading, spacing: 0) {
                 meetingRow
-                #if os(iOS) && canImport(PersonaNavigationSchedules)
-                shellSyncedPages(openInbox: openInbox, onMachines: onMachines)
-                #else
                 if showsInbox {
                     action(String(localized: "Inbox"), Theme.Icon.inbox, id: "sidebar-inbox", count: InboxStore.shared.unreadCount,
                            badgeLook: .needs, place: .inbox, run: openInbox)
@@ -1435,8 +1438,8 @@ extension AssistantSidebar {
                 if let openHealth, hasHealth { action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", place: .health, run: openHealth) }
                 action(String(localized: "Resources"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
                 extensionRows
-                #endif
             }
+            #endif
         } else {
             phoneActions
         }
@@ -1462,7 +1465,20 @@ extension AssistantSidebar {
         )
         ForEach(visible) { page in
             shellSyncedPageRow(page.id, openInbox: openInbox, onMachines: onMachines, extensionByID: extensionByID)
+                // the arrangement's editor from the page itself, as a long press offers a list's options (#24252)
+                .contextMenu { editPagesButton }
         }
+    }
+
+    /// Edit Pages…: Settings › Appearance › Sidebar › Sidebar Pages, opened the way this sidebar opens Settings.
+    private var editPagesButton: some View {
+        Button {
+            model.settingsPath = SettingsPage.sidebarPagesPath
+            if let openSettings { openSettings() } else { model.showSettings() }
+        } label: {
+            Label(String(localized: "Edit Pages… [Sidebar]", defaultValue: "Edit Pages…", comment: "Sidebar menu item that opens the sidebar page arrangement editor"), systemImage: Theme.Icon.edit)
+        }
+        .accessibilityIdentifier("sidebar-edit-pages")
     }
 
     @ViewBuilder private func shellSyncedPageRow(
@@ -1628,6 +1644,10 @@ extension AssistantSidebar {
         .disabled(key == nil && model.assistantConfig == nil)
         .contextMenu {
             if let key {
+                // Manual mark as read (#7356): an Unread conversation is read from its row, as from its chat's More menu
+                if model.manualRead(in: key.group), main?.state == .unread {
+                    Button { model.markSeen(key) } label: { Label("Mark as Read", systemImage: Theme.Icon.success) }
+                }
                 MainConversationMenu(key: key) // Compact context, New Main Chat… (#1762)
                 Button {
                     UIPasteboard.general.string = key.sessionID
@@ -2076,6 +2096,9 @@ extension AssistantSidebar {
         .background { if !kept { SwipeRowMark() } } // the drawer leaves a drag to the left on it to the row
         .moveDisabled(kept) // the main conversation and the background supervisor keep their places (#23285)
         .modifier(SidebarRowMenu(arranges: among != nil, menu: {
+            if model.manualRead(in: s.key.group), s.state == .unread {
+                Button { model.markSeen(s.key) } label: { Label("Mark as Read", systemImage: Theme.Icon.success) }
+            }
             if isMain { MainConversationMenu(key: s.key) } // Compact context, New Main Chat… (#1762)
             if !kept {
                 // A direction is the hub's, for every device (#4331): the long press makes a conversation one, or ends

@@ -14,6 +14,7 @@ import { compatBootstrap } from "./compat-bootstrap";
 import { testCompileCacheEnv, testWorkerLimit } from "./test-scheduling";
 import { CORE_ONLY, coreOnly } from "./core-only";
 import { configDefaults } from "vitest/config";
+import { browserExtensionAsset } from "./scripts/browser-extension-zip";
 
 // `npm run dev` talks to a hub through Vite's proxy: PERSONA_HUB_URL (eval "$(python3 ../scripts/persona_config.py env)").
 const environment = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
@@ -79,12 +80,12 @@ const showcaseImages: Plugin = {
 // The preloaded catalog is client-startup (web/i18n-catalogs.ts). Check key literals in the startup chunks and in
 // the static closure of the lazy entries allowed to run with client-early.
 //
-// The preload files, main and its static imports, and the later catalog tiers get brotli copies (name.br,
-// src/startup-preload.ts brotliCopies), which the hub sends as stored to a browser that takes br (docs/web/web.md
-// "Precompressed assets"). The build then fails if any language's first screen sends more than FIRST_SCREEN_BUDGET,
-// counted with the hashes of the files it names and the minified names its files import from each other as fixed
-// strings (src/startup-preload.ts firstScreenBytes). Under it, the build prints each language's count and the room
-// left (firstScreenRoom), a warning when that is under FIRST_SCREEN_LOW_ROOM.
+// The preload files, main and its static imports, the early entry chunks, and the later catalog tiers get brotli
+// copies (name.br, src/startup-preload.ts brotliCopies), which the hub sends as stored to a browser that takes br
+// (docs/web/web.md "Precompressed assets"). The build then fails if any language's first screen sends more than
+// FIRST_SCREEN_BUDGET, counted with the hashes of the files it names and the minified names its files import from
+// each other as fixed strings (src/startup-preload.ts firstScreenBytes). Under it, the build prints each language's
+// count and the room left (firstScreenRoom), a warning when that is under FIRST_SCREEN_LOW_ROOM.
 //
 // After start the page also fetches, once the browser is idle, the chunks of each lazyPage(…, { idle: true }) and
 // what they import beyond those files (src/lib/lazy-page.ts): the build fails if they send more than IDLE_TIER_BUDGET.
@@ -95,6 +96,7 @@ function startupPreload(): Plugin {
   const compact = async (script: string) => (await transformWithEsbuild(script, "startup-inline.js", { minify: true, target: "es2022" })).code.trim();
   let startup: string[] | undefined; // the first screen's files, set by transformIndexHtml for the client page
   let screens: [string, string[]][] = []; // each language's first screen of the App (not the live screen)
+  let earlyFiles: string[] = []; // the main conversation's early entry chunks and their static dependencies, set by transformIndexHtml
   let earlyCatalogs: [string, string][] = [];
   const idle = new Set<string>(); // the modules lazyPage loads at idle, found by transform
   let idleFiles: string[] = []; // their files beyond the first screen's, set by transformIndexHtml
@@ -130,7 +132,7 @@ function startupPreload(): Plugin {
     },
     async writeBundle({ dir }, bundle) {
       if (!startup) this.error("startup-preload: index.html was not transformed, so the first screen's files are unknown");
-      await brotliCopies(dir!, startup);
+      await brotliCopies(dir!, [...new Set([...startup, ...earlyFiles])]);
       // The Web development updater gates on compilation. Release builds retain
       // their performance budgets; all modes still validate modules and resources.
       if (!enforceBudgets) return;
@@ -216,13 +218,14 @@ function startupPreload(): Plugin {
           throw new Error(`startup-preload: the first screen's code names ${gaps.join(", ")}, which the page reads before the rest of the catalog is in: add them to src/i18n/startup-namespaces.json (a key there takes every key that begins with it, a namespace all of it; list a namespace whole only when the first screen reads most of it)`);
         }
         const early = new Set(group([...earlyEntryIds].map(find), new Set(first)));
+        earlyFiles = [...early];
         const earlyGaps = startupGaps(chunks.filter((c) => early.has(c.fileName)).map((c) => c.code), keys, [...startupKeys, ...earlyEntries(meta("en"))]);
         if (earlyGaps.length) {
           throw new Error(`startup-preload: the main conversation's early entries read ${earlyGaps.join(", ")} before the rest of the catalog is in: add them to src/i18n/early-namespaces.json (a key there takes every key that begins with it, a namespace all of it)`);
         }
-        const earlyFiles = catalogs("client-early");
-        earlyCatalogs = Object.entries(earlyFiles);
-        startup = [...new Set([...entry, ...shared, ...files.app, ...own, ...Object.values(files.catalogs), ...Object.values(earlyFiles), ...Object.values(catalogs("client-rest"))])];
+        const earlyCatalogFiles = catalogs("client-early");
+        earlyCatalogs = Object.entries(earlyCatalogFiles);
+        startup = [...new Set([...entry, ...shared, ...files.app, ...own, ...Object.values(files.catalogs), ...Object.values(earlyCatalogFiles), ...Object.values(catalogs("client-rest"))])];
         if (!idle.size) throw new Error("startup-preload: no lazyPage(…, { idle: true }) was found, so the idle tier's budget would check nothing");
         idleFiles = group([...idle].map(find), new Set([...first, ...startup]));
         const idleSet = new Set(idleFiles);
@@ -293,7 +296,7 @@ const STANDALONE_CHUNK: ReadonlySet<string> = new Set(CORE_ONLY ? [] : [
 
 export default defineConfig({
   // Under Vitest the catalogs reach the tests' module runner as files it reads (web/i18n-catalogs.ts, the file form).
-  plugins: [coreOnly(), testWorkerLimit(), katexFonts, environment.VITEST ? i18nTestCatalogs : i18nCatalogs, pageTokensPlugin, react(), tailwindcss(), adminFallback, showcaseImages, startupPreload(), holdLazyImports, classicWorker, buildStamp, thirdPartyLicenses,
+  plugins: [coreOnly(), testWorkerLimit(), katexFonts, environment.VITEST ? i18nTestCatalogs : i18nCatalogs, pageTokensPlugin, react(), tailwindcss(), adminFallback, showcaseImages, startupPreload(), holdLazyImports, classicWorker, buildStamp, thirdPartyLicenses, browserExtensionAsset(),
     compatBootstrap(fileURLToPath(new URL("./public/compatibility-bootstrap.js", import.meta.url)))],
   // Text size (src/lib/text-scale.ts): font sizes become calc(size * var(--text-scale, 1)), after Tailwind wrote them.
   css: { postcss: { plugins: [textScale()] } },

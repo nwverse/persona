@@ -1,11 +1,13 @@
 package projection
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
 	todoview "github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCountUsesTheProjectedCorePhase(t *testing.T) {
@@ -16,6 +18,9 @@ func TestCountUsesTheProjectedCorePhase(t *testing.T) {
 	ready := assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseReady}
 	waiting := assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWaiting}
 	gate := &assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindExternalEvent}
+	// A failed start its supervisor cancelled before #5322 closed one at the review: the view reads it cancelled (#24264).
+	cancelledStart := todoview.Facts{DoneAt: &done, StartError: "Worker did not start", Supervision: &todoview.Supervision{
+		Supervisor: "conv", State: "cancelled", Reviews: []todoview.Review{{At: done.Add(time.Minute), Verdict: "cancelled"}}}}
 	for _, tc := range []struct {
 		name     string
 		facts    todoview.Facts
@@ -73,6 +78,11 @@ func TestCountUsesTheProjectedCorePhase(t *testing.T) {
 			phase: assistantwire.CoreTaskPhaseCancelled, counts: assistantwire.TaskListCounts{Closed: 1},
 		},
 		{
+			name: "failed start its supervisor cancelled", view: todoview.View(cancelledStart, done.Add(30*24*time.Hour)),
+			facts: cancelledStart,
+			phase: assistantwire.CoreTaskPhaseCancelled, counts: assistantwire.TaskListCounts{Closed: 1},
+		},
+		{
 			name: "failed start", view: decision,
 			facts: todoview.Facts{DoneAt: &done, StartError: "Worker did not start"},
 			phase: assistantwire.CoreTaskPhaseNeedsYou, counts: assistantwire.TaskListCounts{Open: 1, NeedsYou: 1},
@@ -89,5 +99,49 @@ func TestCountUsesTheProjectedCorePhase(t *testing.T) {
 				t.Fatalf("wait = %+v, want wait kind %q", summary.Wait, tc.wantWait)
 			}
 		})
+	}
+}
+
+// An idle task says why it is idle, so stopped work does not read "not started"; since comes only from stored facts
+// (#24266).
+func TestIdleSaysWhy(t *testing.T) {
+	at := time.Date(2026, 11, 11, 9, 0, 0, 0, time.UTC)
+	todo := assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseTodo, Section: assistantwire.TodoListSectionTodo, Reason: assistantwire.TodoReasonRest}
+	linked := []todoview.Agent{{MachineID: "box", SessionID: "s1"}}
+	for _, tc := range []struct {
+		name  string
+		facts todoview.Facts
+		view  assistantwire.TodoSummary
+		want  *assistantwire.CoreTaskIdle
+	}{
+		{name: "nothing yet", view: todo,
+			want: &assistantwire.CoreTaskIdle{Reason: assistantwire.CoreTaskIdleReasonNotStarted}},
+		{name: "failed start past its 48 hours", facts: todoview.Facts{DoneAt: &at, StartError: "no such directory"}, view: todo,
+			want: &assistantwire.CoreTaskIdle{Reason: assistantwire.CoreTaskIdleReasonStartFailed, Since: at}},
+		{name: "queued", facts: todoview.Facts{StartQueuedAt: at},
+			view: assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseTodo, Reason: assistantwire.TodoReasonQueued},
+			want: &assistantwire.CoreTaskIdle{Reason: assistantwire.CoreTaskIdleReasonQueued, Since: at}},
+		{name: "computer away, no stored time", facts: todoview.Facts{Agents: linked, OrphanReason: "offline"}, view: todo,
+			want: &assistantwire.CoreTaskIdle{Reason: assistantwire.CoreTaskIdleReasonComputerOffline}},
+		{name: "Agents gone", facts: todoview.Facts{Agents: linked, OrphanReason: "closed", OrphanSince: at}, view: todo,
+			want: &assistantwire.CoreTaskIdle{Reason: assistantwire.CoreTaskIdleReasonStopped, Since: at}},
+		{name: "finished turn nobody closed", facts: todoview.Facts{Agents: linked},
+			view: assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseReady, Reason: assistantwire.TodoReasonFinishedUnseen, Since: at},
+			want: &assistantwire.CoreTaskIdle{Reason: assistantwire.CoreTaskIdleReasonFinished, Since: at}},
+		{name: "worked and stopped", facts: todoview.Facts{Agents: linked, Sessions: []proto.Session{{MachineID: "box", SessionID: "s1", UpdatedAt: at}}}, view: todo,
+			want: &assistantwire.CoreTaskIdle{Reason: assistantwire.CoreTaskIdleReasonStopped, Since: at}},
+		{name: "put off to Someday", facts: todoview.Facts{Agents: linked},
+			view: assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseSomeday}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Summary("assistant", &tc.facts, tc.view, nil, false)
+			if got.Phase != assistantwire.CoreTaskPhaseIdle || !reflect.DeepEqual(got.Idle, tc.want) {
+				t.Fatalf("phase %s idle %+v, want idle %+v", got.Phase, got.Idle, tc.want)
+			}
+		})
+	}
+	working := Summary("assistant", &todoview.Facts{Agents: linked}, assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWorking}, nil, false)
+	if working.Idle != nil {
+		t.Fatalf("working task says why it is idle: %+v", working.Idle)
 	}
 }

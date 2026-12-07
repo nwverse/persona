@@ -95,6 +95,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("plugin-skills/", "state", True, True, "extension_skills", "Deployed extension skills used by the Assistant at this version."),
     RuntimePathSpec("data/", "state", True, True, "knowledge_base", "The default knowledge base, including history and attachments referenced by the Manager."),
     RuntimePathSpec("uploads/", "state", True, True, "uploads", "Persisted conversation and task files referenced by Hub or Manager state."),
+    RuntimePathSpec("artifacts/", "excluded", False, False, "published_artifacts", "Content-addressed static site blobs for published web pages survive Hub upgrades in place."),
     RuntimePathSpec("extensions/cache/", "excluded", False, False, "extension_cache", "Downloaded extension packages can be fetched again."),
     RuntimePathSpec("extensions/run/", "excluded", False, False, "extension_run", "Extension sockets and work directories are recreated on launch."),
     RuntimePathSpec("plugins/cache/", "excluded", False, False, "legacy_extension_cache", "Download cache at the former extension location."),
@@ -1523,9 +1524,23 @@ def archive_history(scope, excluded, target, progress):
                 root = name.split("/")[0]
                 prefix = root_paths[root]
                 if info.linkname.startswith("/"):
-                    if not info.linkname.startswith(prefix):
+                    # The root prefix comes from the resolved runtime (inventory() resolves
+                    # the request runtime), while an absolute link's text may still spell an
+                    # unresolved prefix whose parent path is a symlink (macOS /var -> /private/var,
+                    # or a TMPDIR reached through a link). Resolve the target before the
+                    # containment check so a link that stays inside the root after normalization
+                    # is accepted through such a prefix. The archive keeps its canonical-spelling
+                    # invariant: a traversal cancelled by ".." in the link text is rejected even
+                    # when normalization would land inside the root (see symlink_target).
+                    if ".." in PurePosixPath(info.linkname).parts:
+                        raise BackupValidationError("archive_link", f"{name!r}: absolute symlink target uses a non-canonical '..' spelling")
+                    root_path = Path(prefix.rstrip("/"))
+                    try:
+                        target_path = Path(info.linkname).resolve(strict=False)
+                        target_relative = target_path.relative_to(root_path)
+                    except (ValueError, OSError, RuntimeError):
                         raise BackupValidationError("archive_link", f"{name!r}: absolute symlink target is outside its history root")
-                    relative = archive_path(info.linkname[len(prefix):], name)
+                    relative = archive_path(target_relative.as_posix(), name)
                     info.linkname = posixpath.relpath(f"{root}/{relative}", posixpath.dirname(name))
                 if scope.web_target is not None and path == scope.runtime / "web":
                     # The active bundle can be reached through a release alias

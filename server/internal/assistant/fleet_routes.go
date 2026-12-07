@@ -172,7 +172,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			return
 		}
 		s.markSeen(r.Context(), m.ID, r.PathValue("sid"))
-		apierr.WriteJSON(w, map[string]any{"ok": true})
+		apierr.WriteJSON(w, map[string]any{"ok": true, "recorded": true})
 	})
 	mux.Handle("/", next)
 	return mux
@@ -305,6 +305,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 				sess, ok = proto.Session{}, false
 			}
 			if ok {
+				clearStoppedAgentFromAssistant(&sess)
 				s.applyAssistantRewindSwitch(ctx, &sess)
 			}
 		}
@@ -325,7 +326,7 @@ func (s *Service) fleetSessionRow(ctx context.Context, m fleetMachine, id string
 		return proto.Session{}, false
 	}
 	if !sess.LogicalPlaceholder {
-		sess.Assistant = m.isAssistant(sess)
+		sess.Assistant = m.isAssistant(sess) || s.isStartedAssistant(ctx, m.ID, m, &sess)
 	}
 	if sess.Assistant && sess.Space == "" {
 		if sess.LogicalPlaceholder {

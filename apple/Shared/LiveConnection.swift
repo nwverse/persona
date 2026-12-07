@@ -140,6 +140,9 @@ nonisolated enum ServerEvent: Sendable {
     /// How a send stands at the hub (`message_send_state`, `todo_send_state`): only passed on while this socket's hello
     /// vouches for its kind (`LiveConnection.receiptTrust`).
     case sendReceipt(SendReceipt)
+    /// Manual mark as read was turned on or off (#7356, `ReadSettings`), on this or another device. `manager`: the
+    /// manager that sent it, when one did (the hub's own has none, #7703): only the hub's and the default's count.
+    case readSettings(manual: Bool, manager: String?)
     case error(SessionKey?, String)
 
     private struct EventType: Decodable { var type: String }
@@ -248,13 +251,15 @@ nonisolated enum ServerEvent: Sendable {
         var version: JSONValue?
         /// `push_grading` switch state; raw so another event's `enabled` cannot break envelope decoding.
         var enabled: JSONValue?
+        /// read_settings'; raw, so another message's `manual` of another shape cannot break the envelope.
+        var manual: JSONValue?
 
         enum CodingKeys: String, CodingKey {
             case clearFloorSeq = "clear_floor_seq"
             case type, machines, sessions, live, upsert, remove, revision, items, backlog, fallback, text, status, interaction, id, name, args, event, message, error, revs, fleet, history
             case features, epoch, seq, full, cols, rows, data, unsupported, state, desktops, mesh, channel, build, update, item, action, key, conversation, plan
             case plugin, badge, invalidate, cwd, dirs, git, operation, auth, source, conversations, account, reason, answers, resolution, manager
-            case effective, changed, since, version, enabled
+            case effective, changed, since, version, enabled, manual
             case spaceOrder = "space_order"
             case answeredBy = "answered_by", createdAt = "created_at", recordingID = "recording_id"
             case extensionID = "extension"
@@ -302,6 +307,7 @@ nonisolated enum ServerEvent: Sendable {
         case CountsViewMessage.messageType: return (try? JSON.decoder.decode(CountsViewMessage.self, from: data)).map { .counts($0) }
         case SendReceipt.messageType, SendReceipt.todoType: return SendReceipt.decode(type: e.type, data).map { .sendReceipt($0) }
         case "hub_update": return e.update.map { .hubUpdate($0) }
+        case "read_settings": return e.manual?.bool.map { .readSettings(manual: $0, manager: e.manager?.string) }
         case "extension_operation", "plugin_operation": return e.operation.map { .extensionOperation($0, manager: e.manager?.string) }
         case "extension_auth": return e.extensionID.map { .extensionAuth(extension: $0, e.auth?.value, manager: e.manager?.string) }
         case "machines": return e.machines.map { .machines($0) }
@@ -467,7 +473,7 @@ nonisolated extension ServerEvent {
         case .sessionsList, .hello, .counts, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
              .personas, .look, .managers, .directions, .healthIntake, .healthItems, .healthStrength, .assistantPages, .assistantFeed, .assistantView, .assistantViewAction, .assistantViewBlock, .assistantSurfaceStream, .taskPlan, .pluginBadge,
              .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantNotifications, .assistantWatches, .pushGrading, .assistantSettings,
-             .conversationTopics, .textLookupChanged, .navigation: return self
+             .conversationTopics, .textLookupChanged, .navigation, .readSettings: return self
         }
     }
 }
@@ -819,7 +825,7 @@ final class LiveConnection {
         let config = credential?(given) ?? given
         if config != given { self.config = config }
         var comps = URLComponents(url: config.url.appending(path: "/api/v1/ws"), resolvingAgainstBaseURL: false)!
-        comps.scheme = config.url.scheme == "https" ? "wss" : "ws"
+        comps.scheme = config.url.scheme?.lowercased() == "https" ? "wss" : "ws"
         comps.queryItems = Self.queryItems(cursor, sessionList: usesSessionList, extensionStream: usesExtensionUIStream, sessionLive: true,
                                            todoReceipts: Self.asksTodoReceipts(RequestClientMetadata.current), countsView: usesCountsView)
         var req = URLRequest(url: HubTransport.resolve(comps.url!, hub: config.url))
@@ -828,8 +834,8 @@ final class LiveConnection {
         RequestClientMetadata.current.apply(to: &req)
         req.timeoutInterval = 15
         resumed = false // until this socket's hello says so
-        let t = session.webSocketTask(with: req)
-        t.delegate = HubRedirects.shared
+        let t = config.session(for: req, otherwise: session).webSocketTask(with: req)
+        t.delegate = config.spkiPin == nil ? HubRedirects.shared : HubOriginRedirects.strict
         t.maximumMessageSize = 64 << 20
         task = t
         state = .connecting
@@ -841,7 +847,7 @@ final class LiveConnection {
     }
 
     /// Opens a short-lived authenticated WebSocket to read the first `hello` frame and closes it right away.
-    /// Used during pairing with `hub` + `via` (#19592) to verify the center's `hub_id` before saving the pairing.
+    /// Used during pairing to verify the target's `hub_id` before saving the pairing.
     nonisolated static func fetchHello(_ config: ServerConfig, timeout: Duration = .seconds(15)) async throws -> HubHello {
         var comps = URLComponents(url: config.url, resolvingAgainstBaseURL: false)!
         var base = comps.percentEncodedPath
@@ -854,8 +860,8 @@ final class LiveConnection {
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         RequestClientMetadata.current.apply(to: &req)
         req.timeoutInterval = 15
-        let task = URLSession.shared.webSocketTask(with: req)
-        task.delegate = HubRedirects.shared
+        let task = config.session(for: req, otherwise: .shared).webSocketTask(with: req)
+        task.delegate = HubOriginRedirects.strict
         task.maximumMessageSize = 64 << 20
         let timedOut = OSAllocatedUnfairLock(initialState: false)
         let timer = Task {

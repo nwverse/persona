@@ -56,6 +56,37 @@ func TestCompactRecoveryAssemblyAndByteBudget(t *testing.T) {
 	}
 }
 
+func TestCompactRecoveryAssemblyDeduplicatesEntries(t *testing.T) {
+	const original = "  Keep\t<example> together. "
+	entries := func(category string) []prompts.RecoveryEntry {
+		return []prompts.RecoveryEntry{
+			{Source: category + "/first", Text: original},
+			{Source: category + "/duplicate", Text: "Keep <example>\n together."},
+			{Source: category + "/different-case", Text: "keep <example> together."},
+		}
+	}
+	for _, dedupAbout := range []bool{false, true} {
+		data := compactRecoveryData{
+			Rules: entries("rules"), Decisions: entries("decisions"), Pins: entries("pins"),
+			About: "Keep  <example> together.\nKeep the unique rule.",
+		}
+		// The first occurrence has too much provenance to fit, but the second can still be delivered.
+		data.Decisions = append(data.Decisions,
+			prompts.RecoveryEntry{Source: strings.Repeat("long-source", compactRecoveryBytes), Text: "Another decision."},
+			prompts.RecoveryEntry{Source: "decisions/fits", Text: "Another  decision."},
+		)
+		block := assembleCompactRecovery("English", "checkpoint", data, compactRecoveryBytes, dedupAbout)
+		if len(block) > compactRecoveryBytes || strings.Count(html.UnescapeString(block), original) != 3 ||
+			strings.Count(block, "/different-case") != 3 || strings.Contains(block, "/duplicate") ||
+			strings.Contains(block, "long-source") || !strings.Contains(block, "decisions/fits") {
+			t.Fatalf("expected unique entries with original text and provenance (About dedup %v):\n%s", dedupAbout, block)
+		}
+		if strings.Contains(block, "Keep  &lt;example&gt; together.") || strings.Contains(block, "Keep the unique rule.") == dedupAbout {
+			t.Fatalf("unexpected About Me rules (About dedup %v):\n%s", dedupAbout, block)
+		}
+	}
+}
+
 func TestCompactRecoveryTodoNotes(t *testing.T) {
 	ctx := context.Background()
 	s := newKBService(t, newFakeHub().withMachine())
@@ -311,6 +342,38 @@ func TestCompactRecoveryDirectionAndExclusions(t *testing.T) {
 	}
 	if got := s.Context(ctx, ContextParams{SessionID: "conv_lead", MachineID: "server"}); got.Recovery != "" {
 		t.Fatal("ordinary turn repeated recovery")
+	}
+}
+
+// The owner's other Assistant conversations get the block too, scoped to what they started; an Agent session, another
+// machine and an ordinary turn without a checkpoint get none (#24669).
+func TestCompactRecoveryOrdinaryConversationScope(t *testing.T) {
+	f := newFakeHub().withMachine()
+	s := newTestService(t, f)
+	ctx := context.Background()
+	setSettings(t, s, func(v *Settings) { v.Main = "main" })
+	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true}, proto.Session{SessionID: "room", Assistant: true},
+		proto.Session{SessionID: "agent"})
+	putTodo(s, Todo{ID: "todo_room", Title: "ROOM_TODO", Origin: "room", UpdatedAt: time.Now()})
+	putTodo(s, Todo{ID: "todo_main", Title: "MAIN_TODO", Origin: "main", UpdatedAt: time.Now()})
+	f.setItems(proto.Item{ID: "latest", Seq: 3, Role: "user", Kind: proto.KindText, Text: "ROOM_LATEST_WORDS"})
+	got := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "room", RecoveryID: "room-checkpoint"})
+	for _, want := range []string{"room-checkpoint", "ROOM_TODO", "ROOM_LATEST_WORDS"} {
+		if !strings.Contains(got.Recovery, want) {
+			t.Errorf("room recovery lacks %q: %s", want, got.Recovery)
+		}
+	}
+	if strings.Contains(got.Recovery, "MAIN_TODO") {
+		t.Errorf("room recovery leaked the main conversation's to-do: %s", got.Recovery)
+	}
+	if budget := s.compactRecoveryBudget(ctx, ContextParams{MachineID: "server", SessionID: "room", RecoveryID: "x"}); budget != compactRecoveryBytes {
+		t.Errorf("room budget=%d", budget)
+	}
+	for _, p := range []ContextParams{{MachineID: "server", SessionID: "agent", RecoveryID: "x"}, {MachineID: "box", SessionID: "room", RecoveryID: "x"},
+		{MachineID: "server", SessionID: "room"}} {
+		if got := s.Context(ctx, p); got.Recovery != "" {
+			t.Errorf("%s/%s checkpoint %q got recovery: %s", p.MachineID, p.SessionID, p.RecoveryID, got.Recovery)
+		}
 	}
 }
 
