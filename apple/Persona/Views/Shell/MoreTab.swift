@@ -115,7 +115,10 @@ struct MorePage: View {
         switch target {
         case .route(let r): open(r)
         case .health:
-            // Health's home shares the Assistant page's composer and start (`AssistantView.healthPage`): it opens there.
+            // Health's home shares the Assistant page's composer and start (`AssistantView.healthPage`): it opens
+            // there, on the strip, and not in More's own stack. So More steps aside first — it lies over the strip,
+            // and without this the page opened behind it and the card looked dead (#24865's review).
+            shell?.leaveMore()
             shell?.select(0, animated: false)
             shell?.show(.health)
         }

@@ -133,7 +133,7 @@ struct ShellView: View {
 
     @ViewBuilder private var footBar: some View {
         if barShows {
-            ShellTabBar(items: tabBarItems, chosen: tabBarChosen, moreWaits: InboxStore.shared.unreadCount > 0) { item in
+            ShellTabBar(items: tabBarItems, chosen: tabBarChosen, moreWaits: moreWaits) { item in
                 switch item {
                 case .agents: shell.leaveMore(); shell.select(1)
                 case .assistant: shell.leaveMore(); shell.select(0)
@@ -144,6 +144,11 @@ struct ShellView: View {
             .transition(.opacity)
         }
     }
+
+    /// The dot on More: a page under it waits on the owner. Every card that draws a needs-you count is counted here,
+    /// or the dot told the owner about the Inbox and said nothing about the to-dos waiting one tap away (#24865's
+    /// review); `MorePage.card` is where a card's count is marked needs-you.
+    private var moreWaits: Bool { InboxStore.shared.unreadCount > 0 || (model.todoNavigationCount ?? 0) > 0 }
 
     private var tabBarItems: [ShellTabBar.Item] {
         MessagesPreference.shared.shows ? [.agents, .assistant, .messages, .more] : [.agents, .assistant, .more]

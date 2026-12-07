@@ -94,6 +94,26 @@ final class TabBarLayoutTests: XCTestCase {
         shot("more-inbox")
     }
 
+    /// A card whose page lives on the strip, not in More's own stack: More steps aside instead of standing over it.
+    @MainActor func testTheHealthCardLeavesMoreForThePageOnTheStrip() throws {
+        launch(["-tab", "assistant"])
+        XCTAssertTrue(element("shell-tab-more").waitForExistence(timeout: 20), "no tab bar:\n\(app.debugDescription)")
+        element("shell-tab-more").tap()
+        settle()
+        XCTAssertTrue(element("more-page").waitForExistence(timeout: 10), "More did not open:\n\(app.debugDescription)")
+        let health = element("more-card-health")
+        try XCTSkipUnless(health.exists, "this build's navigation has no Health page")
+        health.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        settle()
+        // Health opens on the Assistant page, which lies under More: if More stays in front, the card looks dead.
+        XCTAssertFalse(element("more-page").exists, "More is still over the page the card opened:\n\(app.debugDescription)")
+        // Health is not a route of its own (`ShellRoute`): its home is pushed over the Assistant page, so it keeps
+        // that page's own way back and no bar, as any page pushed over a place does (docs/apple/ios.md, "Where it
+        // shows"). A card that opens inside More's stack keeps the bar; this one is the exception.
+        XCTAssertFalse(element("shell-tab-bar").exists, "the bar is over a page pushed on the Assistant page")
+        shot("more-health")
+    }
+
     /// The first screen says where the navigation went, and switching back leaves the phone on the old switch.
     @MainActor func testTheNoticeSwitchesBackToTheOldNavigation() {
         launch(["-tab", "assistant"], layout: nil, noticeSeen: false)

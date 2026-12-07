@@ -1155,7 +1155,9 @@ Merged as before, and the folded Duo keeps the side rail it was given (#4231).
   each page, not from padding or a safe-area inset around it, and the bar does not ask for the home indicator a second
   time (`docs/lessons/ios.md` "Room for a bar drawn on the window").
 - **Where it shows**: each place's own root only, and never while the keyboard is up, so the composer keeps its room.
-  A page pushed over a place (an Agent's chat, an Inbox item) has its own way back and no bar. Tapping a place switches
+  A page pushed over a place (an Agent's chat, an Inbox item) has its own way back and no bar. A card of More opens
+  inside More's own stack and keeps the bar, except **Health**, whose home is not a route of its own but the Assistant
+  page's (`AssistantView.healthPage`): More steps aside and Health is pushed over that page, with its Back and no bar. Tapping a place switches
   to it; the places do not page sideways (a system tab bar does not, and the drawer keeps the rightward drag).
 - **The top bars** lose the Assistant | Agents switch: the conversation keeps the drawer row (the face opens the
   drawer, the name holds its menu, New Chat on the right, `AssistantTopBar.drawerRow`), and the Agents page keeps the
