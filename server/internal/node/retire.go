@@ -311,7 +311,7 @@ func (n *Node) closeExited(ctx context.Context, id string) (bool, error) {
 // closeIdleTerminal applies the owner's close-on-end setting without bypassing automatic retirement's guard.
 // The running Agent's Close and an already exited Agent's shell both recheck input at their irreversible boundaries.
 func (n *Node) closeIdleTerminal(ctx context.Context, id string, cause proto.StopCause) (stopped, closed bool, err error) {
-	if agentTerminalGrace() <= 0 {
+	if !n.terminalReclaimAllowed(ctx, id, agentTerminalGrace()) {
 		stopped, err = n.stopWithGuard(ctx, id, true, cause, true)
 		return stopped, false, err
 	}

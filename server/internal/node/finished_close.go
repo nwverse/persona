@@ -466,16 +466,8 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 	if !ok {
 		return false
 	}
-	if c.h.Kind() == host.Herdr && validID(c.id) && n.peer != nil {
-		check, cancel := context.WithTimeout(ctx, 5*time.Second)
-		var reply assistantwire.TerminalReclaimReply
-		err := n.peer.Call(check, assistantwire.NodeTerminalReclaim, assistantwire.TerminalReclaimQuery{
-			SessionID: c.id, GraceSeconds: int64((grace-1)/time.Second) + 1,
-		}, &reply)
-		cancel()
-		if err != nil || !reply.Allowed {
-			return false
-		}
+	if c.h.Kind() == host.Herdr && !n.terminalReclaimAllowed(ctx, c.id, grace) {
+		return false
 	}
 	start := time.Now()
 	if err := n.refreshHosts(ctx, c.h); err != nil {
@@ -531,6 +523,22 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 	n.mu.Unlock()
 	log.Printf("finished terminal %s (session %s): closed after its grace period", p.PaneID, c.id)
 	return true
+}
+
+func (n *Node) terminalReclaimAllowed(ctx context.Context, id string, grace time.Duration) bool {
+	if grace <= 0 {
+		return false
+	}
+	if !validID(id) || n.peer == nil {
+		return true
+	}
+	check, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var reply assistantwire.TerminalReclaimReply
+	err := n.peer.Call(check, assistantwire.NodeTerminalReclaim, assistantwire.TerminalReclaimQuery{
+		SessionID: id, GraceSeconds: int64((grace-1)/time.Second) + 1,
+	}, &reply)
+	return err == nil && reply.Allowed
 }
 
 func (n *Node) saveFinishedTerminalTail(ctx context.Context, h host.Host, ref host.PaneRef, id string) error {

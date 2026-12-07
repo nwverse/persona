@@ -94,6 +94,9 @@ func (n *Node) closeTaskTerminal(ctx context.Context, target devicewire.TaskTerm
 	if !validID(id) || !validID(target.Token) || target.PID <= 0 || target.Process == "" {
 		return skipped
 	}
+	if host.ParsePane(target.PaneID).Kind == host.Herdr && !n.terminalReclaimAllowed(ctx, id, agentTerminalGrace()) {
+		return skipped
+	}
 	release, ok := n.recovery.tryLock(id)
 	if !ok {
 		return skipped
