@@ -85,21 +85,9 @@ export interface WorkspaceDirectionItem {
   ended_at?: string;
 }
 
-export interface WorkspaceRepositoryItem {
-  id?: string;
-  name?: string;
-  canonical_key?: string;
-  provider?: string;
-  provider_name?: string;
-  host?: string;
-  owner?: string;
-  repo?: string;
-  url?: string;
-  clone_url?: string;
-  purpose?: string;
-  task_workflow?: string;
-  verification_status?: string;
-}
+export type WorkspaceRepositoryItem = Readonly<Pick<RepositoryBinding,
+  "id" | "name" | "path" | "canonical_url" | "provider" | "provider_name"
+>>;
 
 export interface WorkspaceHierarchyLink {
   task_id: string;
@@ -684,11 +672,15 @@ export async function fetchWorkspaceDirections(
 export async function fetchWorkspaceRepositories(
   opts: { manager?: string; signal?: AbortSignal; owner?: string } = {},
 ): Promise<WorkspaceRepositoryItem[]> {
-  const res = await api<{ repositories?: WorkspaceRepositoryItem[] }>(`${PREFIX}/repositories`, {
-    headers: managerHeaders(opts.manager),
-    signal: opts.signal,
-    isAuthContextCurrent: authFence(opts.owner),
-  });
+  // Unverified references can also be bound to tasks.
+  const res = await api<{ repositories?: WorkspaceRepositoryItem[] }>(
+    "/assistant/repositories?include_references=true",
+    {
+      headers: managerHeaders(opts.manager),
+      signal: opts.signal,
+      isAuthContextCurrent: authFence(opts.owner),
+    },
+  );
   const repositories = Array.isArray(res.repositories) ? res.repositories : [];
   const owner = opts.owner ?? credentialOwner();
   if (owner === credentialOwner()) {
@@ -1111,11 +1103,8 @@ export function directionDisplayName(d: WorkspaceDirectionItem): string {
   return d.name?.trim() || d.title?.trim() || d.id;
 }
 
-export function repositoryDisplayName(r: WorkspaceRepositoryItem): string {
-  const name = r.name?.trim();
-  if (name) return name;
-  if (r.owner && r.repo) return `${r.owner}/${r.repo}`;
-  return r.canonical_key?.trim() || r.url?.trim() || r.id || "";
+function repositoryDisplayName(r: WorkspaceRepositoryItem): string {
+  return r.name?.trim() || r.path || r.canonical_url || r.id;
 }
 
 /** Merges direction options from catalog and board groups without duplicates. */
@@ -1147,7 +1136,7 @@ export function buildRepositoryOptions(
   for (const r of catalog) {
     const id = r.id?.trim();
     if (!id) continue;
-    byId.set(id, { id, label: repositoryDisplayName(r) || id });
+    byId.set(id, { id, label: repositoryDisplayName(r) });
   }
   for (const pg of board?.project_groups ?? []) {
     for (const r of pg.repositories ?? []) {
@@ -1338,7 +1327,7 @@ export function resolveTaskWorkspaceContext(
     }
   }
 
-  const repoCatalogById = new Map(repositories.filter((r) => r.id).map((r) => [r.id!, r]));
+  const repoCatalogById = new Map(repositories.map((r) => [r.id, r]));
   const repoMap = new Map<string, { id: string; label: string; providerName?: string; url?: string }>();
   let projectLabel: string | undefined;
   for (const pg of board.project_groups ?? []) {
@@ -1354,7 +1343,7 @@ export function resolveTaskWorkspaceContext(
         id,
         label: r.label?.trim() || (cat ? repositoryDisplayName(cat) : id),
         ...(cat?.provider_name ? { providerName: cat.provider_name } : cat?.provider ? { providerName: cat.provider } : {}),
-        ...(cat?.url ? { url: cat.url } : {}),
+        ...(cat?.canonical_url ? { url: cat.canonical_url } : {}),
       });
     }
   }
