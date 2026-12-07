@@ -25,9 +25,23 @@ def long_code():
     return "\n".join(lines)
 
 
+# Enough words after the long block that its bottom edge can scroll up past the header.
+AFTER = [
+    "Each option falls back to its default when `site.json` leaves it out, so an old file keeps working.",
+    "The file is read once, when the loader is made. A change to `site.json` while the site runs is picked up on the "
+    "next start, not at once.",
+    "An option the file names but the loader does not know is kept as it is, so a newer file still loads in an older build.",
+    "A value of the wrong type falls back to its default too, with a line in the log that names the option and the "
+    "value it found.",
+    "If the file is missing altogether, every option takes its default and the site starts as a fresh one would.",
+    "To check a file before you deploy it, run the loader by hand: it prints the first option, and an error names the "
+    "line that could not be read.",
+    "Nothing here writes to the file: the loader only reads it.",
+]
+
 REPLY = ("Install what it needs first:\n\n```bash\npip install -r requirements.txt\n```\n\n"
          "Then the loader itself, in `site_config.py`:\n\n```python\n" + long_code() + "\n```\n\n"
-         "Each option falls back to its default when `site.json` leaves it out, so an old file keeps working.\n\n" + LAST)
+         + "\n\n".join(AFTER) + "\n\n" + LAST)
 
 
 def register(d):

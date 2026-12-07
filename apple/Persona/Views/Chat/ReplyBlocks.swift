@@ -110,7 +110,8 @@ private struct PinnedCodeBar: ViewModifier {
 
     private func room(under top: CodeBarTop) -> CGFloat {
         switch top {
-        case .header: chrome?.shownHeight ?? 0
+        // drawn from the page's top, the hairline above the list's (`ChatView.chatPane`)
+        case .header: max(0, (chrome?.shownHeight ?? 0) - Theme.Size.line)
         case .room(let room): room
         }
     }
