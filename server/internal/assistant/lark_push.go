@@ -104,15 +104,6 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 	if task == "" {
 		task = s.taskOfConversation(ctx, machine, session)
 	}
-	// A Feishu thread delivery anchor routes a scheduled task's own result into that task's
-	// topic/execution conversation. The owner's main conversation always mirrors through its
-	// private DM/Sync path: an anchor on a task sourced from the main chat (for example a
-	// default-push one-off whose SessionID stays the main chat) must never reroute the main
-	// chat's ordinary turns into a group thread or bind that thread to the main session
-	// (#25018, follow-up to #17139). Non-main topic/execution sessions keep the anchor.
-	if main {
-		delivery = nil
-	}
 	hasThreadDelivery := schedule.IsFeishuThreadDelivery(delivery)
 	if !(f.Sync || f.Pushes || hasThreadDelivery) {
 		return

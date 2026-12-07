@@ -63,7 +63,7 @@ Inherits Main launcher/model/effort unless set (or `tier`); permission mode stay
       "description": "off (default)/worthy/every"
     },
     "delivery": {
-      "type": "object",
+      "type": ["object", "null"],
       "description": "Feishu thread anchor for run results (ids from context); omit for DM.",
       "required": ["channel", "chat_id", "thread_id"],
       "properties": {
