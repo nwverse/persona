@@ -190,7 +190,7 @@ func TestAllAPIModelPurposesReachTheSelectedModel(t *testing.T) {
 	var mu sync.Mutex
 	var model string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/" { // a node's port probe (node/ports.go), not this test's client
+		if r.Method != http.MethodPost {
 			http.NotFound(w, r)
 			return
 		}
@@ -857,6 +857,10 @@ func TestLauncherHTTPSendsWithTheKey(t *testing.T) {
 	ctx := context.Background()
 	var gotAgent, gotProviderHeader string
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/me" {
+			http.NotFound(w, r)
+			return
+		}
 		gotAgent, gotProviderHeader = r.UserAgent(), r.Header.Get("X-Provider")
 		if r.Header.Get("Authorization") != "Bearer sk-gw" {
 			http.Error(w, "bad key", http.StatusUnauthorized)
