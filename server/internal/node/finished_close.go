@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 )
@@ -176,7 +177,7 @@ func (n *Node) closeFinishedRound(ctx context.Context, grace time.Duration, now 
 		if state != restAtRest || !had || clock.screen != screen || now.Sub(clock.since) < grace {
 			continue
 		}
-		if n.closeFinishedPane(ctx, c, screen, herdrMarks) {
+		if n.closeFinishedPane(ctx, c, screen, herdrMarks, grace) {
 			closed = append(closed, c.p.PaneID)
 		}
 	}
@@ -435,7 +436,7 @@ func (n *Node) finishedAtRest(ctx context.Context, c finishedPane) (screen [32]b
 // closeFinishedPane closes c's pane when, under its session's recovery lock (a Resume holds it while it picks the kept
 // shell) and on a fresh snapshot of its host, it is still a finished Agent's terminal showing screen. A lock held now
 // or a failed close leaves it for a later round.
-func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32]byte, herdrMarks map[string]string) bool {
+func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32]byte, herdrMarks map[string]string, grace time.Duration) bool {
 	if validID(c.id) {
 		release, ok := n.recovery.tryLock(c.id)
 		if !ok {
@@ -481,6 +482,17 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 	if c.h.Kind() == host.Herdr {
 		if again[0].id != c.id {
 			return false
+		}
+		if validID(c.id) && n.peer != nil {
+			check, cancel := context.WithTimeout(ctx, 5*time.Second)
+			var reply assistantwire.TerminalReclaimReply
+			err := n.peer.Call(check, assistantwire.NodeTerminalReclaim, assistantwire.TerminalReclaimQuery{
+				SessionID: c.id, GraceSeconds: int64((grace-1)/time.Second) + 1,
+			}, &reply)
+			cancel()
+			if err != nil || !reply.Allowed {
+				return false
+			}
 		}
 		if err := n.saveFinishedTerminalTail(ctx, again[0]); err != nil {
 			log.Printf("finished terminal %s: could not save terminal tail: %v", p.PaneID, err)

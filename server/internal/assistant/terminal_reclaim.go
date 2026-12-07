@@ -1,0 +1,31 @@
+package assistant
+
+import (
+	"context"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func (s *Service) terminalReclaimAllowed(ctx context.Context, machine string, q assistantwire.TerminalReclaimQuery, now time.Time) bool {
+	if q.SessionID == "" || q.GraceSeconds <= 0 {
+		return false
+	}
+	row, listed := s.nodeSession(machine, q.SessionID)
+	if listed && (row.State == proto.StateNeedsYou || row.Status == proto.StatusBlocked || sessionHasUnresolvedCard(row)) {
+		return false
+	}
+	ids := sessionCandidateIDs(q.SessionID, row, listed, row, listed)
+	if s.sessionHasPendingInteraction(machine, ids) || s.sessionHasOpenResponsibleTodo(machine, ids) {
+		return false
+	}
+	links := s.sessionLinks()
+	for _, id := range ids {
+		open, _, _, doneAt := links.link(machine, id)
+		if open || !doneAt.IsZero() && now.Unix()-doneAt.Unix() < q.GraceSeconds {
+			return false
+		}
+	}
+	return row.UpdatedAt.IsZero() || now.Unix()-row.UpdatedAt.Unix() >= q.GraceSeconds
+}
