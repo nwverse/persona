@@ -80,7 +80,7 @@ func (c *Client) geminiGenerateContent(ctx context.Context, hc *http.Client, key
 		req.Header.Set("x-goog-api-key", key)
 	}
 	c.setGatewayHeaders(ctx, req, r)
-	resp, err := hc.Do(req)
+	resp, err := c.doMeasured(hc, req, bodyMap, false)
 	if err != nil {
 		return Reply{}, false, fmt.Errorf("ai: %w", err)
 	}

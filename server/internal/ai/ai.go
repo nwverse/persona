@@ -35,13 +35,14 @@ var errNotConfigured = errors.New("还没有能直接调用的模型：在 设�
 func IsNotConfigured(err error) bool { return errors.Is(err, errNotConfigured) }
 
 type Client struct {
-	cfg          Config
-	http         *http.Client
-	resolve      func(context.Context) (*Client, error)
-	run          func(context.Context, Request) (Reply, error)
-	onResult     func(Reply, error)
-	onCallResult func(Reply, error, bool)
-	onPanic      func()
+	measurementPurpose string
+	cfg                Config
+	http               *http.Client
+	resolve            func(context.Context) (*Client, error)
+	run                func(context.Context, Request) (Reply, error)
+	onResult           func(Reply, error)
+	onCallResult       func(Reply, error, bool)
+	onPanic            func()
 }
 
 // NewResolved resolves the execution configuration at the start of every request.
@@ -343,7 +344,17 @@ func (c *Client) Chat(ctx context.Context, r Request) (Reply, error) {
 		}()
 	}
 	shortBudget := ShortTimeoutBudget(ctx)
+	start := time.Now()
 	reply, err := c.chat(ctx, r)
+	if c.measurementPurpose != "" {
+		if m, ok := ctx.Value(jsonMeasurementKey{}).(*jsonMeasurement); ok {
+			m.client = c
+			m.attempts++
+		}
+		logf("model_call_measure purpose=%q model=%q api=%q elapsed_ms=%d max_tokens=%d ok=%t truncated=%t empty=%t",
+			c.measurementPurpose, c.cfg.Model, c.cfg.API, time.Since(start).Milliseconds(), r.MaxTokens,
+			err == nil, reply.Truncated, err == nil && strings.TrimSpace(reply.Text) == "")
+	}
 	completed = true
 	if c.onResult != nil {
 		c.onResult(reply, err)
@@ -535,7 +546,7 @@ func (c *Client) messages(ctx context.Context, hc *http.Client, key string, r Re
 		}
 		req.Header.Set("anthropic-version", "2023-06-01")
 		c.setGatewayHeaders(ctx, req, r)
-		resp, err := hc.Do(req)
+		resp, err := c.doMeasured(hc, req, bodyMap, true)
 		if err != nil {
 			return reply, false, fmt.Errorf("ai: %w", err)
 		}
@@ -966,7 +977,7 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 		hreq.Header.Set("accept", "text/event-stream")
 		hreq.Header.Set("authorization", "Bearer "+key)
 		c.setGatewayHeaders(ctx, hreq, r)
-		resp, err = hc.Do(hreq)
+		resp, err = c.doMeasured(hc, hreq, req, true)
 		if err != nil {
 			return reply, false, fmt.Errorf("ai: %w", err)
 		}
@@ -1111,7 +1122,18 @@ func (c *Client) JSONMax(ctx context.Context, system, user string, maxTokens int
 // JSONRequest asks for a JSON object using req and decodes the first one in the reply into out.
 // Request options such as DisableThinking and BoundOutput are preserved across the single doubled-budget retry when a
 // reply stops at MaxTokens before closing its object; cut off again, the error wraps ErrTruncated.
-func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
+func (c *Client) JSONRequest(ctx context.Context, req Request, out any) (result error) {
+	start := time.Now()
+	measurement := &jsonMeasurement{}
+	ctx = context.WithValue(ctx, jsonMeasurementKey{}, measurement)
+	defer func() {
+		if measurement.client != nil {
+			logf("model_json_measure purpose=%q model=%q elapsed_ms=%d attempts=%d escape_retry=%t truncated_error=%t deadline=%t ok=%t",
+				measurement.client.measurementPurpose, measurement.client.cfg.Model, time.Since(start).Milliseconds(),
+				measurement.attempts, measurement.escapeRetry, errors.Is(result, ErrTruncated),
+				errors.Is(ctx.Err(), context.DeadlineExceeded), result == nil)
+		}
+	}()
 	req.System = prompts.RenderJSONOnly(req.System)
 	if req.MaxTokens <= 0 {
 		req.MaxTokens = 1024
@@ -1123,7 +1145,7 @@ func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 		}
 		obj, err := FirstObject(r.Text)
 		if err == nil {
-			return unmarshalReply([]byte(obj), out)
+			return unmarshalReplyMeasured([]byte(obj), out, &measurement.escapeRetry)
 		}
 		if !r.Truncated {
 			return err
@@ -1194,13 +1216,22 @@ func FirstObject(s string) (string, error) {
 // only when the object does not parse as it is, so valid JSON is never touched; when the repair does not help, the
 // first error stands, as it is the one that says what the model wrote.
 func unmarshalReply(data []byte, out any) error {
+	return unmarshalReplyMeasured(data, out, nil)
+}
+
+func unmarshalReplyMeasured(data []byte, out any, retried *bool) error {
 	err := json.Unmarshal(data, out)
 	var syntax *json.SyntaxError
 	if err == nil || !errors.As(err, &syntax) {
 		return err
 	}
-	if fixed, changed := fixEscapes(data); changed && json.Unmarshal(fixed, out) == nil {
-		return nil
+	if fixed, changed := fixEscapes(data); changed {
+		if retried != nil {
+			*retried = true
+		}
+		if json.Unmarshal(fixed, out) == nil {
+			return nil
+		}
 	}
 	return err
 }

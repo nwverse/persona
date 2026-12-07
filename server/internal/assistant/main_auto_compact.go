@@ -663,11 +663,15 @@ func (s *Service) mainAutoCompactTurnSettled(ctx context.Context, machine, sid s
 	st.lastAttemptRev = sess.Rev
 	st.lastAttemptSeq = st.lastProbedSeq
 	st.lastAttemptTokens = effectiveMainContextTokens(st, sess)
+	contextTokens := st.lastAttemptTokens
+	contextWindow := effectiveMainContextWindow(st, sess)
 	b.mu.Unlock()
 
 	cctx, cancel := context.WithTimeout(ctx, b.callTimeoutPeriod())
 	err := s.call(cctx, machine, DeviceAssistantCompact, map[string]any{"session_id": sid, "compact_origin": "auto"}, nil)
 	cancel()
+	s.logf("assistant_compact_measure context_tokens=%d context_window=%d threshold_tokens=%d accepted=%t",
+		contextTokens, contextWindow, mainAutoCompactTokenThreshold(cfg, contextWindow), err == nil)
 
 	b.mu.Lock()
 	doneAt := b.clock()

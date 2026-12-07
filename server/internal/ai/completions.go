@@ -55,7 +55,7 @@ func (c *Client) chatCompletions(ctx context.Context, hc *http.Client, key strin
 		req.Header.Set("accept", "text/event-stream")
 		req.Header.Set("authorization", "Bearer "+key)
 		c.setGatewayHeaders(ctx, req, r)
-		resp, err := hc.Do(req)
+		resp, err := c.doMeasured(hc, req, body, true)
 		if err != nil {
 			return Reply{}, false, fmt.Errorf("ai: %w", err)
 		}

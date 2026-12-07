@@ -89,12 +89,17 @@ func (s *Service) routeAgent(ctx context.Context, machine, cwd, prompt string) a
 	}
 	var a agentRouteAnswer
 	mctx, cancel := context.WithTimeout(ctx, routeTimeout)
+	start := time.Now()
 	err := s.askRouteModel(mctx, prompts.RenderRouteAgent(), prompts.RenderRouteInput(in), &a)
+	deadline := errors.Is(mctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 	cancel()
 	if err != nil {
 		s.logf("route agent on %s: %v (Persona)", machine, err)
 	}
-	return decideAgentRoute(main, leaders, slugs, a, err)
+	route := decideAgentRoute(main, leaders, slugs, a, err)
+	s.logf("assistant_route_measure purpose=assistant.route elapsed_ms=%d deadline=%t fallback=%t",
+		time.Since(start).Milliseconds(), deadline, route.By == agentRouteDefault)
+	return route
 }
 
 // putAgentUnder puts agent sid on machine mid under conversation lead (the main conversation or a current leader; ""

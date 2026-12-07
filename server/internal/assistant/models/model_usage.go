@@ -48,7 +48,7 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 			s.purposeHealth.ReleaseProbe(healthKey, probeToken)
 		})
 	}
-	return client.WithCallResult(func(reply ai.Reply, err error, shortBudget bool) {
+	return client.WithMeasurementPurpose(purpose).WithCallResult(func(reply ai.Reply, err error, shortBudget bool) {
 		u := reply.Usage
 		var cliQuota *ModelQuotaError
 		var cliRateLimit *modelRateLimitError
