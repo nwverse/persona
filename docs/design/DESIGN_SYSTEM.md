@@ -759,6 +759,13 @@ on-demand model panel, not the everyday Assistant home (#6887).
   thumbnails between the work line and the answer, `box64` tall in a strip that scrolls sideways, one alone `box80`, each
   as wide as its picture (¾ to 1.6 of its height), with a small mark for a screenshot or a web page and nothing written
   around them; a tap opens the viewer on the turn's images. Android draws it on Glass (`ViewedImagesRow`, #4339 C9).
+- Files an answer names that are there on the computer (#25541; web `ReplyFileList` in `views/chat/FileCards.tsx`): the
+  same rule on every client. Pictures are thumbnails in a row that wraps, the composer's picture tiles (web 52 px
+  `AttachmentTray`, control radius, inset `line` ring); a tap opens what the picture's card opened, and a picture whose
+  thumbnail does not load is a card again. Every other file (documents, videos, sounds, the rest) keeps its card, but
+  two or more of them fold under one "N files" row that opens them in place, a header that names what it holds
+  (3.10.1: web `DisclosureHeader`, the shared chevron turning down once open); one alone shows its card.
+  No name under a thumbnail: it is on hover, on a long press and in the viewer.
 - Pictures in replies (#9474; web #9475, Android #9476; iOS `ReplyPictureRun`, rules in PersonaKit `ReplyImages` and
   `ReplyImageLayout`, tokens `Theme.Size.replyPicture` / `replyPictures` / `replyPictureFailed`): a web picture on a
   line of its own, however it sits in its paragraph, is a block picture; block pictures with only line breaks or blank
@@ -1642,7 +1649,7 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
 - Platforms: web phone shell matches (drawer plus top-bar switch); Android `HomeNavigation` has a 36 dp segment height versus Apple's 44 (DS-18).
 - Web list and detail in one column (the Inbox on a narrow page, web usability audit item 74; `docs/web/web.md` "Pages", **Inbox**): where an opened item takes its list's place, the keyboard goes with it. Opening a row by keyboard puts the focus on the item's title, a heading with `tabIndex=-1` that shows the accent focus ring (the item's pane while it loads), so a screen reader names the item. **Esc** goes back to the list as ‹ does, except over a dialog or a menu, inside a text field, and where the list is beside the item. Back on the list the focus returns to the row the item was opened from; when that row has moved (the item marked done from its own header), it goes to the row now in its place, and the list does not scroll after the item. A wide page, with the list beside the item, leaves the focus where it is both ways. Why a rule: the list's row is hidden with its list, so without it the focus fell to the page's body each way; another list-and-detail page that folds to one column (the To-dos) follows the same rule.
 - Android home selection (#5638): choosing **Agents from Assistant** opens its list root, even when a session, request or terminal was open there before. Keep the existing root and list state, and keep Assistant's current conversation. A task/session entry or notification/session link still opens its requested detail directly; Back from an Agent opened in Assistant returns to the originating page. Re-tapping an already selected Glass segment still opens its menu. This separates a primary-destination choice from targeted detail navigation without a setting or new component.
-- Web assistant identity appears in navigation whenever the hub supplies a displayable current assistant, including with one installed assistant. The desktop sidebar and phone drawer head show the current assistant's name, first-character avatar with its status dot, and status/computer line, and open the roster menu. Web remembers the last header id and name per hub, including the default assistant's, for display only: a reload or transient roster-read failure keeps that identity instead of flashing the product header, while a genuinely unsupported roster route (404) clears it and returns to the product header. An empty roster or no displayable current identity also restores AppMark, Persona, connection/computer status and the original Appearance/other-hubs/Settings/Disconnect menu. `ASSISTANT_MENU_WIDTH` in `web/src/ui/menu-model.ts` is 264 px for the assistant menu and 220 px for the product menu. Android keeps the assistant's name, avatar, status and sidebar switcher with one installed assistant, without a Default tag. With one installed assistant and a roster, Settings' first group keeps "<name>'s settings" and **Switch**, and Settings › Assistants still provides New assistant. Web conversation titles and message identity still follow `multiManager`: with one assistant or no roster they keep their existing product/session titles and messages add no roster identity. Showing this identity does not enable filtering, badges, extra requests, manager headers/query parameters or `needs_you` reads; those remain under `multiManager`. The user's chosen Persona look stays unchanged.
+- Web assistant identity appears in navigation whenever the hub supplies a displayable current assistant, including with one installed assistant. The desktop sidebar and phone drawer head show the current assistant's name, first-character avatar with its status dot, and status/computer line, and open the roster menu. Web remembers the last header id and name per hub, including the default assistant's, for display only: a reload or transient roster-read failure keeps that identity instead of flashing the product header, while a genuinely unsupported roster route (404) clears it and returns to the product header. An empty roster or no displayable current identity also restores AppMark, Persona, connection/computer status and the original Appearance/other-hubs/Settings/Disconnect menu. `ASSISTANT_MENU_WIDTH` in `web/src/ui/menu-model.ts` is 264 px for the assistant menu and 220 px for the product menu. Android keeps the assistant's name, avatar, status and sidebar switcher with one installed assistant, without a Default tag. With one installed assistant and a roster, Settings' first group keeps "<name>'s settings" and **Switch**, and Settings › Assistants still provides New assistant. Web conversation titles and message identity still follow `multiManager`: with one assistant or no roster they keep their existing product/session titles and messages add no roster identity. Showing this identity does not enable filtering, extra requests, manager headers/query parameters or `needs_you` reads, which follow `multiManager`. Web switcher badges require more than one visible assistant. The user's chosen Persona look stays unchanged.
 - Assistant switcher (Android: one or more installed assistants; web: a displayable current assistant identity, fresh or cached): the head of the sidebar is the current assistant (avatar, name, status line, a chevron) and opens the roster: installed assistants as a single-choice list (the default tagged only when more than one assistant is installed, the current one checked, a count on the others, an offline one's whole row faded to 55% and still selectable), the ones still installing, then New assistant and Manage assistants… (`docs/assistant/managers.md`, "The current assistant"). Web: `web/src/views/AssistantSwitcher.tsx`, a `Menu` whose rows take a lead mark, a tag, a count (with the words a screen reader says for it, `badgeLabel`) and a faded state (`dim`); the row's earlier entries (appearance's three rows under a heading, other hubs, Settings, Disconnect) follow under a divider. With one installed assistant, web shows the same head and a one-row roster with no Default tag; New assistant and Manage assistants… remain in the menu, so creation is not confined to Settings. The menu scrolls, and no submenu opens over its last rows, so every row stays reachable at 200% zoom and the largest text size. Settings' first group ("<name>'s settings") titles itself with the same avatar and name, and its **Switch**, a text button at the title's end, opens the same rows (web: `AssistantSwitchButton`, `views/settings/SettingsGroups.tsx`); the rows of that group read and write the current assistant only. Why a new pattern: the assistant is a scope for the whole app, not a page, so it sits above the pages rather than in the assistant page's top bar where the segmented switcher was. Android: `AssistantSwitcher` opens the roster in `JMenu` (its content slot holds the rows above New assistant and Manage assistants…), as wide as the sidebar and over its rows, closed by a tap outside, scrolled when it does not fit.
 - Apple keeps the persona name, circular avatar, sidebar identity/status footer, personalized composer prompt and voice attribution with one assistant or a legacy roster. Once a roster is known (read in this run, or kept from the last launch) and the current assistant can be shown, the switcher appears with one installed assistant too: a one-assistant roster has no Default chip, and New Assistant and Manage Assistants… remain below it. Without a roster, the sidebar keeps the persona's name as its title. Settings independently titles its first group **<name>'s Settings** and shows **Switch** whenever the hub answers a roster, including with one installed assistant; Switch reuses the sidebar's popover/list rather than implementing a second switcher, and the single-assistant list keeps its Default chip hidden. A legacy hub without a roster keeps the neutral **Current Assistant's Settings** heading and no Switch. #4689 withdrew the Apple identity-hiding change in #3975 at the user's request; #5616 shows the switcher with one assistant on every client.
 
@@ -2426,12 +2433,12 @@ A caption explains that only the current assistant's settings are shown. Device 
 
 Settings home shows only its core rows, at most ten, from one registry (#13395; `SettingsCatalog` in
 `apple/Persona/Views/Settings/SettingsNavigation.swift`, its `core` and `advanced` lists): on iOS, Models, Assistant Profile,
-Integrations (#18024, #23381; replacing the four legacy domain rows on home while keeping Channels, Connectors, Inbox Sources
-and Extensions under Advanced, Settings search and legacy fallback) and Machines for the current assistant; Notifications and
-About for This Device; Hub Connection for Hub. One **Advanced** row after them opens Settings › Advanced, every other row under
-the same three scopes, in the order the home had them: Channels, Connectors, Inbox Sources, Extensions (on iOS), Knowledge
-Selection, Meetings and Agent; Appearance & Display, Language & Dictation, Live Screen, Translation, Storage, Health, Alarms
-and Timers and This iPhone; Hub Version, Assistants, Avatar and Devices & Pairing. While a
+Integrations (#18024, #23381, #25449) and Machines for the current assistant; Notifications and About for This Device;
+Hub Connection for Hub. In Settings v2, Integrations opens the same page in one tap. Settings search sends queries for Channels,
+Connectors, Inbox Sources and Extensions to Integrations, whose fallback links to the individual domain pages on older hubs.
+One **Advanced** row after the home rows opens Settings › Advanced, with other rows under the same three scopes in the order
+the home had them: Knowledge Selection, Meetings and Agent; Appearance & Display, Language & Dictation, Live Screen, Translation,
+Storage, Health, Alarms and Timers and This iPhone; Hub Version, Assistants, Avatar and Devices & Pairing. While a
 hub update is out or under way, the Advanced row's value says so, as the Hub Version row under it does. Each row has one home: a
 new row goes into one of the registry's two lists, never into the page, and `SettingsRegistryTests` fails on a home row outside
 the registry and on more than ten core rows. A row keeps its accessibility identifier wherever it moves.
@@ -4125,57 +4132,62 @@ a page's title is "Ownership line (#15017)" below. What the iPhone and iPad do o
   whose extension id starts with "-" (Dashboards' watch or stored-root cards, `g_…`, which the hub lists only to the web's Overview) is
   never asked for or drawn there.
 
-## A card pinned to the top of a conversation (#23000)
+## The progress summary: a Summary entry in the capsule row (#23000, #25535)
 
 The progress summary ("While you were away", `docs/assistant/owner-utterances.md` "Progress") is a live card the hub
-pins to the top of the main chat (`AssistantView.pin`, `docs/assistant/assistant-views.md`). The owner chose this
-layout: a summary that lands at the bottom of a chat as a full card takes a whole screen and scrolls away with the
-conversation, while what it summarizes stays relevant until the next one. Its look is the owner's choice of three
-(option B, 12-05): a card of four numbers read at a glance, which opens in place.
+keeps current and marks pinned (`AssistantView.pin`, `docs/assistant/assistant-views.md`). What it summarizes stays
+relevant until the next one, so it is never only a card that scrolls away. The owner first chose a card pinned to the
+top of the main chat (option B, 12-05). They then chose to fold it into the capsule row instead (option A, 12-08: "it
+takes room and looks out of place"). Web follows A since #25535, the iPhone since #25581.
 
-- **Where**: under the conversation's top bar, in the slot row the conversation topics bar uses (web), under the top bar
-  and a space's categories (iPhone, the categories' pattern: the conversation leaves the card's height free under it,
-  folded or open, on the page's own color with a short fade under it, as the top bar's fog). At most one, the newest
-  pinned card; a newer one replaces it and arrives folded.
-- **Folded** (the default): a card in the assistant's bubble gray (iPhone `Theme.ChatBox.persona`) with the cards'
-  radius (`Theme.Radius.card`), inset by the page margin. Left, the card's title (semibold) and under it the card's
-  status (the text of its leading section keyed `status`, small, secondary), in a column `Theme.Size.pinnedCardLead`
-  wide (two lines for a long title); right, its counts (`View.counts`, at most four), each a large semibold tabular
-  number in its named color over its short label, evenly spaced; then a chevron. The counts and their words are the
-  hub's: the progress card counts Your call (blue), No reply (orange), Done (green) and To sort (purple), never In
-  progress (it asks nothing of the owner, and the chips over the composer count it by another rule, #23240). The whole
-  row is one button.
-- **Open**: the card grows in place under its count row, which stays on top as the index; nothing is drawn over the
-  conversation (no dim, no shadow, no line, no fade over the card): the conversation leaves the card's new height free,
-  so its newest message stays over the composer. The card takes at most `pinnedCardShare` of the page under the top bar
-  (iPhone `Theme.Size.pinnedCardShare`, web `max-h-[60vh]`) and its height ends between two of its rows (iPhone
-  `pinnedCardBreak()`; web `data-pinned-break` under each block, measured by `offsetTop`), so none is cut in half; past that it scrolls inside, with a thin scroll indicator that flashes
-  as it opens. On the iPhone that scroll comes to rest with a whole section title or row under the count row, at the
-  card's end too (`pinnedCardScrollStops`: a block's or a row's end, blank room under the end where it needs it); the
-  web the same once a hand scrolls it (`[data-pinned-scroll]` snapping to a section's or a row's start, `endRoom`).
-  The open height also leaves the conversation its newest turn whole above the composer (web `leaveRoom`: at most
-  60vh, less what the conversation lacks for that turn, never under half of 60vh), and while the card is drawn the
-  conversation under it shows nothing drawn in part at its top: once it rests, what crosses its top edge (a line, a
-  card's ground, an icon) is hidden down to the gap under it (web `coverFrom`, `--pinned-cover`); while it scrolls,
-  the edge fades (24 px, clear for its first 8 px). Drawn by the shared card renderer with its pages and actions, it leaves out on its first page the title
-  and the status section, and its own card frame. Inside the pinned card only: a section's title takes its icon's
-  named color (gray reads as the secondary ink; the darker text hues, so it holds its contrast on the gray), rows are a
-  size smaller (`Theme.Font.secondary` over `caption`), a row's badge leads its second line as words in its color
-  before a " · " (Stuck in `Theme.cautionText`), or, without one, its title as a tag on a 14% wash of its color (New
-  task in purple), and a button is a large tinted capsule the card's width (Review and confirm). The count row or the
-  chevron folds it.
-- **The transcript** leaves a pinned card out wherever the page draws it; anywhere else (an embedded chat, a client
-  without it) the card stays where it was shown, which is also how an older hub's cards look.
-- **Tokens and components**: iPhone `Theme.ChatBox.persona`, `Theme.Radius.card`, `Theme.Space.page`,
-  `Theme.Size.pinnedCardLead` and `pinnedCardShare`, `Theme.Font.secondaryStrong` and `label` (title and status),
-  `title` (numbers), `sectionHeader`, `secondary`, `caption`, `Theme.Hue` through `pinnedInk`, `Theme.Icon.expand` /
-  `collapse`, `Theme.Motion.standard`, the button a capsule of `Theme.accentTint` with the accent's words (the system's
-  bordered style draws a gray fill there, not the tint). Web (`views/extensions/pinned-look.ts`, a
-  context the renderer reads only inside the pinned card): `bg-neutral-bubble`, `rounded-card`, `text-meta` /
-  `text-label`, `text-xl` numbers, `pinnedInk` (the named `--hue-*` mixed 70% toward `--ink`, so words hold 4.5:1 on the
-  gray), the button the accent's words on a 14% accent wash over `--surface`. Accessibility: the count row is one button named
-  for the card, with the status and each count ("1 Your call") as its value (iPhone) or in its name (web), and a hint /
-  `aria-expanded` saying whether it opens or folds; the conversation stays in reach while the card is open.
+**Web (#25535)**
+- **The entry**: the capsule row above the composer (`DOCK_CAPSULE`, `views/assistant/Tasks.tsx`) ends with
+  **Summary** (zh-Hans 汇总, ja まとめ) while the conversation has a pinned card. It is last, so the row's places never
+  move for it. Its mark is a purple dot (`--hue-purple`) and its number is the card's `View.entry_count`. That number is
+  what only the summary lists for the owner's own hand: No reply plus To sort, counted by the hub. Decisions are counted
+  under Needs you and done work under the finished entries. An entry with no number is quiet (grey), as the other
+  entries are at 0, and still opens. While the hub says the card still needs the owner's look (`View.needs_look`), the
+  entry has a 1.5 px purple inset ring and a small accent dot after its number, named "New" for screen readers. Opening
+  it sends the card action `opened` (only while new; a 409 or 400 changes nothing). The hub then draws the card again
+  without the mark, on every device. Nothing breathes: only Needs you does.
+- **The tray**: it opens upward like the other entries, in the same frame (`views/assistant/AssistantTrayContents.tsx`).
+  The header is the card's own title ("While you were away" / "Progress on everything") · the entry's number, and ×.
+  There is no All tasks: the rows open their tasks and chats themselves. Then comes the card's status line (its leading
+  `status` section: "Updated 09:12", "No new progress.") in `text-label` secondary. Then the card itself, drawn by the
+  shared renderer in the pinned look with its pages and actions (Review and confirm opens its confirm page in place),
+  leaving out its title and status. It scrolls inside the tray, which the dock caps (`DOCK_MAX`).
+- **The transcript**: where the hub posted the current summary, one line (`data-summary-line`, `bg-neutral-bubble`,
+  `rounded-card`) opens the same tray. It shows the accent dot while new, the title (`text-meta` semibold), and the
+  hub's counts (at most four, each a semibold number in `pinnedInk` of its color before its label, wrapping on a narrow
+  screen), then a chevron. The card's rows are not drawn there. Older summaries the hub replaced are cards that say so.
+  Asking for progress or coming back after being away therefore shows the line as the newest thing in the chat. The
+  tray never opens by itself.
+- **The pinned look** (`views/extensions/pinned-look.ts`, a context the renderer reads only for this card): a section's
+  title takes its icon's named color (`pinnedInk`: the named `--hue-*` mixed 70% toward `--ink`, so words hold 4.5:1),
+  rows are a size smaller, a row's badge leads its second line as words in its color (Stuck in the caution text), or
+  without one its title as a tag on a 14% wash of its color (New task in purple), and a button is the accent's words on a
+  14% accent wash the card's width (Review and confirm).
+
+**iPhone (#25581)**: the same entry, tray and line (`ActionTray.summary` in `AssistantActionBar.swift`,
+`SummaryCard.swift`); nothing is pinned under the top bar any more.
+- **The entry** is the capsule row's last, after Wrap Up (the computer's pill, not an entry, may follow it). It is a plain
+  `DockCapsule` led by a `Theme.Hue.purple` dot (`Theme.Size.dot`), grey (`Theme.Hue.gray`) with no number, then
+  Summary and `View.entry_count`. While `View.needs_look` holds, a `Theme.Hue.purple` ring (`Theme.Size.lineMedium`)
+  inside the capsule and a `Theme.accent` dot (`Theme.Size.dotXS`) after the number; VoiceOver's value is "New".
+  Opening it from the entry or the transcript's line sends `opened` (`SummaryCard.opened`) only while new.
+- **The tray** is the other trays' frame: the header is the card's title · `entry_count` and ×, with no All Tasks and no
+  Finished link. Under it, the status line (`Theme.Font.label`, monospaced digits, secondary), then the card in the
+  pinned look (`assistantCardPinned`: no title, status or frame of its own; buttons through `pinnedCardButton()`),
+  scrolling inside the tray past `Theme.Size.box380`.
+- **The transcript's line** (`SummaryLine`) is one button on `Theme.ChatBox.persona`, `Theme.Radius.card`: the accent
+  dot while new, the title (`Theme.Font.secondaryStrong`), the counts in a `FlowLayoutRow` (each number in
+  `Theme.Font.labelStrong` and `pinnedInk`, its label in `label` secondary) and `Theme.Icon.disclosure`. It asks the
+  conversation's bar for the tray (`TasksStore.trayRequest`); the tray never opens by itself. VoiceOver reads
+  "Open “title”", each count and "New".
+
+Anywhere a client draws no entry (an embedded chat, a client without it), the card stays where it was shown, which is
+also how an older hub's cards look. Accessibility (web): the entry and the line are buttons named for the summary, the
+line's name listing each count ("1 No reply") and "New"; the entry has `aria-expanded` and controls the tray.
 
 ## Presenting a weekly review (#19125)
 
