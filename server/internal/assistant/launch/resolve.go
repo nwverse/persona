@@ -874,7 +874,7 @@ func resolveRuntimeChannel(
 		rtDecl, chDecl, blockFail := validatePairOnMachine(machine, rtName, chName, merged.model.val, finalCap, facts)
 		if blockFail == nil {
 			if launcherForPair(machine, rtDecl, chDecl, merged.launcher, finalCap, facts).blocksReadonly() {
-				if !isPinnedSource(merged.launcher.src) && !isPinnedSource(merged.channel.src) {
+				if !isExplicitSource(merged.launcher.src) && !isExplicitSource(merged.channel.src) {
 					req := pairRequest{runtime: opt.Some(rtName), model: merged.model.val, capability: finalCap}
 					if fbRT, fbCH, fbNotice, ok := selectBestPair(machine, req, facts); ok {
 						n := ResolutionNotice{kind: NoticeKindPairSwitchedReadonly(), skippedRuntime: opt.Some(rtName), skippedChannel: opt.Some(chName)}
