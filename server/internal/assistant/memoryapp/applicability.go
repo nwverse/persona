@@ -103,7 +103,7 @@ func whereOf(in *wire.MemoryWhere) (*proto.AssistantEntryWhere, bool) {
 			if !kind.Valid() || !entryIDPattern.MatchString(p.ID) || utf8.RuneCountInString(p.Name) > placeNameMost {
 				return nil, false
 			}
-			*set.dst = append(*set.dst, proto.AssistantEntryPlace{Kind: kind, ID: p.ID, Name: p.Name})
+			*set.dst = append(*set.dst, proto.AssistantEntryPlace{Kind: kind, ID: proto.AssistantEntryPlaceID(p.ID), Name: p.Name})
 		}
 	}
 	return out, true

@@ -195,12 +195,16 @@ func (k AssistantEntryPlaceKind) Valid() bool {
 	return false
 }
 
+// AssistantEntryPlaceID names one place on the applicability line (a system,
+// space slug, project/workspace or task id). Opaque: never parsed.
+type AssistantEntryPlaceID string
+
 // AssistantEntryPlace is one place on the applicability line. ID is the stable
 // slug or id the assembly compares against the conversation's facts; Name is the
 // human-readable name rendered with the entry.
 type AssistantEntryPlace struct {
 	Kind AssistantEntryPlaceKind `json:"kind"`
-	ID   string                  `json:"id"`
+	ID   AssistantEntryPlaceID   `json:"id"`
 	Name string                  `json:"name,omitempty"`
 }
 
