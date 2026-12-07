@@ -161,6 +161,35 @@ test('Background command stall timing respects background_waiting and freezes sh
   assert.deepEqual(homeTerminal.resolveBackgroundStallQuiet(0, 10_000), { key: 'bg_stall_quiet_min', value: 1 });
   assert.deepEqual(homeTerminal.resolveBackgroundStallQuiet(0, 120 * 60_000), { key: 'bg_stall_quiet_hr', value: 2 });
   assert.deepEqual(homeTerminal.resolveBackgroundStallQuiet(0, 3 * 24 * 60 * 60_000), { key: 'bg_stall_quiet_days', value: 3 });
+
+  // Session payload uses `background` (session_wire.go) and suppresses started_at elapsed when stalled.
+  const startedIso = '2026-12-07T09:59:15Z';
+  const nowMs = Date.parse('2026-12-07T10:00:00Z');
+  const activeBg = homeTerminal.resolveBackgroundStallPresentation({
+    background_working: true,
+    background: [{ id: 't1', kind: 'shell', started_at: startedIso }]
+  }, nowMs);
+  assert.equal(activeBg.stalled, false);
+  assert.equal(activeBg.activeElapsed, '45 s');
+
+  const stalledBg = homeTerminal.resolveBackgroundStallPresentation({
+    background_working: true,
+    background_stalled_since: '2026-12-07T09:58:00Z',
+    background_waiting: false,
+    background: [{ id: 't1', kind: 'shell', started_at: startedIso }]
+  }, nowMs);
+  assert.equal(stalledBg.stalled, true);
+  assert.equal(stalledBg.activeElapsed, '');
+  assert.deepEqual(stalledBg.quiet, { key: 'bg_stall_quiet_min', value: 2 });
+
+  const waitingClearsStall = homeTerminal.resolveBackgroundStallPresentation({
+    background_working: true,
+    background_stalled_since: '2026-12-07T09:58:00Z',
+    background_waiting: true,
+    background: [{ id: 't1', kind: 'monitor', started_at: startedIso }]
+  }, nowMs);
+  assert.equal(waitingClearsStall.stalled, false);
+  assert.equal(waitingClearsStall.activeElapsed, '45 s');
 });
 
 // ============================================================================
@@ -438,6 +467,7 @@ test('WebPublish validates publishing origin, permanent deletion, and Hub web-de
   // Hub Web-Dev Update Source Picker (#25464 / #25503)
   const devStatus = {
     version: 'web-dev-abc123',
+    channel: 'release',
     source: 'release',
     development: {
       configured: false,
@@ -465,7 +495,17 @@ test('WebPublish validates publishing origin, permanent deletion, and Hub web-de
   assert.deepEqual(webPublish.buildHubCheckPayload('web-dev'), { preview: true });
   assert.equal(webPublish.parseHubDevelopmentProgress(devStatus)?.percent, 55);
   assert.equal(webPublish.canShowHubUpdateSourcePicker(devStatus), true);
-  assert.equal(webPublish.canShowHubUpdateSourcePicker({ source: 'release', channel: 'release' }), false);
+  assert.equal(webPublish.canShowHubUpdateSourcePicker({ version: '0.6.2', channel: 'release', source: 'beta' }), true);
+  assert.equal(webPublish.canShowHubUpdateSourcePicker({ version: '0.6.0', channel: 'release' }), false);
+  assert.equal(
+    webPublish.canShowHubUpdateSourcePicker({
+      version: '1.0.0',
+      channel: 'docker',
+      source: 'release',
+      development: { configured: false, why: 'docker' }
+    }),
+    false
+  );
 
   assert.equal(webPublish.webPublishLifetimeDays('1d'), 1);
   assert.equal(webPublish.webPublishLifetimeDays('7d'), 7);
@@ -475,8 +515,14 @@ test('WebPublish validates publishing origin, permanent deletion, and Hub web-de
   const wireArt = webPublish.parseWebPublishArtifact({ artifact_id: 'art-w', auto_update_enabled: true, view_count: 42 });
   assert.equal(wireArt.autoUpdate, true);
   assert.equal(wireArt.views, 42);
-  const wireDraft = webPublish.parseWebPublishDraft({ draft_id: 'dr-1', fallback_reason: 'strict_port_blocked' });
+  const wireDraft = webPublish.parseWebPublishDraft({ draft_id: 'dr-1', fallback_reason: 'strict_port_blocked', allow_auto_update_opt_in: false });
   assert.deepEqual(wireDraft.fallbackReasons, ['strict_port_blocked']);
+  assert.equal(wireDraft.allowAutoUpdateOptIn, false);
+  assert.equal(webPublish.parseWebPublishDraft({ draft_id: 'dr-2' }).allowAutoUpdateOptIn, false);
+  assert.equal(webPublish.parseWebPublishDraft({ draft_id: 'dr-3', allow_auto_update_opt_in: true }).allowAutoUpdateOptIn, true);
+  const webPublishSrc = readEts('components/WebPublishPage.ets');
+  assert.match(webPublishSrc, /if\s*\(this\.activeDraft\.allowAutoUpdateOptIn\)/);
+  assert.match(webPublishSrc, /draft\.allowAutoUpdateOptIn\s*&&\s*this\.draftAutoUpdate/);
   const wireVer = webPublish.parseWebPublishVersion({ version: 2, by_kind: 'agent_auto' });
   assert.equal(wireVer.kind, 'agent_auto');
   assert.equal(

@@ -614,3 +614,53 @@ export function resolveBackgroundStallQuiet(stalledSinceMs: number, nowMs: numbe
   if (minutes < 2880) return { key: 'bg_stall_quiet_hr', value: Math.floor(minutes / 60) };
   return { key: 'bg_stall_quiet_days', value: Math.floor(minutes / 1440) };
 }
+
+export interface BackgroundStallPresentation {
+  readonly stalled: boolean;
+  readonly quiet: BackgroundStallQuietText | undefined;
+  readonly activeElapsed: string;
+}
+
+export function extractBackgroundTaskRows(sessionData: Record<string, Object>): Record<string, Object>[] {
+  const raw = sessionData['background'];
+  const list = Array.isArray(raw) && raw.length > 0 ? raw : asArray(sessionData['background_tasks']);
+  const out: Record<string, Object>[] = [];
+  for (const item of list) {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      out.push(item as Record<string, Object>);
+    }
+  }
+  return out;
+}
+
+export function resolveBackgroundStallPresentation(
+  sessionData: Record<string, Object>,
+  nowMs: number = Date.now()
+): BackgroundStallPresentation {
+  const stallMs = resolveBackgroundCommandStallSinceMs(sessionData);
+  const bgWorking = sessionData['background_working'] === true;
+  const tasks = extractBackgroundTaskRows(sessionData);
+  const hasStalledTask = stallMs > 0 && tasks.some((t: Record<string, Object>) =>
+    isBackgroundTaskStalled(readText(t, 'kind'), stallMs)
+  );
+  if (stallMs > 0 && (bgWorking || hasStalledTask)) {
+    return {
+      stalled: true,
+      quiet: resolveBackgroundStallQuiet(stallMs, nowMs),
+      activeElapsed: ''
+    };
+  }
+  const activeTask = tasks.find((t: Record<string, Object>) => {
+    const startedMs = parseMeaningfulTimestampMs(readText(t, 'started_at'));
+    return startedMs > 0 && !isBackgroundTaskStalled(readText(t, 'kind'), stallMs);
+  });
+  if (activeTask) {
+    const startedMs = parseMeaningfulTimestampMs(readText(activeTask, 'started_at'));
+    return {
+      stalled: false,
+      quiet: undefined,
+      activeElapsed: formatBackgroundCommandElapsed(startedMs, nowMs)
+    };
+  }
+  return { stalled: false, quiet: undefined, activeElapsed: '' };
+}

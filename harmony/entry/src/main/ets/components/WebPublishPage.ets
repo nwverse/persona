@@ -165,7 +165,10 @@ export struct WebPublishPage {
     try {
       const raw = await this.model.repo().call('/api/v1/artifact-drafts/' + encodeURIComponent(draft.id));
       const next = parseWebPublishDraft(Wire.object(raw, 'draft'), Wire.text(raw, 'preview_url'));
-      if (next.id) this.activeDraft = next;
+      if (next.id) {
+        this.activeDraft = next;
+        if (!next.allowAutoUpdateOptIn) this.draftAutoUpdate = false;
+      }
     } catch (_) {
       // Keep summary row if detail refresh is unavailable.
     }
@@ -179,7 +182,7 @@ export struct WebPublishPage {
     try {
       const body = Wire.payload(
         ['expected_revision', 'content_sha256', 'confirmed', 'expires_in_days', 'auto_update'],
-        [draft.revision, draft.contentSha256, true, webPublishLifetimeDays(this.draftLifetime), this.draftAutoUpdate]
+        [draft.revision, draft.contentSha256, true, webPublishLifetimeDays(this.draftLifetime), draft.allowAutoUpdateOptIn && this.draftAutoUpdate]
       );
       await this.model.repo().call(
         '/api/v1/artifact-drafts/' + encodeURIComponent(draft.id) + '/publish',
@@ -603,12 +606,14 @@ export struct WebPublishPage {
                     .id('web_publish.draft.life.' + lt)
                 }, (lt: string) => lt)
               }.width('100%')
-              Row({ space: Tokens.spaceS }) {
-                Text(tr('web_publish_auto_update_optin')).layoutWeight(1).fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink)
-                Toggle({ type: ToggleType.Switch, isOn: this.draftAutoUpdate })
-                  .onChange((v: boolean) => { this.draftAutoUpdate = v; })
-                  .id('web_publish.draft.auto_update')
-              }.width('100%').constraintSize({ minHeight: Tokens.touch })
+              if (this.activeDraft.allowAutoUpdateOptIn) {
+                Row({ space: Tokens.spaceS }) {
+                  Text(tr('web_publish_auto_update_optin')).layoutWeight(1).fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink)
+                  Toggle({ type: ToggleType.Switch, isOn: this.draftAutoUpdate })
+                    .onChange((v: boolean) => { this.draftAutoUpdate = v; })
+                    .id('web_publish.draft.auto_update')
+                }.width('100%').constraintSize({ minHeight: Tokens.touch })
+              }
               Row({ space: Tokens.spaceS }) {
                 if (this.activeDraft.previewUrl) {
                   Button(tr('preview'), { type: ButtonType.Capsule })

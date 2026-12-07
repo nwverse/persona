@@ -1,12 +1,7 @@
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
-import {
-  formatBackgroundCommandElapsed,
-  isBackgroundTaskStalled,
-  parseMeaningfulTimestampMs,
-  resolveBackgroundCommandStallSinceMs,
-  resolveBackgroundStallQuiet
-} from '../core/HomeTerminal';
+import type { BackgroundStallPresentation } from '../core/HomeTerminal';
+import { resolveBackgroundStallPresentation } from '../core/HomeTerminal';
 import type { TranscriptItem } from '../core/Domain';
 import { i18n } from '@kit.LocalizationKit';
 import { relativeActivityDate } from '../core/PhoneDate';
@@ -78,11 +73,20 @@ export struct PhoneBackgroundActivity {
     if (this.stallTimer !== -1) clearInterval(this.stallTimer);
     this.stallTimer = setInterval(() => {
       if (!this.model.isAppInForeground()) return;
-      if (this.feed.some((entry: Record<string, Object>) =>
-        this.isActiveDispatchStage(entry) &&
-        this.agents(entry).some((ag: TodoWorkspaceAgent) => !!this.dispatchStallText(entry, ag))
-      )) {
-        this.stallTickNow = Date.now();
+      const now = Date.now();
+      let needsSecondTick = false;
+      let needsMinuteTick = false;
+      for (const entry of this.feed) {
+        if (!this.isActiveDispatchStage(entry)) continue;
+        for (const ag of this.agents(entry)) {
+          const pres = this.dispatchStallPresentation(entry, ag);
+          if (!pres) continue;
+          if (!pres.stalled && pres.activeElapsed) needsSecondTick = true;
+          else if (pres.stalled) needsMinuteTick = true;
+        }
+      }
+      if (needsSecondTick || (needsMinuteTick && now - this.stallTickNow >= 60000)) {
+        this.stallTickNow = now;
       }
     }, 1000);
     this.load();
@@ -276,25 +280,22 @@ export struct PhoneBackgroundActivity {
     return stage !== 'done' && stage !== 'cancelled';
   }
 
-  private dispatchStallText(item: Record<string, Object>, agent?: TodoWorkspaceAgent): string {
-    if (!agent || !this.isActiveDispatchStage(item)) return '';
+  private dispatchStallPresentation(item: Record<string, Object>, agent?: TodoWorkspaceAgent): BackgroundStallPresentation | undefined {
+    if (!agent || !this.isActiveDispatchStage(item)) return undefined;
     const row = this.listed(agent);
-    if (!row) return '';
-    const data = row.data();
-    const stallMs = resolveBackgroundCommandStallSinceMs(data);
-    if (stallMs <= 0) return '';
-    const tasks = Wire.rows(data, 'background_tasks');
-    const stalledTask = tasks.find((t: Record<string, Object>) => isBackgroundTaskStalled(Wire.text(t, 'kind'), stallMs));
-    if (!Wire.bool(data, 'background_working') && !stalledTask) return '';
-    const quiet = resolveBackgroundStallQuiet(stallMs, this.stallTickNow);
-    const base = tr(quiet.key).replace('{n}', String(quiet.value));
-    if (stalledTask) {
-      const startedMs = parseMeaningfulTimestampMs(Wire.text(stalledTask, 'started_at'));
-      if (startedMs > 0) {
-        return base + ' · ' + formatBackgroundCommandElapsed(startedMs, stallMs);
-      }
+    if (!row) return undefined;
+    const pres = resolveBackgroundStallPresentation(row.data(), this.stallTickNow);
+    if (!pres.stalled && !pres.activeElapsed) return undefined;
+    return pres;
+  }
+
+  private dispatchStallText(item: Record<string, Object>, agent?: TodoWorkspaceAgent): string {
+    const pres = this.dispatchStallPresentation(item, agent);
+    if (!pres) return '';
+    if (pres.stalled && pres.quiet) {
+      return tr(pres.quiet.key).replace('{n}', String(pres.quiet.value));
     }
-    return base;
+    return pres.activeElapsed;
   }
 
   @Builder disclosure(label: string, key: string, identity: string) {
@@ -353,7 +354,7 @@ export struct PhoneBackgroundActivity {
               .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.working)
+              .fontColor(this.dispatchStallPresentation(item, agent)?.stalled ? Colors.working : Colors.secondary)
               .maxLines(1)
               .id('dispatch.stall.' + Wire.text(item, 'ref'))
           }

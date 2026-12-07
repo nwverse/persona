@@ -81,6 +81,7 @@ export interface WebPublishDraft {
   readonly totalBytes: number;
   readonly networkLevel: WebPublishNetworkLevel;
   readonly allowDownloads: boolean;
+  readonly allowAutoUpdateOptIn: boolean;
   readonly fallbackReasons: readonly string[];
   readonly warnings: readonly WebPublishWarning[];
   readonly targetArtifactId: string;
@@ -252,6 +253,7 @@ export function parseWebPublishDraft(raw: Object | undefined | null, previewUrl:
     totalBytes: bytes,
     networkLevel: parseNetworkLevel(readText(rec, 'network_level')),
     allowDownloads: readBool(rec, 'allow_downloads'),
+    allowAutoUpdateOptIn: readBool(rec, 'allow_auto_update_opt_in'),
     fallbackReasons: reasons,
     warnings,
     targetArtifactId: readText(rec, 'target_artifact_id'),
@@ -501,10 +503,9 @@ export function hubShortCommit(commit: string): string {
 }
 
 export function canShowHubUpdateSourcePicker(raw: Record<string, Object>): boolean {
-  if (parseHubDevelopment(raw) !== undefined) return true;
   const src = readText(raw, 'source').toLowerCase();
   const ch = readText(raw, 'channel').toLowerCase();
-  return src === 'beta' || src === 'web-dev' || ch === 'beta';
+  return !!src && ch === 'release';
 }
 
 export function buildHubUpdateSourcePayload(source: HubUpdateSource): Record<string, Object> {
