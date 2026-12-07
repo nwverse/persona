@@ -125,6 +125,7 @@ go server/internal/assistant/conversationtopics/topicprogress core
 go server/internal/assistant/custody core
 go server/internal/assistant/custody/custodyadapt core
 go server/internal/assistant/dbpools core
+go server/internal/assistant/dbpools/pooltest core
 go server/internal/assistant/decisionformat core
 go server/internal/assistant/devicelist core
 go server/internal/assistant/externalbinding core
@@ -180,6 +181,7 @@ go server/internal/assistant/modeleval core
 go server/internal/assistant/models core
 go server/internal/assistant/navprefs core
 go server/internal/assistant/nodeupdate core
+go server/internal/assistant/outboundonce core
 go server/internal/assistant/overviewdigest core
 go server/internal/assistant/ownercard core
 go server/internal/assistant/ownerwords core
@@ -201,6 +203,7 @@ go server/internal/assistant/readonlycmd core
 go server/internal/assistant/reconcile core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
+go server/internal/assistant/reqbody core
 go server/internal/assistant/requestrole core
 go server/internal/assistant/routinecheck core
 go server/internal/assistant/runtimebusy core
@@ -214,6 +217,7 @@ go server/internal/assistant/screencard core
 go server/internal/assistant/secondopinionadapt core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/sessionauth core
+go server/internal/assistant/sessionspatch core
 go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
 go server/internal/assistant/sharedelegation core
@@ -234,6 +238,7 @@ go server/internal/assistant/task/projection core
 # The Task Kernel HTTP catalog includes reads and commands on the shared ledger.
 go server/internal/assistant/task/routes core
 go server/internal/assistant/task/taskapp core
+go server/internal/assistant/titleguard core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/duegroups core
 go server/internal/assistant/todo/mergetrain core

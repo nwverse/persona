@@ -586,6 +586,14 @@ delivery went (`todo.answer_delivery`, offered by the hub's hello as `todo_answe
 | New hub, new manager | Pending is `unknown`, then `delivered` or `failed` once settled; a refusal is `failed`, the answer kept. A settlement the hub missed while the manager was away is told again when it connects (answers settled in the last day). |
 | Older app | It reads `todo_send_state` as before; `unknown` then a later final state for the same op id. |
 
+Since #25490 the refused round also stays among the owner's asks, its ask (`todo.ask`, the view's `asks`) saying
+`delivery: "blocked"` and the recorded answer as `chosen`, until it is answered again. Both fields are additive.
+
+| Pair | What happens |
+| --- | --- |
+| New manager, older client | The round shows as an ordinary open ask: the same answer sends the recorded one again; any other answer is refused 409 `answer_recorded`, whose message names the recorded answer (#25534), and Don't handle hands that answer to the supervisor. |
+| New client, older manager | No refused round is listed: once refused it leaves the asks, as before. |
+
 ### An activity's summary and the Agent's own words (`activity_summary`, `activity_original`, #24549)
 
 Two optional session fields the manager works out from the node's `activity` line, with words the hub already has in
@@ -670,7 +678,7 @@ pinned card takes it from the one before in the same write (the old card's next 
 
 | Pair | What happens |
 | --- | --- |
-| New client, new manager | The client draws the pinned card under the conversation's top bar and leaves it out of the transcript. |
+| New client, new manager | The web draws the pinned card as the capsule row's Summary entry and one line in the transcript that opens it (#25535); the iPhone draws it under the conversation's top bar and leaves it out of the transcript. |
 | New client, older manager | No card carries `pin`; every card stays where it was shown. |
 | Older client, new manager | The older client ignores the field and draws the card in the transcript, where it was shown, as before. |
 | Any client that does not draw the bar | The card stays in the transcript: that is the fallback, not an error. A `pin` value a client does not know is no pin. |
@@ -696,6 +704,17 @@ column or capability.
 | New client, new manager | The client shows the card as new while `needs_look` is true and sends `opened` when the owner opens it; every device follows the hub's answer. |
 | New client, older manager | No card carries `needs_look`, and an older manager answers `opened` with `400` (not an action the card offers): the client shows nothing as new and ignores that answer. |
 | Older client, new manager | The older client ignores the field and never sends `opened`: the card stays marked for the other devices until one of them opens it or nothing is left on it. |
+
+`entry_count` (#25535) is a new optional field of the card itself (`View.entry_count`, on the card's root only): the one
+number a client that folds the card into an entry shows on it, counted by the hub (the progress card's replies nobody
+answered plus its lines still to sort). It travels inside the stored card like `counts`; no new route, column or
+capability.
+
+| Pair | What happens |
+| --- | --- |
+| New client, new manager | The main chat's Summary entry shows the hub's number. |
+| New client, older manager | No card carries `entry_count`: the entry shows no number, only its mark (and "new" from `needs_look` where the manager has it). |
+| Older client, new manager | The older client ignores the field and keeps drawing the card as it did (pinned, with its counts). |
 
 ### A reply's language (#21695)
 
@@ -915,13 +934,15 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 
 ### Session list patches (#18637)
 
-Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.ManagerFeatures`) announce `session_list_patch_v1`. Only the devices manager reads a node's `sessions.patch`: it rebuilds the whole list and hands it on as the node's `sessions.changed`, so the hub, the assistant and every client get whole lists from any node.
+Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.ManagerFeatures`) announce `session_list_patch_v1`. The devices manager rebuilds a node's `sessions.patch` into the node's `sessions.changed`.
 
 | Pair | Behavior |
 | --- | --- |
 | New manager and new node | When the manager holds the node's last list, the node writes `sessions.patch {base, rows, order?}` (the rows that changed and the ids' order when it changed, `server/internal/node/sessions_sent.go`), else the whole `sessions.changed`. The manager rebuilds the whole list from the raw rows it kept (`server/internal/devices/session_list_patch.go`); a patch that does not apply goes nowhere and the manager sends `sessions.resync` once, after which the node writes its whole list. |
 | New manager and older node | The node does not read `manager_features` for patches and writes whole lists as before; the manager takes them as before and keeps their rows unused. |
 | Older manager and new node | The manager does not announce `session_list_patch_v1`, so the node writes whole `sessions.changed` lists, byte for byte as before, and never `sessions.patch`. |
+
+On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
 
 ## Outbound sender selection and `outbound_send`
 

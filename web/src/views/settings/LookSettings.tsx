@@ -631,7 +631,7 @@ export function TurnLoadingStyleRows() {
   );
 }
 
-/** "Top conversation topics bar": browser-local switch (default on) controlling the top ConversationTopicsBar in chats. */
+/** "Top conversation topics bar": browser-local switch (default off) controlling the top ConversationTopicsBar in chats. */
 export function ConversationTopicsBarRow() {
   const shown = useConversationTopicsBarShown();
   return (

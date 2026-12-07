@@ -10,6 +10,7 @@ import { loadPages } from "../../lib/lazy-page";
 import { addQuote, getQuotes, parseQuotes, sendDraft, setQuotes, splitQuotes, storedQuotes } from "../../lib/drafts";
 import { toast } from "../../ui/atoms";
 import { Composer, type Outgoing } from "./Composer";
+import { CollapsibleComposer } from "./CollapsibleComposer";
 import { onPermissionPicker } from "../../lib/permissions-command";
 import { t } from "../../i18n";
 import { setPublishedImageLimits } from "../../lib/image-limits";
@@ -98,14 +99,18 @@ const pickFile = (file: File) =>
 const trayImages = () => host.querySelectorAll("img").length;
 
 it("puts the queue on a matching surface above the input without an inset or overlap", () => {
-  act(() => root.render(<Composer draftKey="queue-frame" placeholder="" onSend={async () => true} top={<span>Queued messages</span>} />));
+  act(() => root.render(
+    <CollapsibleComposer draftKey="queue-frame" isEmptyWelcome={false} top={<span>Queued messages</span>}>
+      {({ top }) => <Composer draftKey="queue-frame" placeholder="" top={top} />}
+    </CollapsibleComposer>,
+  ));
   const queue = host.querySelector<HTMLElement>("[data-composer-top]")!;
-  const surface = host.querySelector("[data-composer-surface]")!;
+  const surface = host.querySelector('[data-composer-surface="true"]');
   expect(queue.nextElementSibling).toBe(surface);
   expect(queue.style.marginInline).toBe("");
   expect(queue.classList.contains("mb-2")).toBe(true);
   expect(queue.classList.contains("rounded-card")).toBe(true);
-  expect(surface.classList.contains("rounded-card")).toBe(true);
+  expect(surface?.classList.contains("rounded-card")).toBe(true);
 });
 
 describe("inline selection comment images", () => {
@@ -626,6 +631,45 @@ describe("Composer files", () => {
     expect(strip()?.firstElementChild).toBe(tiles()[0]);
     forget();
     expect(strip()).toBeNull();
+  });
+
+  it("stages comments with pictures and files and gives a message quote its own row", async () => {
+    const draftKey = "a";
+    const strip = () => host.querySelector("[data-composer-attachments]")!;
+    const comments = () => host.querySelector<HTMLButtonElement>("[data-comment-chip]")!;
+    const comment = { id: "note", text: "Selected words", comment: { body: "Add this detail" } };
+    renderOn(draftKey);
+    try {
+      act(() => setQuotes(draftKey, [comment]));
+      putImage(draftKey);
+      await pickNotes();
+      await until(() => expect(tiles()).toHaveLength(1));
+      await until(() => expect(comments()).not.toBeNull());
+
+      const quoteSlot = comments().closest("[data-quotes]")?.parentElement;
+      expect(quoteSlot?.parentElement).toBe(strip());
+      expect(quoteSlot?.classList.contains("w-full")).toBe(false);
+      expect(strip().classList.contains("flex-wrap")).toBe(true);
+      expect(strip().querySelector('img[alt="a.png"]')).not.toBeNull();
+      expect(tiles()[0].parentElement).toBe(strip());
+
+      act(() => comments().click());
+      expect(comments().getAttribute("aria-expanded")).toBe("true");
+      act(() => void addQuote(draftKey, { text: "A message quote that needs its own row" }));
+      expect(quoteSlot?.classList.contains("w-full")).toBe(true);
+      expect(comments().getAttribute("aria-expanded")).toBe("true");
+      act(() => strip().querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-quote.remove")}"]`)!.click());
+      expect(quoteSlot?.classList.contains("w-full")).toBe(false);
+      expect(document.activeElement).toBe(box());
+      expect(strip().querySelector('img[alt="a.png"]')).not.toBeNull();
+
+      act(() => strip().querySelector<HTMLButtonElement>(`button[aria-label="${t("ui-attachmenttray.remove", { name: "a.png" })}"]`)!.click());
+      forget();
+      expect(host.querySelector("[data-composer-attachments]")).toBeNull();
+      expect(comments().closest("[data-quotes]")).not.toBeNull();
+    } finally {
+      act(() => setQuotes(draftKey, []));
+    }
   });
 
   it("puts nothing in the words and sends the file as a tag after them", async () => {
