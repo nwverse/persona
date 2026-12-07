@@ -228,6 +228,9 @@ describe("Mermaid blocks", () => {
     expect(head).toMatch(/position:\s*sticky;/);
     expect(head).toMatch(/top:\s*var\(--sticky-top, 0px\);/); // under a scroll area's own sticky header
     expect(head).toMatch(/background:\s*inherit;/); // the block's own color, no code showing through
+    // an exported image's pages are boxes that hide their overflow: there the head stays with its block, or a block
+    // running on from the page before would draw its head again over the next page's code
+    expect(rule(/\[data-export-sheet\] \.prose-j \.code-block > \[data-code-head\]/)).toMatch(/position:\s*static;/);
   });
 
   it("errors read in Chinese with the line, Mermaid's text kept", async () => {
