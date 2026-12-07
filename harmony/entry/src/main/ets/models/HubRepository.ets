@@ -207,6 +207,11 @@ export class HubRepository {
       throw new HttpFailure(0, 'result_unknown', true);
     } finally { this.changed(); }
   }
+  async uploadArtifactDraft(path: string, bytes: ArrayBuffer, contentType: string): Promise<Record<string, Object>> {
+    const op = util.generateRandomUUID();
+    const result = await this.transport.requestBytes(path, 'POST', bytes, contentType, op, 32 * 1024 * 1024);
+    return Wire.parse(util.TextDecoder.create('utf-8', { fatal: false }).decodeToString(new Uint8Array(result.data)));
+  }
   async list(path: string, envelope: string, kind: string, merged: boolean = false, observe?: (source: Record<string,Object>) => void): Promise<ResourceRow[]> {
     const result = await this.call(path), rows = Wire.rows(result, envelope);
     // Only a complete session list can establish that a manager-held operation has disappeared.
@@ -655,6 +660,40 @@ export class HubRepository {
       return !!Wire.text(session,'session_id',Wire.text(session,'id')) && Wire.text(session,'machine_id',machine.id) === machine.id;
     });
     const row = ResourceRow.from(Wire.object(result, 'session'), 'session'); row.manager = this.owner; row.machine = row.machine || machine.id; row.session = row.session || row.id; return row;
+  }
+  async deleteMachine(machineId: string): Promise<Record<string, Object>> {
+    const cleanId = machineId.trim();
+    if (!cleanId) throw new Error('invalid_machine');
+    const result = await this.call('/api/v1/machines/' + segment(cleanId), 'DELETE', {}, util.generateRandomUUID());
+    const deleted = Wire.bool(result, 'deleted') || Wire.bool(result, 'ok');
+    const restartRequired = Wire.bool(result, 'restart_required');
+    const offline = Wire.bool(result, 'offline');
+    const hub = Wire.bool(result, 'hub');
+    return Wire.payload(['deleted', 'restart_required', 'offline', 'hub'], [deleted, restartRequired, offline, hub]);
+  }
+  async deleteAssistantConversation(conversationId: string, machineId: string = ''): Promise<Record<string, Object>> {
+    const cleanId = conversationId.trim();
+    if (!cleanId) throw new Error('invalid_conversation');
+    const cleanMachine = machineId.trim();
+    const deletePath = '/api/v1/assistant/conversations/' + segment(cleanId) + (cleanMachine ? '?machine_id=' + segment(cleanMachine) : '');
+    try {
+      const result = await this.call(deletePath, 'DELETE', {}, util.generateRandomUUID());
+      const code = Wire.text(result, 'code');
+      const alreadyDeleted = Wire.bool(result, 'already_deleted') || code === 'conversation_deleted';
+      const deleted = Wire.bool(result, 'deleted') || Wire.bool(result, 'ok') || alreadyDeleted;
+      return Wire.payload(['deleted', 'already_deleted', 'code'], [deleted, alreadyDeleted, code]);
+    } catch (error) {
+      if (error instanceof HttpFailure && error.code === 'conversation_deleted') {
+        return Wire.payload(['deleted', 'already_deleted', 'code'], [true, true, 'conversation_deleted']);
+      }
+      if (error instanceof HttpFailure && error.rawBody) {
+        const parsedBody = Wire.parse(error.rawBody);
+        if (Wire.text(parsedBody, 'code') === 'conversation_deleted') {
+          return Wire.payload(['deleted', 'already_deleted', 'code'], [true, true, 'conversation_deleted']);
+        }
+      }
+      throw error as Error;
+    }
   }
   close(): void { this.transport.close(); }
 }

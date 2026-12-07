@@ -14,10 +14,13 @@ import type {
   HarmonyIntegrationFilterKey,
   HarmonyIntegrationItem,
   HarmonyIntegrationSection,
-  HarmonyIntegrationSourceStatus
+  HarmonyIntegrationSourceStatus,
+  LegacyHubConnector
 } from '../core/IntegrationsV2';
 import {
+  connectorsHostedByExtension,
   countForIntegrationFilter,
+  deduplicateCatalogWithHostedConnectors,
   degradedHarmonyIntegrationSources,
   filterHarmonyIntegrationItems,
   HARMONY_INTEGRATION_FILTERS,
@@ -28,7 +31,8 @@ import {
   integrationSectionLabelKey,
   integrationStateLabelKey,
   parseHarmonyIntegrationCatalog,
-  parseHarmonyIntegrationDetail
+  parseHarmonyIntegrationDetail,
+  parseHubConnectorsResponse
 } from '../core/IntegrationsV2';
 import type { HarmonyCodeIntelProviderMeta } from '../core/CodeIntelligence';
 import { extractCodeIntelligenceProviders } from '../core/CodeIntelligence';
@@ -59,6 +63,8 @@ export struct IntegrationsV2Page {
   @Local private query: string = '';
   @Local private codeIntelProviders: HarmonyCodeIntelProviderMeta[] = [];
   @Local private extensionClientsById: Record<string, string[]> = {};
+  @Local private installedExtensionIds: string[] = [];
+  @Local private hubConnectors: LegacyHubConnector[] = [];
 
   @Local private selectedItem: HarmonyIntegrationItem | undefined = undefined;
   @Local private detailLoading: boolean = false;
@@ -93,6 +99,8 @@ export struct IntegrationsV2Page {
     this.catalog = undefined;
     this.codeIntelProviders = [];
     this.extensionClientsById = {};
+    this.installedExtensionIds = [];
+    this.hubConnectors = [];
     this.selectedItem = undefined;
     this.detail = undefined;
     this.detailError = '';
@@ -235,13 +243,34 @@ export struct IntegrationsV2Page {
       const fallback = rows.length > 0 ? rows : Wire.rows(raw, 'plugins');
       this.codeIntelProviders = extractCodeIntelligenceProviders(fallback);
       const clientMap: Record<string, string[]> = {};
+      const installedIds: string[] = [];
       for (const row of fallback) {
         const id = Wire.text(row, 'id');
         if (!id) continue;
+        installedIds.push(id);
         const clients = readExtensionClientsField(row);
         if (clients.length > 0) clientMap[id] = clients;
       }
       this.extensionClientsById = clientMap;
+      this.installedExtensionIds = installedIds;
+      try {
+        const connectorsRaw = await owner.repo().call(
+          '/api/v1/connectors?all=1',
+          'GET',
+          {},
+          '',
+          undefined,
+          false,
+          undefined,
+          false,
+          undefined,
+          this.managerHeaders(owner)
+        );
+        if (!this.mounted || seq !== this.listSeq || owner !== this.model || !owner.owns(generation, scope)) return;
+        this.hubConnectors = parseHubConnectorsResponse(connectorsRaw, this.effectiveManager(owner));
+      } catch (_) {
+        // Optional connectors enrichment; /api/v1/assistant/integrations remains primary.
+      }
     } catch (_) {
       // Optional extension metadata enrichment; catalog stays authoritative.
     }
@@ -316,7 +345,13 @@ export struct IntegrationsV2Page {
 
   @Computed get visibleItems(): HarmonyIntegrationItem[] {
     if (!this.catalog) return [];
-    return filterHarmonyIntegrationItems(this.catalog.items, this.filter, this.query);
+    const deduped = deduplicateCatalogWithHostedConnectors(this.catalog.items, this.installedExtensionIds);
+    return filterHarmonyIntegrationItems(deduped, this.filter, this.query);
+  }
+
+  private hostedConnectorsForItem(item: HarmonyIntegrationItem | undefined): LegacyHubConnector[] {
+    if (!item || item.ref.kind !== 'extension') return [];
+    return connectorsHostedByExtension(this.hubConnectors, item.ref.id);
   }
 
   @Computed get degradedSources(): HarmonyIntegrationSourceStatus[] {
@@ -584,6 +619,59 @@ export struct IntegrationsV2Page {
           }
           .id('integrations.v2.section.' + section.kind + '.' + String(index))
         }, (section: HarmonyIntegrationSection, index: number) => section.kind + ':' + section.ref.kind + ':' + section.ref.id + ':' + String(index))
+      }
+      if (this.hostedConnectorsForItem(this.detail?.item || this.selectedItem).length > 0) {
+        ListItem() {
+          Column({ space: Tokens.spaceS }) {
+            PersonaSectionLabel({ text: tr('integrations_hosted_connectors') })
+            ForEach(this.hostedConnectorsForItem(this.detail?.item || this.selectedItem), (conn: LegacyHubConnector) => {
+              Button({ type: ButtonType.Normal }) {
+                Row({ space: Tokens.spaceS }) {
+                  Column({ space: 2 }) {
+                    Text(conn.name || conn.id)
+                      .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('bodyUi'))
+                      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Colors.ink)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (conn.description) {
+                      Text(conn.description)
+                        .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                        .minFontScale(Tokens.typeMinScale('caption'))
+                        .maxFontScale(Tokens.typeMaxScale('caption'))
+                        .fontColor(Colors.secondary)
+                        .maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                  PersonaStatusPill({
+                    label: tr(conn.connected ? 'integrations_v2_state_available' : 'offline'),
+                    tone: conn.connected ? 'unread' : 'neutral'
+                  })
+                }
+                .width('100%')
+                .constraintSize({ minHeight: Tokens.touch })
+                .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+              }
+              .width('100%')
+              .padding(0)
+              .backgroundColor(Color.Transparent)
+              .onClick(() => {
+                Haptics.tap();
+                this.onOpenLegacyTarget('connector_detail', conn.id, conn.name || conn.id);
+              })
+              .id('integrations.v2.hosted_connector.' + conn.id)
+            }, (conn: LegacyHubConnector) => conn.id + ':' + (conn.connected ? '1' : '0'))
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+          .padding(Tokens.spaceL)
+          .backgroundColor(Colors.surface)
+          .borderRadius(PhoneStyle.cardRadius)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+        }
       }
     }
     .width('100%')

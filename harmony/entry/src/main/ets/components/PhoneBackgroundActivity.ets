@@ -1,5 +1,6 @@
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
+import { resolveBackgroundCommandStallSinceMs, resolveBackgroundStallQuiet } from '../core/HomeTerminal';
 import type { TranscriptItem } from '../core/Domain';
 import { i18n } from '@kit.LocalizationKit';
 import { relativeActivityDate } from '../core/PhoneDate';
@@ -237,6 +238,18 @@ export struct PhoneBackgroundActivity {
     return relativeActivityDate(at, Date.now(), locale, tr('agent_time_just_now'), tr('kb_minutes_ago'), tr('kb_yesterday')) || tr('activity_no_motion');
   }
 
+  private dispatchStallText(agent?: TodoWorkspaceAgent): string {
+    if (!agent) return '';
+    const row = this.listed(agent);
+    if (!row) return '';
+    const data = row.data();
+    if (!Wire.bool(data, 'background_working')) return '';
+    const stallMs = resolveBackgroundCommandStallSinceMs(data);
+    if (stallMs <= 0) return '';
+    const quiet = resolveBackgroundStallQuiet(stallMs);
+    return tr(quiet.key).replace('{n}', String(quiet.value));
+  }
+
   @Builder disclosure(label: string, key: string, identity: string) {
     Disclosure({
       open: this.opened.includes(key),
@@ -287,6 +300,15 @@ export struct PhoneBackgroundActivity {
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary).maxLines(2)
+          }
+          if (this.dispatchStallText(agent)) {
+            Text(this.dispatchStallText(agent))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.working)
+              .maxLines(1)
+              .id('dispatch.stall.' + Wire.text(item, 'ref'))
           }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         if (this.task(item)) { SymbolGlyph($r('sys.symbol.arrow_up_right')).fontSize('13vp').fontColor([Colors.secondary]).accessibilityLevel('no') }
