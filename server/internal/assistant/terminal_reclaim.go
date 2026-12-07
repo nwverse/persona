@@ -13,7 +13,8 @@ func (s *Service) terminalReclaimAllowed(ctx context.Context, machine string, q 
 		return false
 	}
 	row, listed := s.nodeSession(machine, q.SessionID)
-	if listed && (row.State == proto.StateNeedsYou || row.Status == proto.StatusBlocked || sessionHasUnresolvedCard(row)) {
+	if listed && (row.State == proto.StateNeedsYou || row.State == proto.StateWorking ||
+		row.Status == proto.StatusWorking || row.Status == proto.StatusBlocked || row.Starting || sessionHasUnresolvedCard(row)) {
 		return false
 	}
 	ids := sessionCandidateIDs(q.SessionID, row, listed, row, listed)

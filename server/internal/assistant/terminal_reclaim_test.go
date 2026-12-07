@@ -37,6 +37,11 @@ func TestTerminalReclaimProtectsTaskAndAttention(t *testing.T) {
 	if allowed() {
 		t.Fatal("needs-you session was eligible")
 	}
+	row.State = proto.StateWorking
+	ft.d.setSessions("mac", []proto.Session{row})
+	if allowed() {
+		t.Fatal("working session was eligible")
+	}
 	row.State = proto.StateUnknown
 	ft.d.setSessions("mac", []proto.Session{row})
 	task := &Todo{ID: "review", Agents: []TodoAgent{{MachineID: "mac", SessionID: row.SessionID}}}
