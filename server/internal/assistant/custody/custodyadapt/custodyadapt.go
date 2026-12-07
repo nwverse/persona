@@ -119,22 +119,6 @@ func Levels(c custody.Chain) []Record {
 	return w.records
 }
 
-// ChainKindsSessions projects a resolved custody chain to the parallel Kind/Session slices consumed by
-// cardreceipt.ActorFromChain (nearest the child first). When ok is false the chain lookup failed and the zero Chain
-// must not be visited (its Accept raises a defect); it returns nil slices and the caller applies the fallback actor.
-func ChainKindsSessions(c custody.Chain, ok bool) (kinds, sessions []string) {
-	if !ok {
-		return nil, nil
-	}
-	levels := Levels(c)
-	kinds = make([]string, len(levels))
-	sessions = make([]string, len(levels))
-	for i, l := range levels {
-		kinds[i], sessions[i] = l.Kind, l.Session
-	}
-	return kinds, sessions
-}
-
 // Log is c for a log line, and only for one.
 func Log(c custody.Chain) string {
 	out := ""

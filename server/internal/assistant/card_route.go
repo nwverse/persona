@@ -120,19 +120,31 @@ func (s *Service) sessionLevel(ctx context.Context, ix proto.Interaction) (strin
 	if !ok || s.listedAssistant(machine, ix.SessionID) {
 		return "", nil
 	}
+	lvl := func(capability, legacyMode string) string {
+		return capabilityadapt.ResolvedLevel(capability, legacyMode).Level
+	}
 	if st := s.custodyStore(); st != nil {
-		if row, err := st.Custody(ctx, machine, ix.SessionID); err == nil && row != nil && dispatchcap.CustodyRowPromotesReadonly(row.Origin, row.ResolvedLaunch, capabilityadapt.ResolvedLevelName) {
+		if row, err := st.Custody(ctx, machine, ix.SessionID); err == nil && row != nil && dispatchcap.CustodyRowPromotesReadonly(row.Origin, row.ResolvedLaunch, lvl) {
 			return capabilityadapt.Level(true, "").Level, nil
 		}
 	}
-	if link, ok := s.lookupSubagentLink(ctx, machine, ix.SessionID); ok && dispatchcap.LinkPromotesReadonly(link.Origin, link.ResolvedLaunch, capabilityadapt.ResolvedLevelName) {
+	if link, ok := s.lookupSubagentLink(ctx, machine, ix.SessionID); ok && dispatchcap.LinkPromotesReadonly(link.Origin, link.ResolvedLaunch, lvl) {
 		return capabilityadapt.Level(true, "").Level, nil
 	}
 	return capabilityadapt.Level(false, sess.PermissionMode).Level, nil
 }
+
 func (s *Service) cardAnswerActor(ctx context.Context, ix proto.Interaction, self string) string {
 	chain, ok := s.custodyChain(ctx, ix.MachineID, ix.SessionID)
-	kinds, sessions := custodyadapt.ChainKindsSessions(chain, ok)
+	var kinds, sessions []string
+	if ok {
+		levels := custodyadapt.Levels(chain)
+		kinds = make([]string, len(levels))
+		sessions = make([]string, len(levels))
+		for i, lvl := range levels {
+			kinds[i], sessions[i] = lvl.Kind, lvl.Session
+		}
+	}
 	return cardreceipt.ActorForCard(self, ok, kinds, sessions)
 }
 
