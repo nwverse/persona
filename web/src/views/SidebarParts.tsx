@@ -21,9 +21,9 @@ import { BADGE_TONE, navIcon, pageRoute } from "./extensions/ExtensionSlots";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import { href, inWorkView, navigate, parse, type Route } from "../lib/router";
 import { scoped, useScope, useScopedCounts } from "../lib/current-assistant";
-import { useRoster } from "../lib/managers";
 import { useChosenManager, useShownManager } from "../lib/manager-choice";
 import { useOwnerNeeds, useTodoRead } from "../lib/todo-owner-needs";
+import { useTasksKernelOn, useTodosSplit } from "../lib/todos-split";
 import { runtimeIdentity } from "../lib/runtime-list";
 import { mountAgentRowSource, useStore, type State } from "../lib/store";
 import { connPhase } from "../lib/connection";
@@ -147,10 +147,10 @@ export function useNavPages() {
   const stars = useStarredCount(useStore((s) => s.features.includes("starred_messages")));
   const artifactsEnabled = useArtifactsEnabled();
   const messagesHome = useMessagesHome();
-  const roster = useRoster();
-  const hubTasksKernel = useStore((s) => s.features.includes("tasks_contracts_v1") || s.assistant?.tasks_kernel === true);
-  const shownRosterEntry = roster?.managers.find((m) => m.id === shown);
-  const tasksKernelOn = shownRosterEntry ? shownRosterEntry.tasks_contracts_v1 === true : hubTasksKernel;
+  const tasksKernelOn = useTasksKernelOn();
+  // To-dos split into Personal To-dos and Tasks (#24893): those two in its place, Tasks with what needs the owner
+  const split = useTodosSplit();
+  const tasksBadgeLabel = todosBadge ? t("sidebar.tasks_badge_title", { count: todosBadge }) : undefined;
 
   const main = assistant?.main ? assistant.conversations.find((c) => c.session_id === assistant.main) : undefined;
   const page: Record<(typeof NAV_PAGES)[number], NavPage | false> = {
@@ -161,8 +161,8 @@ export function useNavPages() {
     messages: messagesHome && { k: "messages", to: { name: "messages", path: [] }, icon: "chat", label: t("sidebar.nav_messages"), short: t("sidebar.nav_messages_short") },
     starred: stars != null && { k: "starred", to: { name: "starred" }, icon: "star", label: t("starred.title"), badge: stars || undefined, badgeLabel: t("starred.count", { count: stars }), title: stars ? t("starred.count", { count: stars }) : undefined },
     "workspace-board": boardOn && { k: "workspace-board", to: { name: "workspace-board" }, icon: "layers", label: t("sidebar.nav_board"), short: t("sidebar.nav_board_short") },
-    todos: todosSupported !== false && { k: "todos", to: { name: "todos" }, icon: "todo", label: t("sidebar.nav_todos"), badge: todosBadge || undefined, badgeTone: "attention", badgeLabel: todosBadgeLabel, title: todosBadgeLabel },
-    tasks: tasksKernelOn && { k: "tasks", to: { name: "tasks" }, icon: "target", label: t("sidebar.nav_tasks") },
+    todos: todosSupported !== false && !split && { k: "todos", to: { name: "todos" }, icon: "todo", label: t("sidebar.nav_todos"), badge: todosBadge || undefined, badgeTone: "attention", badgeLabel: todosBadgeLabel, title: todosBadgeLabel },
+    tasks: tasksKernelOn && { k: "tasks", to: { name: "tasks" }, icon: "target", label: t("sidebar.nav_tasks"), ...(split && { badge: todosBadge || undefined, badgeTone: "attention" as const, badgeLabel: tasksBadgeLabel, title: tasksBadgeLabel }) },
     routines: { k: "routines", to: { name: "routines" }, icon: "clock", label: t("sidebar.nav_routines"), short: t("sidebar.nav_routines_short") },
     kb: { k: "kb", to: { name: "kb" }, icon: "book", label: t("sidebar.nav_kb"), short: t("sidebar.nav_kb_short") },
     machines: { k: "machines", to: { name: "machines" }, icon: "machine", label: t("sidebar.nav_machines"), short: t("sidebar.nav_machines_short"), hint: total ? `${online}/${total}` : undefined, title: total ? t("sidebar.computers_online", { online, total, count: total }) : undefined },
@@ -191,9 +191,10 @@ export function useNavPages() {
   // and in their groups (#9071): `pages` is every group's in order, for the rail, the drawer and ⌘K
   const { sections, more, keys: order } = arrangeSections(all, useSidebarPrefs());
   const pages = sections.flatMap((s) => s.pages);
-  // the start page this load opened on, if it is not there after all, gives way to the main chat (lib/start-page.ts)
+  // the start page this load opened on, if it is not there after all, gives way to the main chat (lib/start-page.ts);
+  // To-dos split opens Tasks (lib/todos-split.ts)
   const starredKnown = stars !== undefined;
-  useStartPageCheck((k) => all.some((p) => p.k === k), board !== null, starredKnown, slotManager, artifactsEnabled !== null);
+  useStartPageCheck((k) => all.some((p) => p.k === k) || (split && k === "todos"), board !== null, starredKnown, slotManager, artifactsEnabled !== null);
 
   return { phase, online, total, main, pages, sections, more, order, all, starredKnown };
 }

@@ -17,8 +17,9 @@ import { useSyncExternalStore } from "react";
 
 const KEY = "sidebar.pages";
 
-/** Everyday built-in pages that stay in the sidebar list by default (unless moved to a group or put under More). */
-export const TOP_PAGES: ReadonlySet<string> = new Set(["home", "inbox", "todos"]);
+/** Everyday pages that stay in the sidebar list by default (unless moved to a group or put under More): To-dos, and
+ *  Tasks and Personal To-dos, the two that take its place when it splits (lib/todos-split.ts, #24893). */
+export const TOP_PAGES: ReadonlySet<string> = new Set(["home", "inbox", "todos", "tasks", "personal-todos"]);
 
 /** How many extension pages the list takes before the next ones wait under More (the user's own choices aside). */
 export const EXTENSION_CAP = 3;

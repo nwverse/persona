@@ -6,6 +6,7 @@ import { ApiError, clearTemporaryViewToken, errorText, getToken, handleUnauthori
 import { isViewLinkToken, openLinkedToken, takeToken } from "./lib/auth";
 import { useCloseOnBack } from "./lib/back-close";
 import { SCRIM_FADE, useLingers } from "./lib/lingers";
+import { TodosSplitGate } from "./views/TodosSplitGate";
 import { PageBoundary } from "./views/PageBoundary";
 import { PerAssistant } from "./views/PerAssistant";
 import { lazyDialog, OverlayBoundary, useOpened } from "./views/LazyOverlay";
@@ -768,7 +769,11 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       main = <WorkspaceBoard onToggleSidebar={toggle} />;
       break;
     case "todos":
-      main = <TodosView selectedId={route.id} directionId={route.direction} manager={route.manager} view={route.view} mode={route.mode} date={route.date} onToggleSidebar={toggle} />;
+      main = (
+        <TodosSplitGate route={route}>
+          <TodosView selectedId={route.id} directionId={route.direction} manager={route.manager} view={route.view} mode={route.mode} date={route.date} onToggleSidebar={toggle} />
+        </TodosSplitGate>
+      );
       break;
     case "tasks":
       main = <TasksBasicPage selectedId={route.id} manager={route.manager} onToggleSidebar={toggle} />;
