@@ -270,16 +270,25 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     let prev = "";
     let timer: ReturnType<typeof setTimeout> | undefined;
     let observer: MutationObserver | undefined;
+    let resize: ResizeObserver | undefined;
 
     const highlight = (el: HTMLElement) => {
       const row = el.hasAttribute("data-settings-row");
-      el.scrollIntoView?.({ block: row ? "center" : "start", behavior: scrollBehavior() });
+      const align = () => el.scrollIntoView?.({ block: row ? "center" : "start", behavior: scrollBehavior() });
+      align();
+      // A row can arrive before the settings above it, which move it after the first scroll.
+      if (typeof ResizeObserver !== "undefined") {
+        resize = new ResizeObserver(align);
+        resize.observe(el);
+        if (box.firstElementChild) resize.observe(box.firstElementChild);
+      }
       card = row
         ? el
         : el.querySelector<HTMLElement>(":scope > .rounded-card") ?? el.querySelector<HTMLElement>(":scope > div") ?? el;
       prev = card.style.boxShadow;
       card.style.boxShadow = "inset 0 0 0 2px var(--accent)";
       timer = setTimeout(() => {
+        resize?.disconnect();
         if (card) card.style.boxShadow = prev;
         card = null;
       }, 1200);
@@ -300,6 +309,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
 
     return () => {
       observer?.disconnect();
+      resize?.disconnect();
       clearTimeout(timer);
       if (card) card.style.boxShadow = prev;
     };
