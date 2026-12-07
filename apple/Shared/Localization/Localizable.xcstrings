@@ -6315,29 +6315,6 @@
       },
       "extractionState": "manual"
     },
-    "%@, running %@ [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@, running %2$@"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@、%2$@実行中"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@，已运行 %2$@"
-          }
-        }
-      }
-    },
     "%@, selected": {
       "localizations": {
         "en": {
@@ -10457,52 +10434,6 @@
       },
       "extractionState": "manual"
     },
-    "%lld hr %lld min [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$lld hr %2$lld min"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$lld時間%2$lld分"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$lld 小时 %2$lld 分钟"
-          }
-        }
-      }
-    },
-    "%lld hr [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld hr"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld時間"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld 小时"
-          }
-        }
-      }
-    },
     "%lld idle": {
       "localizations": {
         "en": {
@@ -11718,29 +11649,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "%lld min [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld min"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld分"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld 分钟"
-          }
-        }
-      }
     },
     "%lld min ago": {
       "localizations": {
@@ -15131,29 +15039,6 @@
         }
       }
     },
-    "%lld today [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld today"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "今天 %lld 项"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "今日 %lld 件"
-          }
-        }
-      }
-    },
     "%lld today [To-dos Filter]": {
       "extractionState": "manual",
       "localizations": {
@@ -15507,29 +15392,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "未解決 %lld"
-          }
-        }
-      }
-    },
-    "%lld up next [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld up next"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "接下来 %lld 项"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このあと %lld 件"
           }
         }
       }
@@ -16885,29 +16747,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "+%lld more [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+%lld more"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ほか %lld 件"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "另有 %lld 个"
-          }
-        }
-      }
     },
     "+%lld rows": {
       "localizations": {
@@ -18309,29 +18148,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "<1 min [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "<1 min"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1分未満"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "不足 1 分钟"
-          }
-        }
-      }
     },
     "<user>": {
       "localizations": {
@@ -27717,29 +27533,6 @@
       },
       "extractionState": "manual"
     },
-    "All [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全部"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべて"
-          }
-        }
-      }
-    },
     "All [Integrations Filter]": {
       "extractionState": "manual",
       "localizations": {
@@ -27897,29 +27690,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "所有检查通过"
-          }
-        }
-      }
-    },
-    "All clear [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All clear"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "暂无急事"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "急ぎなし"
           }
         }
       }
@@ -32061,29 +31831,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Answer the pending question in this conversation before stopping background tasks. [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Answer the pending question in this conversation before stopping background tasks."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この会話には未回答の質問があります。回答してからバックグラウンドタスクを停止してください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这个对话还有待你回答的问题，请先处理后再停止后台任务。"
-          }
-        }
-      }
     },
     "Answer the waiting question or approval before starting fresh.": {
       "extractionState": "manual",
@@ -36854,29 +36601,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "参会人：%1$@"
-          }
-        }
-      }
-    },
-    "Attention Scope [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Attention Scope"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "关注范围"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "表示範囲"
           }
         }
       }
@@ -76232,29 +75956,6 @@
         }
       }
     },
-    "Delete Permanently [Web Publishing]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Delete Permanently"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "完全に削除"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "永久删除"
-          }
-        }
-      }
-    },
     "Delete Permanently…": {
       "extractionState": "manual",
       "localizations": {
@@ -76346,29 +76047,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Delete Published Page Permanently? [Web Publishing]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Delete Published Page Permanently?"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "公開ページを完全に削除しますか？"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "确认永久删除该网页？"
-          }
-        }
-      }
     },
     "Delete Recording": {
       "localizations": {
@@ -90698,29 +90376,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "このスペースで生まれた内容はすべて、これらの個人情報を含むものとして扱われ、スペースの外では慎重に使われます。"
-          }
-        }
-      }
-    },
-    "Everything running smoothly [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Everything running smoothly"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "一切运行顺畅"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべて順調に進行中"
           }
         }
       }
@@ -124364,29 +124019,6 @@
         }
       }
     },
-    "Main Conversation [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Main Conversation"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "主对话"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "メイン会話"
-          }
-        }
-      }
-    },
     "Main chat [Standing Authorization source]": {
       "extractionState": "manual",
       "localizations": {
@@ -127747,29 +127379,6 @@
       },
       "extractionState": "manual"
     },
-    "Message %@ [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Message %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "发给 %@"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@にメッセージ"
-          }
-        }
-      }
-    },
     "Message %@ [Personal Agent Session View 72a8a3]": {
       "localizations": {
         "en": {
@@ -127907,29 +127516,6 @@
         }
       }
     },
-    "Message Target [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Message Target"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "发消息目标"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "メッセージ送信先"
-          }
-        }
-      }
-    },
     "Message Tweaks": {
       "localizations": {
         "en": {
@@ -127952,29 +127538,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Message [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Message"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "发消息"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "メッセージ"
-          }
-        }
-      }
     },
     "Message [Lark People fd351b]": {
       "localizations": {
@@ -137634,25 +137197,25 @@
         }
       }
     },
-    "Next step: Ask an administrator to bind this assistant on the primary hub under Hub Admin › Sharing › Sharing owners, then try sharing again. [Agent Sharing]": {
+    "Next step: Ask an administrator to open Hub Admin › Sharing › Sharing owners › Assistants on the primary hub and bind this assistant, then select Refresh and try sharing again. [Agent Sharing]": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Next step: Ask an administrator to bind this assistant on the primary hub under Hub Admin › Sharing › Sharing owners, then try sharing again."
+            "value": "Next step: Ask an administrator to open Hub Admin › Sharing › Sharing owners › Assistants on the primary hub and bind this assistant, then select Refresh and try sharing again."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "次の手順：管理者にメインハブの管理画面「会話共有 › 共有所有者」でこのアシスタントを紐付けてもらってから、もう一度共有してください。"
+            "value": "次の手順：管理者にメインハブの管理画面「会話共有 › 共有所有者 › アシスタントの帰属」でこのアシスタントを紐付けてもらってから、更新を押してもう一度共有してください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "下一步：请由管理员在中心 hub 的管理后台「会话分享 › 分享所有者」中绑定此助手，然后再回来分享。"
+            "value": "下一步：请管理员前往中心 hub 的管理后台「会话分享 › 分享所有者 › 助手归属」绑定此助手，然后点击刷新重新分享。"
           }
         }
       }
@@ -137699,29 +137262,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "下一步：请由管理员在中心 hub 的管理后台「设备」页中为这台设备完成登记，然后点击刷新。"
-          }
-        }
-      }
-    },
-    "Next step: Ask an administrator to open Hub Admin › Sharing › Sharing owners › Assistants on the primary hub and bind this assistant, then select Refresh and try sharing again. [Agent Sharing]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Next step: Ask an administrator to open Hub Admin › Sharing › Sharing owners › Assistants on the primary hub and bind this assistant, then select Refresh and try sharing again."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "次の手順：管理者にメインハブの管理画面「会話共有 › 共有所有者 › アシスタントの帰属」でこのアシスタントを紐付けてもらってから、更新を押してもう一度共有してください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "下一步：请管理员前往中心 hub 的管理后台「会话分享 › 分享所有者 › 助手归属」绑定此助手，然后点击刷新重新分享。"
           }
         }
       }
@@ -151491,29 +151031,6 @@
         }
       }
     },
-    "Now [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Now"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "进行中"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "進行中"
-          }
-        }
-      }
-    },
     "Now [Token Usage]": {
       "comment": "Token usage: all tokens per minute right now",
       "localizations": {
@@ -158402,29 +157919,6 @@
         }
       }
     },
-    "Open Persona on your iPhone to review and answer": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open Persona on your iPhone to review and answer"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone で Persona を開いて質問の詳細を確認し、回答してください"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请在 iPhone 上打开 Persona，查看问题详情并回答"
-          }
-        }
-      }
-    },
     "Open Persona once and allow the microphone, then try again.": {
       "extractionState": "manual",
       "localizations": {
@@ -158444,6 +157938,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "请先打开一次 Persona 并允许使用麦克风，然后再试一次。"
+          }
+        }
+      }
+    },
+    "Open Persona on your iPhone to review and answer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Persona on your iPhone to review and answer"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone で Persona を開いて質問の詳細を確認し、回答してください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在 iPhone 上打开 Persona，查看问题详情并回答"
           }
         }
       }
@@ -162875,29 +162392,6 @@
         }
       }
     },
-    "Overdue [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Overdue"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已逾期"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "期限切れ"
-          }
-        }
-      }
-    },
     "Overdue [To-dos Due]": {
       "extractionState": "manual",
       "localizations": {
@@ -165847,29 +165341,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "コンピューターごとのキー"
-          }
-        }
-      }
-    },
-    "Permanently delete \"%@\"? All versions and stored files will be removed. Deletion cannot be undone, and the link can never be published again. [Web Publishing]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Permanently delete \"%@\"? All versions and stored files will be removed. Deletion cannot be undone, and the link can never be published again."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「%@」を完全に削除しますか？すべてのバージョンと保存済みファイルが削除されます。削除後は復元できず、リンクを再公開することもできません。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "确定要永久删除「%@」吗？所有版本和文件都将移除。删除后不能恢复，链接也不能重新发布。"
           }
         }
       }
@@ -169366,52 +168837,6 @@
       },
       "extractionState": "manual"
     },
-    "Persona · Personal [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Persona · Personal"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Persona · 个人"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Persona · 個人"
-          }
-        }
-      }
-    },
-    "Persona · Work [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Persona · Work"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Persona · 工作"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Persona · 仕事"
-          }
-        }
-      }
-    },
     "Persona's Tasks [Home Widgets]": {
       "extractionState": "manual",
       "localizations": {
@@ -169948,29 +169373,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "个人待办还没打开"
-          }
-        }
-      }
-    },
-    "Personal [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Personal"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "个人"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "個人"
           }
         }
       }
@@ -175457,29 +174859,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "发布于 %@"
-          }
-        }
-      }
-    },
-    "Published page permanently deleted [Web Publishing]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Published page permanently deleted"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "公開ページを完全に削除しました"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已永久删除该网页"
           }
         }
       }
@@ -206273,28 +205652,6 @@
         }
       }
     },
-    "Show full": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Show full"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全文を表示"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "展开全文"
-          }
-        }
-      }
-    },
     "Show full result [Child Session]": {
       "extractionState": "manual",
       "localizations": {
@@ -206314,6 +205671,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "查看全文"
+          }
+        }
+      }
+    },
+    "Show full": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show full"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全文を表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "展开全文"
           }
         }
       }
@@ -215406,29 +214785,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Stop background tasks and send": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Stop background tasks and send"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "バックグラウンドタスクを停止して送信"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "停止后台任务并发送"
-          }
-        }
-      }
     },
     "Stop compinit (%@)": {
       "localizations": {
@@ -239164,29 +238520,6 @@
         }
       }
     },
-    "This assistant isn't bound to a sharing owner yet. Ask an administrator to bind it once on the primary hub under Hub Admin › Sharing › Sharing owners. [Agent Sharing]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This assistant isn't bound to a sharing owner yet. Ask an administrator to bind it once on the primary hub under Hub Admin › Sharing › Sharing owners."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このアシスタントはまだ共有所有者に紐付けられていません。管理者にメインハブの管理画面「会話共有 › 共有所有者」で一度紐付けてもらってください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此助手尚未绑定到分享所有者。请由管理员在中心 hub 的管理后台「会话分享 › 分享所有者」中绑定一次即可。"
-          }
-        }
-      }
-    },
     "This assistant uses the classic integration domains. Open any category below to manage it. [Integrations Legacy]": {
       "extractionState": "manual",
       "localizations": {
@@ -241013,75 +240346,6 @@
         }
       }
     },
-    "This conversation is compacting its context. Wait for compaction to finish before stopping background tasks. [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This conversation is compacting its context. Wait for compaction to finish before stopping background tasks."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この会話はコンテキストを圧縮中です。圧縮が終わってからバックグラウンドタスクを停止してください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这个对话正在压缩上下文，请等压缩结束后再停止后台任务。"
-          }
-        }
-      }
-    },
-    "This conversation is currently busy. Wait for the current work to finish before stopping background tasks. [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This conversation is currently busy. Wait for the current work to finish before stopping background tasks."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この会話は現在処理中です。現在の作業が終わってからバックグラウンドタスクを停止してください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这个对话当前正忙，请等当前工作结束后再停止后台任务。"
-          }
-        }
-      }
-    },
-    "This conversation is currently replying. Wait for the current reply to finish before stopping background tasks. [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This conversation is currently replying. Wait for the current reply to finish before stopping background tasks."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この会話は現在応答中です。応答が終わってからバックグラウンドタスクを停止してください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这个对话正在回复中，请等当前回复结束后再停止后台任务。"
-          }
-        }
-      }
-    },
     "This conversation is no longer available.": {
       "extractionState": "manual",
       "localizations": {
@@ -242879,29 +242143,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "このハブはこのスキームの削除にまだ対応していません。ハブを更新してお試しください。"
-          }
-        }
-      }
-    },
-    "This hub does not support permanent deletion yet. Update the hub and try again. [Web Publishing]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This hub does not support permanent deletion yet. Update the hub and try again."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このハブはまだ完全削除に対応していません。ハブを更新してから再度お試しください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "当前中心暂不支持永久删除，请升级中心后再试。"
           }
         }
       }
@@ -246045,29 +245286,6 @@
         }
       }
     },
-    "This page changed or was republished elsewhere. The list has been refreshed. [Web Publishing]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This page changed or was republished elsewhere. The list has been refreshed."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このページは他の場所で変更または再公開されました。一覧を更新しました。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此页面已在其他位置变更或重新发布，已为你刷新列表。"
-          }
-        }
-      }
-    },
     "This page is no longer available. [Direction Page]": {
       "extractionState": "manual",
       "localizations": {
@@ -246087,29 +245305,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "这个页面已经不在了。"
-          }
-        }
-      }
-    },
-    "This page is still live or not taken down yet. Take it down before deleting permanently. The list has been refreshed. [Web Publishing]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This page is still live or not taken down yet. Take it down before deleting permanently. The list has been refreshed."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このページはまだ取り消されていません。先に公開を取り消してから完全に削除してください。一覧を更新しました。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此页面尚未撤下，请先撤下后再永久删除。已为你刷新列表。"
           }
         }
       }
@@ -246335,29 +245530,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "该已发布网页当前未生效，需要你再次确认。"
-          }
-        }
-      }
-    },
-    "This published page was already deleted or no longer exists. The list has been refreshed. [Web Publishing]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This published page was already deleted or no longer exists. The list has been refreshed."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この公開ページはすでに削除されているか、存在しません。一覧を更新しました。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "该已发布网页已被删除或不存在，已为你刷新列表。"
           }
         }
       }
@@ -259242,29 +258414,6 @@
       },
       "extractionState": "manual"
     },
-    "Up Next [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Up Next"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "接下来"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このあと"
-          }
-        }
-      }
-    },
     "Up to %lld at a time": {
       "localizations": {
         "en": {
@@ -259915,29 +259064,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "更新这台电脑上的 Persona Link 后才能共享剪贴板。"
-          }
-        }
-      }
-    },
-    "Update Persona Link on this computer to stop background tasks from here. [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Update Persona Link on this computer to stop background tasks from here."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ここからバックグラウンドタスクを停止するには、このコンピューターの Persona Link を更新してください。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请先更新这台电脑上的 Persona Link，才能从这里停止后台任务。"
           }
         }
       }
@@ -266323,75 +265449,6 @@
       },
       "extractionState": "manual"
     },
-    "Waiting for %lld background tasks [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for %lld background tasks"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "バックグラウンドタスク %lld 件が実行中"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "还有 %lld 个后台任务在跑"
-          }
-        }
-      }
-    },
-    "Waiting for %lld background tasks — will send when they end [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for %lld background tasks — will send when they end"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "バックグラウンドタスク %lld 件が実行中 — 終了すると自動で送信されます"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "还有 %lld 个后台任务在跑，结束后自动发送"
-          }
-        }
-      }
-    },
-    "Waiting for %lld background tasks: %@ — will send when they end [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for %1$lld background tasks: %2$@ — will send when they end"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "バックグラウンドタスク %1$lld 件が実行中（%2$@）— 終了すると自動で送信されます"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "还有 %1$lld 个后台任务在跑（%2$@），结束后自动发送"
-          }
-        }
-      }
-    },
     "Waiting for %lld busy sessions to finish": {
       "localizations": {
         "en": {
@@ -266426,75 +265483,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Waiting for 1 background task [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for 1 background task"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "バックグラウンドタスク 1 件が実行中"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "还有 1 个后台任务在跑"
-          }
-        }
-      }
-    },
-    "Waiting for 1 background task — will send when it ends [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for 1 background task — will send when it ends"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "バックグラウンドタスク 1 件が実行中 — 終了すると自動で送信されます"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "还有 1 个后台任务在跑，结束后自动发送"
-          }
-        }
-      }
-    },
-    "Waiting for 1 background task: %@ — will send when it ends [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for 1 background task: %@ — will send when it ends"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "バックグラウンドタスク 1 件が実行中（%@）— 終了すると自動で送信されます"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "还有 1 个后台任务在跑（%@），结束后自动发送"
-          }
-        }
-      }
     },
     "Waiting for Admin Approval [Lark Sync]": {
       "extractionState": "manual",
@@ -266771,29 +265759,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Waiting for background tasks — will send when they end [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for background tasks — will send when they end"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "バックグラウンドタスクが実行中 — 終了すると自動で送信されます"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "还有后台任务在跑，结束后自动发送"
-          }
-        }
-      }
     },
     "Waiting for confirmation": {
       "localizations": {
@@ -269962,29 +268927,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "要定的是什么…"
-          }
-        }
-      }
-    },
-    "What needs you now, what is coming up, and one tap to message or open Inbox. [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "What needs you now, what is coming up, and one tap to message or open Inbox."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "需要你现在处理的事、接下来的安排，以及一键发消息或打开收件箱。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "今対応が必要なこと、このあとの予定、メッセージ送信や受信トレイへのワンタップ。"
           }
         }
       }
@@ -273263,25 +272205,25 @@
       },
       "extractionState": "manual"
     },
-    "Why: Assistant conversations can only be shared after an administrator binds this assistant to its verified sharing owner once. [Agent Sharing]": {
+    "Why: This hub cannot automatically determine which sharing owner owns this assistant (for example, it has multiple sharing owners or assistants, or an administrator unbound it). Assistant conversations can only be shared after an administrator binds this assistant to its verified sharing owner. [Agent Sharing]": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Why: Assistant conversations can only be shared after an administrator binds this assistant to its verified sharing owner once."
+            "value": "Why: This hub cannot automatically determine which sharing owner owns this assistant (for example, it has multiple sharing owners or assistants, or an administrator unbound it). Assistant conversations can only be shared after an administrator binds this assistant to its verified sharing owner."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "理由：アシスタント会話を共有するには、管理者がこのアシスタントを確認済みの共有所有者に一度紐付けておく必要があります。"
+            "value": "理由：このハブではこのアシスタントの所有者を自動判定できません（複数の共有所有者やアシスタントがある、または管理者が手動で解除したため）。管理者が確認済みの共有所有者に紐付けるまでアシスタント会話は共有できません。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "原因：需要先由管理员将此助手一次性绑定到已核验的分享所有者，才能分享助手对话。"
+            "value": "原因：当前 hub 无法自动确定此助手归属哪位分享所有者（例如存在多个分享所有者或多个助手，或管理员此前手动解除了绑定）。需要先由管理员将其绑定到已核验的分享所有者，才能分享助手对话。"
           }
         }
       }
@@ -273328,29 +272270,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "原因：此会话还没有已核验的所有者——通常是因为它是在设备登记之前开启的，或者是由助手或 Agent 代你开启的。"
-          }
-        }
-      }
-    },
-    "Why: This hub cannot automatically determine which sharing owner owns this assistant (for example, it has multiple sharing owners or assistants, or an administrator unbound it). Assistant conversations can only be shared after an administrator binds this assistant to its verified sharing owner. [Agent Sharing]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Why: This hub cannot automatically determine which sharing owner owns this assistant (for example, it has multiple sharing owners or assistants, or an administrator unbound it). Assistant conversations can only be shared after an administrator binds this assistant to its verified sharing owner."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "理由：このハブではこのアシスタントの所有者を自動判定できません（複数の共有所有者やアシスタントがある、または管理者が手動で解除したため）。管理者が確認済みの共有所有者に紐付けるまでアシスタント会話は共有できません。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原因：当前 hub 无法自动确定此助手归属哪位分享所有者（例如存在多个分享所有者或多个助手，或管理员此前手动解除了绑定）。需要先由管理员将其绑定到已核验的分享所有者，才能分享助手对话。"
           }
         }
       }
@@ -273970,29 +272889,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "仕事用コンピューター"
-          }
-        }
-      }
-    },
-    "Work [Home Widgets]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Work"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "工作"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "仕事"
           }
         }
       }
@@ -277500,52 +276396,6 @@
       },
       "extractionState": "manual"
     },
-    "Your message will be sent automatically when it ends. [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Your message will be sent automatically when it ends."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "終了するとメッセージは自動で送信されます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "任务结束后会自动发送你的消息。"
-          }
-        }
-      }
-    },
-    "Your message will be sent automatically when they end. [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Your message will be sent automatically when they end."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "終了するとメッセージは自動で送信されます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "任务结束后会自动发送你的消息。"
-          }
-        }
-      }
-    },
     "Your messages in Persona's conversations, except health ones": {
       "comment": "Settings › Advanced › Weekly Review: the review's sources (#19125).",
       "localizations": {
@@ -279469,29 +278319,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@恢复"
-          }
-        }
-      }
-    },
-    "background task [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "background task"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "バックグラウンドタスク"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "后台任务"
           }
         }
       }
@@ -286784,29 +285611,6 @@
       },
       "extractionState": "manual"
     },
-    "running %@ [Undelivered Background]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "running %@"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@実行中"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已运行 %@"
-          }
-        }
-      }
-    },
     "section.pinned": {
       "extractionState": "extracted_with_value",
       "localizations": {
@@ -288695,30 +287499,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "undelivered.background.separator": {
-      "comment": "Separator between blocking background tasks",
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "; "
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "・"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "；"
-          }
-        }
-      }
     },
     "unknown reason": {
       "localizations": {
@@ -291764,6 +290544,1157 @@
           "stringUnit": {
             "state": "translated",
             "value": "「%@」"
+          }
+        }
+      }
+    },
+    "Stop background tasks and send": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop background tasks and send"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックグラウンドタスクを停止して送信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止后台任务并发送"
+          }
+        }
+      }
+    },
+    "background task [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "background task"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックグラウンドタスク"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台任务"
+          }
+        }
+      }
+    },
+    "<1 min [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "<1 min"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1分未満"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不足 1 分钟"
+          }
+        }
+      }
+    },
+    "%lld min [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld min"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld分"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 分钟"
+          }
+        }
+      }
+    },
+    "%lld hr [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld hr"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld時間"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 小时"
+          }
+        }
+      }
+    },
+    "%lld hr %lld min [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld hr %2$lld min"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld時間%2$lld分"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld 小时 %2$lld 分钟"
+          }
+        }
+      }
+    },
+    "running %@ [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "running %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@実行中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已运行 %@"
+          }
+        }
+      }
+    },
+    "%@, running %@ [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@, running %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@、%2$@実行中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@，已运行 %2$@"
+          }
+        }
+      }
+    },
+    "+%lld more [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "+%lld more"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほか %lld 件"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "另有 %lld 个"
+          }
+        }
+      }
+    },
+    "undelivered.background.separator": {
+      "comment": "Separator between blocking background tasks",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "; "
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "・"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "；"
+          }
+        }
+      }
+    },
+    "Waiting for 1 background task: %@ — will send when it ends [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for 1 background task: %@ — will send when it ends"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックグラウンドタスク 1 件が実行中（%@）— 終了すると自動で送信されます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有 1 个后台任务在跑（%@），结束后自动发送"
+          }
+        }
+      }
+    },
+    "Waiting for %lld background tasks: %@ — will send when they end [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for %1$lld background tasks: %2$@ — will send when they end"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックグラウンドタスク %1$lld 件が実行中（%2$@）— 終了すると自動で送信されます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有 %1$lld 个后台任务在跑（%2$@），结束后自动发送"
+          }
+        }
+      }
+    },
+    "Waiting for 1 background task — will send when it ends [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for 1 background task — will send when it ends"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックグラウンドタスク 1 件が実行中 — 終了すると自動で送信されます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有 1 个后台任务在跑，结束后自动发送"
+          }
+        }
+      }
+    },
+    "Waiting for %lld background tasks — will send when they end [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for %lld background tasks — will send when they end"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックグラウンドタスク %lld 件が実行中 — 終了すると自動で送信されます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有 %lld 个后台任务在跑，结束后自动发送"
+          }
+        }
+      }
+    },
+    "Waiting for background tasks — will send when they end [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for background tasks — will send when they end"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックグラウンドタスクが実行中 — 終了すると自動で送信されます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有后台任务在跑，结束后自动发送"
+          }
+        }
+      }
+    },
+    "Waiting for 1 background task [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for 1 background task"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックグラウンドタスク 1 件が実行中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有 1 个后台任务在跑"
+          }
+        }
+      }
+    },
+    "Waiting for %lld background tasks [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for %lld background tasks"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックグラウンドタスク %lld 件が実行中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有 %lld 个后台任务在跑"
+          }
+        }
+      }
+    },
+    "Your message will be sent automatically when it ends. [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your message will be sent automatically when it ends."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "終了するとメッセージは自動で送信されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务结束后会自动发送你的消息。"
+          }
+        }
+      }
+    },
+    "Your message will be sent automatically when they end. [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your message will be sent automatically when they end."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "終了するとメッセージは自動で送信されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务结束后会自动发送你的消息。"
+          }
+        }
+      }
+    },
+    "Answer the pending question in this conversation before stopping background tasks. [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Answer the pending question in this conversation before stopping background tasks."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会話には未回答の質問があります。回答してからバックグラウンドタスクを停止してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个对话还有待你回答的问题，请先处理后再停止后台任务。"
+          }
+        }
+      }
+    },
+    "This conversation is compacting its context. Wait for compaction to finish before stopping background tasks. [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This conversation is compacting its context. Wait for compaction to finish before stopping background tasks."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会話はコンテキストを圧縮中です。圧縮が終わってからバックグラウンドタスクを停止してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个对话正在压缩上下文，请等压缩结束后再停止后台任务。"
+          }
+        }
+      }
+    },
+    "This conversation is currently replying. Wait for the current reply to finish before stopping background tasks. [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This conversation is currently replying. Wait for the current reply to finish before stopping background tasks."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会話は現在応答中です。応答が終わってからバックグラウンドタスクを停止してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个对话正在回复中，请等当前回复结束后再停止后台任务。"
+          }
+        }
+      }
+    },
+    "This conversation is currently busy. Wait for the current work to finish before stopping background tasks. [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This conversation is currently busy. Wait for the current work to finish before stopping background tasks."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この会話は現在処理中です。現在の作業が終わってからバックグラウンドタスクを停止してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个对话当前正忙，请等当前工作结束后再停止后台任务。"
+          }
+        }
+      }
+    },
+    "Update Persona Link on this computer to stop background tasks from here. [Undelivered Background]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Persona Link on this computer to stop background tasks from here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ここからバックグラウンドタスクを停止するには、このコンピューターの Persona Link を更新してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先更新这台电脑上的 Persona Link，才能从这里停止后台任务。"
+          }
+        }
+      }
+    },
+    "%lld today [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld today"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今天 %lld 项"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今日 %lld 件"
+          }
+        }
+      }
+    },
+    "%lld up next [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld up next"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接下来 %lld 项"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このあと %lld 件"
+          }
+        }
+      }
+    },
+    "All [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべて"
+          }
+        }
+      }
+    },
+    "All clear [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All clear"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无急事"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "急ぎなし"
+          }
+        }
+      }
+    },
+    "Attention Scope [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Attention Scope"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关注范围"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表示範囲"
+          }
+        }
+      }
+    },
+    "Everything running smoothly [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Everything running smoothly"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一切运行顺畅"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべて順調に進行中"
+          }
+        }
+      }
+    },
+    "Main Conversation [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Main Conversation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主对话"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メイン会話"
+          }
+        }
+      }
+    },
+    "Message %@ [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发给 %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@にメッセージ"
+          }
+        }
+      }
+    },
+    "Message Target [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message Target"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发消息目标"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ送信先"
+          }
+        }
+      }
+    },
+    "Message [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发消息"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ"
+          }
+        }
+      }
+    },
+    "Now [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Now"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进行中"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "進行中"
+          }
+        }
+      }
+    },
+    "Overdue [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overdue"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已逾期"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "期限切れ"
+          }
+        }
+      }
+    },
+    "Persona · Personal [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona · Personal"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona · 个人"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona · 個人"
+          }
+        }
+      }
+    },
+    "Persona · Work [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona · Work"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona · 工作"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona · 仕事"
+          }
+        }
+      }
+    },
+    "Personal [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "个人"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "個人"
+          }
+        }
+      }
+    },
+    "Up Next [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Up Next"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接下来"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このあと"
+          }
+        }
+      }
+    },
+    "What needs you now, what is coming up, and one tap to message or open Inbox. [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What needs you now, what is coming up, and one tap to message or open Inbox."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要你现在处理的事、接下来的安排，以及一键发消息或打开收件箱。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今対応が必要なこと、このあとの予定、メッセージ送信や受信トレイへのワンタップ。"
+          }
+        }
+      }
+    },
+    "Work [Home Widgets]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Work"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仕事"
+          }
+        }
+      }
+    },
+    "Delete Permanently [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Permanently"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完全に削除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "永久删除"
+          }
+        }
+      }
+    },
+    "Delete Published Page Permanently? [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Published Page Permanently?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公開ページを完全に削除しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认永久删除该网页？"
+          }
+        }
+      }
+    },
+    "Permanently delete \"%@\"? All versions and stored files will be removed. Deletion cannot be undone, and the link can never be published again. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permanently delete \"%@\"? All versions and stored files will be removed. Deletion cannot be undone, and the link can never be published again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」を完全に削除しますか？すべてのバージョンと保存済みファイルが削除されます。削除後は復元できず、リンクを再公開することもできません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确定要永久删除「%@」吗？所有版本和文件都将移除。删除后不能恢复，链接也不能重新发布。"
+          }
+        }
+      }
+    },
+    "Published page permanently deleted [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Published page permanently deleted"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公開ページを完全に削除しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已永久删除该网页"
+          }
+        }
+      }
+    },
+    "This hub does not support permanent deletion yet. Update the hub and try again. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This hub does not support permanent deletion yet. Update the hub and try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このハブはまだ完全削除に対応していません。ハブを更新してから再度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前中心暂不支持永久删除，请升级中心后再试。"
+          }
+        }
+      }
+    },
+    "This page changed or was republished elsewhere. The list has been refreshed. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This page changed or was republished elsewhere. The list has been refreshed."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このページは他の場所で変更または再公開されました。一覧を更新しました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此页面已在其他位置变更或重新发布，已为你刷新列表。"
+          }
+        }
+      }
+    },
+    "This page is still live or not taken down yet. Take it down before deleting permanently. The list has been refreshed. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This page is still live or not taken down yet. Take it down before deleting permanently. The list has been refreshed."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このページはまだ取り消されていません。先に公開を取り消してから完全に削除してください。一覧を更新しました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此页面尚未撤下，请先撤下后再永久删除。已为你刷新列表。"
+          }
+        }
+      }
+    },
+    "This published page was already deleted or no longer exists. The list has been refreshed. [Web Publishing]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This published page was already deleted or no longer exists. The list has been refreshed."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この公開ページはすでに削除されているか、存在しません。一覧を更新しました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该已发布网页已被删除或不存在，已为你刷新列表。"
           }
         }
       }
