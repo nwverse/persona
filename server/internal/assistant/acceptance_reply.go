@@ -89,6 +89,9 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 // todo's decisions. A recurring check's answer goes to the supervisor. Other replies go to the task's Agent.
 // When the reply also carried pictures or files, only the words go on and the note says so (#5107).
 func (s *Service) acceptReply(ctx context.Context, messageID, text string, media bool, ids ...string) bool {
+	// This is an explicit owner reply to a card, including OK/pass words and option text. Mark every branch once;
+	// automatic deadline/default paths never call acceptReply (#24559).
+	ctx = withOwnerDecisionAnswer(ctx)
 	id, earlier := s.acceptFor(ids...)
 	if id == "" {
 		return false

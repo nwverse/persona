@@ -444,6 +444,9 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		body := map[string]string{"text": told, "from": routedFromAssistant,
 			"machine_id": am.ID, "session_id": c.SessionID}
 		if owner, ok := ownerAnswerContext(ctx); ok {
+			// A relayed owner answer is the hub's line, not Persona's own assistant message. The timeline checks
+			// `from` before `relay`, so keeping from=assistant would misclassify it.
+			delete(body, "from")
 			body["relay"] = owner.relay
 			if short := clip(oneLine(owner.answer), answeredLineMax); short != "" {
 				body["answer"] = short

@@ -73,7 +73,7 @@ func TestOwnerAnswerResumesStoppedTaskAgent(t *testing.T) {
 					resumeNote = true
 				}
 			}
-			if !foundAnswer || body.Answer != "Use the original context" ||
+			if !foundAnswer || body.Answer != "Use the original context" || body.From != "" ||
 				body.Delivery != "resumed_same_session" || body.SessionID != c.SessionID {
 				t.Fatalf("answer body = %+v, found = %v", body, foundAnswer)
 			}
@@ -126,6 +126,26 @@ func TestDecisionCardHTTPOptionResumesOriginalSession(t *testing.T) {
 	if !found {
 		t.Fatal("the resumed structured answer is absent from task history")
 	}
+}
+
+func TestLarkPassWordsResumeStoppedAgent(t *testing.T) {
+	needsLarkLayer(t)
+	s, f, todo, _, _ := conclusionService(t, false)
+	waitsForReview(t, s, f, todo.ID, "两种走法")
+	reviewTask(t, s, todo.ID, rolloutDecision())
+	c := stoppedBoxAgent(todo.Agents[0].SessionID)
+	f.setSessions("box", c)
+	resumingNode(f)
+	asked := askOf(s, todo.ID)
+	if !s.acceptReply(context.Background(), "om_ok_resume", "OK", false, asked.MessageID) {
+		t.Fatal("OK reply was not accepted")
+	}
+	for _, start := range startCalls(f) {
+		if start["resume_session_id"] == c.SessionID {
+			return
+		}
+	}
+	t.Fatalf("OK reply did not resume %s: %v", c.SessionID, startCalls(f))
 }
 
 func TestOwnerAnswerCodexAppServerOfflineRowResumes(t *testing.T) {
