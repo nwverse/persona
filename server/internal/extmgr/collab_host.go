@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/collab"
 	"github.com/nwverse/persona/server/internal/collabwire"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -187,14 +188,16 @@ func (h *Manager) flushCollabChanged() {
 	if ev == nil {
 		return
 	}
-	out := map[string]any{"type": "messaging", "source": ev.Source, "conversations": ev.Conversations}
-	if ev.Conversations == nil {
-		out["conversations"] = []string{}
+	conversations := ev.Conversations
+	if conversations == nil {
+		conversations = []string{}
 	}
-	if ev.SettingsChanged {
-		out["settings_changed"] = true
-	}
-	h.broadcast(out)
+	h.broadcast(extwire.MessagingChangedEvent{
+		Type:            extwire.EventMessagingChanged,
+		Source:          ev.Source,
+		Conversations:   conversations,
+		SettingsChanged: ev.SettingsChanged,
+	})
 }
 
 // collabMessagingSource is the source as GET /api/v1/messaging lists it.
@@ -392,7 +395,7 @@ func (h *Manager) listCollabGroups(w http.ResponseWriter, r *http.Request, eng *
 	if groups == nil {
 		groups = []collabwire.Group{}
 	}
-	writeJSON(w, map[string]any{"groups": groups})
+	writeJSON(w, extwire.CollabGroupsResult{Groups: groups})
 }
 
 func (h *Manager) createCollabGroup(w http.ResponseWriter, r *http.Request, eng *collab.Engine) {
@@ -470,7 +473,7 @@ func (h *Manager) addCollabMember(w http.ResponseWriter, r *http.Request, eng *c
 		h.writeCollabErr(w, err)
 		return
 	}
-	writeJSON(w, map[string]any{"member": m})
+	writeJSON(w, extwire.CollabMemberResult{Member: m})
 }
 
 // collabDetail is a group with its members, runs and latest messages, for the group's own page.

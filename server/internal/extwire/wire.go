@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -476,4 +477,31 @@ type Accept struct {
 // LooksGone is EventLooksGone's params: the removed extension's looks' ids.
 type LooksGone struct {
 	IDs []string `json:"ids"`
+}
+
+// MessagingEventType names a manager push about a messaging source (docs/extensions/extension-messaging.md).
+type MessagingEventType string
+
+// EventMessagingChanged tells the apps to read GET /api/v1/messaging again: a source's settings or conversations
+// changed.
+const EventMessagingChanged MessagingEventType = "messaging"
+
+// MessagingChangedEvent is the messaging push the manager broadcasts; on the wire
+// {"type":"messaging","source":...,"conversations":[...],"settings_changed"?}, the same shape an extension source
+// pushes.
+type MessagingChangedEvent struct {
+	Type            MessagingEventType `json:"type"`
+	Source          string             `json:"source"`
+	Conversations   []string           `json:"conversations"`
+	SettingsChanged bool               `json:"settings_changed,omitempty"`
+}
+
+// CollabGroupsResult answers GET /api/v1/collab/groups.
+type CollabGroupsResult struct {
+	Groups []collabwire.Group `json:"groups"`
+}
+
+// CollabMemberResult answers POST /api/v1/collab/groups/{id}/members.
+type CollabMemberResult struct {
+	Member collabwire.GroupMember `json:"member"`
 }
