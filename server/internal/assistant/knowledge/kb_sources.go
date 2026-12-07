@@ -125,7 +125,9 @@ func (c *Component) CollectItems(ctx context.Context, e *kb.Engine, more bool) b
 			c.host.Logf("kb: items: %v", err)
 			continue
 		}
-		e.FillDocTitles(ctx, src, id)
+		// The title phase is pull-only and uses the shared FillDocTitles helper via the kb adapter; it does not
+		// need the item ingestion lock (its own read-modify-write goes through the store's atomic item writes).
+		e.FillCollectDocTitles(ctx, src, id)
 	}
 	return c.tagItems(ctx, e)
 }

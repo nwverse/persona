@@ -153,7 +153,7 @@ func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.
 // not written, and one already stored is left as it is (the selection stops writes; only Prune deletes, by days).
 //
 // The source-specific step is only the fetch; the write loop is IngestItems, the same core connector.items.put
-// pushes through.
+// pushes through, and the title completion is FillCollectDocTitles over the shared FillDocTitles helper.
 func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...string) error {
 	if e.Store.ReadOnly() {
 		return ErrReadOnly
@@ -169,34 +169,26 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 	if _, err := e.IngestItems(ctx, source, items); err != nil {
 		return err
 	}
-	e.FillDocTitles(ctx, src, source)
+	e.FillCollectDocTitles(ctx, src, source)
 	return nil
 }
 
-// FillDocTitles gives up to ten untitled documents owned by source a title from the connector (items.doc_title)
-// per round; a title the source cannot tell falls back to the URL. It is the pull lane's post-ingestion nicety and
-// is separate from the shared ingestion core.
-func (e *Engine) FillDocTitles(ctx context.Context, src ItemSource, source string) {
-	sel := e.selection()
-	n := 0
-	for _, it := range e.Store.Items(KindDoc) {
-		if it.Title != "" || n >= 10 || ctx.Err() != nil || e.itemSource(it) != source {
-			continue
-		}
-		if sel != nil {
-			if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read { // the user keeps it from being read
-				continue
+// FillCollectDocTitles is the pull lane's title-completion phase: at most ten untitled documents owned by source
+// get a title from the connector's items.doc_title call. It adapts the connector's string-only DocTitle to the
+// shared FillDocTitles helper (the Lark import uses the same helper with its own title function and want filter),
+// preserving the connector-pull behavior of falling back to the document URL when the source gives no title.
+// Callers that drive fetch and ingestion separately for lock granularity (the assistant knowledge lane) call this
+// after the ingestion phase.
+func (e *Engine) FillCollectDocTitles(ctx context.Context, src ItemSource, source string) {
+	e.FillDocTitles(ctx, 10,
+		func(ctx context.Context, url string) (string, error) {
+			if title := src.DocTitle(ctx, url); title != "" {
+				return title, nil
 			}
-		}
-		it.Source = source
-		n++
-		if t := src.DocTitle(ctx, it.URL); t != "" {
-			it.Title = t
-		} else {
-			it.Title = it.URL
-		}
-		_ = e.Store.PutItem(it)
-	}
+			return url, nil
+		},
+		func(it *Item) bool { return e.itemSource(it) == source },
+	)
 }
 
 // BodylessItems returns stored items of kinds that carry a URL but have no body content yet (Content and BodyHash are
