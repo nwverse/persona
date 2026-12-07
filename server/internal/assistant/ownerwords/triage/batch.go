@@ -30,7 +30,10 @@ const (
 	// turnsBefore is how many turns before a line the model is shown; replyItems how many of the assistant's last items
 	// of its reply, before the owner's next message (db.SearchTurnReply).
 	turnsBefore = 1
-	replyItems  = 2
+	// laterExchanges is how many more of the owner's messages, each with the assistant's last reply, the model is
+	// shown after a line's reply (db.SearchLaterTurns, #25154).
+	laterExchanges = 2
+	replyItems     = 2
 	// hintSince is how far back a session's lines count for its hint.
 	hintSince = 24 * time.Hour
 	// How much of each text the model is shown, in characters.
@@ -64,6 +67,8 @@ type ground interface {
 	hints(ctx context.Context, since time.Time) ([]db.SessionTaskWords, error)
 	corrections(ctx context.Context) ([]db.OwnerUtteranceRow, error)
 	around(ctx context.Context, machine, session, item string) (before, after []db.SearchItemRow, err error)
+	// later is how the conversation went on after the line's reply (db.SearchLaterTurns, #25154).
+	later(ctx context.Context, machine, session, item string) ([]db.SearchItemRow, error)
 	sorted(ctx context.Context, s db.OwnerUtteranceSorting) error
 	// suggestions are the lines that suggest a new task the owner has not settled yet (triage suggest:<title>).
 	suggestions(ctx context.Context) ([]db.OwnerUtteranceRow, error)
@@ -242,6 +247,13 @@ func (b *batch) line(ctx context.Context, g ground, r db.OwnerUtteranceRow, hint
 			g.logf("assistant: owner words triage: turns around a line on %s: %v", r.MachineID, err)
 		}
 		line.Before, line.After = turns(before, false), turns(after, true)
+		if len(after) > 0 && after[len(after)-1].Role == "user" { // the owner wrote on: how it went from there
+			later, err := g.later(ctx, r.MachineID, r.SessionID, r.ItemID)
+			if err != nil {
+				g.logf("assistant: owner words triage: later turns of a line on %s: %v", r.MachineID, err)
+			}
+			line.Later = turns(later, true)
+		}
 	}
 	if r.Channel == db.UtteranceChannelTerminal || rule == ruleOwnerInput {
 		key := r.MachineID + "\x00" + r.SessionID
@@ -642,6 +654,12 @@ func (g liveGround) suggestions(ctx context.Context) ([]db.OwnerUtteranceRow, er
 func openers(rows []db.OwnerUtteranceRow) []db.OwnerUtteranceRow {
 	out := slices.DeleteFunc(slices.Clone(rows), func(r db.OwnerUtteranceRow) bool { return !strings.HasPrefix(r.Triage, storedSuggest) })
 	return out[max(0, len(out)-suggestionsMost):]
+}
+
+func (g liveGround) later(ctx context.Context, machine, session, item string) ([]db.SearchItemRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	return g.st.SearchLaterTurns(ctx, machine, session, item, laterExchanges)
 }
 
 func (g liveGround) around(ctx context.Context, machine, session, item string) ([]db.SearchItemRow, []db.SearchItemRow, error) {
