@@ -130,6 +130,19 @@ func TestCriterionInboxEventUpdatesEvidenceWithoutPollingOrAgentDelivery(t *test
 	if st.writes.Load() != writesAfterChange {
 		t.Fatal("same facts with a newer timestamp wrote the observation book again")
 	}
+	// A repeated event at a newer time refreshes only the served observation timestamp, not the durable book.
+	progressBefore := todoNow(s, task.ID).Supervision.UpdatedAt
+	item.UpdatedAt = eventAt.Add(30 * time.Second)
+	s.observeCriterionInboxEvents(context.Background(), []*InboxItem{item})
+	if got := todoNow(s, task.ID).criterionObservations[0].ObservedAt; got != item.UpdatedAt.Format(time.RFC3339Nano) {
+		t.Fatalf("unchanged facts did not refresh the served observation time: %q", got)
+	}
+	if st.writes.Load() != writesAfterChange {
+		t.Fatal("timestamp-only refresh wrote the observation book")
+	}
+	if got := todoNow(s, task.ID).Supervision.UpdatedAt; !got.Equal(progressBefore) {
+		t.Fatal("timestamp-only refresh moved supervision progress")
+	}
 	item.Connector.HeadOID = ""
 	item.UpdatedAt = item.UpdatedAt.Add(time.Minute)
 	s.observeCriterionInboxEvents(context.Background(), []*InboxItem{item})

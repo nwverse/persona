@@ -98,6 +98,12 @@ func (s *Service) recordCriterionObservation(ctx context.Context, id string, obs
 		}
 		if sameCriterionObservationFacts(old, observation) {
 			b.mu.Unlock()
+			if s.touchCriterionObservationMemory(id, observation) {
+				// The observation timestamp is read-time projection data, not a task-row change. Ask clients to refetch
+				// without todosChanged's reminder/board/supervision work or a durable observation write.
+				s.todoRevisionChanged()
+				s.todosPushSoon()
+			}
 			return nil
 		}
 		rows[index] = observation
@@ -144,17 +150,21 @@ func (s *Service) recordCriterionObservation(ctx context.Context, id string, obs
 // touchCriterionObservationMemory keeps the served "observed at" honest for a repeated unchanged event without a
 // database write, task revision, supervision signal or app-wide todo invalidation. A restart restores the last
 // persisted substantive observation and may therefore show it as old again.
-func (s *Service) touchCriterionObservationMemory(id string, observation assistantwire.CriterionArtifact) {
+func (s *Service) touchCriterionObservationMemory(id string, observation assistantwire.CriterionArtifact) bool {
 	s.todos.mu.Lock()
 	defer s.todos.mu.Unlock()
 	task := s.todos.todos[id]
 	if task == nil {
-		return
+		return false
 	}
 	for i, old := range task.criterionObservations {
 		if old.Kind == observation.Kind && triageNormalizePRURL(old.URL) == triageNormalizePRURL(observation.URL) {
+			if old.ObservedAt == observation.ObservedAt {
+				return false
+			}
 			task.criterionObservations[i].ObservedAt = observation.ObservedAt
-			return
+			return true
 		}
 	}
+	return false
 }
