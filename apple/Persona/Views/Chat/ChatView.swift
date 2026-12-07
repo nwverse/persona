@@ -3639,24 +3639,13 @@ struct ChatView: View {
                     ModuleViews(place: .chatFooter, context: .init(from: key, activity: computerActivity))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if !cardsDocked, !pendingCards.isEmpty {
-                    PendingCards(cards: pendingCards, room: footerRoom)
-                        .stackSegment() // keep the deepest card subtree out of the page's opaque view chain (#15274)
-                        .environment(\.cardSources, cardSources)
-                        .task(id: CardSourceInputs(cards: pendingCards.map(\.id), count: store.items.count, last: store.items.last?.id)) {
-                            findCardSources()
-                        }
-                }
+                if !cardsDocked, !pendingCards.isEmpty { footerPendingCards() }
                 // The latest question the assistant answered here (#544), until put away; Session Info lists them all.
                 if let answered = model.delegated(for: key).last {
                     DelegatedCard(answer: answered)
                 }
                 // The last card was answered: one low-key entry to the next conversation that needs you (#4348).
-                if let next = nextNeedsYouSession {
-                    NextNeedsYouStrip(title: next.assistant ? (next.title.isEmpty ? model.assistantShownName : next.title) : next.displayTitle(preferTab: model.prefersHerdrTabName(for: next))) {
-                        openNext(next)
-                    }
-                }
+                if let next = nextNeedsYouSession { footerNextNeedsYou(next) }
                 let assistantTopSlot = style == .assistant && viewing == nil && usesShellComposer && session?.isStopped != true
                 if !assistantTopSlot {
                     let queued = session?.queued ?? []
@@ -3672,7 +3661,7 @@ struct ChatView: View {
                 // The newest plan while its line is out of view (#5602): which step of how many; tap, the whole plan.
                 // Folded while a card asks something (#2970): it sat over the card's buttons.
                 if viewing == nil, let plan = latestPlan, !planLineShown, pendingCards.isEmpty || !ScreenStepsLogic.enabled {
-                    PlanPill(plan: plan) { planOpen = true }
+                    footerPlanPill(plan)
                 }
                 // The assistant takes modes on Codex too (the node maps them to Codex's sandbox / approvals); a Codex thread
                 // on its app-server takes its effort alone (setsEffortOnly).
@@ -3683,44 +3672,14 @@ struct ChatView: View {
                 let canSwitchBar = false
                 #endif
                 let modes = viewing == nil && !usesShellComposer && session?.canSend == true && (session.map({ $0.canChangeModes || $0.setsEffortOnly || canSwitchBar }) ?? true)
-                if modes {
-                    SessionModeBar(key: key, session: session, pick: requestMode)
-                        .padding(.leading, Theme.Space.xs)
-                }
+                if modes { footerModeBar() }
                 if let s = session, s.isStopped {
-                    #if os(iOS)
-                    StoppedAgentBar(session: s, coordinator: takeoverCoordinator, openTerminal: openTerminal, resume: resumeHere) { adopted in
-                        model.adopt(adopted)
-                        switchTo(adopted.key)
-                    } // Resume here opens the terminal page and resumes there (#5521)
-                    #else
-                    StoppedAgentBar(openTerminal: openTerminal) // read-only: its terminal page has the shell and Resume (#4754)
-                    #endif
+                    footerStoppedBar(s)
                 } else if session?.isTerminalOnly == true {
                     // No reader for its conversation here: the terminal is the view, one tap instead of title › ⋯ › Terminal (#6170).
-                    TerminalOnlyBar(openTerminal: openTerminal)
+                    footerTerminalOnlyBar()
                 } else if let s = session, !s.canSend, let reason = s.sourceSubtitle {
-                    #if os(iOS)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .center, spacing: Theme.Space.s) {
-                            Text(reason).foregroundStyle(.secondary).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                            CodexTakeoverControl(session: s, coordinator: takeoverCoordinator) { adopted in
-                                model.adopt(adopted)
-                                switchTo(adopted.key)
-                            }
-                        }
-                        VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                            Text(reason).foregroundStyle(.secondary)
-                            CodexTakeoverControl(session: s, coordinator: takeoverCoordinator) { adopted in
-                                model.adopt(adopted)
-                                switchTo(adopted.key)
-                            }
-                        }
-                    }
-                    .font(Theme.Font.caption).frame(maxWidth: .infinity, alignment: .leading)
-                    #else
-                    Text(reason).font(Theme.Font.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                    #endif
+                    footerSourceReason(s, reason)
                 } else if session == nil, let reason = model.missingSessionReason(key) {
                     // Opened outside the current manager's filtered list and the hub could not supply the row (#8748).
                     Text(reason).font(Theme.Font.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
@@ -3730,13 +3689,7 @@ struct ChatView: View {
                         BackgroundStallLine(since: stalledSince)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    AnyView(Composer(key: key, status: status, placeholder: style == .assistant ? String(localized: "Ask \(model.assistantShownName)…") : String(localized: "Message \(session?.agentLabel ?? "Claude") [Chat View c6f021]"),
-                             covered: link != nil, assistantChrome: style == .assistant && viewing == nil,
-                             onCleared: { switchTo($0) }, onOpenSession: { switchTo($0) }, onFocus: { composerTyping = $0 }, pickMode: { requestMode($0) },
-                             openAssistantModel: openAssistantModel)
-                        // The shell's expanding field stays in the page's layout graph; so does BeautifulUI's prompt bar,
-                        // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
-                        .layoutIsland(enabled: !usesShellComposer && !AppStyle.current.usesBeautifulUI))
+                    footerComposer()
                 }
             }
             return AnyView(column)
@@ -3763,6 +3716,92 @@ struct ChatView: View {
                     }
                 }
             }
+    }
+
+    // The footer's items that make closures, each in a function of its own (#24562): unoptimized, every closure made
+    // in `mainFooter`'s column held a copy of this view on the stack, and the column's builder reserved over 300 KB,
+    // which took the session page past its budget (`MainPagesStackTests`). What shows, and in which order, is unchanged.
+
+    @inline(never) private func footerPendingCards() -> AnyView {
+        PendingCards(cards: pendingCards, room: footerRoom)
+            .stackSegment() // keep the deepest card subtree out of the page's opaque view chain (#15274)
+            .environment(\.cardSources, cardSources)
+            .task(id: CardSourceInputs(cards: pendingCards.map(\.id), count: store.items.count, last: store.items.last?.id)) {
+                findCardSources()
+            }
+            .stackSegment()
+    }
+
+    @inline(never) private func footerNextNeedsYou(_ next: Session) -> AnyView {
+        NextNeedsYouStrip(title: next.assistant ? (next.title.isEmpty ? model.assistantShownName : next.title) : next.displayTitle(preferTab: model.prefersHerdrTabName(for: next))) {
+            openNext(next)
+        }
+        .stackSegment()
+    }
+
+    @inline(never) private func footerPlanPill(_ plan: ChatPlan) -> AnyView {
+        PlanPill(plan: plan) { planOpen = true }.stackSegment()
+    }
+
+    @inline(never) private func footerModeBar() -> AnyView {
+        SessionModeBar(key: key, session: session, pick: requestMode)
+            .padding(.leading, Theme.Space.xs)
+            .stackSegment()
+    }
+
+    @inline(never) private func footerStoppedBar(_ s: Session) -> AnyView {
+        Group {
+            #if os(iOS)
+            StoppedAgentBar(session: s, coordinator: takeoverCoordinator, openTerminal: openTerminal, resume: resumeHere) { adopted in
+                model.adopt(adopted)
+                switchTo(adopted.key)
+            } // Resume here opens the terminal page and resumes there (#5521)
+            #else
+            StoppedAgentBar(openTerminal: openTerminal) // read-only: its terminal page has the shell and Resume (#4754)
+            #endif
+        }
+        .stackSegment()
+    }
+
+    @inline(never) private func footerTerminalOnlyBar() -> AnyView {
+        TerminalOnlyBar(openTerminal: openTerminal).stackSegment()
+    }
+
+    @inline(never) private func footerSourceReason(_ s: Session, _ reason: String) -> AnyView {
+        Group {
+            #if os(iOS)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: Theme.Space.s) {
+                    Text(reason).foregroundStyle(.secondary).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                    CodexTakeoverControl(session: s, coordinator: takeoverCoordinator) { adopted in
+                        model.adopt(adopted)
+                        switchTo(adopted.key)
+                    }
+                }
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text(reason).foregroundStyle(.secondary)
+                    CodexTakeoverControl(session: s, coordinator: takeoverCoordinator) { adopted in
+                        model.adopt(adopted)
+                        switchTo(adopted.key)
+                    }
+                }
+            }
+            .font(Theme.Font.caption).frame(maxWidth: .infinity, alignment: .leading)
+            #else
+            Text(reason).font(Theme.Font.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            #endif
+        }
+        .stackSegment()
+    }
+
+    @inline(never) private func footerComposer() -> AnyView {
+        AnyView(Composer(key: key, status: status, placeholder: style == .assistant ? String(localized: "Ask \(model.assistantShownName)…") : String(localized: "Message \(session?.agentLabel ?? "Claude") [Chat View c6f021]"),
+                 covered: link != nil, assistantChrome: style == .assistant && viewing == nil,
+                 onCleared: { switchTo($0) }, onOpenSession: { switchTo($0) }, onFocus: { composerTyping = $0 }, pickMode: { requestMode($0) },
+                 openAssistantModel: openAssistantModel)
+            // The shell's expanding field stays in the page's layout graph; so does BeautifulUI's prompt bar,
+            // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
+            .layoutIsland(enabled: !usesShellComposer && !AppStyle.current.usesBeautifulUI))
     }
 
     /// The agent's "while you were away" recap shown open, while it is the newest thing in the chat and has not been
