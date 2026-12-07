@@ -1721,6 +1721,7 @@ export function TaskDetailView({
                 key={handoverTodo.id}
                 open={handingOver}
                 todo={handoverTodo}
+                kind="task"
                 machines={machines}
                 onClose={() => {
                   setHandingOver(false);

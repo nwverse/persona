@@ -7,7 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../../features/todos/dialogs/lazy-dialogs", () => ({
   HandoverDialog: Object.assign(
-    ({ open, todo }: { open: boolean; todo: { id: string; title: string } }) => (open ? <div data-testid="handover-dialog">{todo.id}:{todo.title}</div> : null),
+    ({ open, todo, kind }: { open: boolean; todo: { id: string; title: string }; kind?: string }) => (open ? <div data-testid="handover-dialog" data-kind={kind}>{todo.id}:{todo.title}</div> : null),
     { preload: () => Promise.resolve() },
   ),
 }));
@@ -80,6 +80,8 @@ describe("Hand to Agent on the task page", () => {
     act(() => handOver()!.click());
     await flush();
     expect(host.querySelector('[data-testid="handover-dialog"]')?.textContent).toBe("todo_d4:Ship the report");
+    // what is sent and previewed names it a task
+    expect(host.querySelector('[data-testid="handover-dialog"]')?.getAttribute("data-kind")).toBe("task");
   });
 
   it("keeps Open Agent while an Agent works on it", async () => {
