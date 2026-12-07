@@ -210,6 +210,23 @@ func TestParkDelayConsentConditionedOwnNextStepStaysExternal(t *testing.T) {
 	}
 }
 
+func TestParkDelayConsentRecommendedOptionIsFirst(t *testing.T) {
+	s, _, todo := newSupervisedServiceOn(t, taskRecoveryDatabase(t))
+	if _, err := reviewErr(s, todo.ID, internalParkArgs()); err != nil {
+		t.Fatal(err)
+	}
+	a := parkDelayAsk(t, s, todo.ID)
+	if len(a.Options) != 2 || a.Options[0].Label != a.Recommend || string(a.Options[0].ID) != parkDelayOptionNow {
+		t.Fatalf("recommended option must be first exactly once: recommend=%q options=%+v", a.Recommend, a.Options)
+	}
+	if string(a.Options[1].ID) != parkDelayOptionAgree {
+		t.Fatalf("agree must be the second option: %+v", a.Options)
+	}
+	if got := listedAsk(t, s, todo.ID); got["recommend"] != a.Recommend {
+		t.Fatalf("projected recommend=%v, want %q", got["recommend"], a.Recommend)
+	}
+}
+
 func TestParkDelayConsentAnswerSurvivesRestartAndDoesNotReparkTwice(t *testing.T) {
 	database := taskRecoveryDatabase(t)
 	s, _, todo := newSupervisedServiceOn(t, database)

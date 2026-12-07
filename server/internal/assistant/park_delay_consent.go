@@ -123,10 +123,10 @@ func parkDelayDecisionForLang(l i18n.Lang, p Parked, loc *time.Location) reviewD
 		}),
 		Recommend: i18n.T(l, "assistant-reports.park_delay_now"),
 		Options: []DecisionOption{
-			{ID: parkDelayOptionAgree, Label: i18n.T(l, "assistant-reports.park_delay_agree"),
-				LeadsTo: i18n.T(l, "assistant-reports.park_delay_agree_leads", i18n.Args{"when": when})},
 			{ID: parkDelayOptionNow, Label: i18n.T(l, "assistant-reports.park_delay_now"),
 				LeadsTo: i18n.T(l, "assistant-reports.park_delay_now_leads")},
+			{ID: parkDelayOptionAgree, Label: i18n.T(l, "assistant-reports.park_delay_agree"),
+				LeadsTo: i18n.T(l, "assistant-reports.park_delay_agree_leads", i18n.Args{"when": when})},
 		},
 		CostOfWaiting: i18n.T(l, "assistant-reports.park_delay_cost"),
 	}
@@ -273,8 +273,10 @@ func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptAsk, lab
 	}
 	s.todoPushOver(t.ID)
 	if agree {
-		if park := todoNow(s, t.ID).Supervision.parking(); park != nil && park.Evidence != nil && park.Evidence.Kind == "watch" {
-			s.startParkWatchSweep(context.WithoutCancel(ctx), now)
+		if cur, ok := s.todoNow(t.ID); ok {
+			if park := cur.Supervision.parking(); park != nil && park.Evidence != nil && park.Evidence.Kind == "watch" {
+				s.startParkWatchSweep(context.WithoutCancel(ctx), now)
+			}
 		}
 		return nil
 	}
