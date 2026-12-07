@@ -244,8 +244,9 @@ struct TasksKernelPlaceView: View {
     #if DEBUG
     private func applyDebugLaunchTarget() {
         let defaults = UserDefaults.standard
-        if defaults.bool(forKey: "openPersonalTodos"), session.personalAccess == .available {
-            surface = .personal
+        if defaults.bool(forKey: "openPersonalTodos") {
+            // split, Personal To-dos' side whether or not its module is up (its page says how far it is)
+            if split { requested.surface = .personal } else if session.personalAccess == .available { surface = .personal }
         }
         if let raw = defaults.string(forKey: "openCoreTask"), !raw.isEmpty {
             let parts = raw.split(separator: ":", maxSplits: 1).map(String.init)
