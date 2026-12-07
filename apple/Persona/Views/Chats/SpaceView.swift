@@ -454,7 +454,7 @@ struct SpaceView: View {
         }
         .sheet(isPresented: $showNew) {
             if let first, first.spaceID != nil {
-                NewChatView(preset: SpacePreset.newTab(at: first, in: model.allSessions.filter { $0.spaceKey == spaceKey })) { s in
+                NewChatView(preset: SpacePreset.newTab(at: first, in: sessions)) { s in
                     showNew = false
                     started = s.key
                 }
