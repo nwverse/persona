@@ -208,7 +208,7 @@ function ReplyFileList({
           className="flex max-w-[360px] min-w-0 items-center gap-2 rounded-[12px] bg-inset px-3 py-2 shadow-hairline hover:bg-hover"
         >
           <Icon name="file" size={16} className="shrink-0 text-ink-3" />
-          <span className="min-w-0 truncate text-[13px] text-ink">{t("chat-attachedphotos.files_count", { count })}</span>
+          <span className="min-w-0 truncate text-meta text-ink">{t("chat-attachedphotos.files_count", { count })}</span>
         </DisclosureHeader>
       )}
       {count === 1 ? (
@@ -310,7 +310,7 @@ function DocumentCard({
       type="button"
       onClick={() => (onOpenFile ? onOpenFile(f) : openFilePanel(mid, f.path, cwd, readOnly))}
       title={f.path}
-      className="flex h-16 w-60 max-w-full shrink-0 items-center gap-3 rounded-[14px] bg-inset px-2 text-left shadow-hairline outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
+      className="flex h-16 w-60 max-w-full shrink-0 items-center gap-3 rounded-card bg-inset px-2 text-left shadow-hairline outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
       style={{ animation: "fade-in 220ms ease-out both" }}
       data-testid="document-card"
     >
