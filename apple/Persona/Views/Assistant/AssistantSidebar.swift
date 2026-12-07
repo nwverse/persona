@@ -801,6 +801,7 @@ struct AssistantSidebar: View {
     var openTodos: (() -> Void)? = nil
     var onOverview: (() -> Void)? = nil
     var onMachines: (() -> Void)? = nil
+    var openTerminal: (() -> Void)? = nil
     /// Opens an extension's main-navigation page (nav_page, #2961): listed after the places to go, with its badge.
     /// nil where they are listed elsewhere (the Mac's sections column).
     // Not `openExtension`: Swift keeps property names in the binary, and that is a DEBUG switch release.sh rejects.
@@ -821,6 +822,7 @@ struct AssistantSidebar: View {
     /// it is turned on; nil leaves it out.
     var openMessages: (() -> Void)? = nil
     var openStarred: (() -> Void)? = nil
+    var openPublishedPages: (() -> Void)? = nil
     private var isShell: Bool { openInbox != nil }
     /// The Tab Bar layout's drawer (#24480, the owner picked variant B on 2026-12-06): the bar's own places over the
     /// chats, and the drawer itself only the assistant's chats — every page is a card under More, so the drawer no
@@ -1433,10 +1435,13 @@ extension AssistantSidebar {
             // Each its own row of the host's list (#24252): a page's long press lifts that page, not every place at once
             // (one row's context menu belongs to the whole row, with the first page's preview).
             meetingRow
+            publishedPagesRow
             shellSyncedPages(openInbox: openInbox, onMachines: onMachines)
+            terminalRow
             #else
             VStack(alignment: .leading, spacing: 0) {
                 meetingRow
+                publishedPagesRow
                 if showsInbox {
                     action(String(localized: "Inbox"), Theme.Icon.inbox, id: "sidebar-inbox", count: InboxStore.shared.unreadCount,
                            badgeLook: .needs, place: .inbox, run: openInbox)
@@ -1454,6 +1459,7 @@ extension AssistantSidebar {
                 action(String(localized: "Knowledge"), Theme.Icon.knowledge, place: .knowledge, run: openKnowledge)
                 if let openHealth, hasHealth { action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", place: .health, run: openHealth) }
                 action(String(localized: "Resources"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
+                terminalRow
                 extensionRows
             }
             #endif
@@ -1521,12 +1527,12 @@ extension AssistantSidebar {
         case SidebarNavigationCatalog.personalTodos:
             action(String(localized: "Personal To-dos [Tasks Kernel]"), Theme.Icon.todo, id: "sidebar-personal-todos",
                    place: TodosSurfaceRequest.shared.surface == .personal ? .todos : nil) {
-                TodosSurfaceRequest.shared.open(.personal) { (openTodos ?? openInbox)() }
+                SidebarNavigationCatalog.openTodosSide(id) { (openTodos ?? openInbox)() }
             }
         case SidebarNavigationCatalog.tasks:
             action(String(localized: "Tasks [Tasks Kernel]"), Theme.Icon.goal, id: "sidebar-tasks", count: model.todoNavigationCount,
                    badgeLook: .needs, place: TodosSurfaceRequest.shared.surface == .core ? .todos : nil) {
-                TodosSurfaceRequest.shared.open(.core) { (openTodos ?? openInbox)() }
+                SidebarNavigationCatalog.openTodosSide(id) { (openTodos ?? openInbox)() }
             }
         case SidebarNavigationCatalog.routines:
             action(String(localized: "Scheduled Tasks"), Theme.Icon.schedule, place: .routines, run: openRoutines)
@@ -1550,6 +1556,7 @@ extension AssistantSidebar {
         VStack(alignment: .leading, spacing: 0) {
             action(String(localized: "New Chat [Quick Actions ea4b29]"), Theme.Icon.conversation, id: "sidebar-new", run: newConversation)
             meetingRow
+            publishedPagesRow
             starredRow
             if showsRoutines {
                 action(String(localized: "Scheduled Tasks"), Theme.Icon.schedule, run: openRoutines)
@@ -1560,6 +1567,12 @@ extension AssistantSidebar {
         }
     }
 
+    @ViewBuilder private var terminalRow: some View {
+        if let openTerminal, model.supportsHomeTerminal {
+            action(String(localized: "Terminal"), Theme.Icon.terminal, id: "sidebar-terminal", place: .terminal, run: openTerminal)
+        }
+    }
+
     @ViewBuilder private var starredRow: some View {
         #if os(iOS)
         if let openStarred, let count = StarredStore.shared.count {
@@ -1567,6 +1580,13 @@ extension AssistantSidebar {
                    badgeLook: .neutral, place: .starred, run: openStarred)
         }
         #endif
+    }
+
+    @ViewBuilder private var publishedPagesRow: some View {
+        if let openPublishedPages, WebPublishingAvailability.shared.isEnabled {
+            action(String(localized: "Published Pages [Web Publishing]"), Theme.Icon.web,
+                   id: "sidebar-published-pages", place: .publishedPages, run: openPublishedPages)
+        }
     }
 
     /// First among the places: Meetings (#8731; Recordings before), a place like the rows under it, so a tap opens the page
@@ -2334,7 +2354,8 @@ extension AssistantSidebar {
     /// (`under`) says Working too.
     private func stateWord(_ s: Session, under: Bool = false) -> String? {
         switch s.state {
-        case .working, .needsYou, .unread: s.state.label
+        case .working: s.isBackgroundWorking || s.waitsInBackground ? s.stateLabel : s.state.label
+        case .needsYou, .unread: s.state.label
         default: under ? AgentState.working.label : s.updatedAt.map { WhenText.text(of: $0) }
         }
     }
