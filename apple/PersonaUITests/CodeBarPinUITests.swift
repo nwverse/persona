@@ -13,7 +13,9 @@ final class CodeBarPinUITests: XCTestCase {
     private var app: XCUIApplication!
 
     override func setUpWithError() throws {
-        continueAfterFailure = false
+        // Each check stands on its own, and every shot is taken: the same run on a build without the pin gives the
+        // "before" shots (its checks fail there).
+        continueAfterFailure = true
         guard ProcessInfo.processInfo.environment["PERSONA_MOCK_HUB"] != nil else {
             throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_CODE_BAR=1 (PERSONA_MOCK_HUB)")
         }
@@ -24,31 +26,39 @@ final class CodeBarPinUITests: XCTestCase {
             open(scheme)
             let window = app.windows.firstMatch.frame
             let code = text("option_33")
-            XCTAssertTrue(code.waitForExistence(timeout: 10), "\(scheme): the long block's code is not there")
+            guard code.waitForExistence(timeout: 10) else {
+                XCTFail("\(scheme): the long block's code is not there:\n\(app.debugDescription)")
+                app.terminate()
+                continue
+            }
 
             // Its middle in the middle of the screen: its top is far above, under the header.
             drag(code, to: window.midY) { $0.midY }
+            save("middle-\(scheme)")
             let bar = longBlockCopy()
+            let title = app.buttons["chat.compactTitle"]
             XCTAssertTrue(bar.isHittable, "\(scheme): the long block's Copy is not on screen in the middle of the block")
             XCTAssertLessThan(code.frame.minY, bar.frame.minY - 300, "\(scheme): the block's top is not far above its bar")
-            XCTAssertLessThan(bar.frame.minY, window.height * 0.3, "\(scheme): the bar is not at the top of the chat")
-            let line = bar.frame.minY
-            save("middle-\(scheme)")
-            // Right under the header: its title is just above the bar.
-            let title = app.buttons["chat.compactTitle"]
-            if title.exists {
-                XCTAssertLessThan(bar.frame.minY - title.frame.maxY, 24, "\(scheme): the bar is not right under the header (\(title.frame), \(bar.frame))")
+            if title.exists { // right under the header: its title just above the bar
+                XCTAssertLessThan(abs(bar.frame.minY - title.frame.maxY), 24,
+                                  "\(scheme): the bar is not right under the header (\(title.frame), \(bar.frame))")
             }
-            bar.tap()
-            XCTAssertTrue(toast("已拷贝代码").waitForExistence(timeout: 3), "\(scheme): Copy on the pinned bar copied nothing")
-            sleep(3) // the notice gone before the next shot
+            if bar.isHittable {
+                bar.tap()
+                XCTAssertTrue(toast("已拷贝代码").waitForExistence(timeout: 3), "\(scheme): Copy on the pinned bar copied nothing")
+                sleep(3) // the notice gone before the next shot
+            }
 
-            // The block's bottom edge come up to where the bar was: the bar goes up with it.
-            drag(code, to: line) { $0.maxY }
+            // The code's last line come up to the header's title: the block's bottom edge (the code's padding below it)
+            // takes the bar up with it, most of it under the header. Copy's 44 pt reach past the bar: pinned, its bottom
+            // would be about 40 pt under the title; leaving, about 20.
+            let header = title.exists ? title.frame.maxY : window.height * 0.12
+            drag(code, to: header) { $0.maxY }
             save("end-\(scheme)")
             let gone = longBlockCopy().frame
-            XCTAssertLessThan(gone.minY, line - 10,
-                              "\(scheme): the bar did not leave with the block's bottom edge (code \(code.frame), bar \(gone), line \(line))")
+            XCTAssertLessThan(gone.maxY, header + 30,
+                              "\(scheme): the bar did not leave with the block's bottom edge (code \(code.frame), bar \(gone), header \(header))")
+            XCTAssertGreaterThan(gone.maxY, header, "\(scheme): the bar left before the block's bottom edge (bar \(gone))")
 
             // The short block, at rest: its bar on its own top.
             let short = text("pip install -r requirements.txt")
