@@ -143,8 +143,8 @@ func (w Words) put(ctx context.Context, st Store, r utteranceadapt.Record, evide
 // left out: the index reads a new conversation's whole history.
 func (w Words) ConversationLines(ctx context.Context, c proto.Session, title func() string, rows []db.SearchItemRow, items []proto.Item, since time.Time) {
 	st := w.store()
-	if st == nil {
-		return
+	if st == nil || source.ExtensionOpened(c.Origin, c.OpenedBy) {
+		return // nothing of the owner's: a conversation an extension opened holds the extension's words
 	}
 	name := ""
 	var sent map[string]string // item id → client message id
