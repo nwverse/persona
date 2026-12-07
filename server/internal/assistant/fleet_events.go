@@ -510,7 +510,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return nil, true, err
 			}
 		}
-		if err := s.toolVisibilityRefusal(ctx, visibilityMachine, visibilitySession, p.Name()); err != nil {
+		if err := s.toolVisibilityRefusal(ctx, visibilityMachine, visibilitySession, p.Name(), p.Assistant()); err != nil {
 			return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true), true, nil
 		}
 		ctx = s.mcpWaitContext(ctx, machine, p.CallIDString(), p.WaitUpdates())
@@ -573,6 +573,7 @@ func (s *Service) fleetUpReset(ctx context.Context, resetSent bool) {
 	reviewInteractions, complete := s.sessionReviewInteractions(ctx)
 	s.reconcilePhoneAsks(reviewInteractions, func(id string) bool { return complete && s.sessionReviewPossible(id) })
 	s.pubMu.Unlock()
+	s.seedFleetSessionViews(ctx)
 	for _, m := range s.fleetMachines() {
 		s.publishSessions(m.ID)
 	}
