@@ -47,6 +47,10 @@ struct CoreTaskDetailView: View {
             .toolbar { toolbarContent }
             .task(id: address) {
                 await loadAll()
+                #if DEBUG
+                // `-showTodoHandoff YES`: the hand-over sheet starts open, as on the to-dos page (screenshots).
+                if UserDefaults.standard.bool(forKey: "showTodoHandoff"), detailState.value != nil { showHandOff = true }
+                #endif
             }
             .task(id: address.id.rawValue) {
                 decisions.select(address.id.rawValue)
