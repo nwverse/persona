@@ -77,12 +77,12 @@ Progress lists and counts the conversation's open tasks by **the To-dos page's r
 `web/src/lib/todo-triage.ts`, the same `countsAsOpen` as the page's "Not done"): working, waiting for the user, finished but
 unseen and stopped between rounds count; a task shelved (no activity for 48 h, nothing running, not restored on this
 browser) folds under one **Shelved N** line and is not counted; accepted (task_review accepted), deployed, done, cancelled
-and old failed starts fold under **Closed N**. The main conversation watches every task, so its entries have a row for
-every to-do whatever its origin; counted task rows across Needs you, In progress, Parked and Persona reviewing sum to the To-dos page's "Not done". Other conversations count only the tasks
-they handed out. What needs the user sorts first (`todoRank`), each row leads with its status mark (`TaskMark`). A row
-stays visible whatever its bucket — a parked task past 48 h still reads its parked line, a shelved one unfolds from
-**Shelved N** — but the badge counts a to-do row only while `countsAsOpen` says the page counts it open; each task row
-carries `data-counts-open` so the trays' open markers and the To-dos header are one number. Rows that are no to-do
+and old failed starts fold under **Closed N**. The main conversation watches every task whatever its origin. Other
+conversations count only the tasks they handed out. What needs the user sorts first (`todoRank`), and each row leads
+with its status mark (`TaskMark`). In progress folds subtasks under their highest visible ancestor (#25122), with
+each descendant's status, progress and task link available when the row opens. A task whose ancestors are all outside
+the tray keeps its own row. The capsule and header count each group containing open work once. Untouched personal
+to-dos under Not started and inactive tasks under Shelved do not contribute to the count. Rows that are no to-do
 (a hand-opened Agent, a plan waiting for Start, a draft card, the chat's own ask card) remain one item each as before.
 Plan tasks waiting for Start are no to-dos yet: neither Progress nor the To-dos page lists or counts them. While a plan waits
 a fourth entry, **To start N**, sits after Pending: its tray is the plan cards themselves (Start, Edit, Don't start), so a
@@ -333,13 +333,13 @@ The browser check opens Overview, permission/plan cards, green/orange/AI workflo
 
 ## Type-check and build memory
 
-`npm run typecheck`, `npm run build` and `npm run build:development` run each `tsc` and `vite` step through
-`web/scripts/heap.mjs`, which raises Node's old-space heap cap to 8192 MB unless `NODE_OPTIONS` already sets a cap; then
+`npm run typecheck`, `npm run build` and `npm run build:development` run the type check through `web/scripts/typecheck.mjs`
+(below) and each `vite` step through `web/scripts/heap.mjs`; both raise Node's old-space heap cap to 8192 MB unless `NODE_OPTIONS` already sets a cap; then
 that one wins, so a machine with less memory or a job that needs more sets its own. The release workflows pass the same
 8192 MB (#24594). It is a launcher rather than `export NODE_OPTIONS=…` in `package.json` because npm runs scripts
 through cmd.exe on Windows, where the desktop release builds the bundle.
 
-Why: `tsc -b` checks all of `src/`, tests included, as one program, and that program has outgrown Node's default cap of
+Why: until #24682 `tsc -b` checked all of `src/`, tests included, as one program, and that program outgrew Node's default cap of
 about 4 GB (4,144 MB under Node 22 and 4,288 MB under Node 24 on the Linux test machine; GitHub-hosted runners die at
 the same ceiling). On 2026-12-06 the release builds failed in `tsc -b` with exit 134, "JavaScript heap out of memory"
 (#24594), and on 2026-12-07 so did the repository checks on the test machine (#24661).
@@ -368,9 +368,91 @@ the same checkout, so every `tsc` and `vite` step of the builds runs through the
 At about 105 MB a day the heap at exit reaches 8192 MB around mid-January 2027. The machine may run out first: the CLI/Web
 release build (`cli-web-release.yml`, `release-pr.yml`) runs on `macos-latest`, which GitHub lists at 3 CPUs and 7 GB of
 memory for public repositories (`ubuntu-latest` and `windows-latest` have 4 CPUs and 16 GB), and `tsc -b` alone already
-peaks at 4.65 GB. A higher cap does not help there. #24682 tracks the fixes that make the program smaller (checking the
-tests in a `tsc` process of their own, since they are half of the source, or project references); before raising the cap
-again, measure the same way.
+peaks at 4.65 GB. A higher cap does not help there.
+
+### Five projects instead of one program (#24682)
+
+Since #24682 the type check is five projects, listed by `web/tsconfig.json`, and `npm run typecheck`
+(`web/scripts/typecheck.mjs`) checks each in a process of its own, so the peak is the largest project's rather than the
+whole tree's: first `tsc -b tsconfig.src.json`, which writes the declarations, then `tsc -p` for each test group, so an
+error in the source is reported once rather than once per group. A plain `tsc -b` still checks the same five, but in one
+process, which keeps much of the source project's memory while it checks the groups (4,577 MB against 2,618 MB for the
+source project alone, Node 26 on macOS); the scripts and the builds use `typecheck.mjs`.
+
+- `tsconfig.src.json`: everything but the tests (the app, `public-share/`, the Vite configs and the files they import).
+  It is `composite` and writes declarations only, into `node_modules/.cache/tsc/declarations`; a composite project
+  lists every file it reads, so a new file outside `src/` and `public-share/` that a Vite config imports fails `tsc -b`
+  with TS6307 until it is added to its `include`.
+- `tsconfig.tests-lib.json` (`src/lib`), `tsconfig.tests-chat.json` (`src/views/chat`, `assistant`, `session`),
+  `tsconfig.tests-views.json` (the tests directly in `src/views`, and `src/views/settings`) and
+  `tsconfig.tests-rest.json` (every test the others do not take): each checks its tests against the source project's
+  declarations instead of checking the source again, and lists `src/**/*.d.ts` for the globals and modules they declare.
+- `tsconfig.base.json` holds the compiler options all of them share; `e2e/ui/tsconfig.json` extends it.
+
+`src/tsconfig-projects.test.ts` holds the split to the one program's coverage: every test is in exactly one group and
+never in the source project, every other file in `src/` and `public-share/` is in the source project, and every
+`tsconfig.tests-*.json` is in the solution. A new test therefore always lands in a project; a group that grows too big
+is split by adding a file and narrowing `rest`.
+
+Why these groups: the tests are the larger half (on 2026-12-07 a program of the tests checked against the source's
+declarations alone needed 4,281 MB and 906K types, against 2,516 MB and 692K types for the source), and `src/views` and
+`src/lib` are 84% of the code, so neither one test project nor projects along `src/modules` / `src/features` lower the
+peak much; four test groups of about a quarter each do. Measured at `c34d669899` on the Linux test machine as above
+(8192 MB cap; "live" is tsc's own memory used at exit):
+
+| | Peak RSS | Live at exit | Types |
+| --- | --- | --- | --- |
+| One program (before #24682) | 4,782 MB | 4,349 MB | 1,497,811 |
+| `tsconfig.src.json` alone, the largest project | 2,764 MB | 1,945 MB | 692,570 |
+| the largest test group alone | 1,378 MB | 1,070 MB | 323,306 |
+
+On a Mac (Node 26, the same cap), `npm run typecheck` went from 5,084 MB and 115 s as one program to 2,591 MB and 83 s
+as five processes from clean, and an incremental run after it took 733 MB and 16 s. The declarations add a few seconds;
+the checking is about the same (56 s for the source and 37 s for the four groups, against 87 s on Linux). The
+TypeScript 7 native compiler (`tsgo`) was measured too: ten times faster, but 4,044 MB on the one program and seven
+errors TypeScript 5.9 does not report, so it is not a memory fix (#24682 has every measurement).
+
+The source project grew about 72 MB a day from 2026-11-26 to 12-07 (1,727 → 2,521 MB as a program of its own), so the
+type check has about two months before it reaches 7 GB again. Before raising the cap again, measure the same way.
+
+### Vite 8 and its chunks (#24981)
+
+The web builds with Vite 8, whose bundler is Rolldown. Under Vite 7 (Rollup) the main bundle's `vite build` had become
+the build's largest step and grew about 60–70 MB a day (3,957 MB on 2026-11-26, 4,607 MB on 12-07). On the Linux test
+machine at `4a92acf2df`, 8192 MB cap, `vite build` alone, two runs each:
+
+| | Peak RSS (node and its children) | Wall | First screen en | Idle tier |
+| --- | --- | --- | --- | --- |
+| Vite 7.3.8 | 4,157–4,158 MB | 56–59 s | 465,750 B | 46,479 B |
+| Vite 8.4.1 | 2,381–2,558 MB | 14 s | 441,850 B | 42,390 B |
+
+Left alone, Rolldown cuts the code the first screen loads into hundreds of small files where Rollup made a few dozen:
+320 files for App's group against 27. It is the same code, but small files compress worse one by one and each names
+its imports by hash, so the first screen came out about 155 KB over `FIRST_SCREEN_BUDGET`. `web/src/chunk-groups.ts`
+gives Rolldown's `output.codeSplitting` three kinds of group, all worked out from the module graph rather than from a list:
+
+- `app-first`: what App and its theme provider load at start, beyond what an entry (main, the admin page, the service
+  worker, the font loader) has already loaded;
+- one chunk per page loaded at idle (`lazyPage(…, { idle: true })`, which `startup-preload` finds while it
+  transforms) for what it loads beyond those;
+- `modules-standalone`, as `manualChunks` made it before.
+
+A group takes exactly its own modules (`includeDependenciesRecursively: false`), so an entry loads nothing more than
+before. `src/chunk-groups.test.ts` holds what goes where.
+
+**One large first-screen chunk, and the cache.** `app-first` is about 436 KB in brotli, nearly the whole first screen,
+and any change to one of its modules gives it a new name, so a returning visitor downloads it again. Under Vite 7 that
+was already nearly so: hashes cascade through the files that import a changed one. Across seven consecutive web changes
+on `main` (2026-12-07, `375a9d2456` to `afffa99c34`), a returning visitor downloaded again 410–440 KB of the 466 KB first
+screen after five of them and 220 KB after the other two. With `app-first` it is about 440 KB after each change: the
+same for most changes, about 200 KB more for the smallest.
+
+**What moved with Rolldown.** Rolldown has no `renderDynamicImport` hook, so `web/hold-lazy-imports.ts` now wraps each
+lazy import in `renderChunk`, reading what it loads from the chunk graph; it stops the build when a chunk that is not a
+single module's holds an early entry, whose strings it could not tell. The inline scripts of `index.html` are minified
+with Vite's own Oxc `minify` (no `esbuild`), and `e2e/agent-sharing-fixture.mjs` builds its legacy worker with Vite.
+`startup-preload` names its first-screen files only once the bundle is cut, so it reads Rollup's and Rolldown's output
+alike; its checks and budgets are unchanged.
 
 ## Subpaths (#2563)
 
@@ -547,6 +629,11 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   **Groups** (#9071): an extension's `nav_page` may name a group (`group`, `docs/extensions/extensions.md` "UI slots"), and the user can make their own. Each group is a foldable section of its own (`SidebarSection`'s `Section`, the same fold and the same badge dots when folded, its fold kept as `fold:pages:<id>`), after **Pages** unless moved; a group with no page in the list is not drawn. In the phone's drawer **Pages** stays the grid of icons and the other groups are sections below it; the icon rail lists every page in the groups' order. A page goes in the group the user moved it to, else the one its extension names, else **Pages**; **Settings** stays in **Pages**; More collects the pages put away from every group, at the end of **Pages**. Settings › General › Sidebar pages lists the pages under their groups' headings: each group's ✎ renames it (a blank name gives an extension's group its own back), ↑ / ↓ move it, Pages too, 🗑 removes it with Undo in a toast, its pages going back to where they would be without it (their extension's group, else **Pages**; an extension's group stays away until Reset); **New group** makes one; each page's menu moves it to another group, and dragging it onto a page of another group moves it there too. With no group named and none made, the sidebar and the setting are what they were (`lib/sidebar-pages.ts` `arrangeSections`, `pageGroups`).
   The arrangement (order, put away, groups) is the user's on the hub (`pages` of `GET` / `PUT /api/v1/navigation`, `docs/protocol/protocol.md` "Navigation"), so phone and laptop match: read at the hello and on each push (while a change of this browser's is on its way its push is not taken), sent on each change, and a change the hub did not take sent again at the next hello rather than replaced; a hello's read that a later hello or another sign-in overtook is not taken, nor is anything handed over from it (the start page's too). This browser keeps its copy in `localStorage` `sidebar.pages`; an arrangement made here before the hub kept one is handed over once. On a hub (or default manager) without the route it stays in this browser only, as before, and the setting's footer says so. iOS and Android don't have it yet (separate PRs); the retired native Mac app had no such setting. Check: `node web/e2e/sidebar-groups.mjs` (`web/e2e/README.md`).
   **Icon colors** (#10822, `lib/sidebar-icons.ts`): Settings › Advanced › Appearance › **Sidebar icons** (moved out of General in #13398) is **Monochrome** (the default: every page's icon in the neutral ink, as before) or **Colored**: each built-in page's icon in its own named color and an extension's page in the `icon_color` its `nav_page` names, in the list, its groups, More, the icon rail and the phone's grid; the open page keeps the open row's ink. The map, why and the contrast checks are in `docs/design/DESIGN_SYSTEM.md` "Sidebar icon colors". iOS and Android follow in their own changes.
+  **To-dos, Personal To-dos and Tasks** (#24893, #24955, `lib/todos-split.ts`, `views/TodosSplitGate.tsx`, `views/PersonalTodosStarting.tsx`): once the Task Kernel reads are on for the assistant shown (Labs › Task Kernel), To-dos splits into those two pages at once.
+  The sidebar lists **Tasks**, with the needs-you badge To-dos had, and **Personal To-dos** in its place, both in the list by default as To-dos was (`top`), and no **To-dos**. Personal To-dos is there before its module is up while the assistant is in its untouched opt-in state, unless the user hid Personal To-dos in this browser (`moduleSwitchedOff`) or explicitly saved it as `disabled` on that assistant (tracked per manager from `/api/v1/assistant/modules`, cleared again once re-enabled or loaded so assistants do not interfere with each other). Until its module is up its address says how far it is, in plain words, never To-dos and never "not found":
+  when the assistant already serves Personal To-dos but this browser switched it off, it explains that it is hidden here with a one-click **Show in This Browser** action (clearing the browser switch immediately with no restart or reconnect); otherwise a spinner while the assistant restarts; **Turn On Personal To-dos** (saves the module switch, clears any local browser hide, then restarts the assistant) when it is off; **Restart Assistant** (clearing any local browser hide too) when it is on but not loaded; and why, with **Try Again**, when the restart is refused or the module is still not running 90 seconds later. Once the module is up its page takes over.
+  A To-dos address opens the matching page instead, replacing the address so Back does not return to it: `/todos?id=<id>` opens Personal To-dos' item page when the item is a personal one (the module's `GET /api/v1/modules/personal-todos/items/{id}` while it is up, the to-do as the app read it before; a task with a personal schedule stays a task) and the Tasks page for it otherwise, `/todos?view=calendar` Personal To-dos' calendar, and any other To-dos address Tasks; a start page set to To-dos opens Tasks.
+  With the Task Kernel off, To-dos stays as it was.
   **Start page** (#9071, `lib/start-page.ts`, `views/settings/StartPage.tsx`): Persona opens on its main chat, as it always has, unless **Settings › General › Start page › Open on** names another page: Overview or any page of the sidebar, an extension's page (`nav_page`) included, listed in the sidebar's order with the extension's name after its page's.
   Only an opening at the root address goes there (a new tab, the installed app, the hub's address typed, `/` with no query): a reload and Back / Forward stay on the page they were on (`PerformanceNavigationTiming.type`), and a link to a page, `/persona` and the sidebar's Persona row still open what they name. It happens before the first paint, from this browser's copy of the choice (`localStorage` `persona.startPage`), so nothing is drawn first and replaced.
   The choice is the hub's (`GET` / `PUT /api/v1/navigation`, `docs/protocol/protocol.md` "Navigation"): read at every hello that did not resume and followed on its `navigation` push, so every device of the user opens on the same page; a browser that has not seen it yet opens on the main chat once and takes it from its next opening. The setting's footer says **All your devices follow.**; on a hub (or default manager) without the route (404) it says the choice is saved in this browser only, and the choice stays here. A choice kept here while there was no record is handed to the hub once it has the route.
@@ -1150,6 +1237,9 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   Assistant (`settings/AssistantSettings.tsx`): On its own (opens scheduled tasks), About me (`PUT /assistant {notes}`, saved on Save or leaving),
   Memory (`/assistant/memory`: titles first use the Chinese titles from the MEMORY.md index; view / edit the whole file / delete, with a read-only index), Skills (`GET /skills`, skills on the computer running the assistant, read-only, `settings/Skills.tsx`), and Runs on (read-only; no model entry, models are under Model configuration › Main chat).
   **Repositories** (#5330, Web only, `settings/Repositories.tsx`) manages the current assistant's saved references on demand.
+  In Settings v2, open **Capabilities › Repositories**. Legacy links to `settings/persona#repositories` open
+  **Assistant › Repositories** in legacy Settings, including when Task Workspace is enabled. Task Workspace reads the
+  Core catalog for board and history filters and task detail labels.
   Local preview immediately parses HTTP(S)/SSH links and repository subpages into a canonical web root, explicitly
   unconfirmed until **Check existence and save** obtains matching provider metadata. Name, comma-separated aliases and purpose are optional. Descriptive edits
   preserve the verification time without probing again. Unbind confirms the exact canonical URL and offers the shared
@@ -2055,7 +2145,7 @@ Two-column pages (Inbox, Knowledge) switch to one column according to their own 
   - **Isolation**: rendered output goes into a `srcdoc` iframe whose `sandbox` only allows popups (web links open in a new tab), not `allow-scripts` or `allow-same-origin`, plus CSP `default-src 'none'; img-src data:`. File content cannot execute scripts, access the web token, or connect to the network (external images and tracking pixels cannot load).
     Images use data URLs (docx-preview `useBase64URL`) because the iframe cannot read this page's blob URLs; remove non-http(s) links. Lay out at the document's own page width, then shrink the entire iframe to the panel width (never enlarge).
   - **Why not pptx-preview**: the npm package is ISC, but source is not public, its README adds source-use restrictions, and it writes `innerHTML` directly into the page, preventing review. Our renderer only emits escaped text, validated colors and numbers, and self-generated data URLs.
-- **Code blocks, inline code and quotes** (#2984, as Telegram draws them; `ui/ReplyBlocks.tsx`, iOS the same): a fenced block has a title bar on top (`CodeBar`) with its language on the left (none when the fence names none) and Copy on the right, which copies the whole block and says "Copied"; it is always shown (the corner button that appeared on hover is gone). Inline code has no background, border or padding (#9477): the system's monospaced face, then the body's CJK families before the generic `monospace` (which would draw Chinese in NSimSun on Windows) at 0.94 em in `--ink` and `--ink-2` mixed 55:45, a step quieter than `--ink`. A side that meets a CJK letter directly gets 0.12 em of margin (`rehypeLinkedCode` marks it `data-gap`), none beside a space or CJK punctuation. A click copies it (Enter or Space when focused; not at the end of a drag that selected words), and a pale wash shows under the pointer; inside a link (a path that opens, a written link) it is the link's and stays blue (`rehypeLinkedCode` marks it). A quote is the accent bar on a faint accent card with a quote mark at its top right; one taller than about four lines folds, fading out: a click opens it, its chevron folds it again. A reply still being written never folds its quotes (`ReplyStreaming`).
+- **Code blocks, inline code and quotes** (#2984, as Telegram draws them; `ui/ReplyBlocks.tsx`, iOS the same): a fenced block has a title bar on top (`CodeBar`) with its language on the left (none when the fence names none) and Copy on the right, which copies the whole block and says "Copied"; it is always shown (the corner button that appeared on hover is gone). The bar, with Put in terminal's notice under it, is the block's head (`data-code-head`): while a block taller than the window scrolls, the head stays at the top of the area that scrolls, filled with the block's own color, and leaves with the block's bottom edge, so Copy is in reach wherever the block is read (#25133). CSS only (`position: sticky` at `top: var(--sticky-top, 0px)`; the block clips rather than hides its overflow, which would make it the head's scroll box). A scroll area with a sticky header of its own inside it sets `--sticky-top` to that header's height. Inline code has no background, border or padding (#9477): the system's monospaced face, then the body's CJK families before the generic `monospace` (which would draw Chinese in NSimSun on Windows) at 0.94 em in `--ink` and `--ink-2` mixed 55:45, a step quieter than `--ink`. A side that meets a CJK letter directly gets 0.12 em of margin (`rehypeLinkedCode` marks it `data-gap`), none beside a space or CJK punctuation. A click copies it (Enter or Space when focused; not at the end of a drag that selected words), and a pale wash shows under the pointer; inside a link (a path that opens, a written link) it is the link's and stays blue (`rehypeLinkedCode` marks it). A quote is the accent bar on a faint accent card with a quote mark at its top right; one taller than about four lines folds, fading out: a click opens it, its chevron folds it again. A reply still being written never folds its quotes (`ReplyStreaming`).
 - **Mermaid** (#1376, `ui/Mermaid.tsx`, `lib/mermaid.ts`; iOS / Mac #1295): ```mermaid blocks in chat and file-viewer Markdown render as diagrams, supporting all Mermaid diagram types (flow, sequence, class, state, Gantt, pie, ER, mind map, and so on).
   The block's component (`ui/Mermaid.tsx` with `lib/mermaid.ts`, and the `ui-mermaid` / `lib-mermaid` words) is not on the first screen either: Markdown loads it with the first block it draws (`lazyPage`), showing the source dimmed until then, and later blocks draw at once.
   Mermaid (MIT) loads on the first diagram (about 670 KB), with `securityLevel: "strict"` (built-in DOMPurify sanitization, no click callbacks, no HTML execution in labels). Render one at a time (global state during rendering); cache 60 per theme, no redraw on scrolling back.

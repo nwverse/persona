@@ -3,10 +3,12 @@ package hub
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -22,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
@@ -635,8 +638,7 @@ func TestArtifactsInteractionResolveAutoUpdateBoundariesAndCrossOwner(t *testing
 	}
 	tokA, _ := makeEnrolled(subA.Subject)
 	tokB, _ := makeEnrolled(subB.Subject)
-	watchRaw := "jd_" + randomToken()
-	_ = store.CreateDeviceToken(ctx, db.DeviceToken{ID: "dev_watch", Name: "watch", Kind: "watch", Role: roleAnswer}, hashToken(watchRaw))
+	watchRaw := artifactTestDevice(t, store, db.DeviceToken{Name: "watch", Kind: "watch", Role: roleAnswer})
 
 	// Bind assistant manager to Owner A.
 	if err := store.SaveBusIdentity(ctx, db.BusIdentity{ID: assistantwire.AssistantID, Role: bus.RoleManager, Name: "assistant"}, hashToken("asst-bus-tok-"+randomHex(4))); err != nil {
@@ -844,8 +846,7 @@ func TestArtifactsAdminTokenlessPauseForceOfflineAndLogMasking(t *testing.T) {
 	}
 
 	// Publish one site as human owner.
-	humanTok := "jd_" + randomToken()
-	_ = store.CreateDeviceToken(ctx, db.DeviceToken{ID: "dev_adm_test", Name: "web", Kind: "web", Role: roleFull}, hashToken(humanTok))
+	humanTok := artifactTestDevice(t, store, db.DeviceToken{Name: "web", Kind: "web", Role: roleFull})
 	draftReq := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/artifact-drafts?title=SecretLinkSite", strings.NewReader("<!doctype html><html><body>Live</body></html>"))
 	draftReq.Host = "app.example.com"
 	draftReq.Header.Set("Authorization", "Bearer "+humanTok)
@@ -1019,8 +1020,7 @@ func TestArtifactsQuotasAndZipBomb(t *testing.T) {
 	h.public.id = randomToken()
 	h.public.mu.Unlock()
 
-	humanTok := "jd_" + randomToken()
-	_ = store.CreateDeviceToken(ctx, db.DeviceToken{ID: "dev_quota", Name: "web", Kind: "web", Role: roleFull}, hashToken(humanTok))
+	humanTok := artifactTestDevice(t, store, db.DeviceToken{Name: "web", Kind: "web", Role: roleFull})
 	postDraft := func(html string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/artifact-drafts?title=Q", strings.NewReader(html))
 		req.Host = "app.example.com"
@@ -1031,8 +1031,10 @@ func TestArtifactsQuotasAndZipBomb(t *testing.T) {
 		return w
 	}
 
-	// 60-byte HTML uploaded twice fits within 100-byte hub quota because blobs deduplicate.
-	html60 := "<!doctype html><html><body>" + strings.Repeat("x", 18) + "</body></html>"
+	// 60-byte HTML uploaded twice fits within 100-byte hub quota because blobs deduplicate. Blobs deduplicate across the
+	// whole database, earlier runs included (go test -count=N), so each run's bodies are its own: a body an earlier run
+	// stored would already count in existingBytes and cost nothing here.
+	html60 := "<!doctype html><html><body>" + randomHex(9) + "</body></html>"
 	w1 := postDraft(html60)
 	if w1.Code != http.StatusCreated {
 		t.Fatalf("draft 1 = %d %s", w1.Code, w1.Body.String())
@@ -1042,7 +1044,7 @@ func TestArtifactsQuotasAndZipBomb(t *testing.T) {
 		t.Fatalf("dedup draft 2 = %d %s", w2.Code, w2.Body.String())
 	}
 	// Distinct 60-byte HTML exceeds 100-byte hub quota -> 409 quota_exceeded.
-	html60Other := "<!doctype html><html><body>" + strings.Repeat("y", 18) + "</body></html>"
+	html60Other := "<!doctype html><html><body>" + randomHex(9) + "</body></html>"
 	if w3 := postDraft(html60Other); w3.Code != http.StatusConflict {
 		t.Fatalf("hub storage quota exceeded = %d, want 409 (body=%s)", w3.Code, w3.Body.String())
 	}
@@ -1092,8 +1094,7 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 	center.mesh.group = meshGroup{Center: "center-hub", Term: 1}
 
 	// Publish one site on center Hub.
-	humanTok := "jd_" + randomToken()
-	_ = store.CreateDeviceToken(ctx, db.DeviceToken{ID: "dev_mesh_1", Name: "web", Kind: "web", Role: roleFull}, hashToken(humanTok))
+	humanTok := artifactTestDevice(t, store, db.DeviceToken{Name: "web", Kind: "web", Role: roleFull})
 	draftReq := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/artifact-drafts?title=MeshSite", strings.NewReader("<!doctype html><html><body>FromCenter</body></html>"))
 	draftReq.Host = "app.example.com"
 	draftReq.Header.Set("Authorization", "Bearer "+humanTok)
@@ -1199,4 +1200,168 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 	if aw.Code != http.StatusConflict || !strings.Contains(aw.Body.String(), "member_hub") {
 		t.Fatalf("member admin artifacts = %d body=%s, want 409 member_hub", aw.Code, aw.Body.String())
 	}
+}
+
+func TestArtifactsSingleOwnerAutoBindAndAssistantUnpublish(t *testing.T) {
+	h, srv, store := newBusHub(t)
+	ctx := t.Context()
+	h.cfg.dir = t.TempDir()
+	h.cfg.Token = "fixture-master-token"
+	h.cfg.PublicURL = "https://app.example.com"
+	h.cfg.Artifacts = &ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
+	h.public.mu.Lock()
+	h.public.id = randomToken()
+	h.public.mu.Unlock()
+	issuer := h.hubID()
+
+	// Single owner subject + enrolled device + ONLY built-in assistant manager (NO manual binding).
+	subSolo, err := store.CreateOwnerSubject(ctx, issuer, "Solo Owner", "admin-1", "seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokSolo := "jd_" + randomToken()
+	devID := "dev_" + randomHex(6)
+	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "web", Kind: "web", Role: roleFull}, hashToken(tokSolo)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.EnrollOwner(ctx, issuer, devID, subSolo.Subject, "admin-1", "enroll", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveBusIdentity(ctx, db.BusIdentity{ID: assistantwire.AssistantID, Role: bus.RoleManager, Name: "assistant"}, hashToken("asst-solo-"+randomHex(4))); err != nil {
+		t.Fatal(err)
+	}
+
+	mgrConn := &busConn{ident: db.BusIdentity{ID: assistantwire.AssistantID, Role: bus.RoleManager}}
+	htmlBytes := []byte("<!doctype html><html><body>Solo AutoBind Page</body></html>")
+	sum := sha256.Sum256(htmlBytes)
+	hHex := hex.EncodeToString(sum[:])
+	if _, err := h.busArtifactsBlobPut(ctx, mgrConn, assistantwire.ArtifactBlobPutParams{
+		SHA256: hHex, TotalBytes: int64(len(htmlBytes)), Offset: 0, Data: htmlBytes, Done: true,
+	}); err != nil {
+		t.Fatalf("blobPut: %v", err)
+	}
+
+	// 1. Draft submit auto-binds the built-in assistant without any manual Hub Admin step.
+	draftRes, err := h.busArtifactsDraftSubmit(ctx, mgrConn, assistantwire.ArtifactDraftSubmitParams{
+		MachineID:      "mac-solo",
+		ConversationID: "conv-solo",
+		Interactive:    true,
+		Title:          "Solo Page",
+		Files:          []assistantwire.ArtifactFileEntry{{Path: "index.html", SHA256: hHex, SizeBytes: int64(len(htmlBytes)), ContentType: "text/html; charset=utf-8"}},
+	})
+	if err != nil {
+		t.Fatalf("single-owner auto-bind draft submit failed: %v", err)
+	}
+	audits, err := store.ManagerOwnerBindingAudits(ctx, issuer, assistantwire.AssistantID)
+	if err != nil || len(audits) != 1 || audits[0].Administrator != db.ManagerBindingActorAuto {
+		t.Fatalf("expected 1 system:auto audit after web_publish auto-bind, got (%+v, %v)", audits, err)
+	}
+
+	// 2. Owner confirms publish (auto_update=false).
+	pubBody, _ := json.Marshal(map[string]any{
+		"expected_revision": draftRes.Revision,
+		"content_sha256":    draftRes.ContentSHA256,
+		"confirmed":         true,
+		"expires_in_days":   7,
+		"auto_update":       false,
+	})
+	pubReq := httptest.NewRequest(http.MethodPost, "https://app.example.com/api/v1/artifact-drafts/"+string(draftRes.DraftID)+"/publish", bytes.NewReader(pubBody))
+	pubReq.Host = "app.example.com"
+	pubReq.Header.Set("Authorization", "Bearer "+tokSolo)
+	pubReq.Header.Set("Content-Type", "application/json")
+	pw := httptest.NewRecorder()
+	srv.Config.Handler.ServeHTTP(pw, pubReq)
+	if pw.Code != http.StatusOK {
+		t.Fatalf("publish draft = %d %s", pw.Code, pw.Body.String())
+	}
+	var pOut struct {
+		Artifact struct {
+			ArtifactID string `json:"artifact_id"`
+			URL        string `json:"url"`
+		} `json:"artifact"`
+	}
+	if err := json.Unmarshal(pw.Body.Bytes(), &pOut); err != nil {
+		t.Fatal(err)
+	}
+	sitePath := strings.TrimPrefix(pOut.Artifact.URL, "https://pages.example.com")
+
+	// Public URL serves 200 before unpublish.
+	getSite := func() int {
+		r := httptest.NewRequest(http.MethodGet, "https://pages.example.com"+sitePath, nil)
+		r.Host = "pages.example.com"
+		r.RemoteAddr = "127.0.0.1:4321"
+		w := httptest.NewRecorder()
+		srv.Config.Handler.ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := getSite(); code != http.StatusOK {
+		t.Fatalf("public GET before unpublish = %d, want 200", code)
+	}
+
+	// 3. Conversation list reports same_conversation=true even with auto_update=false.
+	listRes, err := h.busArtifactsConversationList(ctx, mgrConn, assistantwire.ArtifactConversationListParams{
+		MachineID: "mac-solo", ConversationID: "conv-solo",
+	})
+	if err != nil || len(listRes.Artifacts) != 1 || !listRes.Artifacts[0].SameConversation {
+		t.Fatalf("conversation list = (%+v, %v), want 1 artifact with same_conversation=true", listRes, err)
+	}
+
+	// 4. Non-interactive unpublish is refused; different conversation gets origin_mismatch.
+	if _, err := h.busArtifactsUnpublish(ctx, mgrConn, assistantwire.ArtifactUnpublishParams{
+		ArtifactID: assistantwire.ArtifactID(pOut.Artifact.ArtifactID), MachineID: "mac-solo", ConversationID: "conv-solo", Interactive: false,
+	}); err == nil || !strings.Contains(err.Error(), "interactive") {
+		t.Fatalf("non-interactive unpublish err = %v, want forbidden", err)
+	}
+	if _, err := h.busArtifactsUnpublish(ctx, mgrConn, assistantwire.ArtifactUnpublishParams{
+		ArtifactID: assistantwire.ArtifactID(pOut.Artifact.ArtifactID), MachineID: "mac-solo", ConversationID: "conv-other", Interactive: true,
+	}); err == nil {
+		t.Fatal("different conversation unpublish succeeded, want origin_mismatch")
+	} else {
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != "origin_mismatch" {
+			t.Fatalf("different conversation unpublish err = %v, want origin_mismatch", err)
+		}
+	}
+
+	// 5. Interactive unpublish from originating conversation succeeds and immediately disables public URL.
+	unpubRes, err := h.busArtifactsUnpublish(ctx, mgrConn, assistantwire.ArtifactUnpublishParams{
+		ArtifactID: assistantwire.ArtifactID(pOut.Artifact.ArtifactID), MachineID: "mac-solo", ConversationID: "conv-solo", Interactive: true, Reason: "Owner asked to remove",
+	})
+	if err != nil || !unpubRes.Unpublished || unpubRes.Status != assistantwire.ArtifactStatusRevoked {
+		t.Fatalf("originating unpublish = (%+v, %v)", unpubRes, err)
+	}
+	if code := getSite(); code != http.StatusNotFound {
+		t.Fatalf("public GET after assistant unpublish = %d, want 404", code)
+	}
+
+	// 6. After explicit admin unbind, bus RPCs return manager_owner_unbound with the Hub Admin path.
+	if _, err := store.UnbindManagerOwner(ctx, issuer, assistantwire.AssistantID, "admin-1", "disable", 1); err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.busArtifactsDraftSubmit(ctx, mgrConn, assistantwire.ArtifactDraftSubmitParams{
+		MachineID: "mac-solo", ConversationID: "conv-solo", Interactive: true, Title: "Blocked",
+		Files: []assistantwire.ArtifactFileEntry{{Path: "index.html", SHA256: hHex, SizeBytes: int64(len(htmlBytes)), ContentType: "text/html; charset=utf-8"}},
+	})
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != "manager_owner_unbound" || !strings.Contains(re.Message, "Hub Admin › Sharing › Sharing owners › Assistants") {
+		t.Fatalf("unbound draft submit err = %v, want manager_owner_unbound with Hub Admin path", err)
+	}
+}
+
+// artifactTestDevice stores a device token for this test under a fresh id, fails the test if it cannot, and revokes it
+// when the test ends; it returns the bearer token. The tests share one database across runs (go test -count=N), so a
+// fixed id would collide with the token an earlier run left and, with the error dropped, the new bearer would get a 401.
+func artifactTestDevice(t *testing.T, store *db.DB, tok db.DeviceToken) string {
+	t.Helper()
+	tok.ID = "dev_" + randomHex(6)
+	raw := "jd_" + randomToken()
+	if err := store.CreateDeviceToken(t.Context(), tok, hashToken(raw)); err != nil {
+		t.Fatalf("CreateDeviceToken(%s): %v", tok.ID, err)
+	}
+	t.Cleanup(func() {
+		if _, err := store.RevokeDeviceToken(context.Background(), tok.ID); err != nil {
+			t.Errorf("RevokeDeviceToken(%s): %v", tok.ID, err)
+		}
+	})
+	return raw
 }

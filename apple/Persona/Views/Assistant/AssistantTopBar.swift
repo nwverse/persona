@@ -56,6 +56,7 @@ struct AssistantTopBar: View {
     @State private var showModelSheet = false
     @State private var assistantModelPanel: AssistantModelPanelModel?
     @State private var showShare = false
+    @State private var deleting = ConversationDeleteController()
 
     /// The bar's height below the status bar: what the conversation leaves free at its top so nothing hides under it.
     static let height: CGFloat = 70
@@ -104,7 +105,9 @@ struct AssistantTopBar: View {
                 showModelSheet = false
                 assistantModelPanel = nil
                 showShare = false
+                deleting.dismissConfirmation()
             }
+            .confirmPermanentDelete(deleting)
             .onChange(of: showModelSheet) { _, on in
                 if on, let key, assistantModelPanel == nil {
                     let rule = AssistantModelChoice.defaultRule(
@@ -172,7 +175,9 @@ struct AssistantTopBar: View {
 
     @ViewBuilder private var bar: some View {
         #if os(iOS)
-        if shell != nil { shellBar } else if drawerTitle { drawerRow } else { classicBar }
+        // The Tab Bar layout (#24480) has no switch: the places are along the foot, so the conversation's bar is the
+        // drawer row, as the Sidebar layout's on a phone.
+        if shell?.tabBar == true { drawerRow } else if shell != nil { shellBar } else if drawerTitle { drawerRow } else { classicBar }
         #else
         if shell != nil { shellBar } else { classicBar }
         #endif
@@ -673,6 +678,16 @@ struct AssistantTopBar: View {
                 }
                 if session?.status.isActive == true {
                     Button { Task { await model.interrupt(key) } } label: { Label("Interrupt [Composer Buttons f9d193]", systemImage: Theme.Icon.interrupt) }
+                }
+            }
+            if let session, model.canDeleteAssistantConversation(session) {
+                Section {
+                    Button(role: .destructive) {
+                        deleting.requestConfirmation(for: session, canDelete: true)
+                    } label: {
+                        Label(ConversationDeleteText.menuTitle, systemImage: Theme.Icon.delete)
+                    }
+                    .accessibilityIdentifier("assistant-delete-conversation")
                 }
             }
         }

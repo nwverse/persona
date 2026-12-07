@@ -77,6 +77,7 @@ struct ShellHome: View {
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { room.error = $0 }
                     }
                     VStack(spacing: Theme.Space.m) {
+                        TabBarNotice() // where the navigation went, the first time the places are along the foot (#24480)
                         PushHealthNotice(group: model.hub?.group ?? "")
                         ReadinessHomeCard(route: $route)
                     }
@@ -581,6 +582,7 @@ struct ShellDestinations: ViewModifier {
             #else
             KnowledgeView() // the Mac records nothing: its Knowledge lists the hub's recordings
             #endif
+        case .publishedPages: PublishedPagesView()
         }
     }
 }
