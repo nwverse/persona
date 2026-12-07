@@ -19,6 +19,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import coil3.ImageLoader
+import com.mikepenz.markdown.model.parseMarkdown
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
@@ -44,6 +45,56 @@ class StreamingLayoutTest {
 
     @Test fun assistantStreamingLayout() = replay(ChatRenderStyle.Assistant, "assistant")
     @Test fun agentStreamingLayout() = replay(ChatRenderStyle.Agent, "agent")
+
+    @Test fun streamingParseSkipsSupersededInputsWhileItsDispatcherIsBusy() {
+        val scheduler = TestCoroutineScheduler()
+        val parserScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(scheduler))
+        val parsed = mutableListOf<String>()
+        val cache = ChatMarkdownCache(parseWhole = { text ->
+            parsed += text
+            parseMarkdown(text, flavour = PersonaGfmFlavourDescriptor())
+        }, scope = parserScope)
+        // A document-wide definition forces every revision through the parser probe.
+        val definition = "[sample]: https://example.com/sample\n\n"
+        val initial = "Initial tail."
+        val active = "$initial Active."
+        val skipped = "$initial Superseded."
+        val latest = "$initial Last update."
+        var text by mutableStateOf(definition + initial)
+        rule.mainClock.autoAdvance = false
+        fun frames() {
+            repeat(3) { rule.mainClock.advanceTimeByFrame() }
+            rule.waitForIdle()
+        }
+        fun revision(value: String) {
+            rule.runOnIdle { text = definition + value }
+            frames()
+        }
+        try {
+            rule.setContent {
+                PersonaTheme(reduceMotion = true) {
+                    CompositionLocalProvider(LocalChatMarkdownCache provides cache) {
+                        ChatMarkdown(text, "coalescing", streaming = true)
+                    }
+                }
+            }
+            frames()
+            revision(active)
+            revision(skipped)
+            revision(latest)
+            assertEquals(listOf(definition + initial), parsed)
+
+            scheduler.runCurrent()
+            frames()
+            assertEquals(listOf(definition + initial, definition + active), parsed)
+            scheduler.runCurrent()
+            frames()
+            rule.onNodeWithText(latest).assertExists()
+            assertEquals(listOf(definition + initial, definition + active, definition + latest), parsed)
+        } finally {
+            parserScope.cancel()
+        }
+    }
 
     @Test fun changingMessageIdentityClearsThePreviousParse() {
         val scheduler = TestCoroutineScheduler()
