@@ -741,6 +741,11 @@ final class AppModel {
             let nextIntelligentUI = assistantConfig?.intelligentUIV1 == true
             if intelligentUIV1Enabled != nextIntelligentUI { intelligentUIV1Enabled = nextIntelligentUI }
             saveSnapshot()
+            #if os(iOS)
+            if oldValue?.main != assistantConfig?.main || oldValue?.leaders != assistantConfig?.leaders {
+                HomeWidgetWriter.shared.schedule()
+            }
+            #endif
         }
     }
     /// Narrow switch read by `AgentsList` so unrelated `assistantConfig` refreshes do not redraw the Agents list (P5).
@@ -768,7 +773,13 @@ final class AppModel {
     @ObservationIgnored private var directionsReadFor: Set<String> = []
     /// The directions' names by leader conversation id (`GET /api/v1/assistant/leaders`): the sidebar's Directions group
     /// shows these instead of the conversations' titles. Read again with the assistant; empty without leaders.
-    private(set) var directionNames: [String: String] = [:]
+    private(set) var directionNames: [String: String] = [:] {
+        didSet {
+            #if os(iOS)
+            if oldValue != directionNames { HomeWidgetWriter.shared.schedule() }
+            #endif
+        }
+    }
     /// Outside reporting directions by opaque direction id (#8236). The tree is authoritative when present; the flat
     /// leaders endpoint supplies names and navigation targets on older hubs without a tree. Runtime-only, and cleared
     /// with the assistant scope so one hub or manager's directions never appear on another's page.
@@ -805,6 +816,11 @@ final class AppModel {
     /// observers are told reads the new value. Otherwise as `@Observable`'s own setter: an equal value tells no one.
     /// Dictate to Persona left this for the new assistant conversation's visible starter; it is never persisted.
     var dictationRequest: DictationRequest?
+    #if os(iOS)
+    /// One focus request for the visible new-chat composer, with identity across repeated widget taps.
+    var starterComposerFocus: UUID?
+    @ObservationIgnored var homeQuickActionTask: Task<Void, Never>?
+    #endif
     @ObservationIgnored private var currentStore: SessionKey?
     var assistantCurrent: SessionKey? {
         get {
@@ -819,6 +835,9 @@ final class AppModel {
                 if dictationRequest != nil { ShellTrace.shared.note("dictation request cleared by a conversation") }
                 #endif
                 dictationRequest = nil
+                #if os(iOS)
+                starterComposerFocus = nil
+                #endif
             }
             if newValue != old { withMutation(keyPath: \.assistantCurrent) {} }
             UserDefaults.standard.set(newValue?.path ?? "", forKey: "assistant.current")
@@ -881,6 +900,10 @@ final class AppModel {
     @ObservationIgnored var flushingOutbox = Set<String>()
     /// Kept messages (#10194) a Retry or Delete is on its way for: a second tap does nothing.
     @ObservationIgnored var undeliveredActions: [SessionKey: Set<String>] = [:]
+    /// Conversations whose owner explicitly triggered "Stop background tasks and send" and the request is in flight (#25101).
+    var stoppingBackgroundUndelivered: Set<SessionKey> = []
+    /// Latest plain-language refusal from "Stop background tasks and send", keyed by conversation (#25101).
+    var stopBackgroundUndeliveredErrors: [SessionKey: String] = [:]
     var heldActionRequests: Set<HeldActionTarget> = []
     /// The startup read and the changes to replay over it; nil once the persisted receipts have been published.
     @ObservationIgnored var heldRetryRestoration: HeldRetryRestoration?
@@ -904,9 +927,8 @@ final class AppModel {
     #if DEBUG
     @ObservationIgnored var inboxHandOffDoneForTests: ((PendingMessage.InboxHandOff) -> Void)?
     #endif
-    /// Per group: the task asking whether a preferred candidate (the center, a hub's earlier address) answers again
-    /// while the socket is on a fallback (HubLinks.watchCenter).
-    @ObservationIgnored var centerWatch: [String: Task<Void, Never>] = [:]
+    /// A background wake can connect a socket without starting foreground route rechecks.
+    @ObservationIgnored var routesInForeground = false
     @ObservationIgnored let outboxWriter = Debouncer(.milliseconds(300))
     /// This device's own recent sends, and the withdrawn ones already handled (#24231, WithdrawnMessages.swift).
     @ObservationIgnored var ownSends = OwnSends()
@@ -1186,7 +1208,10 @@ final class AppModel {
             #endif
             out.append(link)
         }
-        for gone in links where !out.contains(where: { $0 === gone }) { gone.live.disconnect() }
+        for gone in links where !out.contains(where: { $0 === gone }) {
+            gone.stopRouteRechecks()
+            gone.live.disconnect()
+        }
         links = out
         for link in links where !link.isDemo { link.live.route = routePicker(link.group) }
         arrangeAddresses()
@@ -4645,7 +4670,7 @@ final class AppModel {
         case .agents(let ids):
             if isHub { PersonalAgentSync.shared.received(ids) }
         case .inbox:
-            if isHub { InboxStore.shared.reload() }
+            if isHub { InboxStore.shared.pushed() }
         case .todos:
             // Every report of a running Agent pushes this: the store spaces its reads and asks the revision first.
             if isHub {
