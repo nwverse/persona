@@ -189,6 +189,13 @@ func unconditionalInternalDelay(text string) bool {
 	}
 	conditionals := []string{"when ", "after ", "once ", "until ", "if ", "unless ", "depending on", "following ", // i18n-ignore: matches supervisor prose, not UI text
 		"之后", "然后", "如果", "除非", "等上游", "等外部", "待外部", "等 CI", "等 ci"} // i18n-ignore: supervisor prose matched as data, not UI copy
+	// A condition after the phrase only counts when it names an external event. "until morning" and "after lunch"
+	// are the supervisor's own schedule, not an upstream dependency.
+	postMarkers := []string{"when ", "after ", "once ", "if ", "unless ", "depending on", "following ", // i18n-ignore: supervisor prose matched as data
+		"如果", "除非", "等上游", "等外部", "待外部", "等 ci"} // i18n-ignore: supervisor prose matched as data
+	externalCues := []string{"upstream", "release", "ci", "pr", "pull request", "review", "merge", "deploy", // i18n-ignore: external-event vocabulary in supervisor prose
+		"approval", "reply", "response", "external", "someone else", "maintainer",
+		"上游", "外部", "发布", "合并", "评审", "回复", "部署"} // i18n-ignore: supervisor prose matched as data
 	for _, sentence := range strings.FieldsFunc(text, func(r rune) bool {
 		return r == '\n' || r == '.' || r == ';' || r == '。' || r == '；'
 	}) {
@@ -198,7 +205,12 @@ func unconditionalInternalDelay(text string) bool {
 				continue
 			}
 			before := sentence[:i]
+			after := sentence[i+len(phrase):]
 			if slices.ContainsFunc(conditionals, func(marker string) bool { return strings.Contains(before, marker) }) {
+				continue
+			}
+			if slices.ContainsFunc(postMarkers, func(marker string) bool { return strings.Contains(after, marker) }) &&
+				slices.ContainsFunc(externalCues, func(cue string) bool { return strings.Contains(after, cue) }) {
 				continue
 			}
 			return true

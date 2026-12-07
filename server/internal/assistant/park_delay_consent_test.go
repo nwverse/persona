@@ -197,16 +197,32 @@ func TestParkDelayConsentMissingEvidenceAsksInsteadOfHardRefusal(t *testing.T) {
 }
 
 func TestParkDelayConsentConditionedOwnNextStepStaysExternal(t *testing.T) {
-	s, _, todo := newSupervisedServiceOn(t, taskRecoveryDatabase(t))
-	a := externalDateParkArgs()
-	a["reason"] = "After the upstream release completes we can continue our deployment batch"
-	e := a["evidence"].(map[string]any)
-	e["next_actor"], e["target"] = "external", "upstream release 42"
-	if _, err := reviewErr(s, todo.ID, a); err != nil {
-		t.Fatal(err)
+	for _, reason := range []string{
+		"After the upstream release completes we can continue our deployment batch",
+		"Resume our work after the release window opens",
+		"We can continue once CI passes",
+		"我们可以继续，等上游发布窗口打开后再部署", // i18n-ignore: test fixture matching supervisor prose
+	} {
+		t.Run(reason, func(t *testing.T) {
+			s, _, todo := newSupervisedServiceOn(t, taskRecoveryDatabase(t))
+			a := externalDateParkArgs()
+			a["reason"] = reason
+			e := a["evidence"].(map[string]any)
+			e["next_actor"], e["target"] = "external", "upstream release 42"
+			if _, err := reviewErr(s, todo.ID, a); err != nil {
+				t.Fatal(err)
+			}
+			if cur := todoNow(s, todo.ID); cur.Supervision.State != reviewParked || askOf(s, todo.ID) != nil {
+				t.Fatalf("conditioned external wait was converted to consent: reason=%q %+v", reason, cur.Supervision)
+			}
+		})
 	}
-	if cur := todoNow(s, todo.ID); cur.Supervision.State != reviewParked || askOf(s, todo.ID) != nil {
-		t.Fatalf("conditioned external wait was converted to consent: %+v", cur.Supervision)
+}
+
+func TestParkDelayConsentOwnScheduleWordingStillAsks(t *testing.T) {
+	p := Parked{WaitingOn: parkDate, Reason: "Resume our work until morning", Evidence: &ParkEvidence{Kind: "date", NextActor: nextActorInternal, Target: "our next step"}}
+	if !internalParkDelay(p) {
+		t.Fatal("a personal schedule (until morning) must not be treated as an external dependency")
 	}
 }
 
