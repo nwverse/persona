@@ -57,9 +57,10 @@ export function CardBlock({ label, labelId, tone = "neutral", children, classNam
 
 /**
  * One answer as a row, in the decision card's shape: what it is, then what follows from it; 44 px, the recommended one
- * ringed. For a card whose answers are a few named choices (an acceptance's Pass and Return).
+ * ringed. For a card whose answers are a few named choices (an acceptance's Pass and Return). `onFill`: the card itself
+ * is drawn on the row's fill inside another surface, so its rows are the surface (DESIGN_SYSTEM, the task decision card).
  */
-export function CardOption({ label, detail, recommended = false, busy = false, disabled = false, onClick, testId }: { label: string; detail?: string; recommended?: boolean; busy?: boolean; disabled?: boolean; onClick: () => void; testId?: string }) {
+export function CardOption({ label, detail, recommended = false, busy = false, disabled = false, onClick, testId, onFill = false }: { label: string; detail?: string; recommended?: boolean; busy?: boolean; disabled?: boolean; onClick: () => void; testId?: string; onFill?: boolean }) {
   return (
     <button
       type="button"
@@ -69,7 +70,8 @@ export function CardOption({ label, detail, recommended = false, busy = false, d
       aria-busy={busy || undefined}
       onClick={onClick}
       className={cx(
-        "flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control bg-field px-3 py-1.5 text-left transition-colors enabled:hover:bg-hover disabled:opacity-45",
+        "flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control px-3 py-1.5 text-left transition-colors enabled:hover:bg-hover disabled:opacity-45",
+        onFill ? "bg-surface" : "bg-field",
         recommended && "ring-2 ring-inset ring-status-needs",
       )}
     >

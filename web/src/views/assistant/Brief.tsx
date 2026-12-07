@@ -205,8 +205,10 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
   // In the chat's brief an acceptance is a card of its own (card audit P1, the owner's Q4, 2026-12-06): what it waits for
   // and the task, "Is this done?", what it says it did, Pass and Return as answer rows each saying what follows, and Open
   // at the foot. The same actions as the row; the tray, To-dos and Inbox keep the row, and the Labs drawer its layout.
+  // Inside the brief (itself a card) it is drawn as the task decision card is inside the tray: on the row's fill, its
+  // answer rows the surface, no shadow (DESIGN_SYSTEM, "The task decision card", #23243).
   if (card && acceptance) return (
-    <div className="flex flex-col gap-2.5 rounded-control bg-inset p-3" data-brief-row="accept" data-accept-card>
+    <div className="flex flex-col gap-2.5 rounded-control bg-field p-3" data-brief-row="accept" data-accept-card>
       <div className="flex flex-col gap-1.5">
         <CardHead
           word={settled ? t(state === "finished" ? "assistant-brief.finished" : state === "handled" ? "assistant-brief.handled" : state === "recorded" ? "assistant-brief.recorded_not_delivered" : "assistant-brief.accepted") : t("assistant-brief.accept_card_word")}
@@ -228,7 +230,7 @@ export function AcceptRow({ row, handled = false, manager, verification, stacked
         <div className="flex flex-col gap-1.5" data-accept-options>
           {takes && (
             <CardOption label={t("assistant-brief.accept")} detail={t("assistant-brief.accept_card_pass_detail")} recommended
-              busy={state === "busy"} disabled={blocked || !row.asked_at || state === "finishing" || returnBusy} onClick={accept} testId="accept-pass" />
+              busy={state === "busy"} disabled={blocked || !row.asked_at || state === "finishing" || returnBusy} onClick={accept} testId="accept-pass" onFill />
           )}
           {verification.goal_review
             ? <GoalReturn todo={verification} disabled={blocked || state !== "idle"} option={{ detail: t("assistant-brief.accept_card_return_detail") }} />

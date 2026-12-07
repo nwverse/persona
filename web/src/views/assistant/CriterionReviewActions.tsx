@@ -59,7 +59,7 @@ export function CriterionReviewActions({ todo, disabled, admission, onBusyChange
   };
   return <>
     {option
-      ? <CardOption label={t("criterion-review.acceptance_return_short")} detail={option.detail} disabled={disabled} busy={busy} onClick={openReturn} testId="accept-return" />
+      ? <CardOption label={t("criterion-review.acceptance_return_short")} detail={option.detail} disabled={disabled} busy={busy} onClick={openReturn} testId="accept-return" onFill />
       : <Button size="sm" tone="secondary" className="touch-hit font-normal!" disabled={disabled || busy} onClick={openReturn}>{t("criterion-review.acceptance_return_short")}</Button>}
     <Dialog open={!!target} onClose={() => { if (!busy) setTarget(undefined); }} title={t("criterion-review.acceptance_return_title")} footer={<>
       <Button disabled={busy} onClick={() => setTarget(undefined)}>{t("common.cancel")}</Button>
