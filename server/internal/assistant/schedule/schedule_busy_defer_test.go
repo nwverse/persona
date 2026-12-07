@@ -158,6 +158,18 @@ func (h *busyScheduleHost) LastTurnItems(context.Context, string, string) ([]pro
 	return nil, false
 }
 
+// Full-dispatch path seams: the real root Service supplies these; the focused harness uses safe defaults so the
+// RunDue -> runTaskTracked -> source-send path reaches the scripted Call without a nil embedded Host dispatch.
+func (h *busyScheduleHost) PrepareRoutineFacts(_ context.Context, _ *Task, _ time.Time, _ func() bool) bool {
+	return false // no Facts/Report handoff: continue the normal dispatch
+}
+func (h *busyScheduleHost) GateRun(context.Context, Task) error                         { return nil }
+func (h *busyScheduleHost) RetargetFormerMainTask(context.Context, *Task, *ScheduleRun) {}
+func (h *busyScheduleHost) WorkoutPromptNow(_ context.Context, t Task) (Task, string) {
+	return t, ""
+}
+func (h *busyScheduleHost) SettingsMachineID(context.Context) string { return "mac" }
+
 // Watcher-tail seams: safe empty defaults so a delivered run's watcher goroutine settles without a real Service.
 func (h *busyScheduleHost) DecoratedSession(machine, id string) (proto.Session, bool) {
 	return h.base.DecoratedSession(machine, id)
