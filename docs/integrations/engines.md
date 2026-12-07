@@ -450,7 +450,7 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   - no Agent is in it or bound to it (working, idle or waiting for an answer), no start is in flight, no failed start keeps it for a retry and no Codex waits for its thread there;
   - only a shell is in front (herdr `pane.process_info`), and on Orca nothing else is in the terminal at all: Orca's `terminal.inspectProcess`, fenced to the terminal's incarnation, proves the shell idle (`idleShellProven`: no program in front, no job behind the shell or stopped, no output since it looked). A quiet dev server, an editor, a CLI Persona doesn't recognize (pi, opencode), a background job, an answer Orca marks unverifiable and an Orca without the call all keep the terminal (#17039; before, "no agent process carries the pane's key" let those count as only a shell). No client has its terminal open;
   - its screen has not changed for the whole grace period; new output restarts the clock.
-  - for a Herdr pane with a known session, the manager confirms it has no open to-do or pending interaction and has passed the grace period since its latest activity or task completion. If the manager cannot answer, the pane stays open.
+  - for a Herdr pane with a known session, the manager confirms it has no open to-do or pending interaction and has passed the grace period since its latest activity, task completion, or archive change. If the manager cannot answer, the pane stays open.
 
   Before reclaiming a Herdr pane, the node saves its latest 24 lines in `finished-terminal-tails` in the node data directory. The files are local to the computer and use a hash of the session and pane IDs as their name. A read or write failure keeps the pane open.
 

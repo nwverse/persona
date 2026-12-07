@@ -26,6 +26,10 @@ func (s *Service) terminalReclaimAllowed(ctx context.Context, machine string, q 
 		if open || !doneAt.IsZero() && now.Unix()-doneAt.Unix() < q.GraceSeconds {
 			return false
 		}
+		archived, _, err := s.archivedRow(ctx, machine, id)
+		if err != nil || archived.ArchiveChangedAt != nil && now.Unix()-archived.ArchiveChangedAt.Unix() < q.GraceSeconds {
+			return false
+		}
 	}
 	return row.UpdatedAt.IsZero() || now.Unix()-row.UpdatedAt.Unix() >= q.GraceSeconds
 }

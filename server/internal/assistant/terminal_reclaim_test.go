@@ -42,3 +42,21 @@ func TestTerminalReclaimProtectsTaskAndAttention(t *testing.T) {
 		t.Fatal("session from a completed task past the grace period must be eligible")
 	}
 }
+
+func TestTerminalReclaimAfterOrdinaryArchive(t *testing.T) {
+	ft, row := closeTestService(t, func(s *proto.Session) {
+		s.UpdatedAt = time.Now().Add(-time.Hour)
+	})
+	q := assistantwire.TerminalReclaimQuery{SessionID: row.SessionID, GraceSeconds: 600}
+	ctx := t.Context()
+	archived, err := ft.s.setAgentArchive(ctx, "mac", row.SessionID, true)
+	if err != nil || archived.ArchiveChangedAt == nil {
+		t.Fatalf("archive did not record its time: %v", err)
+	}
+	if ft.s.terminalReclaimAllowed(ctx, "mac", q, archived.ArchiveChangedAt.Add(time.Minute)) {
+		t.Fatal("recently archived session was eligible")
+	}
+	if !ft.s.terminalReclaimAllowed(ctx, "mac", q, archived.ArchiveChangedAt.Add(time.Hour)) {
+		t.Fatal("archived session past the grace period must be eligible")
+	}
+}
