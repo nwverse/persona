@@ -55,7 +55,7 @@ class StreamingLayoutTest {
             parseMarkdown(text, flavour = PersonaGfmFlavourDescriptor())
         }, scope = parserScope)
         // A document-wide definition forces every revision through the parser probe.
-        val definition = "[sample]: https://example.com/sample\n\n"
+        val definition = "[sample]: <https://example.com/sample>\n\n"
         val initial = "Initial tail."
         val active = "$initial Active."
         val skipped = "$initial Superseded."
