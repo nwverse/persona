@@ -60,3 +60,34 @@ func TestTerminalReclaimAfterOrdinaryArchive(t *testing.T) {
 		t.Fatal("archived session past the grace period must be eligible")
 	}
 }
+
+func TestTerminalReclaimAfterTaskCancellation(t *testing.T) {
+	ft, row := closeTestService(t, func(s *proto.Session) {
+		s.UpdatedAt = time.Now().Add(-time.Hour)
+	})
+	s, ctx := ft.s, t.Context()
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+	task, err := s.createTodo(ctx, "Disposable task", "Check the result", "conv1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.linkTodoAgent(ctx, task.ID, "mac", row.SessionID, row.Title, "/code", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{
+		"todo_id": task.ID, "verdict": "cancelled", "note": "No longer needed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	done := todoNow(s, task.ID).DoneAt
+	if done == nil {
+		t.Fatal("cancellation did not close the task")
+	}
+	q := assistantwire.TerminalReclaimQuery{SessionID: row.SessionID, GraceSeconds: 600}
+	if s.terminalReclaimAllowed(ctx, "mac", q, done.Add(time.Minute)) {
+		t.Fatal("recently cancelled task's session was eligible")
+	}
+	if !s.terminalReclaimAllowed(ctx, "mac", q, done.Add(time.Hour)) {
+		t.Fatal("session from a cancelled task past the grace period must be eligible")
+	}
+}
