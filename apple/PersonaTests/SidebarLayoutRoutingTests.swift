@@ -86,7 +86,7 @@ struct SidebarLayoutRoutingTests {
     }
 
     @Test func theChoiceAndThePlaces() {
-        #expect(NavigationLayout.allCases == [.sidebar, .separate])
+        #expect(NavigationLayout.allCases == [.sidebar, .separate, .tabs])
         #expect(NavigationLayout(rawValue: "sidebar") == .sidebar)
         #expect(NavigationLayout.key == "app.navigation")
         #expect(!NavigationLayout.separate.title.isEmpty && !NavigationLayout.sidebar.summary.isEmpty)
