@@ -34,13 +34,22 @@ func TestLiveHerdrReclaimTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	ref := n.hosts.Ref(p.RootPane.ID)
+	if err := c.PaneSendText(ctx, ref.ID, "printf '%s%s\\n' persona-reclaim- archive-proof"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PaneSendKeys(ctx, ref.ID, "enter"); err != nil {
+		t.Fatal(err)
+	}
 	id := sidA
 	if err := c.PaneReportMetadata(ctx, ref.ID, "persona", map[string]*string{personaTabToken: &id}); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
 	for {
-		n.closeFinishedRound(ctx, time.Hour, start)
+		visible, err := c.PaneRead(ctx, ref.ID, "recent", 24)
+		if err == nil && strings.Contains(visible, "persona-reclaim-archive-proof") {
+			n.closeFinishedRound(ctx, time.Hour, start)
+		}
 		if _, ok := n.finishedSince[ref.String()]; ok {
 			break
 		}
@@ -65,6 +74,10 @@ func TestLiveHerdrReclaimTail(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join(n.dir, "finished-terminal-tails", "*.txt"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("tail archive count %d: %v", len(files), err)
+	}
+	tail, err := os.ReadFile(files[0])
+	if err != nil || !strings.Contains(string(tail), "persona-reclaim-archive-proof") {
+		t.Fatalf("archive did not preserve fixture output: %v", err)
 	}
 	snap, err := c.Snapshot(ctx)
 	if err != nil {
