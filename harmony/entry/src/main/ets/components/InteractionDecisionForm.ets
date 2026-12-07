@@ -49,7 +49,7 @@ import { describeAnsweredBy, describeAnsweredVia, extractCardProvenance } from '
 import type { SessionReviewCardInput, SessionReviewCardView } from '../core/CrossModelReview';
 import { projectSessionReviewCard, splitSessionReviewOptions } from '../core/CrossModelReview';
 import type { AgentCardActions } from '../core/CardActions';
-import { foldCardText, outwardSafeMarkdown } from '../core/CardActions';
+import { foldCardText, outwardPlainText, outwardSafeMarkdown, sessionReviewReportDisplayText } from '../core/CardActions';
 import type { InteractionQuestionPresentation, QuestionBodyDisclosure, QuestionTextFormat } from '../models/InteractionDecision';
 import {
   InteractionChoice, InteractionSchemaField, InteractionValidation,
@@ -91,10 +91,11 @@ struct QuestionBodyPreview {
   @Local private environment: NativeEnvironment = nativeEnvironment;
 
   private displayText(raw: string): string {
-    if (!this.outwardWrite || this.format !== 'markdown') return raw;
-    return outwardSafeMarkdown(raw, (host: string): string =>
-      tr('card_action_outward_picture').replace('{host}', host)
-    );
+    if (!this.outwardWrite) return raw;
+    const formatPicture = (host: string): string => tr('card_action_outward_picture').replace('{host}', host);
+    return this.format === 'markdown'
+      ? outwardSafeMarkdown(raw, formatPicture)
+      : outwardPlainText(raw, formatPicture);
   }
 
   private foldedBody(): string {
@@ -102,8 +103,9 @@ struct QuestionBodyPreview {
   }
 
   private isCut(): boolean {
-    const fold = foldCardText(this.body, { maxLines: QUESTION_BODY_FOLD_LINES, collapseBlankLines: this.format !== 'markdown' });
-    return fold.truncated || this.body.length > 260;
+    const shown = this.displayText(this.body);
+    const fold = foldCardText(shown, { maxLines: QUESTION_BODY_FOLD_LINES, collapseBlankLines: this.format !== 'markdown' });
+    return fold.truncated || shown.length > 260;
   }
 
   build() {
@@ -175,6 +177,13 @@ export struct InteractionDecisionForm {
   private renderOutwardMarkdown(text: string): string {
     if (!text || !this.isOutwardApproval()) return text;
     return outwardSafeMarkdown(text, (host: string): string =>
+      tr('card_action_outward_picture').replace('{host}', host)
+    );
+  }
+
+  private renderOutwardPlain(text: string): string {
+    if (!text || !this.isOutwardApproval()) return text;
+    return outwardPlainText(text, (host: string): string =>
       tr('card_action_outward_picture').replace('{host}', host)
     );
   }
@@ -429,7 +438,16 @@ export struct InteractionDecisionForm {
   private cachedStepperQuestions: ApprovalStepperQuestion[] = [];
 
   aboutToAppear(): void { this.explainMounted = true; this.resetForm(); if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw && this.draft.owns(this.draftSession)) { const text: Record<string, string> = {}, picks: Record<string, string[]> = {}; Object.keys(this.draft.text).forEach((key: string) => text[key] = this.draft!.text[key]); Object.keys(this.draft.picks).forEach((key: string) => picks[key] = this.draft!.picks[key].slice()); this.textValues = text; this.questionPicks = picks; } }
-  aboutToDisappear(): void { this.fullPlan=false; this.explainMounted = false; this.aiExplanationSeq++; if (interactionScreenSecret(this.request)) this.screenText = ''; if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw) this.draft.save(this.textValues, this.questionPicks, this.draftSession); }
+  @Local private waveTextInputFocused: boolean = false;
+
+  private setWaveTextInputFocus(focused: boolean): void {
+    if (focused === this.waveTextInputFocused) return;
+    this.waveTextInputFocused = focused;
+    if (focused) nativeEnvironment.enterTextInput();
+    else nativeEnvironment.leaveTextInput();
+  }
+
+  aboutToDisappear(): void { this.fullPlan=false; this.setWaveTextInputFocus(false); this.explainMounted = false; this.aiExplanationSeq++; if (interactionScreenSecret(this.request)) this.screenText = ''; if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw) this.draft.save(this.textValues, this.questionPicks, this.draftSession); }
   @Monitor('request', 'request.id', 'request.raw', 'request.machine', 'request.session') requestChanged(): void { this.resetForm(); }
   @Monitor('model', 'model.connected', 'model.language') approvalModelChanged(): void { void this.refreshApprovalExplanation(); }
   @Monitor('request.revision') revisionChanged(): void {
@@ -1342,6 +1360,8 @@ export struct InteractionDecisionForm {
           .maxFontScale(Tokens.typeMaxScale('bodyReading'))
           .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
           .enabled(this.canRespond())
+          .onFocus(() => this.setWaveTextInputFocus(true))
+          .onBlur(() => this.setWaveTextInputFocus(false))
           .onChange((value: string) => { this.screenText = value; })
           .id('interaction.screen.raw_input')
 
@@ -1489,39 +1509,35 @@ export struct InteractionDecisionForm {
 
       if (interactionReviewReport(this.request)) {
         Column({ space: Tokens.spaceXs }) {
-          if (this.isReviewReportExpanded() || !foldCardText(interactionReviewReport(this.request), { maxLines: 6 }).truncated) {
-            Column() {
-              MarkdownText({
-                text: this.renderOutwardMarkdown(
-                  this.isReviewReportExpanded()
-                    ? foldCardText(interactionReviewReport(this.request), { maxLines: 6 }).text
-                    : interactionReviewReport(this.request)
-                ),
-                chatReply: true,
-                onLink: (address: string) => this.openDeliverableLink(address)
-              })
-            }
-              .width('100%')
-              .alignItems(HorizontalAlign.Start)
-              .padding(Tokens.spaceM)
-              .backgroundColor(Colors.subtle)
-              .borderRadius(Tokens.radiusControl)
-              .id('interaction.session_review.report')
-          }
-          Flex({
-            wrap: FlexWrap.Wrap,
-            alignItems: ItemAlign.Center,
-            alignContent: FlexAlign.Center,
-            space: { main: LengthMetrics.vp(Tokens.spaceM), cross: LengthMetrics.vp(Tokens.spaceXs) }
-          }) {
-            Disclosure({
-              open: this.isReviewReportExpanded(),
-              kind: 'full',
-              viewId: 'interaction.session_review.toggle_report',
-              onToggle: () => this.toggleReviewReport()
+          Column() {
+            MarkdownText({
+              text: this.renderOutwardMarkdown(
+                sessionReviewReportDisplayText(interactionReviewReport(this.request), this.isReviewReportExpanded(), 6)
+              ),
+              chatReply: true,
+              onLink: (address: string) => this.openDeliverableLink(address)
             })
-            if (foldCardText(interactionReviewReport(this.request), { maxLines: 6 }).truncated ||
-              interactionReviewReport(this.request).length > 320) {
+          }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .padding(Tokens.spaceM)
+            .backgroundColor(Colors.subtle)
+            .borderRadius(Tokens.radiusControl)
+            .id('interaction.session_review.report')
+          if (foldCardText(interactionReviewReport(this.request), { maxLines: 6 }).truncated ||
+            interactionReviewReport(this.request).length > 320) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              alignItems: ItemAlign.Center,
+              alignContent: FlexAlign.Center,
+              space: { main: LengthMetrics.vp(Tokens.spaceM), cross: LengthMetrics.vp(Tokens.spaceXs) }
+            }) {
+              Disclosure({
+                open: this.isReviewReportExpanded(),
+                kind: 'full',
+                viewId: 'interaction.session_review.toggle_report',
+                onToggle: () => this.toggleReviewReport()
+              })
               Disclosure({
                 open: false,
                 kind: 'details',
@@ -1539,8 +1555,8 @@ export struct InteractionDecisionForm {
                   );
                 }
               })
-            }
-          }.width('100%')
+            }.width('100%')
+          }
         }.width('100%').alignItems(HorizontalAlign.Start)
       }
 
@@ -1810,7 +1826,7 @@ export struct InteractionDecisionForm {
               .width('100%').padding(Tokens.spaceM).backgroundColor(Colors.subtle).borderRadius(Tokens.radiusControl)
               .alignItems(HorizontalAlign.Start).id('interaction.permission.command')
           } else {
-            Text(foldCardText(this.isOutwardApproval() ? this.renderOutwardMarkdown(this.permissionSubject) : this.permissionSubject, { maxLines: 4 }).text)
+            Text(foldCardText(this.isOutwardApproval() ? this.renderOutwardPlain(this.permissionSubject) : this.permissionSubject, { maxLines: 4 }).text)
               .fontFamily('monospace')
               .fontSize(Tokens.typeSize('codeBlock', this.headerEnvironment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('codeBlock'))
@@ -1939,7 +1955,7 @@ export struct InteractionDecisionForm {
           .borderRadius(Tokens.radiusCard - 2)
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.headerEnvironment.dark), radius: Tokens.radiusCard - 2 })
       } else if (this.headerPrompt() && !(this.isSessionReviewCard() && !this.readOnly && this.request.status !== 'resolved')) {
-        Text(this.isOutwardApproval() ? this.renderOutwardMarkdown(this.headerPrompt()) : this.headerPrompt())
+        Text(this.isOutwardApproval() ? this.renderOutwardPlain(this.headerPrompt()) : this.headerPrompt())
           .fontSize(Tokens.typeSize('cardTitle', this.headerEnvironment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('cardTitle'))
           .maxFontScale(Tokens.typeMaxScale('cardTitle'))
@@ -2111,7 +2127,7 @@ export struct InteractionDecisionForm {
           .onClick(() => this.toggleCard()).accessibilityText(this.cardHeading()).accessibilityDescription(tr(this.cardFolded ? 'control_collapsed' : 'control_expanded'))
         if (!this.docked && !this.supervisorHeld && this.agentCard && !!this.cardActions().skip) Button(tr('card_action_skip'),{type:ButtonType.Normal})
           .constraintSize({minHeight:this.headerControlSide()}).padding({left:3,right:3}).fontSize(Tokens.typeLabel).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontColor(Colors.link)
-          .backgroundColor(Color.Transparent).enabled(this.canRespond() && !this.cardActions().skip!.disabled).onClick(() => this.submit('cancel')).id('interaction.task.skip')
+          .backgroundColor(Color.Transparent).responseRegion(ButtonStyles.barTouchRegion(this.headerControlSide())).accessibilityText(tr('card_action_skip')).enabled(this.canRespond() && !this.cardActions().skip!.disabled).onClick(() => this.submit('cancel')).id('interaction.task.skip')
         if (!this.cardFolded && this.request.kind==='plan') Button({type:ButtonType.Circle}) {
           if (this.docked) {
             PhoneOutlineIcon({name:'decisionEnlarge',color:this.systemDockHeader ? $r('app.color.decision_header_secondary') : Colors.secondary})
@@ -2473,6 +2489,8 @@ export struct InteractionDecisionForm {
             .borderRadius(Tokens.radiusControl)
             .padding(Tokens.spaceS)
             .enabled(this.canRespond())
+            .onFocus(() => this.setWaveTextInputFocus(true))
+            .onBlur(() => this.setWaveTextInputFocus(false))
             .onChange((value: string) => {
               if (this.activeOccurrenceKey !== interactionOccurrenceKey(this.request)) {
                 this.ensureOccurrenceScoped();
@@ -2508,7 +2526,7 @@ export struct InteractionDecisionForm {
             .borderRadius(Tokens.radiusControl)
             .id('interaction.permission.editable_preview')
         } else {
-          Text(foldCardText(this.isOutwardApproval() ? this.renderOutwardMarkdown(this.currentEditedTextDraft()) : this.currentEditedTextDraft(), { maxLines: 4 }).text)
+          Text(foldCardText(this.isOutwardApproval() ? this.renderOutwardPlain(this.currentEditedTextDraft()) : this.currentEditedTextDraft(), { maxLines: 4 }).text)
             .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('bodyReading'))
             .maxFontScale(Tokens.typeMaxScale('bodyReading'))
@@ -2609,7 +2627,7 @@ export struct InteractionDecisionForm {
           .width('100%').padding(12).backgroundColor(Colors.subtle).borderRadius(10)
           .alignItems(HorizontalAlign.Start).id('interaction.permission.command')
         } else {
-          Text(foldCardText(this.isOutwardApproval() ? this.renderOutwardMarkdown(this.permissionSubject) : this.permissionSubject, { maxLines: 4 }).text)
+          Text(foldCardText(this.isOutwardApproval() ? this.renderOutwardPlain(this.permissionSubject) : this.permissionSubject, { maxLines: 4 }).text)
             .fontFamily('monospace')
             .fontSize(Tokens.typeSize('codeBlock', this.headerEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('codeBlock'))
@@ -2651,6 +2669,8 @@ export struct InteractionDecisionForm {
           .fontColor(Colors.ink)
           .placeholderColor(Colors.secondary)
           .enabled(this.canRespond())
+          .onFocus(() => this.setWaveTextInputFocus(true))
+          .onBlur(() => this.setWaveTextInputFocus(false))
           .onChange((v: string) => this.setText('feedback', v))
           .id('interaction.permission.deny_reason')
         Row({ space: 8 }) {
@@ -2823,6 +2843,8 @@ export struct InteractionDecisionForm {
               .maxFontScale(Tokens.typeMaxScale('bodyReading'))
               .placeholderFont({size:Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab)})
               .enabled(this.canRespond())
+              .onFocus(() => this.setWaveTextInputFocus(true))
+              .onBlur(() => this.setWaveTextInputFocus(false))
               .onChange((v:string) => this.setText(field.key+':other',v)).id('interaction.question.'+field.key+'.other')
           } else Button({type:ButtonType.Normal}) {
             Row({space:12}) {

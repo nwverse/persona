@@ -25,7 +25,7 @@ import { AssistantViewCard } from './AssistantViewCard';
 import { AssistantBriefCard } from './AssistantBriefCard';
 import { CardDetailsFormat, CardDetailsSheet } from './CardDetailsSheet';
 import { CardLinksView } from './CardLinksView';
-import { Disclosure } from './Disclosure';
+import { Disclosure, DisclosureChevron } from './Disclosure';
 import { VerifyDrawerSheet } from './VerifyDrawerSheet';
 import type { CardDeliverableLink } from '../core/CardLinks';
 import { extractBriefRowDeliverables } from '../core/CardLinks';
@@ -152,6 +152,15 @@ export struct AssistantCards {
   @Local private trayVerifyDrawerOpen: boolean = false;
   @Local private trayVerifyDrawerItem: Record<string, Object> | undefined = undefined;
   @Local private trayVerifyDrawerRow: Record<string, Object> | undefined = undefined;
+  @Local private boardBucketFilter: string = '';
+  @Local private waveTrayInputFocused: boolean = false;
+
+  private setWaveTrayInputFocus(focused: boolean): void {
+    if (focused === this.waveTrayInputFocused) return;
+    this.waveTrayInputFocused = focused;
+    if (focused) nativeEnvironment.enterTextInput();
+    else nativeEnvironment.leaveTextInput();
+  }
   @Local private requests: AgentDecisionQueue = new AgentDecisionQueue();
   private offRequests: (() => void) | undefined;
   private subscribedOwner: string = '';
@@ -251,7 +260,22 @@ export struct AssistantCards {
   }
   private trayScope(): string { return JSON.stringify([this.model.scope(), this.model.connectionGeneration(), this.model.target()]); }
   @Monitor('active', 'model.selected', 'model.profile', 'model.connected', 'feed.conversationId')
-  trayOwnerChanged(): void { if (!this.active || this.trayOwner !== this.trayScope()) { this.trayOpen = false; this.boardOpen=false; this.hideFailure(); } this.syncRequests(); }
+  trayOwnerChanged(): void {
+    if (!this.active || this.trayOwner !== this.trayScope()) {
+      this.trayOpen = false;
+      this.boardOpen = false;
+      this.boardBucketFilter = '';
+      this.trayVerifyDrawerOpen = false;
+      this.trayVerifyDrawerItem = undefined;
+      this.trayVerifyDrawerRow = undefined;
+      this.cardDetailsOpen = false;
+      this.markDoneArmedId = '';
+      this.expandedEntry = '';
+      this.setWaveTrayInputFocus(false);
+      this.hideFailure();
+    }
+    this.syncRequests();
+  }
   private openTray(bucket: string): void {
     if (!this.active) return;
     this.planScrollKey='';
@@ -320,6 +344,7 @@ export struct AssistantCards {
   }
   private boardClosed():void {
     this.boardOpen=false;
+    this.boardBucketFilter = '';
     if (this.showFailureAfterBoard && this.active && this.trayScope()===this.trayOwner) {
       this.failureOpen=true; this.showFailureAfterBoard=false;
     }
@@ -489,7 +514,22 @@ export struct AssistantCards {
   }
 
   private isTrayRowExpandableInPlace(entry: TaskTrayRow): boolean {
-    return (entry.bucket === 'needs' && entry.kind === 'todo') || entry.kind === 'message' || entry.kind === 'plan';
+    return (entry.bucket === 'needs' && entry.kind === 'todo' && entry.status !== 'failed') ||
+      entry.kind === 'message' ||
+      entry.kind === 'plan';
+  }
+
+  private todoIsDecisionInteractive(todo: Record<string, Object>): boolean {
+    if (this.todoIsUserCheck(todo)) return false;
+    const ask = Wire.object(todo, 'ask');
+    const opts = this.todoDecisionOptions(todo);
+    const fixed = this.todoFixedResponses(todo);
+    const blocked = resolveBlockedDecisionRound(Wire.text(ask, 'delivery'), Wire.text(ask, 'chosen')).blocked;
+    return opts.length > 0 ||
+      Wire.text(ask, 'outcome') === 'decide' ||
+      fixed.length > 0 ||
+      blocked ||
+      (!!Wire.text(ask, 'asked_at') && !!this.decisionActionsFor(todo, true).writeOther);
   }
 
   private openAssistantMainChat(todo: Record<string, Object>): void {
@@ -513,9 +553,25 @@ export struct AssistantCards {
 
   private openTrayVerifySheet(todo: Record<string, Object>): void {
     Haptics.selection();
-    this.trayVerifyDrawerRow = this.todoVerifyRow(todo);
-    this.trayVerifyDrawerItem = Wire.payload(['id', 'conversation', 'manager'], [
-      Wire.text(todo, 'id'),
+    const todoId = Wire.text(todo, 'id');
+    const askedAt = Wire.text(Wire.object(todo, 'ask'), 'asked_at');
+    let matchedItem: Record<string, Object> | undefined = undefined;
+    let matchedRow: Record<string, Object> | undefined = undefined;
+    for (const item of this.feed.items) {
+      if (Wire.text(item, 'kind') !== 'brief') continue;
+      const body = Wire.object(item, 'body');
+      const found = Wire.rows(body, 'accept').find((row: Record<string, Object>) =>
+        Wire.text(row, 'id') === todoId && (!askedAt || Wire.text(row, 'asked_at') === askedAt)
+      );
+      if (found) {
+        matchedItem = item;
+        matchedRow = found;
+        break;
+      }
+    }
+    this.trayVerifyDrawerRow = matchedRow || this.todoVerifyRow(todo);
+    this.trayVerifyDrawerItem = matchedItem || Wire.payload(['id', 'conversation', 'manager'], [
+      todoId,
       Wire.text(todo, 'origin') || this.feed.conversationId,
       Wire.text(todo, 'manager') || this.feed.owner
     ]);
@@ -751,6 +807,7 @@ export struct AssistantCards {
   }
   aboutToDisappear():void {
     if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; }
+    this.setWaveTrayInputFocus(false);
     this.hideFailure(); if (this.dockOnly) this.onDockVisibility(false); this.offRequests?.(); this.offRequests=undefined; this.requests.clear(); this.subscribedOwner=''; this.requestModel=undefined;
   }
   @Monitor('item', 'feed.items', 'feed.todos', 'feed.todosReady', 'feed.todoError', 'feed.busyKeys', 'feed.uncertainKeys', 'model.sessions', 'model.machines', 'model.unresolvedWrites', 'model.selected', 'model.profile', 'model.pendingDecisions', 'model.decision', 'model.connected')
@@ -1300,14 +1357,24 @@ export struct AssistantCards {
           .fontColor(Colors.secondary)
           .width('100%')
           .id('tray.decision.pending.' + entry.id)
-      } else if (['accepted', 'handled', 'recorded', 'already_handled', 'dismissed'].includes(
-        this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))
-      )) {
-        Text(
-          this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'recorded'
-            ? tr('card_action_recorded_supervisor')
-            : tr('card_action_answer_recorded')
-        )
+      } else if (
+        this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'recorded' ||
+        this.feed.decisionReplyState(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'recorded'
+      ) {
+        Text(tr('card_action_recorded_supervisor'))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .id('tray.decision.outcome.' + entry.id)
+      } else if (
+        ['accepted', 'handled', 'already_handled', 'dismissed'].includes(
+          this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))
+        ) ||
+        this.feed.decisionReplyState(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'done'
+      ) {
+        Text(tr('card_action_answer_recorded'))
           .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1331,12 +1398,12 @@ export struct AssistantCards {
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.needsMark)
+              .fontColor(Colors.secondary)
               .width('100%')
           }
           .width('100%')
           .padding(Tokens.spaceS)
-          .backgroundColor(Colors.needsWash)
+          .backgroundColor(Colors.subtle)
           .borderRadius(Tokens.radiusControl)
           .id('tray.decision.blocker.' + entry.id)
         }
@@ -1347,7 +1414,7 @@ export struct AssistantCards {
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontWeight(FontWeight.Medium)
-              .fontColor(Colors.needsMark)
+              .fontColor(Colors.secondary)
               .width('100%')
             Text(tr('card_action_blocked_dismiss_note'))
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
@@ -1453,13 +1520,23 @@ export struct AssistantCards {
                 .borderRadius(Tokens.radiusControl)
                 .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                 .enabled(this.feed.decisionReplyState(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'sending')
+                .onFocus(() => this.setWaveTrayInputFocus(true))
+                .onBlur(() => this.setWaveTrayInputFocus(false))
                 .onChange((val: string) => {
                   const key = this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'));
                   this.feed.setDecisionReplyDraft(key, val);
                 })
                 .id('tray.decision.reply_input.' + entry.id)
 
-              if (this.feed.decisionReplyError(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))) {
+              if (this.feed.decisionReplyState(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'unsure') {
+                Text(tr('card_action_reply_unsure'))
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.needsMark)
+                  .width('100%')
+                  .id('tray.decision.reply_unsure.' + entry.id)
+              } else if (this.feed.decisionReplyError(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))) {
                 Text(
                   this.feed.decisionReplyError(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'card_action_recorded_refused'
                     ? tr('card_action_recorded_refused')
@@ -1468,7 +1545,11 @@ export struct AssistantCards {
                   .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontColor(Colors.danger)
+                  .fontColor(
+                    this.feed.decisionReplyError(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'card_action_recorded_refused'
+                      ? Colors.secondary
+                      : Colors.danger
+                  )
                   .width('100%')
               }
 
@@ -1484,11 +1565,26 @@ export struct AssistantCards {
                   .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .accessibilityText(tr('cancel'))
+                  .enabled(this.feed.decisionReplyState(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'sending')
                   .onClick(() => {
                     const key = this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'));
                     this.feed.closeDecisionReply(key);
                   })
                   .id('tray.decision.reply_cancel.' + entry.id)
+                if (this.feed.decisionReplyState(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'unsure') {
+                  Button(tr('card_action_reply_check'), { type: ButtonType.Capsule })
+                    .attributeModifier(ButtonStyles.secondaryFor(this.environment.isCompactSlab))
+                    .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .accessibilityText(tr('card_action_reply_check'))
+                    .onClick(() => {
+                      const key = this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'));
+                      void this.feed.refreshDecisionReplyStatus(key);
+                    })
+                    .id('tray.decision.reply_check.' + entry.id)
+                }
                 Button(
                   tr(
                     this.feed.decisionReplyState(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'sending'
@@ -1501,17 +1597,19 @@ export struct AssistantCards {
                   .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .accessibilityText(tr('card_action_reply_send'))
                   .enabled(
                     !!this.feed.decisionReplyDraft(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))).trim() &&
-                    this.feed.decisionReplyState(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'sending'
+                    !['sending', 'unsure'].includes(this.feed.decisionReplyState(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))))
                   )
                   .onClick(() => {
                     const ask = Wire.object(todo, 'ask');
+                    const askId = Wire.text(ask, 'id') || Wire.text(ask, 'ask_id');
                     const key = this.feed.decisionRoundKey(entry.id, Wire.text(ask, 'asked_at'));
                     void this.feed.sendTodoDecisionWords(
                       entry.id,
                       Wire.text(ask, 'asked_at'),
-                      '',
+                      askId,
                       Wire.text(todo, 'origin') || this.feed.conversationId,
                       this.feed.decisionReplyDraft(key)
                     );
@@ -1561,7 +1659,9 @@ export struct AssistantCards {
         Text(tr(
           this.feed.verifyReturnState(this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'pending'
             ? 'card_action_verify_returned_delivering'
-            : 'card_action_verify_returned'
+            : this.feed.verifyReturnState(this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'already'
+              ? 'brief_row_already'
+              : 'card_action_verify_returned'
         ))
           .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
@@ -1570,6 +1670,46 @@ export struct AssistantCards {
           .width('100%')
       } else if (this.feed.isVerifyReturnOpen(this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))) {
         Column({ space: Tokens.spaceXs }) {
+          if (this.todoReturnCriteria(todo).length > 1) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              alignItems: ItemAlign.Center,
+              alignContent: FlexAlign.Center,
+              space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) }
+            }) {
+              ForEach(this.todoReturnCriteria(todo), (opt: Record<string, string>) => {
+                Button(opt['criterion'], { type: ButtonType.Capsule })
+                  .constraintSize({ minHeight: Tokens.touch })
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .backgroundColor(
+                    this.feed.selectedVerifyReturnCriterion(
+                      this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')),
+                      this.todoReturnCriteria(todo)[0]['criterion']
+                    ) === opt['criterion']
+                      ? Colors.action
+                      : Colors.control
+                  )
+                  .fontColor(
+                    this.feed.selectedVerifyReturnCriterion(
+                      this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')),
+                      this.todoReturnCriteria(todo)[0]['criterion']
+                    ) === opt['criterion']
+                      ? Colors.onAction
+                      : Colors.ink
+                  )
+                  .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                  .accessibilityText(opt['criterion'])
+                  .enabled(this.feed.verifyReturnState(this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'busy')
+                  .onClick(() => {
+                    const key = this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'));
+                    this.feed.selectVerifyReturnCriterion(key, opt['criterion']);
+                  })
+                  .id('tray.verify.criterion.' + entry.id + '.' + opt['criterion'])
+              }, (opt: Record<string, string>, idx: number) => String(idx) + ':' + (opt['criterion'] || ''))
+            }.width('100%')
+          }
           TextArea({
             text: this.feed.verifyReturnDraft(this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))),
             placeholder: tr('card_action_verify_return_placeholder')
@@ -1582,6 +1722,9 @@ export struct AssistantCards {
             .backgroundColor(Colors.subtle)
             .borderRadius(Tokens.radiusControl)
             .padding(Tokens.spaceS)
+            .enabled(this.feed.verifyReturnState(this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'busy')
+            .onFocus(() => this.setWaveTrayInputFocus(true))
+            .onBlur(() => this.setWaveTrayInputFocus(false))
             .onChange((v: string) => {
               const key = this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'));
               this.feed.setVerifyReturnDraft(key, v);
@@ -1593,6 +1736,16 @@ export struct AssistantCards {
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.needsMark)
+              .width('100%')
+          } else if (this.feed.verifyReturnState(this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'failed') {
+            Text(
+              this.feed.verifyReturnError(this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) ||
+              tr('failed')
+            )
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.danger)
               .width('100%')
           }
           Flex({
@@ -1607,6 +1760,8 @@ export struct AssistantCards {
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
+              .accessibilityText(tr('cancel'))
+              .enabled(this.feed.verifyReturnState(this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'busy')
               .onClick(() => {
                 const key = this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'));
                 this.feed.cancelVerifyReturn(key);
@@ -1617,16 +1772,19 @@ export struct AssistantCards {
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
+              .accessibilityText(tr('card_action_verify_return_submit'))
+              .enabled(this.feed.verifyReturnState(this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'busy')
               .onClick(() => {
                 const askAt = Wire.text(Wire.object(todo, 'ask'), 'asked_at');
                 const key = this.feed.verifyReturnKey(entry.id, askAt);
                 const criteria = this.todoReturnCriteria(todo);
-                const first = criteria.length > 0 ? criteria[0] : undefined;
+                const selectedName = this.feed.selectedVerifyReturnCriterion(key, criteria.length > 0 ? criteria[0]['criterion'] : '');
+                const picked = criteria.find((c: Record<string, string>) => c['criterion'] === selectedName) || (criteria.length > 0 ? criteria[0] : undefined);
                 void this.feed.submitVerifyReturn(
                   entry.id,
                   askAt,
-                  first ? first['criterion'] : '',
-                  first ? first['revision'] : '',
+                  picked ? picked['criterion'] : '',
+                  picked ? picked['revision'] : '',
                   Wire.text(todo, 'origin') || this.feed.conversationId,
                   this.feed.verifyReturnDraft(key),
                   tr('card_action_verify_returned')
@@ -1635,6 +1793,29 @@ export struct AssistantCards {
               .id('tray.verify.return_submit.' + entry.id)
           }.width('100%')
         }.width('100%').alignItems(HorizontalAlign.Start)
+      } else if (this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'pending') {
+        Text(tr('card_action_recorded_pending'))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      } else if (this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) === 'recorded') {
+        Text(tr('card_action_recorded_supervisor'))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      } else if (['accepted', 'handled', 'already_handled'].includes(
+        this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))
+      )) {
+        Text(tr('card_action_answer_recorded'))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
       } else {
         Flex({
           wrap: FlexWrap.Wrap,
@@ -1647,6 +1828,8 @@ export struct AssistantCards {
             .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
+            .accessibilityText(tr('verify_drawer_open_action') + ' ' + entry.title)
+            .enabled(this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'busy')
             .onClick(() => this.openTrayVerifySheet(todo))
             .id('tray.verify.details.' + entry.id)
           Button(tr('card_action_verify_return'), { type: ButtonType.Capsule })
@@ -1654,6 +1837,8 @@ export struct AssistantCards {
             .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
+            .accessibilityText(tr('card_action_verify_return') + ' ' + entry.title)
+            .enabled(this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'busy')
             .onClick(() => {
               const askAt = Wire.text(Wire.object(todo, 'ask'), 'asked_at');
               const key = this.feed.verifyReturnKey(entry.id, askAt);
@@ -1666,12 +1851,22 @@ export struct AssistantCards {
             .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
+            .accessibilityText(tr('card_action_verify_pass') + ' ' + entry.title)
+            .enabled(this.feed.decisionOutcome(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'busy')
             .onClick(() => {
               const ask = Wire.object(todo, 'ask');
               void this.feed.answerTodoDecision(entry.id, Wire.text(ask, 'asked_at'), '');
             })
             .id('tray.verify.pass.' + entry.id)
         }.width('100%')
+        if (this.feed.decisionError(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))) {
+          Text(this.feed.decisionError(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
+            .width('100%')
+        }
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -1686,10 +1881,7 @@ export struct AssistantCards {
           visible: (): boolean => this.trayOpen && this.active && this.trayScope() === this.trayOwner
         })
       }
-      if (this.todoDecisionOptions(entry.data).length >= 2 || resolveBlockedDecisionRound(
-        Wire.text(Wire.object(entry.data, 'ask'), 'delivery'),
-        Wire.text(Wire.object(entry.data, 'ask'), 'chosen')
-      ).blocked) {
+      if (this.todoIsDecisionInteractive(entry.data)) {
         this.trayTodoDecisionBody(entry, entry.data)
       } else if (this.todoIsUserCheck(entry.data)) {
         this.trayTodoVerifyBody(entry, entry.data)
@@ -1798,12 +1990,11 @@ export struct AssistantCards {
             }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           if (this.isTrayRowExpandableInPlace(entry)) {
-            SymbolGlyph(Symbols.down)
-              .fontSize('12vp')
-              .fontColor([Colors.tertiary])
-              .rotate({ angle: this.expandedEntry === entry.key() ? 0 : -90 })
-              .animation(Motion.state(this.environment.reduceMotion))
-              .accessibilityLevel('no')
+            DisclosureChevron({
+              open: this.expandedEntry === entry.key(),
+              tint: Colors.tertiary,
+              chevronSize: '12vp'
+            })
           } else {
             SymbolGlyph(Symbols.expand).fontSize('11vp').fontColor([Colors.tertiary]).accessibilityLevel('no')
           }
@@ -1827,6 +2018,13 @@ export struct AssistantCards {
         Circle().width(9).height(9).fill(row.bucket==='needs' ? Colors.needsMark : row.bucket==='working' ? Colors.workingMark : Colors.tertiary)
       }
     }.width(16).accessibilityLevel('no')
+  }
+
+  private boardBucketsOrder(): string[] {
+    if (this.boardBucketFilter === 'progress' && this.boardRows.some((row: TaskTrayRow) => row.bucket === 'working')) {
+      return ['working'];
+    }
+    return ['needs', 'working', 'unread', 'followup', 'done', 'failed'];
   }
 
   @Builder taskBoard() {
@@ -1860,7 +2058,7 @@ export struct AssistantCards {
       } else {
         Scroll() {
           Column({space:18}) {
-            ForEach(['needs','working','unread','followup','done','failed'],(bucket:string) => {
+            ForEach(this.boardBucketsOrder(),(bucket:string) => {
               if (this.boardRows.some((row:TaskTrayRow) => row.bucket===bucket)) {
                 Column() {
                   Text(this.boardSectionTitle(bucket)+' · '+this.boardRows.filter((row:TaskTrayRow) => row.bucket===bucket).length)
@@ -2805,6 +3003,8 @@ export struct AssistantCards {
             .minFontScale(Tokens.typeMinScale('bodyReading'))
             .maxFontScale(Tokens.typeMaxScale('bodyReading'))
             .height(Tokens.inputExpanded).enabled(this.messageState(item) === 'open' && !this.feed.busyKeys.includes('message:' + this.messageId(item)))
+            .onFocus(() => this.setWaveTrayInputFocus(true))
+            .onBlur(() => this.setWaveTrayInputFocus(false))
             .onChange((value: string) => this.feed.setMessageDraft(this.messageId(item), value)).id('assistant-feed.draft.' + this.messageId(item))
         } else if (this.feed.messageDraft(item)) {
           Text(this.feed.messageDraft(item))
@@ -3018,13 +3218,33 @@ export struct AssistantCards {
     else if (Wire.text(item, 'kind') === 'task') this.taskCarryover(item)
     else if (Wire.text(item, 'kind') === 'plan') { if (this.detailOnly) this.planCard(item); else this.planSummary(item) }
     else if (Wire.text(item, 'kind') === 'receipt') { if (this.detailOnly) this.receipt(item); else this.receiptSummary(item) }
-    else if (Wire.text(item,'kind')==='brief' || Wire.text(item,'kind')==='today') AssistantBriefCard({model:this.model,feed:this.feed,item:item,active:this.active,onOpenTriage:() => this.onOpenTriage(),onOpen:(row:ResourceRow) => this.onOpenResource(row),onOpenRunningTray:() => { this.trayBucket = 'working'; this.trayOpen = true; },onPreparePrompt:(promptText:string) => { this.onLink('persona://compose?text=' + encodeURIComponent(promptText)); },onLink:(address:string) => { if (address.startsWith('persona://') && assistantCardResource(address, this.model.profile.id, this.feed.owner, this.model.sessions.concat(this.model.conversations))) this.openCardResource(address); else if (this.onScopedLink) this.onScopedLink(address, this.feed.owner); else this.onLink(address); }})
+    else if (Wire.text(item,'kind')==='brief' || Wire.text(item,'kind')==='today') AssistantBriefCard({model:this.model,feed:this.feed,item:item,active:this.active,onOpenTriage:() => this.onOpenTriage(),onOpen:(row:ResourceRow) => this.onOpenResource(row),onOpenRunningTray:() => this.openTodayRunningTray(),onPreparePrompt:(promptText:string) => this.prepareTodayPrompt(promptText),onLink:(address:string) => { if (address.startsWith('persona://') && assistantCardResource(address, this.model.profile.id, this.feed.owner, this.model.sessions.concat(this.model.conversations))) this.openCardResource(address); else if (this.onScopedLink) this.onScopedLink(address, this.feed.owner); else this.onLink(address); }})
     else if (Wire.text(item, 'kind') === 'answered') this.answered(item)
     else if (Wire.text(item, 'kind') === 'review') this.review(item)
     else if (Wire.text(item, 'kind') === 'routed') this.routed(item)
     else if (Wire.text(item, 'kind') === 'report') this.report(item)
     else if (Wire.text(item, 'kind') === 'message' || Wire.text(item, 'kind') === 'write_back') this.message(item)
     else this.unsupported(item)
+  }
+
+  private openTodayRunningTray(): void {
+    if (!this.active) return;
+    this.trayOwner = this.trayScope();
+    if (this.dockOnly) {
+      this.trayBucket = 'progress';
+      this.trayOpen = true;
+    } else {
+      this.boardBucketFilter = 'progress';
+      this.boardOpen = true;
+    }
+  }
+
+  private prepareTodayPrompt(promptText: string): void {
+    if (!this.active || !promptText) return;
+    const existing = this.model.draft.trim();
+    const nextDraft = !existing ? promptText : (existing.includes(promptText) ? this.model.draft : this.model.draft.trimEnd() + '\n\n' + promptText);
+    this.model.updateDraft(nextDraft);
+    toastCenter.info(tr('card_action_draft_prepared'));
   }
 
   private planEditMachineIds(): string[] {
@@ -3129,10 +3349,6 @@ export struct AssistantCards {
       if (this.dockOnly) {
         Column() {
           this.taskDock()
-          Column().width(0).height(0).bindSheet($$this.boardOpen,this.taskBoard(),{height:'97.4%',preferType:SheetType.BOTTOM,
-            dragBar:false,showClose:false,onDisappear:()=>this.boardClosed()})
-          Column().width(0).height(0).bindSheet($$this.failureOpen,this.failureDetail(),{height:'97.4%',detents:['60%','97.4%'],detentSelection:'97.4%',
-            preferType:SheetType.BOTTOM,dragBar:false,showClose:false,onDisappear:()=>this.hideFailure()})
           Column().width(0).height(0).bindSheet($$this.trayVerifyDrawerOpen, this.trayVerifySheetBuilder(), {
             height: SheetSize.LARGE,
             showClose: false,
@@ -3156,6 +3372,10 @@ export struct AssistantCards {
             })
         } else this.activity(this.item)
       }
+      Column().width(0).height(0).bindSheet($$this.boardOpen,this.taskBoard(),{height:'97.4%',preferType:SheetType.BOTTOM,
+        dragBar:false,showClose:false,onDisappear:()=>this.boardClosed()})
+      Column().width(0).height(0).bindSheet($$this.failureOpen,this.failureDetail(),{height:'97.4%',detents:['60%','97.4%'],detentSelection:'97.4%',
+        preferType:SheetType.BOTTOM,dragBar:false,showClose:false,onDisappear:()=>this.hideFailure()})
       Column().width(0).height(0).bindSheet($$this.cardDetailsOpen, this.cardDetailsSheetBuilder(), {
         height: SheetSize.LARGE,
         showClose: false,

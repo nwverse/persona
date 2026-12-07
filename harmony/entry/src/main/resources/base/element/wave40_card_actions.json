@@ -62,6 +62,9 @@
     { "name": "card_action_today_at_me", "value": "{count} chats with new messages" },
     { "name": "card_action_today_at_me_unread", "value": "{count} chats ({unread} unread)" },
     { "name": "card_action_today_empty", "value": "Nothing needs you yet." },
-    { "name": "card_action_today_go_through_prompt", "value": "Go through my unread messages and summarize what needs my reply" }
+    { "name": "card_action_today_go_through_prompt", "value": "Go through my unread messages and summarize what needs my reply" },
+    { "name": "card_action_reply_unsure", "value": "Couldn't confirm delivery. Check status or edit before sending again." },
+    { "name": "card_action_reply_check", "value": "Check Status" },
+    { "name": "card_action_draft_prepared", "value": "Prompt added to composer" }
   ]
 }

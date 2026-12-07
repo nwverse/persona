@@ -467,9 +467,9 @@ export function interactionAgentCardActions(
   const data = rawInteraction(request);
   const tool = Wire.text(data, 'tool_name').trim();
   const isAskUser = tool === 'ask_user' || tool.endsWith('__ask_user');
-  const isToolLoop = tool === 'persona_tool_loop';
-  const isTriage = tool === 'persona_triage';
-  const isReview = tool === SESSION_REVIEW_TOOL;
+  const isToolLoop = tool === 'persona_tool_loop' || tool.endsWith('__tool_loop');
+  const isTriage = tool === 'persona_triage' || tool.endsWith('__triage');
+  const isReview = tool === SESSION_REVIEW_TOOL || tool.endsWith('__session_review');
   const noHandBackExplicit = Wire.bool(data, 'no_hand_back') ||
     (Wire.has(data, 'can_hand_back') && !Wire.bool(data, 'can_hand_back'));
   const noHandBack = noHandBackExplicit || isAskUser;
@@ -1322,7 +1322,17 @@ export function interactionSkipReason(request: Decision): string {
   }
   return '';
 }
-export function interactionScreenCanCancel(request: Decision): boolean { return request.kind === 'question' && Wire.bool(rawInteraction(request), 'can_cancel'); }
+/** Whether the Hub card.actions explicitly includes `actionKey`. */
+export function interactionHasDeclaredAction(request: Decision, actionKey: string): boolean {
+  const card = interactionCard(request);
+  const declared = card ? declaredActionMap(card) : undefined;
+  return !!declared && declared.has(actionKey);
+}
+
+export function interactionScreenCanCancel(request: Decision): boolean {
+  return request.kind === 'question' &&
+    (Wire.bool(rawInteraction(request), 'can_cancel') || interactionHasDeclaredAction(request, 'skip'));
+}
 
 export function interactionSchemaFields(request: Decision): InteractionSchemaField[] { return schemaFields(request); }
 
@@ -1407,7 +1417,7 @@ export function interactionResolution(request: Decision, action: string, values:
   }
   if (request.kind === 'question') {
     if (action === 'cancel') {
-      if (!Wire.bool(data, 'can_cancel')) throw new Error('unsupported');
+      if (!Wire.bool(data, 'can_cancel') && !interactionHasDeclaredAction(request, 'skip')) throw new Error('unsupported');
       return Wire.payload(['cancel'], [true]);
     }
     const questions = Wire.rows(data, 'questions');

@@ -2292,7 +2292,17 @@ export class AssistantFeedModel {
     if (this.replyErrors[key]) {
       this.replyErrors = this.replaceStringMap(this.replyErrors, key, '');
     }
-    if (this.replyStates[key] === 'failed') {
+    if (this.replyStates[key] === 'failed' || this.replyStates[key] === 'unsure') {
+      this.replyStates = this.replaceStringMap(this.replyStates, key, '');
+    }
+  }
+
+  async refreshDecisionReplyStatus(key: string): Promise<void> {
+    const run = this.generation;
+    if (!this.current(run)) return;
+    await this.refreshTodos(run);
+    if (!this.current(run)) return;
+    if (this.replyStates[key] === 'unsure') {
       this.replyStates = this.replaceStringMap(this.replyStates, key, '');
     }
   }

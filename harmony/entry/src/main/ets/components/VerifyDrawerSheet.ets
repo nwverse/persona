@@ -17,7 +17,7 @@ import { ClientModel } from '../models/ClientModel';
 import { ResourceRow, Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
-import { BriefRowActions } from './BriefRowActions';
+import { BriefOpenButton, BriefRowActions } from './BriefRowActions';
 import { CardLinksView } from './CardLinksView';
 import { sanitizeCardDeliverableUrl } from '../core/CardLinks';
 
@@ -35,6 +35,22 @@ export struct VerifyDrawerSheet {
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private checksExpanded: boolean = false;
+  @Local private returnInputFocused: boolean = false;
+
+  aboutToDisappear(): void {
+    if (this.returnInputFocused) {
+      this.returnInputFocused = false;
+      nativeEnvironment.leaveTextInput();
+    }
+  }
+
+  private hasLiveBriefRoute(): boolean {
+    if (Wire.text(this.item, 'kind') !== 'brief' || !Array.isArray(this.feed.items)) return false;
+    const itemId = Wire.text(this.item, 'id');
+    return !!itemId && this.feed.items.some((entry: Record<string, Object>) =>
+      Wire.text(entry, 'kind') === 'brief' && Wire.text(entry, 'id') === itemId
+    );
+  }
 
   private remainingFileDeliverables(content: VerifyDrawerContent): VerifyDrawerDeliverable[] {
     const todoId = Wire.text(this.row, 'id');
@@ -435,6 +451,7 @@ export struct VerifyDrawerSheet {
                         : Colors.ink
                     )
                     .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                    .accessibilityText(opt['criterion'])
                     .onClick(() => {
                       Haptics.selection();
                       this.feed.selectVerifyReturnCriterion(this.verifyReturnKey(), opt['criterion']);
@@ -459,6 +476,18 @@ export struct VerifyDrawerSheet {
               .borderRadius(Tokens.radiusControl)
               .padding(Tokens.spaceS)
               .enabled(this.feed.verifyReturnState(this.verifyReturnKey()) !== 'busy')
+              .onFocus(() => {
+                if (!this.returnInputFocused) {
+                  this.returnInputFocused = true;
+                  nativeEnvironment.enterTextInput();
+                }
+              })
+              .onBlur(() => {
+                if (this.returnInputFocused) {
+                  this.returnInputFocused = false;
+                  nativeEnvironment.leaveTextInput();
+                }
+              })
               .onChange((val: string) => this.feed.setVerifyReturnDraft(this.verifyReturnKey(), val))
               .id('verify.drawer.return.input')
 
@@ -492,6 +521,7 @@ export struct VerifyDrawerSheet {
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
+                .accessibilityText(tr('cancel'))
                 .enabled(this.feed.verifyReturnState(this.verifyReturnKey()) !== 'busy')
                 .onClick(() => {
                   Haptics.tap();
@@ -504,6 +534,7 @@ export struct VerifyDrawerSheet {
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
+                .accessibilityText(tr('card_action_verify_return_submit'))
                 .enabled(this.canReturn())
                 .onClick(() => {
                   Haptics.tap();
@@ -531,20 +562,87 @@ export struct VerifyDrawerSheet {
                 })
                 .id('verify.drawer.return')
             }
-            Column() {
-              BriefRowActions({
-                feed: this.feed,
-                item: this.item,
-                row: this.row,
-                section: 'accept',
-                active: this.active,
-                showsOpen: this.showsOpen,
-                onOpen: () => {
-                  this.onClose();
-                  this.onOpen();
+            if (this.hasLiveBriefRoute()) {
+              Column() {
+                BriefRowActions({
+                  feed: this.feed,
+                  item: this.item,
+                  row: this.row,
+                  section: 'accept',
+                  active: this.active,
+                  showsOpen: this.showsOpen,
+                  onOpen: () => {
+                    this.onClose();
+                    this.onOpen();
+                  }
+                })
+              }.layoutWeight(1)
+            } else {
+              Column({ space: Tokens.spaceXs }) {
+                Flex({
+                  wrap: FlexWrap.Wrap,
+                  justifyContent: FlexAlign.End,
+                  alignItems: ItemAlign.Center,
+                  alignContent: FlexAlign.Center,
+                  space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
+                }) {
+                  if (this.showsOpen) {
+                    BriefOpenButton({
+                      title: Wire.text(this.row, 'title'),
+                      identity: 'verify.drawer.open.' + this.verifyTodoId(),
+                      tall: true,
+                      onOpen: () => {
+                        this.onClose();
+                        this.onOpen();
+                      }
+                    })
+                  }
+                  if (this.feed.decisionOutcome(this.verifyReturnKey()) === 'pending') {
+                    Text(tr('card_action_recorded_pending'))
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.secondary)
+                      .id('verify.drawer.pass.pending')
+                  } else if (this.feed.decisionOutcome(this.verifyReturnKey()) === 'recorded') {
+                    Text(tr('card_action_recorded_supervisor'))
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.secondary)
+                      .id('verify.drawer.pass.recorded')
+                  } else if (['accepted', 'handled', 'already_handled'].includes(this.feed.decisionOutcome(this.verifyReturnKey()))) {
+                    Text(tr('card_action_answer_recorded'))
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.secondary)
+                      .id('verify.drawer.pass.accepted')
+                  } else {
+                    Button(tr('card_action_verify_pass'), { type: ButtonType.Capsule })
+                      .attributeModifier(ButtonStyles.primaryFor(this.env.isCompactSlab))
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .accessibilityText(tr('card_action_verify_pass') + ' ' + Wire.text(this.row, 'title'))
+                      .enabled(this.active && this.model.connected && this.feed.decisionOutcome(this.verifyReturnKey()) !== 'busy')
+                      .onClick(() => {
+                        Haptics.tap();
+                        void this.feed.answerTodoDecision(this.verifyTodoId(), this.verifyAskedAt(), '');
+                      })
+                      .id('verify.drawer.pass')
+                  }
+                }.width('100%')
+                if (this.feed.decisionError(this.verifyReturnKey())) {
+                  Text(this.feed.decisionError(this.verifyReturnKey()))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(Colors.danger)
+                    .id('verify.drawer.pass.error')
                 }
-              })
-            }.layoutWeight(1)
+              }.layoutWeight(1).alignItems(HorizontalAlign.End)
+            }
           }.width('100%').alignItems(VerticalAlign.Center)
         }
       }

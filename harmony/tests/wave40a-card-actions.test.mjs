@@ -8,6 +8,7 @@ import {
   declaredCardActions,
   foldCardText,
   isRecordedRefusalError,
+  outwardPlainText,
   outwardPlace,
   outwardSafeMarkdown,
   projectFixtureCase,
@@ -16,7 +17,8 @@ import {
   resolveDecisionCardActions,
   resolveQuestionHeading,
   resolveReplyDraftCardActions,
-  resolveWriteBackCardActions
+  resolveWriteBackCardActions,
+  sessionReviewReportDisplayText
 } from '../entry/src/main/ets/core/CardActions.ts';
 
 const testDir = new URL('.', import.meta.url);
@@ -318,6 +320,13 @@ test('AssistantFeedModel handles put-aside, recorded pending/refused decision ro
           err.rawBody = JSON.stringify({ code: 'delivery_refused', recorded: true, delivered: 'none' });
           throw err;
         }
+        if (body.text === 'trigger_502') {
+          const err = new Error('Uncertain delivery');
+          err.status = 502;
+          err.code = 'send_in_doubt';
+          err.rawBody = JSON.stringify({ code: 'send_in_doubt' });
+          throw err;
+        }
         return { recorded: true, delivered: 'pending' };
       }
       if (path.includes('/criteria/review')) {
@@ -406,6 +415,26 @@ test('AssistantFeedModel handles put-aside, recorded pending/refused decision ro
   const patchReq = requests.find((r) => r.method === 'PATCH' && r.path.includes('/api/v1/todos/todo-3'));
   assert.ok(patchReq, 'expected PATCH /api/v1/todos/todo-3');
   assert.deepEqual(patchReq.body, { done: true });
+
+  // 6. Tray VerifyDrawerSheet Pass fallback & 502 unsure + refreshDecisionReplyStatus
+  const passOk = await feed.answerTodoDecision('todo-verify-1', 'ask-v1', '');
+  assert.equal(passOk, true);
+  const acceptPassReq = requests.find((r) => r.method === 'POST' && r.path.includes('/api/v1/todos/todo-verify-1/accept'));
+  assert.ok(acceptPassReq, 'expected POST /api/v1/todos/todo-verify-1/accept');
+  assert.deepEqual(acceptPassReq.body, { asked_at: 'ask-v1', option: '' });
+  assert.equal(feed.decisionOutcome(feed.decisionRoundKey('todo-verify-1', 'ask-v1')), 'pending');
+
+  const unsureKey = feed.decisionRoundKey('todo-4', 'ask-4');
+  feed.openDecisionReply(unsureKey);
+  feed.setDecisionReplyDraft(unsureKey, 'trigger_502');
+  const unsureOk = await feed.sendTodoDecisionWords('todo-4', 'ask-4', 'ask-id-4', 'conv-1', 'trigger_502');
+  assert.equal(unsureOk, false);
+  assert.equal(feed.decisionReplyState(unsureKey), 'unsure');
+  assert.equal(feed.decisionReplyDraft(unsureKey), 'trigger_502');
+  const askEndpointReq = requests.find((r) => r.method === 'POST' && r.path.includes('/api/v1/todos/todo-4/asks/ask-id-4/answer'));
+  assert.ok(askEndpointReq, 'expected real askId routed through /asks/{askId}/answer');
+  await feed.refreshDecisionReplyStatus(unsureKey);
+  assert.equal(feed.decisionReplyState(unsureKey), '');
 });
 
 test('wave40_card_actions.json has 4-locale parity and zero duplicate or colliding keys', () => {
@@ -439,7 +468,7 @@ test('wave40_card_actions.json has 4-locale parity and zero duplicate or collidi
   }
 });
 
-test('UI source guards: zero hex literals, zero JSON.stringify ForEach keys, D4 fold & non-tray contracts', () => {
+test('UI source guards: zero hex literals, zero JSON.stringify ForEach keys, D4 fold & non-tray contracts', async () => {
   const ownedCode = [
     'core/CardActions.ts',
     'components/CardDetailsSheet.ets',
@@ -475,12 +504,88 @@ test('UI source guards: zero hex literals, zero JSON.stringify ForEach keys, D4 
     }
   }
 
+  const { InteractionDecisionForm } = (() => ({ InteractionDecisionForm: undefined }))();
+  void InteractionDecisionForm;
+  const { interactionAgentCardActions, interactionHasDeclaredAction, interactionResolution } = await import(
+    '../entry/src/main/ets/models/InteractionDecision.ets'
+  );
+  const { Decision } = await import('../entry/src/main/ets/models/Wire.ets');
+
+  const makeDecision = (id, kind, prompt, payload) => {
+    const d = new Decision();
+    d.id = id;
+    d.kind = kind;
+    d.prompt = prompt;
+    d.status = 'open';
+    d.raw = JSON.stringify(payload);
+    return d;
+  };
+
+  // Verify interactionAgentCardActions MCP tool suffixes + declared skip execution
+  const loopDec = makeDecision('loop-1', 'question', 'Loop', {
+    kind: 'question',
+    tool_name: 'mcp__persona__tool_loop',
+    can_cancel: false,
+    card: { card_class: 'answer', actions: [{ key: 'skip' }] },
+    questions: [{ question: 'Continue?', options: [{ label: 'Yes' }, { label: 'No' }] }]
+  });
+  const loopActs = interactionAgentCardActions(loopDec, false, true);
+  assert.equal(loopActs.skip?.disabled, false);
+  assert.equal(loopActs.writeOther, undefined, 'mcp__persona__tool_loop omits write_other');
+  assert.equal(interactionHasDeclaredAction(loopDec, 'skip'), true);
+  assert.deepEqual(interactionResolution(loopDec, 'cancel', {}), { cancel: true });
+
+  const triageDec = makeDecision('triage-1', 'question', 'Triage', {
+    kind: 'question',
+    tool_name: 'mcp__persona__triage',
+    card: { card_class: 'answer', actions: [{ key: 'write_other' }] },
+    questions: [{ question: 'Pick?', options: [{ label: 'A' }, { label: 'B' }] }]
+  });
+  assert.equal(interactionAgentCardActions(triageDec, false, false).writeOther, undefined, 'mcp__persona__triage omits write_other when !canApprove');
+
+  // outwardPlainText renders readable hosts/pictures without Markdown escapes or raw [label](url)
+  const plainOutward = outwardPlainText(
+    'Check [docs](https://docs.example.com/guide) ![shot](https://img.example.com/a.png) and <code>'
+  );
+  assert.equal(
+    plainOutward,
+    'Check docs (docs.example.com) Picture: img.example.com · shot and <code>'
+  );
+  assert.equal(/\\</.test(plainOutward), false, 'plain text must not add Markdown backslash escapes');
+  assert.equal(/\[docs\]\(/.test(plainOutward), false, 'plain text must not show Markdown link syntax');
+
+  // session_review fold regression: collapsed -> 6 lines max; expanded -> full text
+  const nineLineReport = ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9'].join('\n');
+  assert.equal(sessionReviewReportDisplayText(nineLineReport, false), 'R1\nR2\nR3\nR4\nR5\nR6');
+  assert.equal(sessionReviewReportDisplayText(nineLineReport, true), nineLineReport);
+
+  // Verify CardActions.ts avoids both importing .ets from .ts (ArkTS rule) and redeclaring CardActionsWire types
+  const cardActionsSrc = readEts('core/CardActions.ts');
+  assert.doesNotMatch(cardActionsSrc, /from '\.\.\/models\/CardActionsWire'/);
+  assert.doesNotMatch(
+    cardActionsSrc,
+    /\b(?:export\s+)?(?:type|interface|class|enum)\s+(?:PendingCard|PendingCardAction|PendingCardActionKey|PendingCardClass)\b/
+  );
+  const { PENDING_CARD_CLASSES, PENDING_CARD_ACTION_KEYS } = await import('../entry/src/main/ets/models/CardActionsWire.ets');
+  const roundTripDeclared = declaredCardActions({
+    card_class: PENDING_CARD_CLASSES[0],
+    actions: PENDING_CARD_ACTION_KEYS.map((key) => ({ key }))
+  });
+  assert.equal(roundTripDeclared?.cardClass, PENDING_CARD_CLASSES[0]);
+  assert.equal(roundTripDeclared?.actions.length, PENDING_CARD_ACTION_KEYS.length);
+
   const formSrc = readEts('components/InteractionDecisionForm.ets');
   assert.match(formSrc, /card_action_claude_question/);
   assert.match(formSrc, /interactionAgentCardActions\(/);
   assert.match(formSrc, /CardDetailsSheet\(/);
   assert.match(formSrc, /foldCardText\(/);
   assert.match(formSrc, /outwardSafeMarkdown\(/);
+  assert.match(formSrc, /renderOutwardPlain\(/);
+  assert.match(formSrc, /sessionReviewReportDisplayText\(interactionReviewReport\(this\.request\), this\.isReviewReportExpanded\(\), 6\)/);
+  assert.match(formSrc, /const shown = this\.displayText\(this\.body\);/);
+  assert.match(formSrc, /id\('interaction\.task\.skip'\)/);
+  assert.match(formSrc, /responseRegion\(ButtonStyles\.barTouchRegion\(this\.headerControlSide\(\)\)\)/);
+  assert.match(formSrc, /enterTextInput\(\)/);
   assert.match(formSrc, /viewId:\s*'interaction\.session_review\.details'/);
   assert.doesNotMatch(
     formSrc.slice(formSrc.indexOf('@Builder dockPanel()'), formSrc.indexOf('private inlineSpace()')),
@@ -488,24 +593,40 @@ test('UI source guards: zero hex literals, zero JSON.stringify ForEach keys, D4 
   );
 
   const pendingCardsSrc = readEts('components/AgentPendingCards.ets');
-  assert.match(pendingCardsSrc, /@Param\s+inTray:\s*boolean\s*=\s*false/);
+  assert.match(pendingCardsSrc, /agentCard:\s*true/);
+  assert.doesNotMatch(pendingCardsSrc, /@Param\s+inTray/);
   assert.doesNotMatch(pendingCardsSrc, /putDecisionAsideLater|dismissTodoDecision/);
 
   const cardsSrc = readEts('components/AssistantCards.ets');
   assert.match(cardsSrc, /card_action_all_tasks/);
   assert.match(cardsSrc, /card_action_put_it_aside/);
   assert.match(cardsSrc, /card_action_answer_another_way/);
+  assert.match(cardsSrc, /card_action_reply_unsure/);
   assert.match(cardsSrc, /action-tray\.mark-done/);
+  assert.match(cardsSrc, /todoIsDecisionInteractive\(/);
+  assert.match(cardsSrc, /DisclosureChevron\(/);
+  assert.match(cardsSrc, /entry\.status !== 'failed'/);
+  assert.match(cardsSrc, /openTrayVerifySheet\(todo:/);
+  assert.match(cardsSrc, /Wire\.text\(item, 'kind'\) !== 'brief'/);
+  assert.match(cardsSrc, /this\.boardOpen = true/);
+  assert.match(cardsSrc, /this\.model\.updateDraft\(/);
+  assert.match(cardsSrc, /trayVerifyDrawerOpen = false/);
+  assert.match(cardsSrc, /setWaveTrayInputFocus/);
   assert.match(cardsSrc, /Wire\.text\(item,'kind'\)==='today'/);
+  assert.doesNotMatch(cardsSrc, /persona:\/\/compose\?text=/);
   assert.doesNotMatch(cardsSrc.slice(cardsSrc.indexOf('@Builder decisionNavigation()'), cardsSrc.indexOf('@Builder questionCard(')), /Circle\(/);
 
   const briefSrc = readEts('components/AssistantBriefCard.ets');
   assert.match(briefSrc, /card_action_today_title/);
   assert.match(briefSrc, /card_action_today_prepare/);
   assert.match(briefSrc, /card_action_today_go_through/);
+  assert.doesNotMatch(briefSrc, /persona:\/\/routines/);
   assert.doesNotMatch(briefSrc, /session_brief_empty/);
 
   const verifySrc = readEts('components/VerifyDrawerSheet.ets');
   assert.match(verifySrc, /verify\.drawer\.return\.submit/);
+  assert.match(verifySrc, /verify\.drawer\.pass/);
+  assert.match(verifySrc, /hasLiveBriefRoute\(\)/);
   assert.match(verifySrc, /card_action_verify_stale/);
+  assert.match(verifySrc, /enterTextInput\(\)/);
 });

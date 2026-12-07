@@ -62,6 +62,9 @@
     { "name": "card_action_today_at_me", "value": "{count} 件のチャットに新着メッセージ" },
     { "name": "card_action_today_at_me_unread", "value": "{count} 件のチャット（{unread} 件未読）" },
     { "name": "card_action_today_empty", "value": "現在対応が必要な項目はありません。" },
-    { "name": "card_action_today_go_through_prompt", "value": "未読メッセージを確認し、返信が必要なものをまとめて" }
+    { "name": "card_action_today_go_through_prompt", "value": "未読メッセージを確認し、返信が必要なものをまとめて" },
+    { "name": "card_action_reply_unsure", "value": "送信できたか確認できませんでした。状態を確認するか編集してから再送してください。" },
+    { "name": "card_action_reply_check", "value": "状態を確認" },
+    { "name": "card_action_draft_prepared", "value": "プロンプトを入力欄に追加しました" }
   ]
 }

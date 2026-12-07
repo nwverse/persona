@@ -686,6 +686,7 @@ export struct AssistantBriefCard {
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
+            .accessibilityText(tr('accept_all_button').replace('{count}', String(this.briefAcceptAllCandidates().length)))
             .enabled(!this.feed.acceptingVerifications && this.model.connected)
             .onClick(() => { this.promptBriefAcceptAll(this.briefAcceptAllCandidates()); })
             .id('assistant.brief.accept_all')
@@ -742,6 +743,7 @@ export struct AssistantBriefCard {
               .labelStyle({maxLines: 1, overflow: TextOverflow.Ellipsis})
               .constraintSize({minHeight: Tokens.controlTouch})
               .fontWeight(600).padding({left: 12, right: 12}).backgroundColor(Colors.control).fontColor(Colors.link)
+              .accessibilityText(tr('open_settings') + ' ' + Wire.text(line, 'text'))
               .onClick(() => { if (this.owned()) this.onOpenTriage(); }).id('assistant.brief.setup.' + Wire.text(line, 'id'))
           }
         }.width('100%').padding({top: 4, bottom: 4})
@@ -862,7 +864,26 @@ export struct AssistantBriefCard {
                   this.owned() ? () => {
                     Haptics.tap();
                     if (entry.kind === 'failed' && Wire.text(entry.row, 'kind') === 'routine') {
-                      this.onLink('persona://routines');
+                      const machineId = Wire.text(entry.row, 'machine_id');
+                      const sessionId = Wire.text(entry.row, 'session_id');
+                      if (machineId && sessionId) {
+                        const listed = this.model.sessions.find((s: ResourceRow) =>
+                          s.machine === machineId && (s.session || s.id) === sessionId
+                        );
+                        if (listed) {
+                          this.onOpen(listed);
+                          return;
+                        }
+                      }
+                      const linkedTodoId = Wire.text(entry.row, 'todo_id');
+                      if (linkedTodoId || this.feed.directoryTodos.some((t: Record<string, Object>) => Wire.text(t, 'id') === Wire.text(entry.row, 'id'))) {
+                        const todoRow = linkedTodoId
+                          ? Wire.payload(['id', 'title'], [linkedTodoId, Wire.text(entry.row, 'title')])
+                          : entry.row;
+                        this.openTodoId(todoRow);
+                        return;
+                      }
+                      this.onLink('persona://open?dest=todos');
                     } else {
                       this.openTodoId(entry.row);
                     }

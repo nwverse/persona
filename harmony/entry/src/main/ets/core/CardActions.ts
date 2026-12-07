@@ -1,24 +1,19 @@
 // Shared card-actions contract, recorded-round helpers, D4 card folding, and outward-safe Markdown
 // (parity with spec/fixtures/card-actions, spec/fixtures/inbox-offers, CardActions.swift, OutwardMarkdown.swift, issues 24195/24222/24485/24745/25490/25534).
+// Intentionally avoids importing `.ets` (forbidden in pure `.ts` by ArkTS) and avoids redeclaring generated
+// wire schema types from `CardActionsWire.ets` (`PendingCard`, `PendingCardAction`, `PendingCardActionKey`, `PendingCardClass`).
 
-export type PendingCardClass = 'answer' | 'approve' | 'confirm_send' | 'tell';
+export type CardContractClass = 'answer' | 'approve' | 'confirm_send' | 'tell';
+export type CardContractActionKey = 'later' | 'dismiss' | 'ask_in_main' | 'skip' | 'hand_back' | 'write_other';
 
-export type PendingCardActionKey =
-  | 'later'
-  | 'dismiss'
-  | 'ask_in_main'
-  | 'skip'
-  | 'hand_back'
-  | 'write_other';
-
-export interface PendingCardActionSpec {
-  readonly key: PendingCardActionKey;
-  readonly disabled: boolean;
+export interface DeclaredCardActionItem {
+  readonly key: CardContractActionKey;
+  readonly disabled?: boolean;
 }
 
 export interface DeclaredPendingCard {
-  readonly cardClass?: PendingCardClass;
-  readonly actions: PendingCardActionSpec[];
+  readonly cardClass?: CardContractClass;
+  readonly actions: DeclaredCardActionItem[];
 }
 
 export interface CardActionState {
@@ -130,8 +125,8 @@ export interface FoldCardResult {
   readonly omittedLines: number;
 }
 
-const KNOWN_CARD_CLASSES: readonly PendingCardClass[] = ['answer', 'approve', 'confirm_send', 'tell'];
-const KNOWN_ACTION_KEYS: readonly PendingCardActionKey[] = [
+const KNOWN_CARD_CLASSES: readonly string[] = ['answer', 'approve', 'confirm_send', 'tell'];
+const KNOWN_ACTION_KEYS: readonly string[] = [
   'later',
   'dismiss',
   'ask_in_main',
@@ -188,15 +183,15 @@ export function declaredCardActions(rawCard?: Object | null): DeclaredPendingCar
   const hasActions = card['actions'] !== undefined && card['actions'] !== null;
   if (!hasClass && !hasActions) return undefined;
 
-  let cardClass: PendingCardClass | undefined = undefined;
+  let cardClass: CardContractClass | undefined = undefined;
   if (hasClass) {
     if (typeof card['card_class'] !== 'string') return undefined;
     const cls = card['card_class'] as string;
     if (!isKnownCardClass(cls)) return undefined;
-    cardClass = cls as PendingCardClass;
+    cardClass = cls as CardContractClass;
   }
 
-  const parsedActions: PendingCardActionSpec[] = [];
+  const parsedActions: DeclaredCardActionItem[] = [];
   if (hasActions) {
     const rawActions = card['actions'];
     if (!Array.isArray(rawActions)) return undefined;
@@ -207,7 +202,7 @@ export function declaredCardActions(rawCard?: Object | null): DeclaredPendingCar
       const key = readStr(entry, 'key');
       if (!key || !isKnownActionKey(key)) return undefined;
       parsedActions.push({
-        key: key as PendingCardActionKey,
+        key: key as CardContractActionKey,
         disabled: readBool(entry, 'disabled')
       });
     }
@@ -215,10 +210,10 @@ export function declaredCardActions(rawCard?: Object | null): DeclaredPendingCar
   return { cardClass, actions: parsedActions };
 }
 
-function findDeclaredAction(actions: readonly PendingCardActionSpec[], key: PendingCardActionKey): CardActionState | undefined {
+function findDeclaredAction(actions: readonly DeclaredCardActionItem[], key: CardContractActionKey): CardActionState | undefined {
   for (let i = 0; i < actions.length; i++) {
     if (actions[i].key === key) {
-      return { disabled: actions[i].disabled };
+      return { disabled: !!actions[i].disabled };
     }
   }
   return undefined;
@@ -633,7 +628,7 @@ function rewriteOutwardLine(line: string, formatPictureLabel: (host: string) => 
 /**
  * Transform outward-facing Markdown so links always reveal their host, pictures never auto-load
  * (converted to non-image links naming the host), reference definitions cannot silently resolve images,
- * and `<` stays literal outside code blocks & spans (#24195 / #24269).
+ * and `<` stays literal outside code blocks & spans (issues 24195 / 24269).
  */
 export function outwardSafeMarkdown(
   source: string,
@@ -667,6 +662,74 @@ export function outwardSafeMarkdown(
     out.push(rewriteOutwardLine(line, formatPictureLabel));
   }
   return out.join('\n');
+}
+
+function rewritePlainOutwardWords(text: string, formatPictureLabel: (host: string) => string): string {
+  if (!text) return text;
+  const pattern = /(!?)\[([^\]\n]*)\]\(\s*<?([^\s<>()]+)>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
+  let out = '';
+  let lastIndex = 0;
+  let match: RegExpExecArray | null = pattern.exec(text);
+  while (match !== null) {
+    out += text.slice(lastIndex, match.index);
+    const isPicture = match[1].length > 0;
+    const words = (match[2] || '').trim();
+    const address = match[3] || '';
+    const host = outwardPlace(address);
+    if (isPicture) {
+      out += formatPictureLabel(host) + (words ? ' · ' + words : '');
+    } else if (!words || words === address || words === host) {
+      out += address;
+    } else {
+      out += words + ' (' + host + ')';
+    }
+    lastIndex = match.index + match[0].length;
+    match = pattern.exec(text);
+  }
+  out += text.slice(lastIndex);
+  return out;
+}
+
+/**
+ * Plain-text outward-safe formatter for `Text(...)` & monospace command views where Markdown syntax & `\<` escapes
+ * should not appear literally while links & pictures still reveal their destination host.
+ */
+export function outwardPlainText(
+  source: string,
+  formatPictureLabel: (host: string) => string = (host: string): string => 'Picture: ' + host
+): string {
+  if (!source) return '';
+  if (!source.includes('[')) return source;
+  const lines = source.split('\n');
+  const out: string[] = [];
+  let fence: MarkdownFenceInfo | undefined = undefined;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (fence) {
+      if (fenceCloses(fence, trimmed)) fence = undefined;
+      out.push(line);
+      continue;
+    }
+    const opened = openingFence(trimmed);
+    if (opened) {
+      fence = opened;
+      out.push(line);
+      continue;
+    }
+    if (line.startsWith('    ') || line.startsWith('\t')) {
+      out.push(line);
+      continue;
+    }
+    out.push(rewritePlainOutwardWords(line, formatPictureLabel));
+  }
+  return out.join('\n');
+}
+
+/** Return the visible report text for a session review card (folded when collapsed, full when expanded). */
+export function sessionReviewReportDisplayText(report: string, expanded: boolean, maxLines: number = 6): string {
+  if (!report) return '';
+  return expanded ? report : foldCardText(report, { maxLines }).text;
 }
 
 /**
@@ -718,12 +781,12 @@ export interface CardFixtureProjectionInput {
 }
 
 export interface ProjectedPendingCardAction {
-  readonly key: PendingCardActionKey;
+  readonly key: CardContractActionKey;
   readonly disabled?: boolean;
 }
 
 export interface ProjectedPendingCard {
-  readonly cardClass?: PendingCardClass;
+  readonly cardClass?: CardContractClass;
   readonly actions: ProjectedPendingCardAction[];
 }
 
@@ -808,7 +871,7 @@ export function projectFixtureCase(input: CardFixtureProjectionInput): Projected
     return { cardClass: undefined, actions: [] };
   }
 
-  let cardClass: PendingCardClass = 'answer';
+  let cardClass: CardContractClass = 'answer';
   if (kind === 'plan' || kind === 'permission') {
     cardClass = toolName === COMMAND_INPUT_TOOL ? 'answer' : 'approve';
   } else if (kind === 'screen') {

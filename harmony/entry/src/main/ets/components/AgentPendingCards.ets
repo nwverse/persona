@@ -20,7 +20,6 @@ export struct AgentPendingCards {
   @Require @Param model: ClientModel;
   @Require @Param room: number;
   @Param keyboard: boolean = false;
-  @Param inTray: boolean = false;
   @Event onCountHeight:(height:number)=>void = (_height:number):void => {};
   @Event admission: () => boolean = () => false;
   @Event onLink: (address: string) => void = (_address: string) => {};

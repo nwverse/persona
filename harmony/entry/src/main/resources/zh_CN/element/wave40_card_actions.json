@@ -62,6 +62,9 @@
     { "name": "card_action_today_at_me", "value": "{count} 个会话有新消息" },
     { "name": "card_action_today_at_me_unread", "value": "{count} 个会话（{unread} 条未读）" },
     { "name": "card_action_today_empty", "value": "暂时没有需要你处理的事项。" },
-    { "name": "card_action_today_go_through_prompt", "value": "帮我过一遍未读消息，并总结需要我回复的内容" }
+    { "name": "card_action_today_go_through_prompt", "value": "帮我过一遍未读消息，并总结需要我回复的内容" },
+    { "name": "card_action_reply_unsure", "value": "暂时无法确认是否送达，请先刷新状态或修改内容后再发送。" },
+    { "name": "card_action_reply_check", "value": "检查状态" },
+    { "name": "card_action_draft_prepared", "value": "已将提示词填入输入框" }
   ]
 }

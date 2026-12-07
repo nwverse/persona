@@ -1,6 +1,6 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { outwardSafeMarkdown } from '../core/CardActions';
+import { outwardPlainText, outwardSafeMarkdown } from '../core/CardActions';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { PersonaSectionLabel, PersonaSheetHeader } from '../design/NormalizedPrimitives';
@@ -47,6 +47,14 @@ export struct CardDetailsSheet {
     if (!this.bodyText) return '';
     if (!this.outwardWrite) return this.bodyText;
     return outwardSafeMarkdown(this.bodyText, (host: string): string =>
+      tr('card_action_outward_picture').replace('{host}', host)
+    );
+  }
+
+  private displayPlainBody(): string {
+    if (!this.bodyText) return '';
+    if (!this.outwardWrite) return this.bodyText;
+    return outwardPlainText(this.bodyText, (host: string): string =>
       tr('card_action_outward_picture').replace('{host}', host)
     );
   }
@@ -152,7 +160,7 @@ export struct CardDetailsSheet {
                 .id('card.details.markdown')
               } else if (this.bodyFormat === 'code' || this.bodyFormat === 'terminal') {
                 Column({ space: Tokens.spaceS }) {
-                  Text(this.bodyText)
+                  Text(this.displayPlainBody())
                     .fontFamily('monospace')
                     .fontSize(Tokens.typeSize('codeBlock', this.env.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('codeBlock'))
@@ -194,7 +202,7 @@ export struct CardDetailsSheet {
                 .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
               } else {
                 Column() {
-                  Text(this.bodyText)
+                  Text(this.displayPlainBody())
                     .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('bodyReading'))
                     .maxFontScale(Tokens.typeMaxScale('bodyReading'))
