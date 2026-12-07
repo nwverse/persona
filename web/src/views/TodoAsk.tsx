@@ -1,4 +1,3 @@
-import { CriterionReviewActions } from "./assistant/CriterionReviewActions";
 import { GoalReturn } from "./assistant/TaskGoal";
 // What a to-do waits on from the user (#2056, docs/assistant/todos.md "Waiting for the owner"), where the to-do is shown:
 // the verdict line its Lark card says, the option a decision recommends, and one button that answers it through
@@ -11,6 +10,7 @@ import { lazy, Suspense, useId, useRef, useState } from "react";
 import { t } from "../i18n";
 import { errorText } from "../lib/api";
 import { acceptBrief } from "../lib/feed";
+import { recordedRefusal } from "../lib/answer-taken";
 import { stateName } from "../lib/state-labels";
 import { hubHas, refreshTodos, useStore } from "../lib/store";
 import { askOptions, askTake, askTone, openAsk, type AskTake, type Todo, type TodoAsk } from "../lib/todos";
@@ -22,7 +22,7 @@ const LazyDecisionRow = lazy(() =>
 );
 
 /** Where answering one round stands: not yet, sent, the hub took it, or that round was already answered (409). */
-export type AskTaking = "idle" | "busy" | "taken" | "recorded" | "handled";
+export type AskTaking = "idle" | "busy" | "taken" | "recorded" | "pending" | "handled";
 
 /** Optional integrations for a panel that owns the ask's actions and feedback instead of using the default singletons. */
 export interface TodoAskControls {
@@ -30,7 +30,7 @@ export interface TodoAskControls {
   onOpenConversation?: (todo: Todo, ask: TodoAsk) => void;
   onRefresh?: () => void | Promise<void>;
   /** `resend`: on a failure, the action that answers the same round again (#17431). */
-  onNotice?: (message: string, tone: "ok" | "error", resend?: ToastAction) => void;
+  onNotice?: (message: string, tone: "ok" | "error" | "info", resend?: ToastAction) => void;
   /** Called once this round is answered or already handled so surrounding banners (e.g. HeldForBriefing) collapse immediately. */
   onAnswered?: (askedAt: string) => void;
 }
@@ -70,6 +70,7 @@ function takeTitle(what: AskTake, title: string): string {
 function takenText(what: AskTake, taking: AskTaking): string {
   if (taking === "handled") return t("assistant-brief.handled");
   if (taking === "recorded") return t("assistant-brief.recorded_not_delivered");
+  if (taking === "pending") return t("assistant-brief.recorded_pending_delivery");
   return what === "take" ? t("assistant-brief.taken") : what === "ack" ? t("assistant-brief.noted") : t("assistant-brief.accepted");
 }
 
@@ -118,8 +119,10 @@ export function useTakeAsk(
       if (onRefresh !== refreshTodos || onAccept !== acceptBrief || res === "handled") void refresh();
     } catch (e) {
       setState({ round, taking: "idle" });
-      // the choice stays: the button works again, and the failure offers to send this round once more
-      failed(e, { label: t("todos.ask_resend"), run: () => void resend(round) });
+      // the choice stays: the button works again, and the failure offers to send this round once more; a refusal the
+      // hub kept the answer through is said as that, not as a failure (#25289)
+      if (recordedRefusal(e)) onNotice(t("assistant-brief.recorded_refused"), "info", { label: t("todos.ask_resend"), run: () => void resend(round) });
+      else failed(e, { label: t("todos.ask_resend"), run: () => void resend(round) });
     } finally {
       running.current = false;
     }
@@ -165,7 +168,7 @@ function AskLine({ todo, ask, className, ...controls }: TodoAskLineProps & { ask
         )}
       </span>
       {what &&
-        (taking === "taken" || taking === "recorded" || taking === "handled" ? (
+        (taking === "taken" || taking === "recorded" || taking === "pending" || taking === "handled" ? (
           <span data-ask-done={taking} className="shrink-0 whitespace-nowrap text-ink-2">
             {takenText(what, taking)}
           </span>
@@ -243,7 +246,7 @@ function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelPr
   const decide = ask.outcome === "decide";
   const target = decide ? decisionReplyTarget(todo, ask, todoAsks) : undefined;
   const controlledConversation = decide && todo.origin && onOpenConversation;
-  const settled = taking === "taken" || taking === "recorded" || taking === "handled";
+  const settled = taking === "taken" || taking === "recorded" || taking === "pending" || taking === "handled";
   return (
     <section
       aria-label={stateName("needs_you")}
@@ -272,7 +275,7 @@ function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelPr
                 {takeLabel(what, false)}
               </Button>
             ))}
-          {taking === "idle" && (todo.goal_review ? <GoalReturn todo={todo} disabled={replyBusy || replyUncertain} /> : !ask.outcome ? <CriterionReviewActions todo={todo} disabled={replyBusy || replyUncertain || taking !== "idle"} admission={admission} onBusyChange={(busy) => setReplyBusyRound(busy ? ask.asked_at : null)} /> : <VerificationFollowUp todo={todo} />)}
+          {taking === "idle" && (!ask.outcome ? <GoalReturn todo={todo} disabled={replyBusy || replyUncertain} onBusyChange={(busy) => setReplyBusyRound(busy ? ask.asked_at : null)} /> : <VerificationFollowUp todo={todo} />)}
           {controlledConversation && (
             <Button icon="chat" onClick={() => controlledConversation(todo, ask)}>{t("todos.ask_answer")}</Button>
           )}

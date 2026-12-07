@@ -431,7 +431,7 @@ func (h *Manager) listCollabGroups(w http.ResponseWriter, r *http.Request, eng *
 	if groups == nil {
 		groups = []collabwire.Group{}
 	}
-	writeJSON(w, extwire.CollabGroupsResult{Groups: groups})
+	writeJSON(w, collabwire.GroupsResult{Groups: groups})
 }
 
 func (h *Manager) createCollabGroup(w http.ResponseWriter, r *http.Request, eng *collab.Engine) {
@@ -509,7 +509,7 @@ func (h *Manager) addCollabMember(w http.ResponseWriter, r *http.Request, eng *c
 		h.writeCollabErr(w, err)
 		return
 	}
-	writeJSON(w, extwire.CollabMemberResult{Member: m})
+	writeJSON(w, collabwire.MemberResult{Member: m})
 }
 
 // collabDetail is a group with its members, runs and latest messages, for the group's own page.
@@ -583,7 +583,7 @@ func (h *Manager) collabRunControl(action string) func(http.ResponseWriter, *htt
 			h.writeCollabErr(w, err)
 			return
 		}
-		writeJSON(w, extwire.CollabRunResult{Group: g, Run: run})
+		writeJSON(w, collabwire.RunResult{Group: g, Run: run})
 	}
 }
 
@@ -628,7 +628,7 @@ func (h *Manager) postCollabRelay(w http.ResponseWriter, r *http.Request, eng *c
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	writeJSON(w, extwire.CollabRelayResult{Sent: true, Duplicate: res != nil && res.Duplicate})
+	writeJSON(w, collabwire.RelayResult{Sent: true, Duplicate: res != nil && res.Duplicate})
 }
 
 // startCollabRoundtable opens a chaired roundtable on a topic: the chair (the member seated as chair) runs it, every
@@ -652,7 +652,7 @@ func (h *Manager) startCollabRoundtable(w http.ResponseWriter, r *http.Request, 
 		h.writeCollabErr(w, err)
 		return
 	}
-	writeJSON(w, extwire.CollabRoundtableResult{Run: run})
+	writeJSON(w, collabwire.RoundtableResult{Run: run})
 }
 
 // annotateCollabMessage pins the owner's comment, critique, evidence or objection to a message's current revision.
@@ -677,7 +677,7 @@ func (h *Manager) annotateCollabMessage(w http.ResponseWriter, r *http.Request, 
 		h.writeCollabErr(w, err)
 		return
 	}
-	writeJSON(w, extwire.CollabMessageResult{Message: m})
+	writeJSON(w, collabwire.MessageResult{Message: m})
 }
 
 // requestCollabRevision sends an annotated message back to the Agent that wrote it, in one step: the owner's explicit
@@ -711,5 +711,5 @@ func (h *Manager) requestCollabRevision(w http.ResponseWriter, r *http.Request, 
 		h.writeCollabErr(w, err)
 		return
 	}
-	writeJSON(w, extwire.CollabRevisionResult{Message: res.Message, Run: res.Run})
+	writeJSON(w, collabwire.RevisionResult{Message: res.Message, Run: res.Run})
 }

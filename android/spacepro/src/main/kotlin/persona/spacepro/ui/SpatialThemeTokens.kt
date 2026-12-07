@@ -70,6 +70,7 @@ import com.pico.spatial.ui.platform.SpatialSoundEffect
 import persona.core.contracts.AgentState
 import persona.spacepro.R
 import persona.spacepro.i18n.SpatialLocale
+import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.SpatialAppearance
 
 /**
@@ -102,6 +103,7 @@ object SpatialTokens {
     val WindowContentInset = 24.dp
     val OrbSlot = 180.dp
     val OrbStage = 160.dp
+    val SummaryBadgeMaxWidth = 180.dp
     val PhotoTileMaxWidth = 560.dp
 }
 
@@ -703,6 +705,7 @@ fun localizedPairingError(rawCode: String): String {
     coreOrHubErrorRes(lower)?.let { return stringResource(it) }
     return when {
         lower == "invalid_input" -> stringResource(R.string.spacepro_settings_pair_invalid)
+        lower == SpatialAppController.SSH_TUNNEL_FAILED -> stringResource(R.string.spacepro_pair_error_ssh_tunnel)
         lower == "invalid_https_address" -> stringResource(R.string.spacepro_pair_error_https_required)
         lower == "invalid_hub_endpoint" -> stringResource(R.string.spacepro_pair_error_invalid_endpoint)
         lower == "secure_storage_unavailable" -> stringResource(R.string.spacepro_pair_error_storage_unavailable)

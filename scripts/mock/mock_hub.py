@@ -8,7 +8,7 @@ It serves machines, agents, conversations, interactions and the inbox, enough fo
 does not know are logged to stderr as MISSING. Timestamps are relative to when it starts. See docs/operations/testing.md.
 """
 import base64, unicodedata
-import argparse, copy, hashlib, itertools, json, math, os, posixpath, re, shlex, shutil, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time, uuid, zlib
+import argparse, atexit, copy, hashlib, itertools, json, math, os, posixpath, re, shlex, shutil, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time, uuid, zlib
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15257,6 +15257,77 @@ NEW_AGENT_PANEL = os.environ.get("MOCK_NEW_AGENT_PANEL") == "1"
 if NEW_AGENT_PANEL:
     LAUNCHER_MODELS["codex"]["models"].append({"id": "gateway/glm-5.3", "name": "glm-5.3", "description": "From gateway", "efforts": ["low", "medium", "high"], "default_effort": "medium"})
 
+# MOCK_REFERENCE_PRICES=1 (#25200; model_prices_mock.py turns it on): the hub has read OpenRouter's model list
+# (server/internal/assistant/models/models_reference_prices.go), here the Go tests' trimmed copy of it. The catalog
+# lookup and the launchers' model lists price what the catalog has no price for from it, by the same rules:
+# closed-weight entries priced in input and output, no variant (":batch") or alias ("~…"), a Google model's cache write
+# at its input price, a key two entries price differently left out, and an id ending in -low / -medium / -high / -xhigh
+# priced as its base. Codex's GPT-5.5 row then has a price.
+REFERENCE_PRICES = False
+REFERENCE_PRICES_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "server", "internal", "assistant",
+                                     "models", "testdata", "openrouter_models.json")
+REFERENCE_EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh")
+_REFERENCE_BOOK = {}
+
+
+def _reference_key(model_id):
+    """referencePriceKey: the catalog's key without a date, a dot between two digits written as a dash."""
+    key = model_id.strip().lower().rsplit("/", 1)[-1]
+    while True:
+        prev, key = key, re.sub(r"-\d{8}$", "", key.removesuffix("[1m]")).removesuffix("[1m]")
+        if key == prev: break
+    return re.sub(r"(?<=\d)\.(?=\d)", "-", key)
+
+
+def _reference_book():
+    if _REFERENCE_BOOK or not REFERENCE_PRICES: return _REFERENCE_BOOK
+    with open(REFERENCE_PRICES_JSON, encoding="utf-8") as f:
+        data = json.load(f)["data"]
+    ambiguous = set()
+    for m in data:
+        mid, pricing = m["id"].strip(), m.get("pricing") or {}
+        if not mid or ":" in mid or " " in mid or mid.startswith("~") or m.get("is_open_weight") is not False: continue
+        vals = {}
+        for ours, theirs in (("input", "prompt"), ("output", "completion"), ("cache_read", "input_cache_read"),
+                             ("cache_write", "input_cache_write"), ("cache_write_1h", "input_cache_write_1h")):
+            if theirs in pricing:
+                vals[ours] = round(float(pricing[theirs]) * 1e12) / 1e6
+        if any(v < 0 for v in vals.values()) or vals.get("input", 0) <= 0 or vals.get("output", 0) <= 0: continue
+        price = {k: v for k, v in vals.items() if v > 0}
+        if mid.lower().startswith("google/"):
+            price.pop("cache_write_1h", None)
+            price["cache_write"] = price["input"]
+        key = _reference_key(mid)
+        if key in ambiguous: continue
+        if key in _REFERENCE_BOOK and _REFERENCE_BOOK[key] != price:
+            del _REFERENCE_BOOK[key]; ambiguous.add(key); continue
+        _REFERENCE_BOOK[key] = price
+    return _REFERENCE_BOOK
+
+
+def reference_price(model_id):
+    """The list's price of model_id (the catalog's own comes first, in the caller); None without MOCK_REFERENCE_PRICES."""
+    return _reference_book().get(_reference_key(model_id))
+
+
+def with_effort_base(model_id):
+    """model_id, then the id without a trailing thinking level when it ends in one (modelPrice)."""
+    yield model_id
+    key = model_id.strip().lower().rsplit("/", 1)[-1].removesuffix("[1m]")
+    for level in REFERENCE_EFFORT_SUFFIXES:
+        if key.endswith("-" + level) and len(key) > len(level) + 1:
+            yield key[:-len(level) - 1]; return
+
+
+def price_launchers_from_reference():
+    """Each launcher's model rows the catalog has no price for, priced from the list (model_prices_mock.py, once every
+    launcher is listed)."""
+    for listing in LAUNCHER_MODELS.values():
+        for row in listing["models"]:
+            if "price" not in row:
+                found = next(filter(None, map(reference_price, with_effort_base(row.get("resolved") or row["id"]))), None)
+                if found: row["price"] = dict(found)
+
 # Typing a model ID (#1644, docs/assistant/model-config.md "Typing a model ID"): MOCK_CUSTOM_MODELS=1 lists the IDs typed
 # before after a Claude Code / Codex launcher's own models (`custom: true`, none for a locked one), takes Forget
 # (DELETE …/launchers/{name}/models/custom?model=) and remembers a start's or a running session's typed model the list
@@ -16306,7 +16377,9 @@ def parse_route(h, body):
 
 
 # POST /api/v1/launchers/catalog (#4975): the hub's built-in model catalog for ids typed by hand, read from the file the
-# hub embeds. Exact rows only (the hub also lets an unlisted newer generation inherit; the mock does not).
+# hub embeds. Exact rows only (the hub also lets an unlisted newer generation inherit; the mock does not). Prices as the
+# hub's modelPrice gives them: the row's, else OpenRouter's list (MOCK_REFERENCE_PRICES), also for an id with a
+# thinking level whose base has one.
 MODEL_CATALOG_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "server", "internal", "assistant",
                                   "models", "models_catalog.json")
 _MODEL_CATALOG = {}
@@ -16342,9 +16415,24 @@ def _catalog_route(h, body):
     for model_id in (x.strip() for x in ids):
         if not model_id or model_id in seen: continue
         seen.add(model_id)
-        row = _MODEL_CATALOG.get(_catalog_key(model_id)) or _MODEL_CATALOG.get(_catalog_key(model_id, dated=False))
-        if row: out.append({"id": model_id, **{k: v for k, v in row.items() if k != "id"}})
+        row = _catalog_row(model_id)
+        price = _catalog_price(model_id)
+        if row: out.append({"id": model_id, **{k: v for k, v in row.items() if k not in ("id", "price")}, **({"price": price} if price else {})})
+        elif price: out.append({"id": model_id, "price": price})
     h.send_json({"models": out})
+
+
+def _catalog_row(model_id):
+    return _MODEL_CATALOG.get(_catalog_key(model_id)) or _MODEL_CATALOG.get(_catalog_key(model_id, dated=False))
+
+
+def _catalog_price(model_id):
+    """modelPrice: the catalog's exact row's price, else the list's (MOCK_REFERENCE_PRICES), else the same for the id
+    without a trailing thinking level."""
+    for mid in with_effort_base(model_id):
+        price = (_catalog_row(mid) or {}).get("price") or reference_price(mid)
+        if price: return price
+    return None
 
 
 # A probe's `auth` (#5329): "" (what is stored for `name`, else both headers as older clients get), a method, or "auto".
@@ -18583,7 +18671,6 @@ PORT_LOG = []
 MOCK_PORT_INFO = {}
 MOCK_FAIL_PORTS = set()
 if os.environ.get("MOCK_PORTS") == "1":
-    import atexit
     import shutil
     import socket
     import ssl
@@ -20161,18 +20248,58 @@ def file_read(path, cwd, offset, stream=False):
 _PERSONA_ARGS = [x for x in os.environ.get("MOCK_PERSONAS", "").split(",") if x]
 BUILTIN_PERSONAS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "server", "internal", "hub", "personas")
 PERSONA_ROOTS = []  # directories of packages, the built-in one first
+_demo_personas_roots = []
+_uploaded_looks_lock = threading.Lock()
+_uploaded_looks_root = None
+
+
+def _cleanup_persona_temp_dirs():
+    global _uploaded_looks_root
+    with _uploaded_looks_lock:
+        for root in _demo_personas_roots:
+            shutil.rmtree(root, ignore_errors=True)
+            PERSONA_ROOTS.remove(root)
+        _demo_personas_roots.clear()
+        if _uploaded_looks_root is not None:
+            shutil.rmtree(_uploaded_looks_root, ignore_errors=True)
+            _uploaded_looks_root = None
+
+
 if "builtin" in _PERSONA_ARGS:
     PERSONA_ROOTS.append(os.path.realpath(BUILTIN_PERSONAS))
 for arg in _PERSONA_ARGS:
     if arg == "demo":
-        import subprocess, tempfile
-        d = tempfile.mkdtemp(prefix="mock-personas-")
-        subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "make_persona.py"),
-                        "demo", "--out", d], check=True, stdout=sys.stderr)
-        PERSONA_ROOTS.append(d)
+        demo_root = tempfile.mkdtemp(prefix="mock-personas-")
+        try:
+            subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "make_persona.py"),
+                            "demo", "--out", demo_root], check=True, stdout=sys.stderr)
+        except BaseException:
+            shutil.rmtree(demo_root, ignore_errors=True)
+            raise
+        PERSONA_ROOTS.append(demo_root)
+        _demo_personas_roots.append(demo_root)
+        if len(_demo_personas_roots) == 1:
+            atexit.register(_cleanup_persona_temp_dirs)
     elif arg != "builtin":
         PERSONA_ROOTS.append(arg)
 PERSONA_TIER = {"tier": os.environ.get("MOCK_PERSONA_TIER", "")}
+
+
+def _uploaded_looks_dir(*, create=False):
+    global _uploaded_looks_root
+    with _uploaded_looks_lock:
+        if create and _uploaded_looks_root is None:
+            _uploaded_looks_root = tempfile.mkdtemp(prefix="mock-look-uploads-")
+            if not _demo_personas_roots:
+                atexit.register(_cleanup_persona_temp_dirs)
+        return _uploaded_looks_root
+
+
+def _persona_roots():
+    yield from PERSONA_ROOTS
+    uploads = _uploaded_looks_dir()
+    if uploads is not None:
+        yield uploads
 
 
 def _persona_files(root):
@@ -20192,7 +20319,7 @@ def _persona_rev(root, files, salt=b""):
 
 def personas():
     out, seen = [], set()
-    for base in PERSONA_ROOTS:
+    for base in _persona_roots():
         if not os.path.isdir(base):
             continue
         for pid in sorted(os.listdir(base)):
@@ -20225,7 +20352,7 @@ def persona_file(rest):
     ext = _ext_looks().get(pid)
     if ext:
         return os.path.join(LOOKS_ROOT, f) if f in ext[1] else None
-    for base in PERSONA_ROOTS:
+    for base in _persona_roots():
         root = os.path.realpath(os.path.join(base, pid))
         p = os.path.realpath(os.path.join(root, f))
         rel = os.path.relpath(p, root) if p.startswith(root + os.sep) else ""
@@ -20301,9 +20428,7 @@ def ext_look_personas():
 # =demo: seeds u-demo0001 (legacy) and u-demo0002 (colors, animated marked working state, still unmarked offline state).
 # MOCK_LOOK_UPLOAD_FILES=fail: the looks POST makes are listed but their files answer 503, so the apps' "made but not
 # downloaded" path (Try Again) can be seen.
-UPLOADED_LOOKS = tempfile.mkdtemp(prefix="mock-look-uploads-")
 MADE_LOOKS = set()
-PERSONA_ROOTS.append(UPLOADED_LOOKS)
 UPLOAD_STATES = ("idle", "thinking", "working", "needs_you", "offline")
 
 
@@ -20625,7 +20750,7 @@ def _look_apng_meta(image_bytes):
 
 def make_uploaded_look(name, image, subtitle="", lid=None, color="auto", states=None, legacy=False):
     lid = lid or "u-" + uuid.uuid4().hex[:8]
-    root = os.path.join(UPLOADED_LOOKS, lid)
+    root = os.path.join(_uploaded_looks_dir(create=True), lid)
     os.makedirs(os.path.join(root, "avatar"), exist_ok=True)
     os.makedirs(os.path.join(root, "dot"), exist_ok=True)
     os.makedirs(os.path.join(root, ".edit"), exist_ok=True)
@@ -20764,12 +20889,13 @@ def look_uploads_route(handler, method, p, raw):
         handler.send_json(out)
         return True
     lid = p[len("/api/v1/looks/uploads/"):]
+    uploads = _uploaded_looks_dir()
+    root = os.path.join(uploads, lid) if uploads is not None else None
     if method == "PATCH" and lid and "/" not in lid:
         if mode == "basic":
             return _look_err(handler, 404, "not_found", "not found")
-        root = os.path.join(UPLOADED_LOOKS, lid)
-        mpath = os.path.join(root, "persona.json")
-        if not os.path.isfile(mpath) or lid.startswith("."):
+        mpath = os.path.join(root, "persona.json") if root is not None else None
+        if mpath is None or not os.path.isfile(mpath) or lid.startswith("."):
             if any(x["id"] == lid for x in personas()):
                 return _look_err(handler, 409, "not_uploaded", "Only avatars made from an uploaded image can be edited here")
             return _look_err(handler, 404, "not_found", "This avatar is no longer on the hub")
@@ -20909,8 +21035,7 @@ def look_uploads_route(handler, method, p, raw):
         handler.send_json({"look": next(l for l in looks if l["id"] == lid)})
         return True
     if method == "DELETE" and lid and "/" not in lid:
-        root = os.path.join(UPLOADED_LOOKS, lid)
-        if not os.path.isdir(root) or lid.startswith("."):
+        if root is None or not os.path.isdir(root) or lid.startswith("."):
             if any(x["id"] == lid for x in personas()):  # a package of the hub's not made from an upload
                 return _look_err(handler, 409, "not_uploaded", "这里只能删除用上传的图片做的形象")
             return _look_err(handler, 404, "not_found", "这个形象已经不在 hub 上了")
@@ -33971,8 +34096,14 @@ def _usage(model, i, o, read, write=0, write1h=0, **kw):
     return [dict(u, **kw)]
 
 
+# The model each MOCK_TURN_USAGE mode's exchanges ran on, and the items mock_turn_usage gave usage on that model to.
+TURN_USAGE_MODELS = {"1": "claude-opus-5-5", "multi": "claude-opus-5-5", "unpriced": "claude-haiku-5-5"}
+TURN_USAGE_ITEMS = []
+
+
 def mock_turn_usage(mode):
-    model = "claude-haiku-5-5" if mode == "unpriced" else "claude-opus-5-5"
+    # MOCK_TURN_USAGE_MODEL puts another model on these afterwards (model_prices_mock.py, TURN_USAGE_MODELS)
+    model = TURN_USAGE_MODELS[mode]
     w = "/Users/me/code/recipes"
     r = [it("user", "text", 31, text="搜索功能做好了吗？"), it("assistant", "text", 30.8, text="做好了，支持按食材和用时筛选。",
                                                            usage=_usage(model, 4, 96, 0, 15_400, 15_400))]
@@ -34004,6 +34135,7 @@ def mock_turn_usage(mode):
         x["usage"] = _usage(model, 2, 180 + 60 * k, 21_000 + 1_800 * k, 2_400 if k == 0 else 600)
     if mode == "multi" and replies:
         replies[-1]["usage"] = replies[-1]["usage"] + _usage("claude-sonnet-5-5", 9, 1_260, 30_400, 5_200, id="agent:mainhelper")
+    TURN_USAGE_ITEMS[:] = [x for x in r + replies if x.get("usage")]
 
 
 if MOCK_TURN_USAGE in ("1", "multi", "unpriced"):

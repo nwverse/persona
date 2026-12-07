@@ -856,6 +856,12 @@ type fleetTest struct {
 	cancel context.CancelFunc
 }
 
+func (s *Service) fleetTakeSnapshot(snap Snapshot) {
+	if finish := s.fleetKeepSnapshot(snap); finish != nil {
+		finish()
+	}
+}
+
 // newFleetTest is a manager carrying the machine "mac" (named "Mac") with a store, on a fake hub.
 func newFleetTest(t *testing.T, modulesOff ...string) *fleetTest {
 	t.Helper()
@@ -5126,4 +5132,34 @@ func createdCard(s *Service, ix proto.Interaction) proto.Interaction {
 		ix.CreatedAt = time.Now().UTC()
 	}
 	return s.bindInteractionTodo(context.Background(), ix)
+}
+
+func pendingAgentSendWakes(s *Service) []superviseSignal {
+	s.supervise.mu.Lock()
+	defer s.supervise.mu.Unlock()
+	var wakes []superviseSignal
+	for _, g := range s.supervise.pending {
+		if g.Kind == sigAgentSendReplies {
+			wakes = append(wakes, g)
+		}
+	}
+	return wakes
+}
+
+func expectAgentSendWake(t *testing.T, s *Service, self, todo string, details ...string) superviseSignal {
+	t.Helper()
+	wakes := pendingAgentSendWakes(s)
+	if len(wakes) != 1 || wakes[0].To != self || wakes[0].Todo != todo {
+		t.Fatalf("reply wakes = %+v, want one for %q on to-do %q", wakes, self, todo)
+	}
+	for _, detail := range details {
+		if !strings.Contains(wakes[0].Detail, detail) {
+			t.Errorf("wake detail %q does not contain %q", wakes[0].Detail, detail)
+		}
+	}
+	return wakes[0]
+}
+
+func agentSendWakeSession(id, title string) proto.Session {
+	return proto.Session{SessionID: id, Title: title, Cwd: "/code/app", Status: proto.StatusIdle, Rev: 1}
 }

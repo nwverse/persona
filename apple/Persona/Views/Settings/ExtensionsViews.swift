@@ -227,18 +227,21 @@ struct ExtensionDetailView: View {
     }
 
     private struct ConnectorSectionsKey: Equatable {
+        var extensionID: String?
         var ids: [String]
         var depth: Int
         var hub: String?
     }
 
-    /// The connectors it contributes while it is on: switched off, they are off too.
-    private var connectorIDs: [String] {
-        guard let p = page.detail?.plugin, p.enabled ?? true else { return [] }
-        return p.contributes?["connectors"] ?? []
+    private var connectorSectionsKey: ConnectorSectionsKey {
+        let plugin = page.detail?.plugin
+        let enabled = plugin?.enabled ?? true
+        return ConnectorSectionsKey(extensionID: enabled ? plugin?.id : nil, ids: plugin?.contributes?["connectors"] ?? [],
+                                    depth: AppModel.shared.settingsPath.count, hub: AppModel.shared.api?.config.url.absoluteString)
     }
 
     var body: some View {
+        let connectorKey = connectorSectionsKey
         SettingsForm {
             header
             if let d = page.detail {
@@ -251,6 +254,7 @@ struct ExtensionDetailView: View {
                         ExtensionInfoAccessSection(page: trust, editable: ExtensionInfoAccessSection.editable(d))
                     }
                     contributions(d)
+                    schedules(d)
                     dependencies(d)
                     permissions(d)
                 }
@@ -332,9 +336,8 @@ struct ExtensionDetailView: View {
         .subscriptionCounts($subscriptions, manager: page.manager) { [id = page.id] in $0.extensionID == id }
         // Again when the connector's page closes (its switch may have changed there) or the extension is switched.
         // Also once paired (opened at launch, before the hub's address is known) or paired to another hub.
-        .task(id: ConnectorSectionsKey(ids: connectorIDs, depth: AppModel.shared.settingsPath.count,
-                                       hub: AppModel.shared.api?.config.url.absoluteString)) {
-            await connectorInbox.load(ids: connectorIDs)
+        .task(id: connectorKey) {
+            await connectorInbox.load(extensionID: connectorKey.extensionID, ids: connectorKey.ids)
         }
         .tabActiveTask(id: ExtensionTextSource(group: AppModel.shared.hub?.group ?? "", features: AppModel.shared.hubFeatures,
                                                hub: AppModel.shared.api?.config.url.absoluteString, active: phase == .active)) {
@@ -491,8 +494,7 @@ struct ExtensionDetailView: View {
         }
     }
 
-    /// A section per connector it contributes that has an inbox (#3228): the connector's own Show in Inbox switch and the
-    /// way to its page. Not while the extension is off, nor when the hub's list cannot be read or has no such switch.
+    /// A section per hosted connector while the extension is on, with a link and its Show in Inbox switch when available (#3228).
     @ViewBuilder private func connectorSections(_ d: HubExtensionDetail) -> some View {
         if d.plugin.enabled ?? true {
             ForEach(connectorInbox.connectors) { c in
@@ -510,7 +512,11 @@ struct ExtensionDetailView: View {
                         Label {
                             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                                 Text("Connector Settings").lineLimit(1)
-                                Text(c.id == "imessage" ? String(localized: "Access, status and Hand to Persona [Extensions Views 1224]") : String(localized: "Sign-in, status and more Inbox settings")).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+                                if c.id == "imessage" {
+                                    Text("Access, status and Hand to Persona [Extensions Views 1224]").font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+                                } else if c.inbox != nil {
+                                    Text("Sign-in, status and more Inbox settings").font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+                                }
                             }
                         } icon: {
                             ThemedIcon(Theme.Icon.connectors)
@@ -652,6 +658,34 @@ struct ExtensionDetailView: View {
                 }
             } header: {
                 SettingsHeading(String(localized: "Provides"))
+            }
+        }
+    }
+
+    /// Automatic runs (#13402, design section 8): one row per declared job from the server's `schedules[]`, after the
+    /// Provides list whose per-job contribution switch is the job's on/off switch. The row draws only server values:
+    /// the translated title, the server rule words, the server-worded `next_text` (owner zone and language, shown
+    /// verbatim; the device-zone `next_run` fallback with an explicit zone label is used only for older hubs), and the
+    /// localized last-run status, plus the off/held state words. Nothing is drawn on an older hub without schedules
+    /// or when the extension has no jobs.
+    @ViewBuilder private func schedules(_ d: HubExtensionDetail) -> some View {
+        if let schedules = d.schedules, !schedules.isEmpty {
+            Section {
+                ForEach(schedules, id: \.id) { schedule in
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(schedule.title).font(Theme.Font.body).lineLimit(1)
+                        Text(ExtensionScheduleText.secondaryLine(schedule))
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    .padding(.vertical, Theme.Space.xxs)
+                    .accessibilityIdentifier("extension-schedule-\(schedule.id.rawValue)")
+                }
+            } header: {
+                SettingsHeading(String(localized: "Automatic runs [Extensions Views 2b4a50]"))
+            } footer: {
+                Text(String(localized: "These run on their own on the hub machine. To stop one, switch it off in the list above. [Extensions Views a94cf8]"))
             }
         }
     }
