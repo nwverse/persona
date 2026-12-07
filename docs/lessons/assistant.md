@@ -1484,3 +1484,13 @@ The fix's docs then said every turn of a screenshot alone counts, and review fou
 message with a picture is still refused: the node gives that line no client message id, and Start records only its
 words, so nothing vouches for a picture on it. Before writing what a provenance gate accepts, trace each kind of
 message to the record that vouches for it (here `humanSends.has` refuses an empty id) and test the ones it refuses.
+
+## A local computer is one whose node the manager starts, whichever manager (#14462)
+
+Reading a conversation's files directly, as a channel's answer does for its pictures, needs the manager and the
+conversation to share a file system. The device's kind says so: `devices.list` lists each manager its own computers
+only, and a `local` one's node is that manager's own child (`devices/machine.go`), so the built-in manager on the hub's
+machine and another manager running beside it on the same computer both qualify, each for its own assistant
+directory. "Built-in manager on the hub" is the wrong test. Read such files through `os.Root`
+(`assistant/localimage`): it refuses a `..` that leaves the directory and a link out of it, and also every link with
+an absolute target, even one that points inside; a picture reached through a relative link is read.
