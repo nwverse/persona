@@ -352,7 +352,8 @@ var transcriptionCalls = []string{assistantwire.MethodTranscriptionStart, assist
 // assistant.memory.read (assistant.schema.json), what it reads back of an extension's data contributions
 // (assistant_data.schema.json), and the events for those granted assistant.events (assistant.schema.json).
 var assistantCalls = []string{assistantwire.MethodAssistantConversations, assistantwire.MethodAssistantMessages,
-	assistantwire.MethodAssistantMemory, assistantwire.MethodAssistantDataStatus, assistantwire.MethodAssistantEntriesList, "event." + assistantwire.EventAssistantEntriesChanged,
+	assistantwire.MethodAssistantMemory, assistantwire.MethodAssistantDataStatus, assistantwire.MethodAssistantEntriesList,
+	assistantwire.MethodAssistantMemoryDeliveriesList, "event." + assistantwire.EventAssistantEntriesChanged,
 	assistantwire.MethodAssistantRulebooksList, assistantwire.MethodAssistantEntriesWrite, assistantwire.MethodAssistantEntriesWithdraw,
 	assistantwire.MethodAssistantEvent, extwire.MethodAssistantGateRules}
 
