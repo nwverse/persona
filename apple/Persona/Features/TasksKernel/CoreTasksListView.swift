@@ -258,6 +258,10 @@ struct CoreTasksListView: View {
         .padding(.vertical, Theme.Space.s)
     }
 
+    private func loadMore() {
+        Task { await store.send(.loadNextPage) }
+    }
+
     /// Nothing found: what was searched, then Clear Search; on an older hub, only the rows loaded so far (`loaded`),
     /// with Load More while there are more.
     private func searchEmptyState(words: String, loaded: Int?, canLoadMore: Bool) -> some View {
@@ -268,7 +272,7 @@ struct CoreTasksListView: View {
                 symbol: Theme.Icon.search,
                 title: String(localized: "No Results for “\(words)”"),
                 message: String(localized: "Only the titles of tasks loaded so far in \(filter) were searched (\(loaded)). [Tasks Kernel]"),
-                action: canLoadMore ? (title: String(localized: "Load More [Tasks Kernel]"), run: { Task { await store.send(.loadNextPage) } }) : clear,
+                action: canLoadMore ? (title: String(localized: "Load More [Tasks Kernel]"), run: loadMore) : clear,
                 secondaryAction: canLoadMore ? clear : nil
             )
         }
