@@ -214,6 +214,8 @@ type Settings struct {
 	// ConversationTopicsContext adds the conversation's open topics to <persona-context> and to compaction recovery
 	// (#24589). The topic board itself does not depend on it. An unset preference is off.
 	ConversationTopicsContext *bool `json:"conversation_topics_context,omitempty"`
+	// ConversationTopicsAuto enables automatic topic organization after settled turns. An unset preference is off.
+	ConversationTopicsAuto *bool `json:"conversation_topics_auto,omitempty"`
 	// TasksKernel enables the Task Kernel (#19908). Unset defaults to on. Explicit false opts out.
 	TasksKernel labsPreference `json:"tasks_kernel,omitzero"`
 	// SettingsV2 enables the new Settings layout (#23334). An unset preference defaults to on.
@@ -258,7 +260,7 @@ type Settings struct {
 	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
 	// standing channel carries when the extension states no budget, and the most it may state above 8192
 	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
-	// 8192 (8 KB) or 16384 (16 KB). Read on every assembly, so a change applies from the next message.
+	// 8192 (8 KB), 16384 (16 KB) or 32768 (32 KB, H5). Read on every assembly, so a change applies from the next message.
 	MemoryExtensionStandingBytes *int `json:"memory_extension_standing_bytes,omitempty"`
 	// LabsSeen is the set of experiment IDs acknowledged on any client of this assistant.
 	LabsSeen []string `json:"labs_seen,omitempty"`
@@ -611,9 +613,9 @@ var (
 	todosV2PendingReviewSLAOptions = []int{0, 12, 24, 48}
 	todosV2CanWaitSLAOptions       = []int{0, 24, 48, 72}
 	todosV2DigestWindowOptions     = []int{0, 30, 60, 120}
-	// memoryExtensionStandingOptions are the standing budgets the owner may choose, in bytes: 4 KB (the default), 8 KB
-	// and 16 KB.
-	memoryExtensionStandingOptions = []int{memoryExtensionStandingDefault, 8192, memoryExtensionStandingCeiling}
+	// memoryExtensionStandingOptions are the standing budgets the owner may choose, in bytes: 4 KB (the default),
+	// 8 KB, 16 KB and 32 KB (the fourth tier, H5; memoryExtensionStandingCeiling is the largest).
+	memoryExtensionStandingOptions = []int{memoryExtensionStandingDefault, 8192, 16384, memoryExtensionStandingCeiling}
 )
 
 // memoryExtensionStandingBytes is the owner's choice of the memory extension's standing budget (Settings.
@@ -1247,6 +1249,7 @@ type assistantView struct {
 	WorkGuide                    bool     `json:"work_guide"`
 	PromptRuntimeSlim            bool     `json:"prompt_runtime_slim"`
 	ConversationTopicsContext    bool     `json:"conversation_topics_context"`
+	ConversationTopicsAuto       bool     `json:"conversation_topics_auto"`
 	TasksKernel                  bool     `json:"tasks_kernel"`
 	SettingsV2                   bool     `json:"settings_v2"`
 	TodosV2                      bool     `json:"todos_v2"`
@@ -1263,7 +1266,7 @@ type assistantView struct {
 	IntelligentUIV1              bool     `json:"intelligent_ui_v1"`
 	VisualAnswersLane2B          bool     `json:"visual_answers_lane2b"`
 	LabsSeen                     []string `json:"labs_seen"`
-	// MemoryExtensionStandingBytes is in effect: 4096, 8192 or 16384.
+	// MemoryExtensionStandingBytes is in effect: 4096, 8192, 16384 or 32768.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
 	// MeetingAttendanceDefault is in effect (off until changed).
 	MeetingAttendanceDefault      string   `json:"meeting_attendance_default"`
@@ -1398,6 +1401,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		WorkGuide:                       v.workGuideOn(),
 		PromptRuntimeSlim:               settings.BoolOn(v.PromptRuntimeSlim),
 		ConversationTopicsContext:       settings.BoolOn(v.ConversationTopicsContext),
+		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),
 		TasksKernel:                     v.tasksKernelOn(),
 		SettingsV2:                      v.settingsV2On(),
 		TodosV2:                         v.todosV2On(),

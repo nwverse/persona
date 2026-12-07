@@ -571,6 +571,21 @@ capability.
 | New client, older manager | No `at`: the client shows the row without a time. |
 | New client, card made before the change | The day's card is kept as made: its rows have no `at` until the next day's card. |
 
+### A recorded answer's delivery (`delivered: "pending"`, `delivery_ref`, `todo.answer_delivery`, #25289)
+
+A manager records an owner's answer before its Agent has it (#24952). One whose send is in doubt is answered `200`
+`delivered: "pending"` with a `delivery_ref`; one the Agent's computer refused, typing nothing, is the refusal with
+`recorded: true`. The hub keeps a pending answer's op id `unknown` and settles it when the manager tells it how the
+delivery went (`todo.answer_delivery`, offered by the hub's hello as `todo_answer_delivery`). No route or column.
+
+| Pair | What happens |
+| --- | --- |
+| New hub, older manager (before #24952) | Answers are not recorded first: no `pending`, as before. |
+| New hub, #24952's manager | Its `pending` answers have no `delivery_ref`: `unknown` until the op id is asked again; a refusal says `pending` and stays `unknown` instead of `failed`. |
+| Older hub, new manager | The hub reads a `200` `pending` as delivered, as with #24952's manager; its hello has no `todo_answer_delivery`, so the manager tells it nothing. |
+| New hub, new manager | Pending is `unknown`, then `delivered` or `failed` once settled; a refusal is `failed`, the answer kept. A settlement the hub missed while the manager was away is told again when it connects (answers settled in the last day). |
+| Older app | It reads `todo_send_state` as before; `unknown` then a later final state for the same op id. |
+
 ### An activity's summary and the Agent's own words (`activity_summary`, `activity_original`, #24549)
 
 Two optional session fields the manager works out from the node's `activity` line, with words the hub already has in
@@ -900,13 +915,15 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 
 ### Session list patches (#18637)
 
-Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.ManagerFeatures`) announce `session_list_patch_v1`. Only the devices manager reads a node's `sessions.patch`: it rebuilds the whole list and hands it on as the node's `sessions.changed`, so the hub, the assistant and every client get whole lists from any node.
+Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.ManagerFeatures`) announce `session_list_patch_v1`. The devices manager rebuilds a node's `sessions.patch` into the node's `sessions.changed`.
 
 | Pair | Behavior |
 | --- | --- |
 | New manager and new node | When the manager holds the node's last list, the node writes `sessions.patch {base, rows, order?}` (the rows that changed and the ids' order when it changed, `server/internal/node/sessions_sent.go`), else the whole `sessions.changed`. The manager rebuilds the whole list from the raw rows it kept (`server/internal/devices/session_list_patch.go`); a patch that does not apply goes nowhere and the manager sends `sessions.resync` once, after which the node writes its whole list. |
 | New manager and older node | The node does not read `manager_features` for patches and writes whole lists as before; the manager takes them as before and keeps their rows unused. |
 | Older manager and new node | The manager does not announce `session_list_patch_v1`, so the node writes whole `sessions.changed` lists, byte for byte as before, and never `sessions.patch`. |
+
+On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
 
 ## Outbound sender selection and `outbound_send`
 

@@ -502,10 +502,13 @@ on-demand model panel, not the everyday Assistant home (#6887).
   On Android, while the clipboard holds a picture not yet offered, the focused composer offers **Paste** (a Secondary button)
   and ✕ **Don't paste** at its top, once per copy, and hardware `Ctrl+V` / `Meta+V` pastes a clipboard picture when present
   and otherwise passes through to text paste (`ComposerPaste.kt`).
-- Web selection comments (#11585, #14518): selecting chat text opens a floating comment bar by the passage, or
-  above the keyboard on a narrow or touch screen. Save leaves a numbered pin beside the passage. One compact
-  chip above the composer lists draft comments and opens the same editor as the pin. A sent bubble folds its
-  comments into the same kind of chip; pointing at it or clicking it opens a read-only card of every comment. Paste a picture into the
+- Web selection comments (#11585, #14518, #25376): selecting chat text opens a floating comment bar by the passage, or
+  above the keyboard on a narrow or touch screen. Save leaves a numbered pin beside the passage. Draft and sent
+  comments show up to three rows with an accent excerpt or location beside the note. Draft rows offer the pin's editor,
+  removal, and a jump back to the source. Sent rows offer a jump and separate details with the full excerpt, note and
+  its attached images. The overflow control opens the full list. A sent text excerpt takes the reader to the closest
+  earlier matching reply in this transcript and briefly tints its paragraph. Reduce Motion jumps directly and holds a
+  still tint. If the source is outside the rendered transcript, the row opens its details. Paste a picture into the
   comment field or use its labeled image button. The editor reuses the composer's removable attachment tiles.
   Saving and reopening a note keeps its pictures. Escape discards a new comment or restores the note and pictures
   from before the edit. All pictures in the draft share the message's limits. The editor starts loading when a
@@ -1038,6 +1041,8 @@ number of workers in the native roster. Expanding it shows read-only worker name
 existing overview list style.
 
 ### 3.4 Lists and rows
+
+**Deferred owner decisions (#21149).** Decisions marked `can_wait` remain immediately visible and counted in the existing owner-decision entry. The server uses Needs you placement while retaining the deferred urgency marker; delaying a briefing or notification never hides the decision. Reuse the current decision row and actions, without generating a second card or an additional push. A plain awaiting-reply row remains in Can wait.
 
 **Prose-only Assistant questions (#21623).** Ordinary prose does not create a Needs you entry, card, count or push.
 The assistant alone receives optional guidance in its next live context to read the reply and use a structured
@@ -3222,7 +3227,7 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
 
 **Personal verification** (#10047): a supervisor's `accepted` review with `user_check: true` is not a completed
 to-do. Reuse the review chip and caution tone for **Awaiting your verification** (zh-Hans **待你验收**, ja
-**あなたの確認待ち**), keep one actionable home in Needs you, and count it as open Waiting on you even when deployed.
+**あなたの確認待ち**). Optional verification uses the calm To verify layer (#15680/#15638), not the urgent Needs you count. The task stays open in To-dos. Tool receipts and Inbox guidance must name the main conversation’s Pending acceptance filter (also labeled To verify) (#21149), rather than promise that Needs you, the Inbox or Overview contains it. Keep the existing verification filter, layout and counts unchanged.
 The existing Agent state column continues to describe the Agent, not the task. Only the owner's Pass completes the
 task; change feedback returns it to ongoing work and invalidates that verification round. Reuse the existing
 verification card, Pass action and chat feedback path; no new setting, component, group or polling loop.

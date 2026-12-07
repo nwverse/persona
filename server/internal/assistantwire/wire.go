@@ -66,6 +66,9 @@ type Hello struct {
 	// ArchivedApart: the hub takes a machine's archived rows apart from its list (EventFleetArchived, #6836). An older
 	// hub never sends it, and a manager then tells them inside EventFleetSessions as before.
 	ArchivedApart bool `json:"archived_apart,omitempty"`
+	// SessionsPatch: the hub takes incremental machine lists (EventFleetSessionsPatch, #24003). An older hub
+	// omits it, and the manager tells whole lists as before.
+	SessionsPatch bool `json:"sessions_patch,omitempty"`
 	// ApprovalMirrors: the hub validates deterministic display copies, normalizes their actions to the authoritative
 	// interaction and withdraws them with it. An older hub omits this; the manager then sends only authoritative cards.
 	ApprovalMirrors bool `json:"approval_mirrors,omitempty"`
@@ -73,6 +76,9 @@ type Hello struct {
 	ContextViewPush bool `json:"context_view_push,omitempty"`
 	// QuestionBodyPush means input notifications with a question body open the question for an answer.
 	QuestionBodyPush bool `json:"question_body_push,omitempty"`
+	// TodoAnswerDelivery means the hub takes EventTodoAnswerDelivery: it settles the receipts of answers the manager
+	// answered with delivered "pending" (#25289). An older hub never sends it, and drops the event.
+	TodoAnswerDelivery bool `json:"todo_answer_delivery,omitempty"`
 	// WebBundleReviewSelection means the Hub binds an optional reviewer choice
 	// to the owner request and supports jobs executed entirely by the manager.
 	WebBundleReviewSelection bool `json:"web_bundle_review_selection,omitempty"`
