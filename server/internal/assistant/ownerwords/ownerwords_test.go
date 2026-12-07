@@ -111,7 +111,9 @@ func TestConversationLinesKeepOnlyTheOwnersWords(t *testing.T) {
 	// A conversation an extension opened holds the extension's words (#24949): its opening prompt, Lark /agent's
 	// relayed messages. Nothing of it joins the queue, whichever way it says so.
 	duty := []proto.Item{line(30, "user", "Example duty has an event: 2 accounts need to sign in again.")}
+	st.Origins = map[string]db.ConversationOrigin{"booked": {Origin: "extension", Ext: "example-duty"}} // the index's list has no origin
 	for _, opened := range []proto.Session{
+		{MachineID: "server", SessionID: "booked"},
 		{MachineID: "server", SessionID: "duty", Origin: "extension", OriginRef: "example-duty"},
 		{MachineID: "server", SessionID: "lark", Origin: "lark_agent", OriginRef: "example-lark"},
 		{MachineID: "server", SessionID: "opened", OpenedBy: "example-notes"},

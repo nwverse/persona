@@ -193,21 +193,6 @@ func (s *Service) inboxOrigin(ctx context.Context, machine, id string) (inbox, k
 	return o != nil && o.Origin == OriginInbox && (o.MachineID == "" || s.sameMachine(machine, o.MachineID)), true
 }
 
-// originAndOpener is where conversation id comes from and the extension whose token opened it, as the book has them
-// ("" when it has none, or cannot be read).
-func (s *Service) originAndOpener(ctx context.Context, id string) (origin, ext string) {
-	b := &s.origins
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if id == "" || !s.originsLocked(ctx) {
-		return "", ""
-	}
-	if o := b.m[id]; o != nil {
-		return o.Origin, o.Ext
-	}
-	return "", ""
-}
-
 // originMachine returns the computer recorded when conversation id was opened, or "" if unknown.
 func (s *Service) originMachine(ctx context.Context, id string) string {
 	if id == "" {

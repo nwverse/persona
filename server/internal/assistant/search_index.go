@@ -376,11 +376,7 @@ func (s *Service) searchRead(ctx context.Context, st searchStore, c proto.Sessio
 		if err == nil {
 			writeCtx, cancel := context.WithTimeout(ctx, searchCallTimeout)
 			if err = st.PutSearchItems(writeCtx, c.MachineID, c.SessionID, history, after, rows, reset); err == nil { // the owner's lines join their queue under the same fence
-				own := c // the conversation as the owner's words read it: who opened it, from the book (the list has no origin)
-				if own.Origin == "" && own.OpenedBy == "" {
-					own.Origin, own.OpenedBy = s.originAndOpener(writeCtx, c.SessionID)
-				}
-				s.ownerWords().ConversationLines(writeCtx, own, func() string { return conversationName(c, s.settings(writeCtx).Main) }, rows, page.Items, time.Now().Add(-workKeep))
+				s.ownerWords().ConversationLines(writeCtx, c, func() string { return conversationName(c, s.settings(writeCtx).Main) }, rows, page.Items, time.Now().Add(-workKeep))
 			}
 			cancel()
 		}
