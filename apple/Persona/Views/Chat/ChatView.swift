@@ -1486,69 +1486,89 @@ struct ChatView: View {
     }
 
     /// What this render's actions do (`ChatActions`).
+    /// The chat's actions for its rows (`ChatActions`). Built in a few functions of their own (#24562): unoptimized,
+    /// making each closure holds a copy of this view on the stack, and all of them in one function reserved 250 KB on
+    /// entry, which took the session page's first render past its budget (`MainPagesStackTests`).
     private var handlers: ChatActions.Handlers {
-        ChatActions.Handlers(
-            openFile: { [key, session] path in file = FileRef(group: key.group, machineID: key.machineID, path: path, cwd: session?.cwd) },
-            openFileAt: { [key, session] path, line in
-                file = FileRef(group: key.group, machineID: key.machineID, path: path, cwd: session?.cwd, line: line)
-            },
-            // A link to this machine's localhost is one of its ports, opened through the hub (docs/operations/ports.md).
-            // The hub's own pages first: a hub on the agent's machine (or the phone's localhost, a mock) would read as a port.
-            openLink: { [model, key] url in
-                if openHubPage(url) { return }
-                if let l = PortLinks.link(url, hostnames: model.hostnames(of: key.machineRef)) { openPort(l) } else { link = LinkTarget(url: url, manager: linkManager) }
-            },
-            openPort: { openPort($0) },
-            viewImages: { viewingImages = $0 },
-            attachImage: { [model, key] img in model.composerInbox[key, default: []].append(img) },
-            loadImage: { [model, key] path in
-                guard let f = try? await model.api(key.group)?.file(machine: key.machineID, path: path, cwd: nil), let data = f.data else { return nil }
-                return ImagePayload(mime: f.mime ?? "image/jpeg", data: data)
-            },
-            // The session on screen: a subagent's items live in its own transcript.
-            loadFullText: { [model, shownKey] id in
-                guard let api = model.api(shownKey.group) else { throw CancellationError() }
-                return try await api.fullItem(shownKey, id: id).text ?? ""
-            },
-            openSubagent: { toolUseID in
-                if let a = session?.subagents?.first(where: { $0.toolUseID == toolUseID }) {
-                    if host == nil {
-                        overviewUI.openDetail(.embedded(parent: key, agent: a), fromOverview: false)
-                    } else {
-                        view(a)
-                    }
+        var h = ChatActions.Handlers()
+        fileAndLinkHandlers(&h)
+        imageHandlers(&h)
+        jumpHandlers(&h)
+        reviewHandlers(&h)
+        return h
+    }
+
+    @inline(never) private func fileAndLinkHandlers(_ h: inout ChatActions.Handlers) {
+        h.openFile = { [key, session] path in file = FileRef(group: key.group, machineID: key.machineID, path: path, cwd: session?.cwd) }
+        h.openFileAt = { [key, session] path, line in
+            file = FileRef(group: key.group, machineID: key.machineID, path: path, cwd: session?.cwd, line: line)
+        }
+        // A link to this machine's localhost is one of its ports, opened through the hub (docs/operations/ports.md).
+        // The hub's own pages first: a hub on the agent's machine (or the phone's localhost, a mock) would read as a port.
+        h.openLink = { [model, key] url in
+            if openHubPage(url) { return }
+            if let l = PortLinks.link(url, hostnames: model.hostnames(of: key.machineRef)) { openPort(l) } else { link = LinkTarget(url: url, manager: linkManager) }
+        }
+        h.openPort = { openPort($0) }
+        h.openAppLink = { openHubPage($0) }
+    }
+
+    @inline(never) private func imageHandlers(_ h: inout ChatActions.Handlers) {
+        h.viewImages = { viewingImages = $0 }
+        h.attachImage = { [model, key] img in model.composerInbox[key, default: []].append(img) }
+        h.loadImage = { [model, key] path in
+            guard let f = try? await model.api(key.group)?.file(machine: key.machineID, path: path, cwd: nil), let data = f.data else { return nil }
+            return ImagePayload(mime: f.mime ?? "image/jpeg", data: data)
+        }
+        // The session on screen: a subagent's items live in its own transcript.
+        h.loadFullText = { [model, shownKey] id in
+            guard let api = model.api(shownKey.group) else { throw CancellationError() }
+            return try await api.fullItem(shownKey, id: id).text ?? ""
+        }
+    }
+
+    @inline(never) private func jumpHandlers(_ h: inout ChatActions.Handlers) {
+        h.openSubagent = { toolUseID in
+            if let a = session?.subagents?.first(where: { $0.toolUseID == toolUseID }) {
+                if host == nil {
+                    overviewUI.openDetail(.embedded(parent: key, agent: a), fromOverview: false)
+                } else {
+                    view(a)
                 }
-            },
-            openWorkflowAgent: { openWorkflowAgent($0) },
-            openPlan: { planOpen = true },
-            openFold: openFold,
-            jumpToCall: { jumpToCall($0) },
-            jumpToCardLine: { jumpToLine($0) },
-            openQuote: { jumpToQuoted($0) },
-            openAppLink: { openHubPage($0) },
-            openTurnBranchReview: {
+            }
+        }
+        h.openWorkflowAgent = { openWorkflowAgent($0) }
+        h.openPlan = { planOpen = true }
+        h.openFold = openFold
+        h.jumpToCall = { jumpToCall($0) }
+        h.jumpToCardLine = { jumpToLine($0) }
+        h.openQuote = { jumpToQuoted($0) }
+    }
+
+    @inline(never) private func reviewHandlers(_ h: inout ChatActions.Handlers) {
+        h.openTurnBranchReview = {
+            #if os(iOS)
+            if TurnReviewRouting.route(targetFile: nil, canReview: canReviewTurnChanges, cwd: session?.cwd) == .review(targetFile: nil) {
+                actions.pendingReviewFallback = nil
+                reviewRequest = ReviewRequest(scope: .branch)
+            }
+            #endif
+        }
+        h.openTurnChangedFile = { [key, session] changed in
+            switch TurnReviewRouting.route(targetFile: changed.path, canReview: canReviewTurnChanges, cwd: session?.cwd) {
+            case .review(let target):
                 #if os(iOS)
-                if TurnReviewRouting.route(targetFile: nil, canReview: canReviewTurnChanges, cwd: session?.cwd) == .review(targetFile: nil) {
-                    actions.pendingReviewFallback = nil
-                    reviewRequest = ReviewRequest(scope: .branch)
-                }
+                actions.pendingReviewFallback = nil
+                reviewRequest = ReviewRequest(scope: .branch, targetFile: target)
+                #else
+                file = FileRef(group: key.group, machineID: key.machineID, path: target ?? changed.path, cwd: session?.cwd)
                 #endif
-            },
-            openTurnChangedFile: { [key, session] changed in
-                switch TurnReviewRouting.route(targetFile: changed.path, canReview: canReviewTurnChanges, cwd: session?.cwd) {
-                case .review(let target):
-                    #if os(iOS)
-                    actions.pendingReviewFallback = nil
-                    reviewRequest = ReviewRequest(scope: .branch, targetFile: target)
-                    #else
-                    file = FileRef(group: key.group, machineID: key.machineID, path: target ?? changed.path, cwd: session?.cwd)
-                    #endif
-                case .file(let path):
-                    file = FileRef(group: key.group, machineID: key.machineID, path: path, cwd: session?.cwd)
-                case .none:
-                    break
-                }
-            })
+            case .file(let path):
+                file = FileRef(group: key.group, machineID: key.machineID, path: path, cwd: session?.cwd)
+            case .none:
+                break
+            }
+        }
     }
 
     /// Folds or opens a work line without moving what you were reading. In the upside-down list the newest end holds
