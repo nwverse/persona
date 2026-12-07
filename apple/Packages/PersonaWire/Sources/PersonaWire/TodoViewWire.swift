@@ -1390,8 +1390,13 @@ public nonisolated struct TodoAskAnswered: Codable, Hashable, Sendable {
     public var ask: String
     public var outcome: String
     /// none: no Agent could receive the answer, which is recorded and handed to the to-do's supervisor to pass on.
-    /// Absent when it reached the Agent or nothing had to be sent.
+    /// pending: the answer is recorded but Agent delivery is not confirmed and may be retried after echo
+    /// reconciliation. Absent when it reached the Agent or nothing had to be sent.
     public var delivered: String?
+    /// With delivered pending: the reference of the answer's delivery receipt, by which the hub settles the receipts
+    /// of the writes that were answered pending once the manager says how the delivery went (todo_answer_delivery,
+    /// #25289). Apps need not read it.
+    public var deliveryRef: String?
     /// With outcome declined: the receipt outcome undo takes.
     public var receipt: String?
     /// The to-do's row with its view, as GET /api/v1/todos/{id} answers it under todo (for a step's ask, the to-do
@@ -1399,10 +1404,11 @@ public nonisolated struct TodoAskAnswered: Codable, Hashable, Sendable {
     /// when it could not be read.
     public var todo: JSONValue?
 
-    public init(ask: String = "", outcome: String = "", delivered: String? = nil, receipt: String? = nil, todo: JSONValue? = nil) {
+    public init(ask: String = "", outcome: String = "", delivered: String? = nil, deliveryRef: String? = nil, receipt: String? = nil, todo: JSONValue? = nil) {
         self.ask = ask
         self.outcome = outcome
         self.delivered = delivered
+        self.deliveryRef = deliveryRef
         self.receipt = receipt
         self.todo = todo
     }
@@ -1411,6 +1417,7 @@ public nonisolated struct TodoAskAnswered: Codable, Hashable, Sendable {
         case ask
         case outcome
         case delivered
+        case deliveryRef = "delivery_ref"
         case receipt
         case todo
     }
@@ -1420,6 +1427,7 @@ public nonisolated struct TodoAskAnswered: Codable, Hashable, Sendable {
         self.ask = (try? c.decodeIfPresent(String.self, forKey: .ask)) ?? ""
         self.outcome = (try? c.decodeIfPresent(String.self, forKey: .outcome)) ?? ""
         self.delivered = try? c.decodeIfPresent(String.self, forKey: .delivered)
+        self.deliveryRef = try? c.decodeIfPresent(String.self, forKey: .deliveryRef)
         self.receipt = try? c.decodeIfPresent(String.self, forKey: .receipt)
         self.todo = try? c.decodeIfPresent(JSONValue.self, forKey: .todo)
     }

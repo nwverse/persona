@@ -30,6 +30,7 @@ import { NATIVE, NativeTabs } from "../../ui/ExtensionNative";
 import { keepLoaded, patchView } from "../../lib/code-review";
 import { KeysHelp, ReviewBar, ReviewKeys, ReviewProvider, ReviewToolbar, reviewing } from "../extensions/DiffReview";
 import { Icon } from "../../ui/icons";
+import { Tabs as SharedTabs } from "../../ui/Tabs";
 import { getState, useStore } from "../../lib/store";
 import { canTryUIStream } from "../../lib/extension-ui-stream-gate";
 import { lazyPage } from "../../lib/lazy-page";
@@ -47,8 +48,9 @@ import { HEALTH_INTAKE_UI, STRENGTH_EVENT } from "../../lib/health-intake-ui";
 import { SUBSCRIPTIONS_UI } from "../../lib/subscriptions-ui";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
 
-const inputClass =
-  "h-8 w-full rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
+const fieldBaseClass =
+  "h-8 rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
+const inputClass = `w-full ${fieldBaseClass}`;
 
 /**
  * Draws again while the view is on screen (docs/extensions/extensions.md "Refresh"): `delay` ms after it was last drawn, never while the
@@ -1212,7 +1214,7 @@ function SearchFilterBar({
           value={filterValue}
           disabled={!!busy}
           onChange={(e) => onFilter(e.target.value)}
-          className={cx(inputClass, "w-auto max-w-[200px] shrink-0")}
+          className={cx(fieldBaseClass, "w-auto max-w-[200px] shrink-0")}
         >
           {filter.choices.map((c) => (
             <option key={c.value} value={c.value}>
@@ -1226,33 +1228,27 @@ function SearchFilterBar({
   );
 }
 
-/** A view's tabs (UI version 4): a row of them under the title, the chosen one underlined; scrolls sideways when narrow. */
+/** A view's tabs (UI version 4): the shared in-page tab bar (ui/Tabs.tsx, #24539) under the title. Choosing one runs the
+ *  view's action, so the others wait while it runs, the chosen one with a spinner. */
 function Tabs({ tabs, value, busy, onChoose }: { tabs: UITabs; value: string; busy: string; onChoose: (v: string) => void }) {
   return (
-    <div role="tablist" aria-label={tabs.name} className="-mb-2 flex items-end gap-1 overflow-x-auto border-b border-line px-1">
-      {tabs.items.map((it) => {
+    <SharedTabs
+      label={tabs.name}
+      value={value}
+      onChange={onChoose}
+      items={tabs.items.map((it) => {
         const on = it.value === value;
-        return (
-          <button
-            key={it.value}
-            type="button"
-            role="tab"
-            aria-selected={on}
-            disabled={!!busy && !on}
-            onClick={() => onChoose(it.value)}
-            className={cx(
-              "relative flex h-9 shrink-0 items-center gap-1.5 px-3 text-meta whitespace-nowrap transition-colors",
-              on ? "font-semibold text-ink" : "text-ink-3 enabled:hover:text-ink",
-            )}
-          >
-            {it.title || it.value}
+        return {
+          id: it.value,
+          label: it.title || it.value,
+          disabled: !!busy && !on,
+          trailing: <>
             {it.badge && <span className="rounded-full bg-field px-1.5 text-[length:var(--extension-meta-size)] leading-[18px] font-medium text-ink-2 tabular-nums">{it.badge}</span>}
             {busy === tabs.action.id && on && <Spinner size={10} />}
-            {on && <span className="absolute inset-x-2 -bottom-px h-[2px] rounded-full bg-accent" />}
-          </button>
-        );
+          </>,
+        };
       })}
-    </div>
+    />
   );
 }
 

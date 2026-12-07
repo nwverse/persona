@@ -573,6 +573,45 @@ describe("a decision in the Needs you tray", () => {
     expect(row().querySelector("[data-decision-done]")).toBeNull();
   });
 
+  it("shows a recorded choice while Agent delivery is still pending, without a failure toast", async () => {
+    status = 202;
+    refusal = { ok: true, delivered: "pending" };
+    const toast = vi.spyOn(atoms, "toast");
+    await mount();
+    act(() => optionButtons()[0].click());
+    await flush();
+    expect(posts).toHaveLength(1);
+    expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-brief.recorded_pending_delivery"));
+    expect(optionButtons()).toEqual([]);
+    expect(toast).not.toHaveBeenCalled();
+    // The settled row cannot issue a second accept for the same round.
+    act(() => row().querySelector<HTMLButtonElement>("[data-decision-actions] button")?.click());
+    expect(posts).toHaveLength(1);
+    toast.mockRestore();
+  });
+
+  it("says a recorded answer the terminal refused is recorded and not reached, and keeps the options to send it again", async () => {
+    setAgentOpenMode("page");
+    status = 423;
+    refusal = { code: "dialog_open", delivered: "none", recorded: true, retryable: false, error: "a dialog is open", dialog: "Approaching rate limits", machine_id: "demo", session_id: "worker" };
+    const toast = vi.spyOn(atoms, "toast");
+    await mount();
+    act(() => optionButtons()[0].click());
+    await flush();
+    expect(posts).toHaveLength(1);
+    // not settled as delivered or on its way (#25289): the card says it is kept and did not reach the Agent
+    expect(row().querySelector("[data-decision-done]")).toBeNull();
+    expect(row().querySelector("[data-decision-recorded]")?.textContent).toBe(t("assistant-brief.recorded_refused"));
+    expect(row().querySelector("[data-decision-blocked]")?.textContent).toContain("Approaching rate limits");
+    expect(toast).not.toHaveBeenCalled();
+    // choosing again sends the same round once more
+    expect(optionButtons().length).toBeGreaterThan(0);
+    act(() => optionButtons()[0].click());
+    await flush();
+    expect(posts).toHaveLength(2);
+    toast.mockRestore();
+  });
+
   it("answers in own words directly inline, keeping an unrelated conversation draft route intact", async () => {
     await mount();
     history.replaceState(null, "", "/todos");
@@ -646,6 +685,22 @@ describe("a decision in the Needs you tray", () => {
     expect(row().querySelector("[role=alert]")?.textContent).toBe(t("assistant-decisionrow.failed", { error: t("lib-api.computer_offline") }));
     expect(opened()).toBe("/");
     expect(getPanel()).toBeNull();
+  });
+
+  it("says an own-words answer the hub recorded but has not delivered is on its way (#25289)", async () => {
+    await mount();
+    const own = { id: `todo:decision@${at}`, kind: "decision", home: "todo", round: at } as const;
+    await act(async () => putTodo({ ...todo, origin: undefined, view: { ...todo.view, asks: [own] } as Todo["view"] }));
+    history.replaceState(null, "", "/todos");
+    refusal = { outcome: "answered", ask: own.id, delivered: "pending", delivery_ref: "todo_a@ref" };
+    openWrite();
+    const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Try again tomorrow.");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!.click());
+    expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-brief.recorded_pending_delivery"));
   });
 
   it("uses the projected decision's ask for an in-place reply when there is no originating conversation", async () => {

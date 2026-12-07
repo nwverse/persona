@@ -754,6 +754,10 @@ tools when it starts (a spare before it has a conversation), before the manager 
 (`originSet`, which `assistant/start.go` calls once the node has answered). Add it to `coreTools` if the AI twin's
 conversations show failed or extra calls.
 
+Tool watches wake on changes to the effective discovery preferences (#24881). At the MCP boundary, sort each
+advertised catalog by name before sending it and keep active sessions quiet when only descriptions change in the
+same locale. Keep changes to available names, schemas and loading marks observable so a runtime can refresh them.
+
 Claude Code also holds tool search off for a conversation that once ran without `ToolSearch` ("Tool search disabled:
 this conversation has run without ToolSearch, and stays so until it is compacted or cleared"), so conversations started
 before #5839 sent every tool, other servers' too, until their next compaction: about 8.7K tokens more per request on
@@ -1143,6 +1147,17 @@ remove its source entries in the same saved relay state. Do not change an uncert
 old once-only identity may already have reached the node. Test both an entirely obsolete digest and a mixed one,
 including a real database reload into a new service; the in-memory signal map alone does not survive restart.
 
+An Agent report can wait behind its turn while an earlier reply already gave the supervisor enough to park the task.
+When comparing the report with the park review, use the newest report's occurrence time. Folding reports preserves the
+oldest gathering time for scheduling, which can predate new evidence in the same entry.
+
+A worker's done report with a manual follow-up needs supervisor review (#24947). An unobserved external target's
+recheck time can trigger a timer, yet it supplies no evidence that the follow-up happened. Keep the target and reason
+in the report and reject automatic parking when recovery finds such a done report.
+
+An offline worker can still have an interaction registered under a former machine ID. A background task close must
+match that interaction by the configured canonical machine ID and the exact session ID, even without a live node row.
+
 An Agent's PR artifact is a claim, not proof of ownership. Deployment reports and
 evidence often name other Agents' PRs, sometimes under the same GitHub account.
 Automatic repository links need a native successful creation record or an
@@ -1438,6 +1453,14 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
   the direction, task, computer, exact command and wait on the card's first screen. `userApproval` scans the card's
   text, so a task's own words ("waiting for a reply") must not decide a command's scope.
 
+## Worker follow-up after owner verification
+
+Owner verification freezes acceptance, not new supervisor instructions. Use the persisted assignment ledger to identify fresh work, preserve the existing owner check, and keep its stopped-worker wake separate from routine reminders. A transport receipt must only acknowledge a worker report after durable admission; retry the same report identity across reconnects. The node-local transport spool is not authoritative task state and must be excluded from Hub rollback.
+
+An unanswered decision request may have no native question flag and never use the word "wait". Test the worker's actual request form, after a delivered reply notice and without a later task review. Enumerate every overdue worker before deduplicating: returning only the first can starve the rest even after that first wake was acknowledged. Keep follow-up receipts per worker and assignment, so identical wording under new work still wakes its supervisor after a restart.
+
+- A detached report retry must retain the original caller boundary, not just the target pane or thread. Capture OS process start identities before attempting the socket and reject replay from an Assistant lineage or with missing or recycled identities. Keep unverified records queued instead of granting a worker identity.
+
 ## Primary deliverable links must survive every card projection (#22595)
 
 A task review's primary URL is separate from folded visual evidence. Extending only the conclusion renderer loses
@@ -1477,3 +1500,35 @@ The fix's docs then said every turn of a screenshot alone counts, and review fou
 message with a picture is still refused: the node gives that line no client message id, and Start records only its
 words, so nothing vouches for a picture on it. Before writing what a provenance gate accepts, trace each kind of
 message to the record that vouches for it (here `humanSends.has` refuses an empty id) and test the ones it refuses.
+
+## A record naming a machine is not a copy on that machine (#25091)
+
+#24554 ranked competing projections of one assistant conversation and hid the weaker copies from the published list,
+with the explicit owner (the main conversation's machine, the background supervisor's, a direction record's) as the
+strongest authority. The check compared the owner's authority with the copy being published but never asked whether the
+owner carried a copy at all. A hub moved to a new computer without `machine_aliases` keeps direction records under the
+old hub's machine id, which no machine in the fleet has any more, so that id outranked the only real copy on the new hub
+and every such direction vanished from `/api/v1/sessions` (the web composer said the conversation was unavailable) while
+it kept running. Hiding a row is the destructive side of deduplication: let only a copy that exists (listed by its node,
+or a non-deleted logical root) shadow another, so a stale record can at worst leave a duplicate, never no row. Test
+deduplication with an owner that carries nothing, not only with two real copies.
+
+## A local computer is one whose node the manager starts, whichever manager (#14462)
+
+Reading a conversation's files directly, as a channel's answer does for its pictures, needs the manager and the
+conversation to share a file system. The device's kind says so: `devices.list` lists each manager its own computers
+only, and a `local` one's node is that manager's own child (`devices/machine.go`), so the built-in manager on the hub's
+machine and another manager running beside it on the same computer both qualify, each for its own assistant
+directory. "Built-in manager on the hub" is the wrong test, and a Persona Link node on the same host is not one: the
+manager cannot tell that it shares the file system or the user account.
+
+Three more things the pictures of channel answers ran into:
+
+- "Not a mention" is not "private": an IM channel's messages also come from groups and topics, whose answers others
+  read. `channel.PrivateReply` decides from the run's routing (`chat_kind`, and for a channel that sends no kind, no
+  chat, topic or thread named), for the prompt and the send alike.
+- `os.Root` refuses every link with an absolute target, and a path through an alias of the root's own path (`/var` and
+  `/private/var` on a Mac): resolve the requested path to its real path first, check that against the root, and still
+  open it through `os.Root`, which keeps a link swapped in meanwhile from leading out.
+- `strings.TrimSpace` on an answer turns indented code on its first line into text, and a Markdown picture in it into
+  one to send: answers are trimmed with `channel.TrimAnswer`, which keeps that indent.

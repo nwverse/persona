@@ -19,10 +19,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -130,9 +132,10 @@ type PlanTask struct {
 	Ultracode *bool `json:"ultracode,omitempty"`
 	// AgyMode: optional Antigravity execution mode ("boost", "goal", "teamwork", or "" to opt out). A pointer so that
 	// an edit from the card can clear it, and a client that omits the field keeps the assistant's choice.
-	AgyMode          *string `json:"agy_mode,omitempty"`
-	Readonly         bool    `json:"readonly,omitempty"`
-	MultiIssueReport bool    `json:"multi_issue_report,omitempty"`
+	AgyMode             *string `json:"agy_mode,omitempty"`
+	Readonly            bool    `json:"readonly,omitempty"`
+	ReadonlyScopeChange bool    `json:"readonly_scope_change,omitempty"` // Hub-owned owner approval gate for an explicit writable continuation.
+	MultiIssueReport    bool    `json:"multi_issue_report,omitempty"`
 	// UserRequested: the user asked for this very task in the turn that planned it (#2559); with
 	// assistant.start_requested_tasks on it starts without the card's "Start".
 	UserRequested bool `json:"user_requested,omitempty"`
@@ -215,9 +218,10 @@ type PlanTask struct {
 	// PartOf and After: the request the task's to-do is a piece of and the pieces of it the to-do waits for
 	// (todo_pieces.go), checked when the plan is made and written on the to-do when the task starts; left out, a task on
 	// a to-do (todo_id) keeps that to-do's own. Not what the apps send back with an edit.
-	PartOf      string   `json:"part_of,omitempty"`
-	After       []string `json:"after,omitempty"`
-	BlockedByPR []string `json:"blocked_by_pr,omitempty"`
+	PartOf        string                               `json:"part_of,omitempty"`
+	After         []string                             `json:"after,omitempty"`
+	Prerequisites []assistantwire.PlanTaskPrerequisite `json:"prerequisites,omitempty"`
+	BlockedByPR   []string                             `json:"blocked_by_pr,omitempty"`
 	// UnlockStage and UnlockContracts retain historical Agent context on saved plans.
 	UnlockStage     string   `json:"unlock_stage,omitempty"`
 	UnlockContracts []string `json:"unlock_contracts,omitempty"`
@@ -346,11 +350,11 @@ type PlanTask struct {
 // Keep the default protection unless the owner opted into instructions only. Spawned helpers keep their caller's mode.
 // Launcher fitting still applies the Claude-family and Auto Accept bypassPermissions behavior in either mode.
 func (t *PlanTask) normalizeReadonlyPermission(mode string) {
+	if t.Readonly {
+		t.Capability = "readonly"
+	}
 	if t.Readonly && !t.preservePermission {
-		t.Permission = "plan"
-		if mode == readonlyPrompt {
-			t.Permission = "default"
-		}
+		t.Permission = taskapp.ReadonlyPermission(mode == readonlyPrompt, t.CallerPermission)
 	}
 }
 
@@ -502,6 +506,8 @@ type tasksState struct {
 	taking map[string]*taskStart
 	// outcomes: the completions whose outcome was recorded (todo_outcome.go, outcomeKey).
 	outcomes map[string]time.Time
+	// outcomeAsk: tests replace the model pullOutcome asks (nil: the kb.project model).
+	outcomeAsk func(context.Context, prompts.TodoOutcomeInput) (taskOutcome, error)
 	// reusing holds taken-over todos and newly created Inbox tasks until their first Agent is linked or failed.
 	// Another plan cannot take a task while its source binding or first start is still being admitted.
 	reusing map[string]bool
@@ -648,6 +654,7 @@ func marshalPlanTasks(tasks []PlanTask) json.RawMessage {
 	if tasks != nil {
 		stored = make([]storedPlanTask, len(tasks))
 		for i, task := range tasks {
+			task.Prerequisites = nil
 			stored[i] = storedPlanTask{PlanTask: task, Run: task.run, AutomaticStartFailed: task.automaticStartFailed, StartAttempt: task.startAttempt}
 		}
 	}
@@ -1693,11 +1700,12 @@ func (s *Service) taskRoutes() {
 			return
 		}
 		var it FeedItem
+		var answered assistantwire.TodoAskAnswered // a decision's answer recorded, not yet with its Agent: pending (#25289)
 		var err error
 		if in.Verification {
-			it, err = s.routeVerificationFeedback(r.Context(), r.PathValue("id"), in.TodoID, in.AskedAt, in.Text)
+			it, err = s.routeVerificationFeedback(withOwnerDecisionAnswer(r.Context()), r.PathValue("id"), in.TodoID, in.AskedAt, in.Text)
 		} else if in.AskedAt != "" {
-			it, err = s.routeDecisionAnswer(r.Context(), r.PathValue("id"), in.TodoID, in.AskedAt, in.Text)
+			it, answered, err = s.routeDecisionAnswer(r.Context(), r.PathValue("id"), in.TodoID, in.AskedAt, in.Text)
 		} else {
 			it, err = s.routeToTask(r.Context(), r.PathValue("id"), in.TodoID, in.Text)
 		}
@@ -1707,6 +1715,9 @@ func (s *Service) taskRoutes() {
 				keys = answerInDoubtKeys
 			}
 			writeRouteError(w, err, keys)
+			return
+		} else if answered.Delivered == "pending" {
+			apierr.WriteJSON(w, map[string]any{"item": it, "delivered": "pending", "delivery_ref": answered.DeliveryRef})
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"item": it})

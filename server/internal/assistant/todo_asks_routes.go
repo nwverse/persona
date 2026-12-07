@@ -206,6 +206,18 @@ func (s *Service) expectedDecisionRound(ctx context.Context, todo, askID, askedA
 // answerDecision answers a decision ask (a decision, or a conclusion that says the work cannot be done) with in,
 // filling out's outcome, delivery and receipt. errAskStale when its round no longer waits.
 func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwire.TodoAskAnswer, out *assistantwire.TodoAskAnswered) error {
+	if in.Option != "" || in.Text != "" {
+		choice := in.Option
+		if choice == "" {
+			choice = in.Text
+		}
+		if result, found, err := s.replayDecisionAnswer(ctx, ask.todo, ask.round, choice); found {
+			if err != nil {
+				return err
+			}
+			return result.answered(out, ask)
+		}
+	}
 	a, err := s.openOwnAsk(ctx, ask.todo, ask.round)
 	if err != nil {
 		return err
@@ -233,11 +245,11 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 	case !decision && (in.Option != "" || in.Response != "" || in.Text != ""):
 		return errAnswerNotForThis // a conclusion that says it cannot be done is acknowledged, or declined
 	case in.Option != "":
-		result, err = s.chooseOption(ctx, ask.todo, ask.round, in.Option)
+		result, err = s.chooseOption(withOwnerDecisionAnswer(ctx), ask.todo, ask.round, in.Option)
 	case in.Response != "":
 		result.taken, err = s.ownerCannotAnswer(ctx, ask.todo, ask.round, in.Response)
 	case in.Text != "":
-		result, err = s.answerDecisionText(ctx, ask.todo, ask.round, in.Text)
+		result, err = s.answerDecisionText(withOwnerDecisionAnswer(ctx), ask.todo, ask.round, in.Text)
 	case decision:
 		return errAnswerNeeded // a decision has no one action: its recommendation is an option like the others
 	default:
@@ -249,10 +261,23 @@ func (s *Service) answerDecision(ctx context.Context, ask ownAsk, in assistantwi
 	if err != nil {
 		return err
 	}
-	if !result.taken {
+	return result.answered(out, ask)
+}
+
+// answered fills out's delivered from an answer to ask the manager took: pending while its way to the Agent is not
+// settled (with the delivery_ref the hub settles its receipt by: the receipt's key), none when the supervisor has it
+// instead. A refusal by the Agent's computer that typed nothing is the error the route answers such a refusal with,
+// the answer kept (recordedRefusal, #25289). errAskStale when it was not taken.
+func (r acceptResult) answered(out *assistantwire.TodoAskAnswered, ask ownAsk) error {
+	at, _ := time.Parse(timeKeyLayout, ask.round) // ownAskOf checked it; so did the conversation route
+	switch {
+	case !r.taken:
 		return errAskStale
-	}
-	if result.undelivered != nil || result.supervisorHandled {
+	case r.delivery == "blocked" && r.undelivered != nil:
+		return recordedRefusal{r.undelivered}
+	case r.delivery == "pending" || r.delivery == "blocked":
+		out.Delivered, out.DeliveryRef = "pending", decisionAnswerSendKey(ask.todo, at)
+	case r.undelivered != nil || r.supervisorHandled:
 		out.Delivered = "none"
 	}
 	return nil
@@ -349,6 +374,9 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 	var notRetried startNotRetried
 	if err == nil {
 		return false
+	} else if errors.As(err, new(recordedRefusal)) { // nothing typed, the answer kept: 423 and recorded (#25289)
+		writeNodeRefusal(w, http.StatusLocked, err)
+		return true
 	}
 	if delivered := writeDelivered(err); delivered != "none" && !errors.As(err, &notRetried) {
 		writeInDoubt(w, http.StatusBadGateway, err, delivered, answerInDoubtKeys)
@@ -373,7 +401,7 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 		errors.Is(err, errMachineOffline) || errors.As(err, &refused) || errors.Is(err, errPlanNotFound) || errors.Is(err, errPlanNotOpen)):
 		writeTypedNothing(w, http.StatusConflict, "", err) // a start the retry route refuses too: nothing started
 	case nodeRefusal(err): // nothing was typed: 423 with the node's code, as the accept route answers (#7343)
-		writeNodeRefusal(w, err)
+		writeNodeRefusal(w, http.StatusLocked, err)
 	default: // nothing taken; the owner can answer again
 		writeTypedNothing(w, http.StatusBadGateway, "accept_not_taken", i18n.Err("assistant-reports.accept_not_taken",
 			i18n.Args{"error": clip(oneLine(i18n.Localize(err, s.models().RequestCtxLang(r.Context()))), 120)}))
