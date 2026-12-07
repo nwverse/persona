@@ -344,7 +344,7 @@ Apple has no shadow tokens. Shadows are inline literals:
 | Message action bar | black 0.25, r10, y4 | `apple/Persona/Views/Chat/MessageMenu.swift:498` |
 | Drawer card (under iPhone Duo's side bars, the sidebar over the page) | black 0.18, r24 | `apple/Persona/Views/Assistant/AssistantSidebar.swift:219` |
 
-The Glass style relies on Liquid Glass and has no shadow. The vendored BeautifulUI package has real elevation tokens that Persona does not read. Web has seven shadow tokens (`web/src/styles.css`, using flat tonal block separation with whisper `1px` hairlines `--shadow-hairline`, `--shadow-card`, and `--shadow-btn` on grounded surfaces with zero drop shadow, reserving elevation shadows strictly for `--shadow-raised` and `--shadow-overlay`) plus `--shadow-knob` for the switch knob. Android has four literals. See DS-08.
+The Glass style relies on Liquid Glass and has no shadow. The vendored BeautifulUI package has real elevation tokens that Persona does not read. Web has seven shadow tokens (`web/src/styles.css`, using flat tonal block separation with whisper `1px` hairlines `--shadow-hairline`, `--shadow-card`, and `--shadow-btn` on grounded surfaces with zero drop shadow, reserving elevation shadows strictly for `--shadow-raised` and `--shadow-overlay`) plus `--shadow-knob` for the switch knob and `--shadow-ring-new`, the AI purple's 1.5px inset ring around an entry that is new and waits for a look (the task tray's Summary). Android has four literals. See DS-08.
 
 The built-in Mochi face on Android uses `Tokens.Mochi.DarkOffline` for the body gradient on the dark offline disc (#12090). It keeps the online dark outline and uses a lighter shadow, while the eyes, cheek and all other appearance and state combinations keep their colors. See `docs/apple/persona.md`.
 
@@ -3293,7 +3293,7 @@ known Codex launches omit this Claude Code control.
 - **Accept and decision rows** stack when their container is narrow (a container query, not the viewport): the words take the whole width, the secondary buttons one row, the primary its own full-width line. Never a menu.
 - **Progress rows.** The status word is its own right-aligned column, then a fixed end slot: `›` where the row opens something, a check once finished, an info mark for a usage limit. A task whose Agent is not up says Starting. A usage limit's second line says when it resets. A stopped task that is not done says "Stopped, not done yet · <why>" from its completion check (#3180; iOS too since #8237), else its Agent's last words (on the web, in the In progress tray, as its opened row's original, #24551). The column and the row's leading mark say only what the task's Agent itself is doing (#6492, `web/src/lib/task-row-status.ts`): Working, Needs you, Done not seen, Idle, Stopped (its lead session is gone), Interrupted, Usage limit, Couldn't start, Starting (only while a start is in flight, #7594; a to-do nobody dispatched says Not started); the mark is that Agent's `StatusMark`, the one mark set for Agent states. What the to-do itself is at (parked, waiting to merge, awaiting review, rework, the owner's call, accepted, cancelled, waiting for Start) is a chip after the title, "To-do: Parked"; a to-do with nothing to add has none. Before, one column mixed both, so a parked to-do whose Agent had stopped read Parked.
 - **One In progress list whose rows open** (web, #24551, replacing #18327's Overview / Details switch; pending cards phase 3, Q1 and Q4): the tray is one list, the Details rows. A row with steps (its subtasks, else its Agent's checklist) or with the Agent's own words opens in place on a click (`aria-expanded`, the shared chevron at the row's end turning down, `Collapse`): its steps under the title's column, then the Agent's own words marked **Original** where no step already says them, then **Open task ›** and the row's Agent as quiet small buttons. A row with nothing to open onto opens the task, as before; a usage limit keeps its ⓘ and opens the task. The step count is said once, on the second line ("Step 2/4 · …", the report line's words); the bar has no label of its own unless the row has no second line. The Agent's own words (its checklist's step, what it runs, what it last said) never stand on the folded line: until the hub sends a line in the owner's language for them, the line says only the count. Why: the two lists said different things about the same tasks and gave `›` two meanings, and a verb in the owner's language glued to the Agent's English step read as one broken sentence.
-- **The tray's header** (web, #24551; Q2, Q3): one recipe for every tray: the title, then " · " and its entry's count in `--ink-3`; at most the tray's own action (Accept all, Clear seen, the verify drawer's expand); **All tasks ›**, a quiet small button ending at the rows' status column; × as a 28 px icon centred on the rows' `›`. Each has a 44 px touch area, and nothing wraps onto a second line on a phone.
+- **The tray's header** (web, #24551; Q2, Q3; iOS the same since #24828, its colors since #25615): one recipe for every tray: the title in the ink (iOS `.primary` in `Theme.Font.sectionHeader`), then " · " and its entry's count in `--ink-3` (iOS `Theme.Reply.secondaryInk`, ≥ 4.5:1 where `.tertiary` was about 2:1); at most the tray's own action (Accept all, Clear seen, the verify drawer's expand); **All tasks ›**, a quiet small button ending at the rows' status column; × as a 28 px icon centred on the rows' `›`. Each has a 44 px touch area, and nothing wraps onto a second line on a phone.
 - **The entries** (web, #24551; Q5): `DOCK_CAPSULE` is 32 px with a 44 px touch area (`touch-hit`; the scroller pads 6 px and takes it back so the area is not cut) and the `tree-row` type size. The open entry is drawn as the segmented control's selected segment (`bg-surface`, `shadow-btn`, `--ink`) and keeps its own mark: In progress's turning Working mark stays orange. Needs you stands out by its blue mark and its count in `--status-needs-ink`, on the same `bg-field` as the others. Why: the open entry's solid ink block was the brightest thing on a dark screen, and Needs you's raised surface read darker than its neighbours there.
 - **Agent metadata on task rows** (#10904): where a row already counts Agents (the web Overview and the native To-dos lists), a known linked session replaces that count with its computer's display name, its model's existing friendly short name and any reported effort, with "+N" for the other unreleased Agents. The working Agent leads (the most recently moved when several work), otherwise the most recently moved by `max(updated_at, state_since)`. While no linked row is known, the localized "N Agents" fallback stays. Existing delivery/hold text remains before this metadata, and no per-row request is started.
 - **Needs you rows with something to answer are folded to one line** (mark, title, what it waits for, the kind) and open in place on a click of the line or its chevron (`aria-expanded`); the card leaves with the answer, and every row is folded again when the tray changes. The conversation's own cards stay in the chat, and their rows close the tray onto them.
@@ -4138,7 +4138,7 @@ The progress summary ("While you were away", `docs/assistant/owner-utterances.md
 keeps current and marks pinned (`AssistantView.pin`, `docs/assistant/assistant-views.md`). What it summarizes stays
 relevant until the next one, so it is never only a card that scrolls away. The owner first chose a card pinned to the
 top of the main chat (option B, 12-05). They then chose to fold it into the capsule row instead (option A, 12-08: "it
-takes room and looks out of place"). Web follows A since #25535; the iPhone keeps the pinned card until its half lands.
+takes room and looks out of place"). Web follows A since #25535, the iPhone since #25581.
 
 **Web (#25535)**
 - **The entry**: the capsule row above the composer (`DOCK_CAPSULE`, `views/assistant/Tasks.tsx`) ends with
@@ -4168,15 +4168,22 @@ takes room and looks out of place"). Web follows A since #25535; the iPhone keep
   without one its title as a tag on a 14% wash of its color (New task in purple), and a button is the accent's words on a
   14% accent wash the card's width (Review and confirm).
 
-**iPhone (until it follows #25535)**: the card is pinned under the top bar (and a space's categories), in the
-assistant's bubble gray (`Theme.ChatBox.persona`, `Theme.Radius.card`). Folded, it shows the title and status in a
-`Theme.Size.pinnedCardLead` column and the hub's counts (`View.counts`, at most four) as large numbers in their colors
-over their labels, then a chevron, all one button. Open, it grows in place to at most `Theme.Size.pinnedCardShare` of
-the page. Its height ends between two rows (`pinnedCardBreak()`), and it scrolls inside, resting on whole rows
-(`pinnedCardScrollStops`). The conversation leaves its height free, with the top bar's fog under it. The transcript
-leaves the pinned card out. Tokens: `Theme.ChatBox.persona`, `Theme.Radius.card`, `Theme.Space.page`,
-`Theme.Size.pinnedCardLead` and `pinnedCardShare`, `Theme.Font.secondaryStrong`, `label`, `title`, `sectionHeader`,
-`secondary`, `caption`, `Theme.Hue` through `pinnedInk`, `Theme.Icon.expand` / `collapse`, `Theme.Motion.standard`.
+**iPhone (#25581)**: the same entry, tray and line (`ActionTray.summary` in `AssistantActionBar.swift`,
+`SummaryCard.swift`); nothing is pinned under the top bar any more.
+- **The entry** is the capsule row's last, after Wrap Up (the computer's pill, not an entry, may follow it). It is a plain
+  `DockCapsule` led by a `Theme.Hue.purple` dot (`Theme.Size.dot`), grey (`Theme.Hue.gray`) with no number, then
+  Summary and `View.entry_count`. While `View.needs_look` holds, a `Theme.Hue.purple` ring (`Theme.Size.lineMedium`)
+  inside the capsule and a `Theme.accent` dot (`Theme.Size.dotXS`) after the number; VoiceOver's value is "New".
+  Opening it from the entry or the transcript's line sends `opened` (`SummaryCard.opened`) only while new.
+- **The tray** is the other trays' frame: the header is the card's title · `entry_count` and ×, with no All Tasks and no
+  Finished link. Under it, the status line (`Theme.Font.label`, monospaced digits, secondary), then the card in the
+  pinned look (`assistantCardPinned`: no title, status or frame of its own; buttons through `pinnedCardButton()`),
+  scrolling inside the tray past `Theme.Size.box380`.
+- **The transcript's line** (`SummaryLine`) is one button on `Theme.ChatBox.persona`, `Theme.Radius.card`: the accent
+  dot while new, the title (`Theme.Font.secondaryStrong`), the counts in a `FlowLayoutRow` (each number in
+  `Theme.Font.labelStrong` and `pinnedInk`, its label in `label` secondary) and `Theme.Icon.disclosure`. It asks the
+  conversation's bar for the tray (`TasksStore.trayRequest`); the tray never opens by itself. VoiceOver reads
+  "Open “title”", each count and "New".
 
 Anywhere a client draws no entry (an embedded chat, a client without it), the card stays where it was shown, which is
 also how an older hub's cards look. Accessibility (web): the entry and the line are buttons named for the summary, the
