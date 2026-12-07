@@ -23,9 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The settings are the assistant's: hub.json's (the hello) are their defaults, a saved machine the hub no longer has
-// is not used, and the hub gets what its features need in every snapshot (the profile, with the conversations its
-// nodes keep listing).
+// Assistant settings: hub defaults, a vanished saved machine is ignored, and every snapshot carries the profile.
 func TestSettingsAndTheProfile(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
@@ -56,8 +54,7 @@ func TestSettingsAndTheProfile(t *testing.T) {
 	}
 }
 
-// PUT /api/v1/assistant checks what it is given (a machine the hub has, a time zone, a launcher that runs Claude
-// Code, Codex or an assistant runtime), puts a launcher into Model configuration › Main chat too, and answers the view.
+// PUT validates machine/timezone/launcher, mirrors the main-chat model choice and answers the view.
 func TestPutSettings(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.devices = []Device{{ID: "server", Name: "server", Kind: "local", Home: "/home/me"}}
@@ -136,9 +133,7 @@ func TestPutApprovalMirrorTools(t *testing.T) {
 	}
 }
 
-// A zone picked by hand stays (#1855): before any pick every write lands, as before; once a zone is picked, a
-// device's own sync (a zone without timezone_picked, as every app sent before) leaves it and the answer still says
-// it, while a new pick or going back to the devices' zone (false) lands; the hub's own reading follows.
+// A hand-picked zone stays against older device syncs; a new pick or returning to the device zone lands (#1855).
 func TestPickedTimezoneStays(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.devices = []Device{{ID: "server", Name: "server", Kind: "local", Home: "/home/me"}}
@@ -178,9 +173,7 @@ func TestPickedTimezoneStays(t *testing.T) {
 	}
 }
 
-// Read-only devices (an answer-only watch) may view the assistant but cannot change its settings or write/delete
-// memory: the three mutating routes answer 403 before touching anything. No role (a test's own request) and "full"
-// keep working, and GET stays open.
+// Read-only devices may GET but every settings/memory mutation answers 403; no-role and full requests still work.
 func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.devices = []Device{{ID: "server", Name: "server", Kind: "local", Home: "/home/me"}}
@@ -226,9 +219,7 @@ func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 	}
 }
 
-// A transient settings read failure keeps serving the settings read last instead of the defaults: one locked-database
-// round must not silently turn a 365-day recording retention into 14 days and let the next KB prune delete recordings.
-// Only settings never successfully read fall back to the default.
+// A transient read failure keeps the last good settings; only never-read settings use defaults.
 func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
@@ -294,10 +285,8 @@ func TestRecordingDaysKeepsLastGoodOnReadFailure(t *testing.T) {
 	}
 }
 
-// A message for one of its conversations: one the machine does not list (and not the main one) keeps what it runs
-// on; the main one runs on the main chat's, a gone launcher is refused without an implicit substitute, a dropped model
-// falls back to the launcher's default; the first message to a new main conversation started empty carries what the
-// old one left, once.
+// Conversation launcher/model resolution: unknown non-main keeps its runtime, main follows main, a gone launcher is
+// refused, a dropped model falls back, and a fresh main carries the old runtime once.
 func TestSendParams(t *testing.T) {
 	fastLauncherRecovery(t)
 	ctx := context.Background()
@@ -442,8 +431,7 @@ func TestSettingsTool(t *testing.T) {
 	}
 }
 
-// persona_settings' on/off settings (setBoolSetting): the same value changes nothing and asks nothing; another
-// asks on the phone with the setting's own card, and only an approval saves it; a value that is not a bool is refused.
+// persona_settings bool switches: same value is a no-op; a change asks on the phone and saves after approval; non-bool is refused.
 func TestBoolSettingsSet(t *testing.T) {
 	ctx := context.Background()
 	s := newTestService(t, newFakeHub().withMachine())
@@ -592,9 +580,7 @@ func TestFoldRoutineRelayRepliesApprovalTitleLocalized(t *testing.T) {
 	}
 }
 
-// The agents of open todos are kept listed however long they have been quiet (#4510): a busy machine's newest
-// transcripts crowded a finished, exited task agent out of the list and its task showed "Starting Agent" for ever. A
-// done todo's or a released agent is not kept.
+// Open-todo agents stay listed despite quietness; done-todo and released agents do not (#4510).
 func TestProfileKeepsOpenTodoAgents(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub().withMachine()

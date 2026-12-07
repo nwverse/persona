@@ -60,6 +60,7 @@ type assembleFor struct {
 	MemoryMain       bool
 	MemoryRole       string
 	MemoryNow        time.Time
+	MemoryLang       string
 	MemoryTodoClosed func(string) bool
 }
 
@@ -94,6 +95,10 @@ func assembleEntries(entries []proto.AssistantEntry, f assembleFor, info func(pr
 		}
 		if !entryCarried(e, u, f) {
 			continue
+		}
+		if ext && f.MemoryCheck {
+			// The tail is appended before sizing; an over-budget entry is skipped whole, never truncated.
+			e.Text += memoryapp.ProvenanceTail(e.Where, f.MemoryPlace, f.MemoryMain, f.MemoryLang)
 		}
 		size := len(e.Text)
 		var left *int
@@ -238,8 +243,7 @@ func (s *Service) memoryApplicabilityOn(ctx context.Context) bool {
 	return ok && v.MemoryApplicability != nil && *v.MemoryApplicability
 }
 
-// checkMemoryApplicability fills f's place/role/time facts and returns at once off. space may be a value the caller
-// already read; project overrides the leader-bound project for a task.
+// checkMemoryApplicability fills place/role/time facts and returns off; space is an optional read value, project overrides for a task.
 func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, session, role, project string, space ...string) {
 	if !s.memoryApplicabilityOn(ctx) {
 		return
@@ -266,6 +270,7 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 	f.MemoryCheck, f.MemoryMain, f.MemoryRole = true, role == "main", role
 	f.MemoryPlace = memoryapp.CurrentPlace(memoryapp.SystemPersona, sp, project, session)
 	f.MemoryNow = time.Now().In(s.location(ctx))
+	f.MemoryLang = answerLanguage(s.hello(ctx).Locale)
 	f.MemoryTodoClosed = func(ref string) bool {
 		if ref == "" {
 			return false
@@ -279,8 +284,7 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 	}
 }
 
-// journalMemory records the extension entries one rendered section carried. It is a no-op off, without a DB or
-// without extension entries; a journal error never changes the memory shown.
+// journalMemory records one section's extension ids; off/no-DB/no-entry is a no-op and errors never change memory.
 func (s *Service) journalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry, extra ...string) {
 	if !s.memoryApplicabilityOn(ctx) || len(entries) == 0 {
 		return

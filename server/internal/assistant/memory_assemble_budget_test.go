@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -171,7 +172,25 @@ func TestMemoryExtensionStandingBytesCarried(t *testing.T) {
 	}
 }
 
-// End-to-end standing assembly carries the extension's 4096 bytes beside the ledger's separate budget.
+// The unstated-place tail is part of the line for budgeting: a whole entry that no longer fits is skipped, never cut.
+func TestMemoryProvenanceTailSpendsBudget(t *testing.T) {
+	where := &proto.AssistantEntryWhere{Mode: proto.AssistantEntryApplicabilityUnstated,
+		Places: []proto.AssistantEntryPlace{{Kind: proto.AssistantEntryPlaceProject, ID: "qa-a", Name: "QA Origin"}}}
+	entries := []proto.AssistantEntry{{ID: "memory-extension:qa-tail", Text: "qa body", Where: where,
+		Scope: proto.AssistantEntryScope{Executor: "any", Personal: true}}}
+	f := standingMain
+	f.MemoryCheck, f.MemoryMain, f.MemoryRole, f.MemoryLang = true, true, "main", "en"
+	f.MemoryPlace = memoryapp.CurrentPlace(memoryapp.SystemPersona, "", "", "qa-main")
+	f.ExtensionStanding = 20
+	if got := assembleEntries(entries, f, knownGeneral); len(got.Entries) != 0 {
+		t.Fatalf("entry over budget was carried: %+v", got.Entries)
+	}
+	f.ExtensionStanding = 4096
+	got := assembleEntries(entries, f, knownGeneral)
+	if len(got.Entries) != 1 || !strings.HasSuffix(got.Entries[0].Text, " (from: QA Origin)") {
+		t.Fatalf("tail output = %+v", got.Entries)
+	}
+}
 func TestMemoryExtensionStandingDefaultEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	s, src := memoryExtensionService(t, true)
