@@ -96,6 +96,22 @@ func TestCriterionInboxCommentDoesNotClearConflictOnSameHead(t *testing.T) {
 	}
 }
 
+func TestCriterionInboxSettledTerminalEventIsNotFilteredAsHistory(t *testing.T) {
+	s, _, task := newSupervisedService(t)
+	task = seedCriterionEvidence(t, s, task)
+	const reference = "https://github.com/example/demo/pull/12"
+	proofAt := *todoNow(s, task.ID).Supervision.Criteria[0].EvidenceAt
+	updatedAt := proofAt.Add(-time.Minute)
+	doneAt := proofAt.Add(time.Minute)
+	item := &InboxItem{ID: "github:settled", Source: "github", Kind: "author", UpdatedAt: updatedAt, DoneAt: &doneAt,
+		Connector: &InboxConnector{URL: reference, HeadOID: "old-head", ThreadState: "merged"}}
+	s.observeCriterionInboxEvents(context.Background(), []*InboxItem{item})
+	got := formatTodo(todoNow(s, task.ID)).Supervision.Criteria[0]
+	if got.Artifacts[0].ObservedState != "merged" || got.State != "met" || got.Artifacts[0].Stale {
+		t.Fatalf("settled merge was discarded as history: %+v", got.Artifacts[0])
+	}
+}
+
 func TestCriterionInboxEventUpdatesEvidenceWithoutPollingOrAgentDelivery(t *testing.T) {
 	st := &criterionObservationCountingStore{planUpdateStore: &planUpdateStore{planMemStore: &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}}
 	s, f, task := newSupervisedServiceOn(t, st)

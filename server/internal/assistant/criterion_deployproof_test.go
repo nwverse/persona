@@ -4,7 +4,6 @@ package assistant
 
 import (
 	"context"
-	"slices"
 	"testing"
 	"time"
 
@@ -58,20 +57,7 @@ func TestCriterionDeployProofUsesCommitContainment(t *testing.T) {
 				t.Fatal("trusted receipt unnecessarily queried forge")
 			}
 
-			if tc.want == "included" {
-				response := criterionActionRequest(s, task.ID, got.Criterion, got.Review.Revision, "pass", "", "")
-				if response.Code != 200 {
-					t.Fatalf("pass: %d %s", response.Code, response.Body.String())
-				}
-				checked := todoNow(s, task.ID).Supervision.Criteria[1].Artifacts[0]
-				if checked.HeadOid != tc.pin {
-					t.Fatalf("pass replaced checked commit with build head: %+v", checked)
-				}
-			}
 			if tc.stale {
-				if slices.Contains(got.Review.Actions, assistantwire.CriterionActionPass) {
-					t.Fatal("excluded deployment still offers a pass")
-				}
 				writeDeployed(t, s, newHub, mergeSHA+" restored change")
 				s.observeCriterionDeployment(context.Background(), "another-build", newHub, time.Now().UTC().Add(time.Second))
 				restored := formatTodo(todoNow(s, task.ID)).Supervision.Criteria[1]

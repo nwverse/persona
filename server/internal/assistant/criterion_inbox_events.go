@@ -47,6 +47,11 @@ func (s *Service) observeCriterionInboxEvents(ctx context.Context, items []*Inbo
 			continue
 		}
 		observedAt := it.UpdatedAt.UTC()
+		if (it.Connector.ThreadState == "merged" || it.Connector.ThreadState == "closed") && it.DoneAt != nil && it.DoneAt.After(observedAt) {
+			// Settling a thread copies its terminal PR state without advancing UpdatedAt. The durable DoneAt is the
+			// time this terminal move was admitted, so a newer criterion recheck must not filter it as older history.
+			observedAt = it.DoneAt.UTC()
+		}
 		if observedAt.IsZero() {
 			observedAt = time.Now().UTC()
 		}
