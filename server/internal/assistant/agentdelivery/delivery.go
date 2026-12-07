@@ -136,15 +136,18 @@ func (r *Reservations) Do(key string, deliver func() error) (bool, error) {
 }
 
 // AnswerDelivered is what a hub is told of a recorded answer whose receipt says delivery (#25289), as
-// assistantwire.TodoAnswerDelivery's Delivered: "yes" once its Agent has it (sent), "none" when it did not reach its
-// Agent (none: handed to the to-do's supervisor; blocked: refused before anything was typed); false while it is still
-// pending, or for a delivery it does not know.
-func AnswerDelivered(delivery string) (string, bool) {
+// assistantwire.TodoAnswerDelivery's Delivered and Handed, the way the answer to the write itself says it: "yes" once
+// its Agent has it (sent); "none" and handed when no Agent could take it and the to-do's supervisor has it (none, a 200
+// that says delivered "none"); "none" alone when the Agent's computer refused it before anything was typed (blocked,
+// a refusal that says delivered "none"). False while it is still pending, or for a delivery it does not know.
+func AnswerDelivered(delivery string) (delivered string, handed, ok bool) {
 	switch delivery {
 	case "sent":
-		return "yes", true
-	case "none", "blocked":
-		return "none", true
+		return "yes", false, true
+	case "none":
+		return "none", true, true
+	case "blocked":
+		return "none", false, true
 	}
-	return "", false
+	return "", false, false
 }

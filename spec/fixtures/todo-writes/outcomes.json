@@ -487,8 +487,24 @@
       }
     },
     {
-      "name": "pending_then_not_delivered",
-      "description": "An answer the manager answered as recorded but not yet delivered later does not reach its Agent: refused before anything was typed, or handed to the to-do's supervisor.",
+      "name": "pending_then_handed_to_supervisor",
+      "description": "An answer the manager answered as recorded but not yet delivered later finds no Agent that can take it and is handed to the to-do's supervisor: delivered, as a 200 that says delivered none is.",
+      "source": [
+        "server/internal/assistant/decision_answer_receipt.go updateDecisionAnswerDelivery",
+        "server/internal/hub/todo_receipts.go busTodoAnswerDelivery"
+      ],
+      "input": {
+        "delivered": "none",
+        "handed": true
+      },
+      "expected": {
+        "state": "delivered",
+        "receipt": "done"
+      }
+    },
+    {
+      "name": "pending_then_refused",
+      "description": "An answer the manager answered as recorded but not yet delivered is later refused by the Agent's computer before anything was typed: failed, as a refusal that says delivered none is; the answer stays recorded and answering the same round again sends it.",
       "source": [
         "server/internal/assistant/decision_answer_receipt.go updateDecisionAnswerDelivery",
         "server/internal/hub/todo_receipts.go busTodoAnswerDelivery"

@@ -241,16 +241,18 @@ func todoSettleOf(r *http.Request, status int, body []byte) *todoSettle {
 
 func init() { handleBusEvent(assistantwire.EventTodoAnswerDelivery, (*Hub).busTodoAnswerDelivery) }
 
-// busTodoAnswerDelivery settles, as delivered or failed, the receipts manager c answered with the delivery reference
-// it names that are still unknown, and tells each one's final todo_send_state. Only a manager may; one told again finds
-// nothing left to settle. Off the bus's reader: it writes the receipts.
+// busTodoAnswerDelivery settles the receipts manager c answered with the delivery reference it names that are still
+// unknown, by the rule the answer to the write itself would have had: delivered when its Agent has it, or when the
+// supervisor has it (none, handed: a 200 that says delivered "none"); failed when the Agent's computer refused it
+// before anything was typed (none alone). It tells each one's final todo_send_state. Only a manager may; one told
+// again finds nothing left to settle. Off the bus's reader: it writes the receipts.
 func (h *Hub) busTodoAnswerDelivery(c *busConn, params json.RawMessage) {
 	var in assistantwire.TodoAnswerDelivery
 	if c.ident.Role != bus.RoleManager || json.Unmarshal(params, &in) != nil || in.Ref == "" || in.Delivered != "yes" && in.Delivered != "none" {
 		return
 	}
 	state, receipt := proto.MessageSendDelivered, "done"
-	if in.Delivered == "none" {
+	if in.Delivered == "none" && !in.Handed {
 		state, receipt = proto.MessageSendFailed, "failed"
 	}
 	manager := c.ident.ID

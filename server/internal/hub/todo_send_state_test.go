@@ -609,8 +609,11 @@ func TestTodoWriteOutcomeFixtures(t *testing.T) {
 		Version int
 		// Settlements: an answer the manager answered pending, then its todo.answer_delivery (#25289).
 		Settlements []struct {
-			Name     string
-			Input    struct{ Delivered string }
+			Name  string
+			Input struct {
+				Delivered string
+				Handed    bool
+			}
 			Expected struct {
 				Receipt string
 				State   proto.MessageSendStatus
@@ -703,7 +706,7 @@ func TestTodoWriteOutcomeFixtures(t *testing.T) {
 			}
 		}
 		for range 2 {
-			if err := link.peer.Notify(assistantwire.EventTodoAnswerDelivery, assistantwire.TodoAnswerDelivery{Ref: ref, Delivered: c.Input.Delivered}); err != nil {
+			if err := link.peer.Notify(assistantwire.EventTodoAnswerDelivery, assistantwire.TodoAnswerDelivery{Ref: ref, Delivered: c.Input.Delivered, Handed: c.Input.Handed}); err != nil {
 				t.Fatal(err)
 			}
 		}

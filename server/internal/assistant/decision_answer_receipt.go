@@ -501,8 +501,8 @@ func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, a
 // asked at askedAt (#25289), so it settles the receipts of the writes that were answered pending. Telling it again
 // changes nothing there.
 func (s *Service) tellAnswerDelivery(id string, askedAt time.Time, delivery string) {
-	if d, ok := agentdelivery.AnswerDelivered(delivery); ok && s.hello(context.Background()).TodoAnswerDelivery {
-		_ = s.hub.Tell(assistantwire.EventTodoAnswerDelivery, assistantwire.TodoAnswerDelivery{Ref: decisionAnswerSendKey(id, askedAt), Delivered: d})
+	if d, handed, ok := agentdelivery.AnswerDelivered(delivery); ok && s.hello(context.Background()).TodoAnswerDelivery {
+		_ = s.hub.Tell(assistantwire.EventTodoAnswerDelivery, assistantwire.TodoAnswerDelivery{Ref: decisionAnswerSendKey(id, askedAt), Delivered: d, Handed: handed})
 	}
 }
 

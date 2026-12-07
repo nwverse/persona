@@ -514,12 +514,15 @@ func TestReanswerFailureAndReplay(t *testing.T) {
 	}
 }
 
-// A recorded answer's receipt tells the hub "yes" once its Agent has it and "none" when it did not reach it; nothing
-// while it is pending (#25289).
+// A recorded answer's receipt tells the hub "yes" once its Agent has it, "none" and handed when the supervisor has it,
+// "none" alone when the Agent's computer refused it; nothing while it is pending (#25289).
 func TestAnswerDeliveredSaysHowARecordedAnswerWent(t *testing.T) {
-	for delivery, want := range map[string]string{"sent": "yes", "none": "none", "blocked": "none", "pending": "", "": "", "later": ""} {
-		if got, ok := agentdelivery.AnswerDelivered(delivery); got != want || ok != (want != "") {
-			t.Errorf("%q: %q %v, want %q", delivery, got, ok, want)
+	for _, c := range []struct {
+		delivery, want string
+		handed         bool
+	}{{"sent", "yes", false}, {"none", "none", true}, {"blocked", "none", false}, {"pending", "", false}, {"", "", false}, {"later", "", false}} {
+		if got, handed, ok := agentdelivery.AnswerDelivered(c.delivery); got != c.want || handed != c.handed || ok != (c.want != "") {
+			t.Errorf("%q: %q handed %v %v, want %q handed %v", c.delivery, got, handed, ok, c.want, c.handed)
 		}
 	}
 }

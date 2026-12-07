@@ -33,8 +33,9 @@ prototype's trip to Kyoto, `docs/design/prototypes/todos/data/todos.js`).
 
 A settlement (#25289) is `{name, description, source, input, expected}` too: an answer the manager answered `200` with
 `delivered: "pending"` and a `delivery_ref`, which the hub keeps `unknown`, then the manager's `todo.answer_delivery
-{ref, delivered}` for it. `input.delivered` is what the manager tells (`yes` or `none`); `expected.state` and
-`expected.receipt` are the final `todo_send_state` the hub sends for that op id and the state it records then.
+{ref, delivered, handed?}` for it. `input.delivered` and `input.handed` are what the manager tells: `yes`; `none` with
+`handed` (the supervisor has it); `none` alone (refused, nothing typed). `expected.state` and `expected.receipt` are the
+final `todo_send_state` the hub sends for that op id and the state it records then.
 
 ## Scenes
 
@@ -74,9 +75,11 @@ A settlement (#25289) is `{name, description, source, input, expected}` too: an 
   `recorded: true`: the answer stays recorded and answering the same round again sends it. A `200` that says
   `delivered: "none"` (recorded and handed to the supervisor) stays delivered: the owner's answer has gone where it
   goes.
-- **Settled later, once.** When a pending answer's delivery settles (the echo shows it arrived, a later send goes
-  through, it is refused or handed to the supervisor), the manager tells the hub (`todo.answer_delivery`, if the hub's
-  hello says `todo_answer_delivery`), and the hub sends the op id's final `todo_send_state` and records it (the
-  settlements below). Telling it again changes nothing; only a receipt still `unknown` settles.
+- **Settled later, once, by the same rules.** When a pending answer's delivery settles, the manager tells the hub
+  (`todo.answer_delivery`, if the hub's hello says `todo_answer_delivery`) the way the answer to the write would have
+  said it, and the hub sends the op id's final `todo_send_state` and records it (the settlements below): the echo
+  shows it arrived or a later send goes through (`yes`), or no Agent can take it and the supervisor has it (`none`,
+  `handed`, as the `200` above), is delivered; refused before anything was typed (`none` alone) is failed. Telling it
+  again changes nothing; only a receipt still `unknown` settles.
 - **An older manager** answers 409 `conflict` or 502 `accept_not_taken` with no `delivered`; the hub reads those as
   `unknown` (`server/internal/hub/todo_receipts.go`, `todoSendOutcome`), the cautious reading these cases replace.
