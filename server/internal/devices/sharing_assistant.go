@@ -507,6 +507,7 @@ func (d *Devices) assistantShareCatalog(w http.ResponseWriter, r *http.Request) 
 		for _, m := range page {
 			items = append(items, map[string]any{"message_id": byPublic[string(m.ID)], "role": m.Role, "text": m.Text, "selectable": true})
 		}
+		firstAt, lastAt, recent := shareMessageSummary(snap.Messages)
 		body = map[string]any{
 			"can_share":                       true,
 			"reason":                          nil,
@@ -519,6 +520,9 @@ func (d *Devices) assistantShareCatalog(w http.ResponseWriter, r *http.Request) 
 			"omitted_messages":                snap.Omitted,
 			"omissions":                       snap.Omissions,
 			"omission_counts":                 snap.OmissionCounts,
+			"first_message_at":                firstAt,
+			"last_message_at":                 lastAt,
+			"recent_messages":                 recent,
 			"automated_summary_warning":       snap.AutomatedSummaryWarning,
 			"requires_insecure_transport_ack": insecure,
 			"transport_warning":               transportWarning,
@@ -810,6 +814,10 @@ func (d *Devices) assistantShareCreate(w http.ResponseWriter, r *http.Request) e
 	if !shareRequestUUID(req.RequestID) || req.Tools {
 		return shareFault{400, "invalid_request"}
 	}
+	openAt, err := parseShareOpenAt(req.OpenAt, false)
+	if err != nil {
+		return err
+	}
 	auth, err := d.requireAssistantAuthority(r.Context())
 	if err != nil {
 		return err
@@ -917,7 +925,7 @@ func (d *Devices) assistantShareCreate(w http.ResponseWriter, r *http.Request) e
 			Excluded:           map[string]bool{},
 		}
 		s.Meta = shareMetadata{
-			ID: rand.Text(), Title: title, Revision: 1, ContentVersion: 1,
+			ID: rand.Text(), Title: title, OpenAt: openAt, Revision: 1, ContentVersion: 1,
 			Future: req.Future, Tools: false,
 			Created: now, Updated: now, Expires: now.Add(time.Duration(p.Days) * 24 * time.Hour),
 			Status: "active", Publication: "frozen",
@@ -1018,6 +1026,7 @@ func (d *Devices) assistantShareList(w http.ResponseWriter, r *http.Request) err
 				s.Meta.Status = "expired"
 				s.Meta.Publication = "frozen"
 			}
+			s.Meta.OpenAt = normalizeShareOpenAt(s.Meta.OpenAt)
 			items = append(items, d.withOwnerURL(row, s.Meta))
 		}
 		return nil
@@ -1092,6 +1101,14 @@ func (d *Devices) assistantSharePatch(w http.ResponseWriter, r *http.Request) er
 	}
 	if len(req.Remove) > 1000 || (req.Selection != nil && req.Remove != nil) {
 		return shareFault{400, "invalid_selection"}
+	}
+	var nextOpenAt string
+	if req.OpenAt != nil {
+		var err error
+		nextOpenAt, err = parseShareOpenAt(*req.OpenAt, true)
+		if err != nil {
+			return err
+		}
 	}
 	falseVal := false
 	req.Tools = &falseVal
@@ -1246,6 +1263,9 @@ func (d *Devices) assistantSharePatch(w http.ResponseWriter, r *http.Request) er
 		if req.Expires != nil {
 			s.Meta.Expires = *req.Expires
 		}
+		if req.OpenAt != nil {
+			s.Meta.OpenAt = nextOpenAt
+		}
 		if req.Future != nil {
 			reenable := *req.Future && (!s.Meta.Future || s.Meta.Publication == "paused")
 			s.Meta.Future = *req.Future
@@ -1387,42 +1407,15 @@ func (d *Devices) shareReadPublicAssistant(w http.ResponseWriter, r *http.Reques
 		auth.Issuer = wireids.HubID(row.Issuer)
 	}
 	shareReportAssistant(w, auth)
-	title, agent, agentLabel, model := sharePublicMetadata(s)
+	title, _, _, _ := sharePublicMetadata(s)
 	if r.URL.Query().Get("meta") == "1" {
 		return publicShareMetaResponse{Title: title}, nil
 	}
-	page, next, err := sharePage(t, r, "public:"+tokenHash, s.Meta.ID, shareVersion(s), sharePublic(s.Messages, false, "public:"+s.Meta.ID))
+	res, err := publicSharePage(t, r, "public:"+tokenHash, s.Meta.ID, s.Meta.Revision, s.Meta.ContentVersion, s.Meta.OpenAt, sharePublic(s.Messages, false, "public:"+s.Meta.ID))
 	if err != nil {
 		return nil, err
 	}
-	poll := 30
-	if s.Meta.Publication == "live" {
-		poll = 15
-	}
-	out := map[string]any{
-		"revision":           s.Meta.Revision,
-		"content_version":    s.Meta.ContentVersion,
-		"created_at":         s.Meta.Created,
-		"expires_at":         s.Meta.Expires,
-		"total_messages":     len(s.Messages),
-		"publication_status": s.Meta.Publication,
-		"poll_after_seconds": poll,
-		"messages":           page,
-		"next_cursor":        next,
-	}
-	if title != "" {
-		out["title"] = title
-	}
-	if agent != "" {
-		out["agent"] = agent
-	}
-	if agentLabel != "" {
-		out["agent_label"] = agentLabel
-	}
-	if model != "" {
-		out["model"] = model
-	}
-	return out, nil
+	return buildPublicShareResponse(s, res, len(s.Messages)), nil
 }
 
 func (d *Devices) ingestAssistantShare(ctx context.Context, id string) error {

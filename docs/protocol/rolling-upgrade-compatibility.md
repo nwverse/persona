@@ -591,7 +591,7 @@ Since #25490 the refused round also stays among the owner's asks, its ask (`todo
 
 | Pair | What happens |
 | --- | --- |
-| New manager, older client | The round shows as an ordinary open ask: the same answer sends the recorded one again; another option is refused 400, as a label that is none of the round's would be. |
+| New manager, older client | The round shows as an ordinary open ask: the same answer sends the recorded one again; any other answer is refused 409 `answer_recorded`, whose message names the recorded answer (#25534), and Don't handle hands that answer to the supervisor. |
 | New client, older manager | No refused round is listed: once refused it leaves the asks, as before. |
 
 ### An activity's summary and the Agent's own words (`activity_summary`, `activity_original`, #24549)
@@ -678,7 +678,7 @@ pinned card takes it from the one before in the same write (the old card's next 
 
 | Pair | What happens |
 | --- | --- |
-| New client, new manager | The client draws the pinned card under the conversation's top bar and leaves it out of the transcript. |
+| New client, new manager | The web draws the pinned card as the capsule row's Summary entry and one line in the transcript that opens it (#25535); the iPhone draws it under the conversation's top bar and leaves it out of the transcript. |
 | New client, older manager | No card carries `pin`; every card stays where it was shown. |
 | Older client, new manager | The older client ignores the field and draws the card in the transcript, where it was shown, as before. |
 | Any client that does not draw the bar | The card stays in the transcript: that is the fallback, not an error. A `pin` value a client does not know is no pin. |
