@@ -9,6 +9,8 @@ export interface PinnedViewCount {
   readonly color: string;
 }
 
+export const SUMMARY_BORDER_MEDIUM: number = 1.5;
+
 export interface PinnedProgressView {
   readonly id: string;
   readonly conversation: string;
@@ -17,6 +19,7 @@ export interface PinnedProgressView {
   readonly status: string;
   readonly pin: string;
   readonly needsLook: boolean;
+  readonly entryCount: number;
   readonly counts: readonly PinnedViewCount[];
   readonly sections: readonly Record<string, Object>[];
   readonly view: Record<string, Object>;
@@ -187,6 +190,76 @@ export function normalizeTaskViewRecord(viewRecord: Record<string, Object>): Rec
   return copy;
 }
 
+/** Parses the hub's authoritative `entry_count` (`null` / absent / <=0 yields `0` so older hubs show no count). */
+export function parseSummaryEntryCount(raw: Object | undefined | null): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 0;
+  const n = Math.floor(raw);
+  return n > 0 ? n : 0;
+}
+
+/** Extracts `entry_count` (> 0) for display; returns `null` when absent or 0 (never counts rows client-side). */
+export function summaryEntryCount(view: PinnedProgressView | null | undefined): number | null {
+  if (!view) return null;
+  return view.entryCount > 0 ? view.entryCount : null;
+}
+
+/** True while `needs_look` flags unseen progress on the current summary view. */
+export function summaryIsNew(view: PinnedProgressView | null | undefined): boolean {
+  return !!(view && view.needsLook);
+}
+
+/** True only when opening the summary tray/line should dispatch the `opened` card action. */
+export function shouldSendSummaryOpened(view: PinnedProgressView | null | undefined): boolean {
+  return !!(view && view.id && view.needsLook);
+}
+
+/** Resolves tray title from card title with fallback when blank. */
+export function summaryTrayTitle(view: PinnedProgressView | null | undefined, fallbackTitle: string): string {
+  const title = (view?.title || '').trim();
+  return title || fallbackTitle;
+}
+
+/** Formats Summary tray header (`Title · 4` when `entryCount > 0`, otherwise `Title`). */
+export function summaryTrayHeaderText(title: string, entryCount: number | null): string {
+  if (entryCount !== null && entryCount > 0) {
+    return title + ' · ' + String(entryCount);
+  }
+  return title;
+}
+
+/** Wraps a `PinnedProgressView`'s body into an `envelopeItem` for `AssistantViewCard` (with leading status stripped). */
+export function summaryEnvelopeItem(view: PinnedProgressView): Record<string, Object> {
+  const stripped = withoutLeadingStatusView(view.view);
+  return {
+    id: view.id as Object,
+    kind: 'view' as Object,
+    ref: view.id as Object,
+    version: view.version as Object,
+    pin: view.pin as Object,
+    needs_look: view.needsLook as Object,
+    entry_count: view.entryCount as Object,
+    body: { view: stripped as Object } as Object
+  };
+}
+
+/** Generates a fresh lowercase RFC 4122 v4 UUID string without `@kit.*` imports so host tests stay pure. */
+export function generateClientUuidV4(): string {
+  const hex = '0123456789abcdef';
+  let out = '';
+  for (let i = 0; i < 36; i++) {
+    if (i === 8 || i === 13 || i === 18 || i === 23) {
+      out += '-';
+    } else if (i === 14) {
+      out += '4';
+    } else if (i === 19) {
+      out += hex[(Math.floor(Math.random() * 16) & 0x3) | 0x8];
+    } else {
+      out += hex[Math.floor(Math.random() * 16)];
+    }
+  }
+  return out;
+}
+
 /** Merges incoming views snapshot into existing map while honoring pin uniqueness (`pin === 'top'`). */
 export function mergePinnedAwareViews(
   existing: Record<string, Object>,
@@ -210,10 +283,15 @@ export function mergePinnedAwareViews(
     const prevVersion = asInt(previous, 'version', 0);
     const prevPin = asStr(previous, 'pin');
     const nextPin = asStr(incoming, 'pin');
-    const prevNeedsLook = previous['needs_look'] === true;
-    const nextNeedsLook = incoming['needs_look'] === true;
+    const prevBody = asRec(previous['view']);
+    const nextBody = asRec(incoming['view']);
+    const prevNeedsLook = previous['needs_look'] === true || prevBody['needs_look'] === true;
+    const nextNeedsLook = incoming['needs_look'] === true || nextBody['needs_look'] === true;
+    const prevEntryCount = parseSummaryEntryCount(prevBody['entry_count'] ?? previous['entry_count']);
+    const nextEntryCount = parseSummaryEntryCount(nextBody['entry_count'] ?? incoming['entry_count']);
     const pinOrLookChangedAtSameVersion = Object.keys(previous).length > 0 &&
-      prevVersion === version && (prevPin !== nextPin || prevNeedsLook !== nextNeedsLook);
+      prevVersion === version &&
+      (prevPin !== nextPin || prevNeedsLook !== nextNeedsLook || prevEntryCount !== nextEntryCount);
     if (!Object.keys(previous).length || prevVersion < version || pinOrLookChangedAtSameVersion) {
       const normalized = normalizeTaskViewRecord(incoming);
       if (nextPin === 'top') {
@@ -242,6 +320,7 @@ export function selectPinnedTopView(
   blockedKeys: readonly string[] = []
 ): PinnedProgressView | null {
   let best: PinnedProgressView | null = null;
+  let bestCreatedAt = -1;
   for (const key of Object.keys(views)) {
     if (blockedKeys.includes(key)) continue;
     const rec = asRec(views[key]);
@@ -249,7 +328,14 @@ export function selectPinnedTopView(
     const conv = asStr(rec, 'conversation');
     if (conv && conversationId && conv !== conversationId) continue;
     const version = asInt(rec, 'version', 0);
-    if (best && best.version > version) continue;
+    const createdAt = asInt(rec, 'created_at', 0);
+    const nextId = asStr(rec, 'id', key);
+    if (best) {
+      if (best.version > version) continue;
+      if (best.version === version && (bestCreatedAt > createdAt || (bestCreatedAt === createdAt && best.id >= nextId))) {
+        continue;
+      }
+    }
     const bodyView = Object.keys(asRec(rec['view'])).length > 0 ? asRec(rec['view']) : rec;
     const title = asStr(bodyView, 'title') || asStr(rec, 'title');
     const rawSections = Array.isArray(bodyView['sections']) ? (bodyView['sections'] as Object[]) : undefined;
@@ -259,20 +345,53 @@ export function selectPinnedTopView(
       asStr(bodyView, 'subtitle');
     const counts = parsePinnedViewCounts(rec['counts'] ?? bodyView['counts']);
     const sections = orderTaskViewSections(rawSections);
+    const entryCount = parseSummaryEntryCount(bodyView['entry_count'] ?? rec['entry_count']);
+    bestCreatedAt = createdAt;
     best = {
-      id: asStr(rec, 'id', key),
+      id: nextId,
       conversation: conv,
       version,
       title,
       status,
       pin: 'top',
-      needsLook: rec['needs_look'] === true,
+      needsLook: rec['needs_look'] === true || bodyView['needs_look'] === true,
+      entryCount,
       counts,
       sections,
       view: bodyView
     };
   }
   return best;
+}
+
+/** Extracts the logical view identifier referenced by a transcript `'view'` feed item. */
+export function extractTranscriptFeedViewId(item: Record<string, Object>): string {
+  const body = asRec(item['body']);
+  const nestedView = asRec(body['view']);
+  const directView = asRec(item['view']);
+  return asStr(item, 'ref') ||
+    asStr(body, 'view_id') ||
+    asStr(nestedView, 'id') ||
+    asStr(body, 'id') ||
+    asStr(directView, 'id') ||
+    asStr(item, 'id');
+}
+
+/**
+ * Resolves a transcript `'view'` item to the active summary view ONLY when it corresponds to the
+ * currently pinned (`pin === 'top'`) card; older replaced cards resolve to `null` so they render normally.
+ */
+export function resolveTranscriptSummaryView(
+  item: Record<string, Object>,
+  views: Record<string, Object>,
+  conversationId: string,
+  blockedKeys: readonly string[] = []
+): PinnedProgressView | null {
+  if (asStr(item, 'kind') !== 'view') return null;
+  const current = selectPinnedTopView(views, conversationId, blockedKeys);
+  if (!current) return null;
+  const itemViewId = extractTranscriptFeedViewId(item);
+  return itemViewId === current.id ? current : null;
 }
 
 /** Identifies `'task'` carryover feed cards marked `reason: "handover"` (`f0d27a8683`). */

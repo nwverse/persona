@@ -107,8 +107,7 @@ import { pickerAvailable } from '../core/AssistantModelSwitchLogic';
 import { EngineSwitchDivider, ModelChangeDivider } from './ModelChangeDivider';
 import { AskOnSideSheetContent, SideSessionPage, SideSessionsSheet } from './SideSessionsViews';
 import { AssistantModelSheet } from './AssistantModelSheet';
-import { isHandoverTaskFeedItem, PinnedProgressView, selectPinnedTopView } from '../core/PinnedProgressModel';
-import { PinnedProgressCard } from './PinnedProgressCard';
+import { isHandoverTaskFeedItem } from '../core/PinnedProgressModel';
 import { MessagePictureBlock } from './MessagePictureBlock';
 import { Disclosure, DisclosureChevron } from './Disclosure';
 import { InlinePasteOffer, resolveInlinePasteOffer } from '../core/ComposerPastePrompt';
@@ -2934,13 +2933,8 @@ export struct Conversation {
     const inputs: TimelineMessage[] = displayMessages.map((message: ChatMessage): TimelineMessage => {
       messages.set(message.id, message); return { id: message.id, role: message.role, at: message.at };
     });
-    const pinnedTopId = !view.viewing_history ? (this.pinnedProgressView()?.id || '') : '';
     const activities: TimelineCard[] = displayFeed.filter((item: Record<string, Object>): boolean => {
       const kind = Wire.text(item, 'kind');
-      if (pinnedTopId && kind === 'view') {
-        const viewId = Wire.text(item, 'ref') || Wire.text(Wire.object(Wire.object(item, 'body'), 'view'), 'id');
-        if (viewId === pinnedTopId) return false;
-      }
       const allowTaskCarryover = kind === 'task' && isHandoverTaskFeedItem(item);
       return (allowTaskCarryover || !['task', 'today'].includes(kind)) &&
         (view.viewing_history || !this.model.feedInBackground(kind, Date.parse(Wire.text(item, 'at'))));
@@ -4069,10 +4063,6 @@ export struct Conversation {
     if (message.role !== 'user' || !typed) return typed;
     const fold = this.userBubbleFold(message, this.messageMaximum(message));
     return !fold.foldable || this.unfoldedBubbles.includes(message.id) ? typed : fold.foldedText;
-  }
-
-  private pinnedProgressView(): PinnedProgressView | null {
-    return selectPinnedTopView(this.feed.views, this.feed.conversationId, this.feed.viewBlocks);
   }
 
   private effectiveReplyUsage(message: ChatMessage): ReplyTokenUsage | null {
@@ -5394,21 +5384,6 @@ export struct Conversation {
           if (this.model.unresolvedWrites.some((record) => record.state === 'unknown' && !record.requiresReceipt))
             Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('checked')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('checked', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('checked')).bindTips(tr('checked')).onClick(() => { const record = this.model.unresolvedWrites.find((item) => item.state === 'unknown' && !item.requiresReceipt); if (record) this.confirmChecked(record.id); })
         }.padding(Tokens.inset)
-      }
-      if (this.model.selected.kind === 'conversation' && !this.viewingHistory && this.pinnedProgressView() !== null) {
-        Column() {
-          PinnedProgressCard({
-            model: this.model,
-            feed: this.feed,
-            active: this.active,
-            maxBodyHeight: Math.round(Math.max(180, this.availableHeight * 0.55)),
-            onLink: (address: string): void => this.onLink(address),
-            onOpenResource: (row: ResourceRow): void => this.onOpenResource(row)
-          })
-        }
-        .width('100%')
-        .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-        .id('chat.pinned.progress.slot')
       }
       Stack({ alignContent: this.handPref.effectiveSide === 'left' ? Alignment.BottomStart : Alignment.BottomEnd }) {
         this.transcriptList()
