@@ -53,6 +53,18 @@ func TestTerminalReclaimProtectsTaskAndAttention(t *testing.T) {
 	}
 }
 
+func TestTerminalReclaimKeepsAgentAwaitingOwnerVerification(t *testing.T) {
+	s, _, task := acceptedForUserCheck(t)
+	if task.Supervision.state(task) != reviewUserCheck || len(task.Agents) == 0 {
+		t.Fatal("fixture must be awaiting owner verification with a linked agent")
+	}
+	agent := task.Agents[0]
+	q := assistantwire.TerminalReclaimQuery{SessionID: agent.SessionID, GraceSeconds: 600}
+	if s.terminalReclaimAllowed(t.Context(), agent.MachineID, q, time.Now().Add(time.Hour)) {
+		t.Fatal("agent awaiting owner verification must stay past the grace period")
+	}
+}
+
 func TestTerminalReclaimAfterOrdinaryArchive(t *testing.T) {
 	ft, row := closeTestService(t, func(s *proto.Session) {
 		s.UpdatedAt = time.Now().Add(-time.Hour)
