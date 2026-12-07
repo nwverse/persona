@@ -566,6 +566,7 @@ func (s *Service) FleetUp(ctx context.Context) {
 	reviewInteractions, complete := s.sessionReviewInteractions(ctx)
 	s.reconcilePhoneAsks(reviewInteractions, func(id string) bool { return complete && s.sessionReviewPossible(id) })
 	s.pubMu.Unlock()
+	s.seedFleetSessionViews(ctx)
 	for _, m := range s.fleetMachines() {
 		s.publishSessions(m.ID)
 	}
