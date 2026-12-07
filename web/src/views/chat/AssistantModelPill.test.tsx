@@ -145,6 +145,13 @@ const strip = () => document.querySelector<HTMLElement>("[data-pick-strip]");
 const sent = (method: string) => calls.filter((c) => c.method === method && c.url.includes("/assistant/conversations/c1/model")).map((c) => c.body ?? null);
 
 describe("a Persona chat's pill on a hub that keeps picks", () => {
+  it("saves an explicit main-chat pick even when it matches the displayed default", async () => {
+    await show(chat({ model: "claude-haiku-5-5", requested_model: "haiku" }));
+    await open();
+    expect(await act(() => panel.props!.onPick({ provider: "claude", model: "opus", effort: "high" }))).toBe(true);
+    expect(sent("PUT")).toEqual([{ launcher: "claude", model: "opus", effort: "high", machine_id: mid() }]);
+  });
+
   it("keeps an Inbox conversation's model and effort when its launcher is absent from the Assistant picker", async () => {
     Object.assign(getState().assistant!, { main: "main", launcher: "agy" });
     const original = fetch;
