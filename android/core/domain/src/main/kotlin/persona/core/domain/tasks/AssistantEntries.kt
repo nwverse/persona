@@ -95,8 +95,17 @@ data class AssistantEntries(
     val parkedCount: Int = parked.size,
 )
 
-/** Only open tasks with an owner question, decision or verification belong in Needs you. */
-private fun Todo.awaitsDecision(): Boolean {
+/** The one-hour interval used by earlier Android clients to escalate supervisor reviews. */
+const val REVIEW_OVERDUE_MS = 60 * 60 * 1000L
+
+/** A supervisor-first delivery hold or an open automatic review belongs to the supervisor at any age. */
+@Suppress("UNUSED_PARAMETER")
+fun Todo.supervisorReviewing(now: Long): Boolean =
+    hold?.unblock == HoldUnblock.Supervisor || (!isDone && supervision?.state == "pending_review")
+
+/** Whether the open task asks the owner to make a decision or verify the result. */
+@Suppress("UNUSED_PARAMETER")
+fun Todo.awaitsDecision(now: Long): Boolean {
     if (isDone) return false
     return openAsk != null || supervision?.state == "needs_user" || supervision?.state == "user_check"
 }
@@ -284,11 +293,8 @@ fun assistantEntries(
         // a failed start carries done_at (the hub ends it), yet it is the user's to retry while its bucket says open
         val waits = if (status == TriageStatus.Failed) bucket == TodoBucket.Open
             else !todo.isDone && (status == TriageStatus.NeedsYou || status == TriageStatus.Interrupted)
-        val decision = todo.awaitsDecision()
+        val decision = todo.awaitsDecision(now)
         val deliveryApproval = todo.hold?.unblock == HoldUnblock.User
-        // An Agent's delivery hold goes to its supervisor first (#13191), as does an automatic review of any age.
-        val reviewing = todo.hold?.unblock == HoldUnblock.Supervisor ||
-            (!todo.isDone && todo.supervision?.state == "pending_review")
         when {
             asks.isNotEmpty() -> asking += NeedsYouEntry.Task(todo, status, asks)
             waits || decision || deliveryApproval -> {
@@ -296,7 +302,7 @@ fun assistantEntries(
                 val dismissed = status != TriageStatus.NeedsYou && decision && todo.decisionDismissed()
                 if (deliveryApproval || !dismissed) deciding += NeedsYouEntry.Task(todo, status, asks) to todo.entryRank(status)
             }
-            reviewing -> {
+            todo.supervisorReviewing(now) -> {
                 val activity = todo.backgroundWork(lookup)
                 val waiting = activity == null && todo.activeAgents.mapNotNull { lookup(it.key) }.any { it.waitsWithoutBackground() || it.waitsInBackground }
                 open += RunningEntry.Task(todo, status, activity, waiting, hasAgentsElsewhere,

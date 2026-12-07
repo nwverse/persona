@@ -92,7 +92,7 @@ class AssistantEntriesDecisionDismissalTest {
 
     @Test fun overdueSupervisorReviewStaysVisibleAfterAnEarlierOwnerDismissal() {
         val pending = dismissed.copy(supervision = dismissed.supervision!!.copy(state = "pending_review",
-            pendingSince = Instant.parse(at).minusSeconds(3_600).toString()))
+            pendingSince = Instant.parse(at).minusMillis(REVIEW_OVERDUE_MS).toString()))
         for (review in listOf(pending, pending.copy(decisionReview = null))) {
             val entries = run(review)
             assertTrue(entries.needsYou.isEmpty())
