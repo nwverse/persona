@@ -61,7 +61,7 @@ func TestLiveHerdrReclaimTail(t *testing.T) {
 	if got := n.closeFinishedRound(ctx, time.Hour, start.Add(time.Minute)); len(got) != 0 {
 		t.Fatalf("closed during grace period: %v", got)
 	}
-	reclaimManagerReplies(t, n, time.Hour)
+	reclaimManagerReplies(t, n, time.Hour, false)
 	if got := n.closeFinishedRound(ctx, time.Hour, start.Add(time.Hour)); len(got) != 0 {
 		t.Fatalf("manager denied reclaim but node closed %v", got)
 	}
