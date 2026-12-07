@@ -33,7 +33,7 @@ struct DemoModeBanner: View {
         .foregroundStyle(.white)
         .padding(.horizontal, Theme.Space.m)
         .padding(.vertical, Theme.Space.xs)
-        .background(Theme.Color.unread, in: Rectangle())
+        .background(Theme.caution, in: Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("demo.banner")
     }
