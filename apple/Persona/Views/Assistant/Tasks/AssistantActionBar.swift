@@ -1156,7 +1156,10 @@ struct AssistantActionBar: View {
             // in plain words; the raw error is the task's details' (#8237)
             return store.startFailureRow(todo)
         case .needsYou:
-            return TaskAsk.waitingLine(store.interactions(todo)) ?? (todo.delivery?.waitsForOwner == true ? one(todo.delivery?.gate) : nil)
+            // what it asks; else, finished work held for the owner, what holds it (the web's gate line); else the generic word
+            let interactions = store.interactions(todo)
+            return TaskAsk.line(interactions) ?? (todo.delivery?.waitsForOwner == true ? one(todo.delivery?.gate) : nil)
+                ?? TaskAsk.waitingLine(interactions)
         case .working, .waiting:
             return activity.isActive ? nil : one(TaskNow(lead: lead, working: status == .working)?.text)
         case .unread, .followUp:

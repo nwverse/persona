@@ -93,6 +93,7 @@ final class NeedsYouTaskRowsUITests: XCTestCase {
         launch("light", conversation: Self.main)
         let held = row(title)
         XCTAssertTrue(held.waitForExistence(timeout: 60), "the held pull request in Needs You:\n\(app.debugDescription)")
+        XCTAssertTrue(held.label.contains("等你批准合并"), "what holds it, on its line: \(held.label)")
         reveal(held)
         held.tap()
         let mark = app.buttons["action-tray.mark-done"]
