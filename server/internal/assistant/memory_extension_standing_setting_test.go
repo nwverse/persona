@@ -17,8 +17,7 @@ import (
 
 // The owner's choice of the memory extension's standing budget (assistant.memory_extension_standing_bytes): 4096 (4 KB, default), 8192 (8 KB), 16384 (16 KB) or 32768 (32 KB, H5), in bytes (memory_assemble.go "Budgets", docs/assistant/health.md "Budgets").
 
-// standingBudget with each choice: the choice when the extension states none; a stated budget up to the larger of
-// the choice and 8192; an unknown choice is the default.
+// standingBudget with each choice: the choice when the extension states none; a stated budget up to the larger of the choice and 8192; an unknown choice is the default.
 func TestMemoryExtensionStandingBudgetChoice(t *testing.T) {
 	for _, c := range []struct {
 		owner, stated, want int
@@ -37,8 +36,7 @@ func TestMemoryExtensionStandingBudgetChoice(t *testing.T) {
 	}
 }
 
-// The assembler takes as many bytes of standing entries as each choice allows, newest (most important) first, never
-// more than the largest tier (32768 after H5) whatever it is told.
+// The assembler takes as many bytes of standing entries as each choice allows, newest (most important) first, never more than the largest tier (32768 after H5) whatever it is told.
 func TestMemoryExtensionStandingChoiceAssembles(t *testing.T) {
 	ext := budgetEntries(memoryExtensionIDPrefix+"qa-", 40, 500) // 20000 bytes
 	for _, c := range []struct {
@@ -84,6 +82,10 @@ func TestMemoryExtensionStandingChoiceUTF8Boundary(t *testing.T) {
 		for i := range 200 {
 			mixed = append(mixed, proto.AssistantEntry{ID: proto.AssistantEntryID(memoryExtensionIDPrefix + "qa-cjk-" + strconv.Itoa(i)), Text: strings.Repeat("原则画像", 10+i%7) + "😀"})
 		}
+		mixedBytes := 0
+		for _, e := range mixed {
+			mixedBytes += len(e.Text)
+		}
 		total := 0
 		for _, e := range assembleEntries(mixed, f, knownGeneral).Entries {
 			if !utf8.ValidString(e.Text) {
@@ -91,8 +93,10 @@ func TestMemoryExtensionStandingChoiceUTF8Boundary(t *testing.T) {
 			}
 			total += len(e.Text)
 		}
-		if total > budget || total < budget-200 {
-			t.Errorf("budget %d: carried %d bytes", budget, total)
+		// The near-full bound only applies when the fixture itself overfills the tier; at 32768 the whole
+		// ~31.9 KB fixture fits and must be carried in full.
+		if total > budget || (mixedBytes > budget && total < budget-200) || (mixedBytes <= budget && total != mixedBytes) {
+			t.Errorf("budget %d: carried %d of %d fixture bytes", budget, total, mixedBytes)
 		}
 	}
 }
@@ -166,8 +170,7 @@ func TestMemoryExtensionStandingChoiceEndToEnd(t *testing.T) {
 	}
 }
 
-// GET/PUT /api/v1/assistant: 4096 by default; 4096, 8192, 16384 and 32768 saved and read back; anything else
-// refused with 400 and nothing saved; a change names its manager.
+// GET/PUT /api/v1/assistant: 4096 by default; 4096, 8192, 16384 and 32768 saved and read back; anything else refused with 400 and nothing saved; a change names its manager.
 func TestMemoryExtensionStandingSettingHTTP(t *testing.T) {
 	s := newServiceOn(t, newFakeHub().withMachine(), &memStore{})
 	get := func() assistantView {
@@ -233,8 +236,7 @@ func TestMemoryExtensionStandingSettingHTTP(t *testing.T) {
 	}
 }
 
-// persona_settings: listed with get and set; set takes 4096, 8192, 16384 or 32768 as a JSON number and refuses
-// anything else; an unchanged value is a no-op; a change shows its card and applies.
+// persona_settings: listed with get and set; set takes 4096, 8192, 16384 or 32768 as a JSON number and refuses anything else; an unchanged value is a no-op; a change shows its card and applies.
 func TestMemoryExtensionStandingSettingTool(t *testing.T) {
 	ctx := context.Background()
 	s := newServiceOn(t, newFakeHub().withMachine(), &memStore{})
