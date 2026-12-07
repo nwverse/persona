@@ -104,15 +104,17 @@ struct ShellView: View {
                         .modifier(ShellPageSlide(shell: shell, index: 2))
                 }
             }
-            .frame(width: g.size.width, height: g.size.height)
+            // The page stands that much shorter to give the bar its room, so the composer and the lists end above it.
+            // Its own height, not a safe-area inset and not padding around it: the page is given a frame of exactly
+            // the strip's size, and padding outside that frame only pushed the whole page down past the screen's foot
+            // — the composer went with it, under the bar (measured 12-07: the bar at 754…840 over a composer at 860).
+            .frame(width: g.size.width,
+                   height: max(0, g.size.height - (barShows ? Theme.Shell.tabBarHeight : 0)),
+                   alignment: .top)
             // The Tab Bar layout's last place (#24480) lies over the strip, which keeps its own state and comes back
             // as it was. An overlay, not another page of the strip: the Agents list is UIKit's, and inside the stack
             // it drew over a later sibling, so the cards took its rows' taps.
             .overlay { if shell.moreShown { MoreTab().transition(.opacity) } }
-            // The page gives the bar its room by standing that much shorter, so the composer and the lists sit above
-            // it. Not a safe-area inset: the page's own box reaches past the screen, so the room it added was off the
-            // screen's foot and the composer went with it (measured: the bar's foot fell 52 pt under an 874 pt screen).
-            .padding(.bottom, barShows ? Theme.Shell.tabBarHeight : 0)
             .overlay(alignment: .top) { if !shell.moreShown { ShellMovingBar(pager: shell.pager) } }
             #if DEBUG
             .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell) }

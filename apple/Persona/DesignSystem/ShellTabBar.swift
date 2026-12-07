@@ -14,9 +14,6 @@ struct ShellTabBar: View {
         case agents, assistant, messages, more
     }
 
-    /// What the home indicator takes at the screen's foot, measured by the bar itself (`BottomSafeArea`): the page it
-    /// stands in reaches past it, so without this room the symbols were cut off by the screen's edge.
-    @State private var homeIndicator: CGFloat = 0
     let items: [Item]
     let chosen: Item
     /// A page under More waits on the user (its count is a needs-you one): a dot on More.
@@ -30,9 +27,9 @@ struct ShellTabBar: View {
             }
         }
         .padding(.horizontal, Theme.Space.l)
+        // The bar's own height and no more: it is drawn on the shell, whose foot already stands clear of the home
+        // indicator, so asking for that room again left the symbols a whole indicator's height too high (12-07).
         .frame(height: Theme.Shell.tabBarHeight)
-        .padding(.bottom, homeIndicator)
-        .background { BottomSafeArea { homeIndicator = $0 } }
         .frame(maxWidth: .infinity)
         .background(alignment: .top) {
             // The page fades in under the bar, so a row scrolled behind it never meets the symbols (it has no bar of
@@ -119,39 +116,5 @@ struct ShellTabBar: View {
         case .messages: "messages"
         case .more: "more"
         }
-    }
-}
-
-/// What the window keeps clear at its foot (the home indicator), as UIKit reports it to a view standing there: the
-/// drawer reads it the same way (`AssistantDrawer.screenBottom`). SwiftUI's own safe area is already spent where the
-/// bar is placed, so the bar asks for it itself.
-private struct BottomSafeArea: UIViewRepresentable {
-    let report: (CGFloat) -> Void
-
-    func makeUIView(context: Context) -> Reader { Reader(report: report) }
-    func updateUIView(_ view: Reader, context: Context) { view.report = report }
-
-    final class Reader: UIView {
-        var report: (CGFloat) -> Void
-
-        init(report: @escaping (CGFloat) -> Void) {
-            self.report = report
-            super.init(frame: .zero)
-            isUserInteractionEnabled = false
-        }
-
-        @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not in a storyboard") }
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            tell()
-        }
-
-        override func safeAreaInsetsDidChange() {
-            super.safeAreaInsetsDidChange()
-            tell()
-        }
-
-        private func tell() { report(window?.safeAreaInsets.bottom ?? 0) }
     }
 }

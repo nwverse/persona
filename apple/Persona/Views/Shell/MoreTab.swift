@@ -235,10 +235,10 @@ private struct MoreCard: View {
             .contentShape(.rect(cornerRadius: Theme.Radius.panel, style: .continuous))
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
+        // A Button is already one element with the button trait: `accessibilityElement(children: .ignore)` over it adds a
+        // second element at the same frame (the card held a button inside a button), and a tap then lands on neither.
         .accessibilityLabel(card.title)
         .accessibilityValue(card.count > 0 ? (card.needs ? StateName.count(.needsYou, card.count) : String(card.count)) : "")
-        .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("more-card-" + card.id)
     }
 }

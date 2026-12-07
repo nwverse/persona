@@ -52,11 +52,14 @@ final class TabBarLayoutTests: XCTestCase {
         let screen = app.frame
         XCTAssertLessThanOrEqual(bar.frame.maxY, screen.maxY - 20,
                                  "the bar runs into the home indicator: bar \(bar.frame), screen \(screen)")
-        let input = app.textViews.firstMatch
-        if input.exists {
-            XCTAssertGreaterThanOrEqual(bar.frame.minY, input.frame.maxY - 1,
-                                        "the bar covers the composer: bar \(bar.frame), composer \(input.frame)")
-        }
+        // The composer by its own id: `app.textViews.firstMatch` found nothing here, so the check it was meant to make
+        // never ran while the bar stood over the composer (12-07).
+        let input = element("shell-composer-field")
+        XCTAssertTrue(input.waitForExistence(timeout: 10), "no composer on the Assistant page:\n\(app.debugDescription)")
+        XCTAssertGreaterThanOrEqual(bar.frame.minY, input.frame.maxY - 1,
+                                    "the bar covers the composer: bar \(bar.frame), composer \(input.frame)")
+        XCTAssertLessThanOrEqual(input.frame.maxY, screen.maxY,
+                                 "the composer is off the screen's foot: composer \(input.frame), screen \(screen)")
         XCTAssertFalse(app.buttons["shell-agents"].firstMatch.exists, "the Assistant | Agents switch is still there")
         for id in ["shell-tab-agents", "shell-tab-assistant", "shell-tab-more"] {
             XCTAssertTrue(element(id).exists, "\(id) is not on the bar:\n\(app.debugDescription)")
@@ -75,12 +78,15 @@ final class TabBarLayoutTests: XCTestCase {
         settle()
         XCTAssertTrue(element("more-page").waitForExistence(timeout: 10), "More did not open:\n\(app.debugDescription)")
         let inbox = element("more-card-inbox")
-        XCTAssertTrue(inbox.exists && inbox.isHittable, "the Inbox card is not there to tap:\n\(app.debugDescription)")
+        XCTAssertTrue(inbox.exists, "the Inbox card is not on the page:\n\(app.debugDescription)")
         shot("more")
 
         // The card's tap lands on its own page, not on a row of the place under More (which once opened an Agent's
         // chat), and the page it opens keeps the bar and comes back with Back.
-        inbox.tap()
+        // A touch at the card's own middle, not `inbox.tap()`: the pages under More are UIKit's navigation stacks,
+        // which lie after More's own host in the window whatever SwiftUI's order says (`ShellPageSlide`), so XCUI
+        // reads the card as not hittable. What has to hold is where a finger lands, which is what this taps.
+        inbox.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         settle()
         XCTAssertTrue(element("inbox.views").waitForExistence(timeout: 10),
                       "the Inbox card did not open the Inbox:\n\(app.debugDescription)")
