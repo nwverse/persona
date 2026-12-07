@@ -458,10 +458,11 @@ func TestCanonicalStartFailedRespectsSupersededSupervisedAndExpiry(t *testing.T)
 // moved the persisted state on to running: the row is in Needs you, counted, with the round's ask saying blocked and
 // the answer kept.
 func TestCanonicalBlockedAnswerWaitsOnTheOwner(t *testing.T) {
+	var noCompletion state.LegacyCompletion
+	var noActivity state.LegacyActivity
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	askedAt := now.Add(-time.Hour)
-	running, err := stateadapt.Restore(stateadapt.Record{Lifecycle: "open", ExecutionState: "running"},
-		state.LegacyCompletion{}, state.LegacyActivity{})
+	running, err := stateadapt.Restore(stateadapt.Record{Lifecycle: "open", ExecutionState: "running"}, noCompletion, noActivity)
 	if err != nil {
 		t.Fatal(err)
 	}
