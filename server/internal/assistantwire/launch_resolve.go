@@ -146,6 +146,14 @@ type ResolvedLaunchWire struct {
 	Notices        []LaunchNoticeWire `json:"notices,omitempty"`
 }
 
+// SwappedLauncher reports whether launch resolution replaced the requested or default launcher with another one.
+func (r ResolvedLaunchWire) SwappedLauncher() bool {
+	return slices.ContainsFunc(r.Notices, func(n LaunchNoticeWire) bool {
+		return n.Kind == LaunchNoticeLauncherSwapped || n.Kind == LaunchNoticeNote ||
+			n.Kind == LaunchNoticePairSwitchedReadonly || n.Kind == LaunchNoticePairSwitchedUnhealthy
+	})
+}
+
 // EffectiveModel returns the resolved canonical model when explicitly chosen or configured,
 // and empty when the launcher/channel runs its own default.
 func (r ResolvedLaunchWire) EffectiveModel() string {
@@ -349,10 +357,11 @@ type LaunchSwapNoteInput struct {
 
 // LaunchFailureContext provides caller context for formatting a launch.Fail into a wire/RPC error.
 type LaunchFailureContext struct {
-	Lang       string `json:"lang,omitempty"`
-	Asked      string `json:"asked,omitempty"`
-	RawModel   string `json:"raw_model,omitempty"`
-	AgentLabel string `json:"agent_label,omitempty"`
+	Lang              string   `json:"lang,omitempty"`
+	Asked             string   `json:"asked,omitempty"`
+	RawModel          string   `json:"raw_model,omitempty"`
+	AgentLabel        string   `json:"agent_label,omitempty"`
+	ReadonlyLaunchers []string `json:"readonly_launchers,omitempty"`
 }
 
 // LaunchPairCatalogInput carries one machine's hydrated (runtime, channel) supply into launchadapt.
@@ -379,6 +388,7 @@ type LaunchFactsSnapshot struct {
 	Machines                  []proto.MachineReadiness  `json:"machines,omitempty"`
 	NotLoggedIn               []LaunchMachineFlagInput  `json:"not_logged_in,omitempty"`
 	Unhealthy                 []LaunchMachineFlagInput  `json:"unhealthy,omitempty"`
+	ReadonlyUnsupported       map[string][]string       `json:"readonly_unsupported,omitempty"`
 	PairCatalogs              []LaunchPairCatalogInput  `json:"pair_catalogs,omitempty"`
 	Preset                    *LaunchPresetInput        `json:"preset,omitempty"`
 	SpaceDefaults             LaunchDefaultsInput       `json:"space_defaults"`

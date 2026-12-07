@@ -51,9 +51,16 @@ extension Interaction {
             default: break
             }
         }
-        if kind == .question, agent == "claude" { return String(localized: "Claude Has a Question") }
+        // Claude Code's own question tool, from a card that names no other agent (#24745): Claude asks, not Persona,
+        // whose questions are its ask_user and its manager's cards (persona_triage, persona_tool_loop, a follow-up).
+        if kind == .question, agent == "claude" || toolName == Self.claudeQuestionTool {
+            return String(localized: "Claude Has a Question")
+        }
         return kind.title
     }
+
+    /// Claude Code's tool for asking the user (`AskUserQuestion`).
+    static let claudeQuestionTool = "AskUserQuestion"
 
     /// The one post-plan mode the card may approve (#3784). Absent, empty, `plan`, and unknown modes keep the legacy choices.
     var recordedPlanThen: String? {
@@ -139,6 +146,25 @@ struct InteractionPreviewCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.m) {
+            if let context = interaction.contextView {
+                Button(action: open) { previewHeader }
+                    .buttonStyle(.plain)
+                QuestionContextEvidence(context: context).id(interaction.uid)
+            } else {
+                previewHeader
+            }
+            quickActions.disabled(interaction.answerDeliveryState?.blocksAnswer == true)
+            if let delivery = interaction.answerDeliveryState {
+                AnswerDeliveryRow(delivery: delivery)
+            }
+        }
+        .modifier(PreviewChrome(on: !inCell))
+        .contentShape(.rect)
+        .gesture(TapGesture().onEnded { _ in open() }, isEnabled: interaction.contextView == nil)
+    }
+
+    private var previewHeader: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
             HStack(spacing: Theme.Space.s) {
                 ThemedIcon(interaction.symbol)
                     .foregroundStyle(StatusPalette.needsYou.dot)
@@ -172,14 +198,8 @@ struct InteractionPreviewCard: View {
                     .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
                     .modifier(UnderTitle())
             }
-            quickActions.disabled(interaction.answerDeliveryState?.blocksAnswer == true)
-            if let delivery = interaction.answerDeliveryState {
-                AnswerDeliveryRow(delivery: delivery)
-            }
         }
-        .modifier(PreviewChrome(on: !inCell))
         .contentShape(.rect)
-        .onTapGesture(perform: open)
     }
 
     /// The Mac: the summary and the command under the title, on its leading edge (after the icon's column), as a list
@@ -946,6 +966,9 @@ struct QuestionForm: View {
                         .font(Theme.Font.heading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if let context = interaction.contextView {
+                    QuestionContextEvidence(context: context).id(interaction.uid)
+                }
                 options(q)
                     .id(page)
                     .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .opacity))
@@ -1364,6 +1387,8 @@ struct PlanForm: View {
 /// A plan whole, from its card's Show Full Text or its header's button: it scrolls here.
 struct PlanTextSheet: View {
     var plan: String
+    /// The bar's title; the plan's own (its first heading) when not given.
+    var title: String? = nil
     var done: () -> Void
 
     var body: some View {
@@ -1372,7 +1397,7 @@ struct PlanTextSheet: View {
                 Markdown(MarkdownMemo.content(plan)).readingContent().markdownTheme(.persona)
                     .markdownTextStyle { ForegroundColor(Theme.primaryText) }.padding()
             }
-            .navigationTitle(PlanText.title(plan))
+            .navigationTitle(title ?? PlanText.title(plan))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { SheetClose { done() } }
         }
@@ -1421,6 +1446,9 @@ struct PermissionForm: View {
             }
             if let diff = PermissionDiff(interaction) {
                 PermissionDiffView(diff: diff, key: interaction.id)
+            } else if interaction.format == "markdown" {
+                // a connector's write the hub marks as Markdown (a GitHub comment, #24196): drawn as it will read, strictly
+                CardMarkdown(text: interaction.permissionSubject ?? "", title: tool)
             } else {
                 CardCode(text: interaction.permissionSubject ?? "", title: tool, id: "permission-command")
             }
@@ -1508,7 +1536,7 @@ struct AgentPermissionForm: View {
             if let diff = PermissionDiff(interaction) {
                 PermissionDiffView(diff: diff, key: interaction.id)
             } else if interaction.format == "markdown" {
-                InteractionMarkdown(text: interaction.permissionSubject ?? "")
+                CardMarkdown(text: interaction.permissionSubject ?? "", title: tool)
             } else {
                 CardCode(text: interaction.permissionSubject ?? "", title: tool, id: "permission-command")
             }
@@ -1661,8 +1689,7 @@ private struct ScreenTerminalFallback: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.m) {
-            TerminalText(text: screen, maxLines: 18)
-                .frame(maxHeight: 220)
+            CardTerminal(screen: screen, title: interaction.sessionTitle ?? String(localized: "Terminal"))
             TerminalKeyBar { keys in Task { await model.resolve(interaction, Resolution(keys: keys)) } }
             HStack {
                 Group {
@@ -2172,26 +2199,6 @@ struct ScreenSteps: View {
     }
 }
 
-struct TerminalText: View {
-    var text: String
-    var maxLines: Int = 40
-
-    var body: some View {
-        let lines = text.components(separatedBy: "\n")
-        let shown = lines.suffix(maxLines).joined(separator: "\n")
-        ScrollView([.vertical, .horizontal]) {
-            Text(shown)
-                .font(Theme.Font.label.monospaced())
-                .foregroundStyle(Theme.terminalText)
-                .textSelection(.enabled)
-                .padding(Theme.Space.m)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .defaultScrollAnchor(.bottomLeading)
-        .background(Theme.terminalBackground, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
-    }
-}
-
 #if DEBUG
 extension Interaction {
     /// A two-question AskUserQuestion (descriptions, a recommended option, a multi-select) for screenshots.
@@ -2227,6 +2234,46 @@ extension Interaction {
             "id": "sample-p", "machine_id": key.machineID, "session_id": key.sessionID, "kind": "permission",
             "tool_name": "Bash", "summary": "xcodebuild test -scheme Weather -destination 'platform=iOS Simulator,name=iPhone 17'",
             "tool_input": ["command": "xcodebuild test -scheme Weather -destination 'platform=iOS Simulator,name=iPhone 17'"],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        return try? JSON.decoder.decode(Interaction.self, from: data)
+    }
+
+    /// An outward write whose text is Markdown (a GitHub comment, #24269): long enough to fold, with a link, a picture
+    /// and an HTML comment the card must not hide, for screenshots.
+    static func sampleMarkdownPermission(_ key: SessionKey) -> Interaction? {
+        let body = [
+            "Decision: a list row shows the picture of the **most recent person other than you**. See [the notes](https://docs.example/rows).",
+            "",
+            "Reasoning: the row should answer \"who is waiting on me here\", which is the last other person who moved.",
+            "",
+            "![chart](https://tracker.example/chart.png)",
+            "",
+            "What changes:",
+            "- the row picks the person from the thread's events",
+            "- the fallback reads the repository owner from the hub's row",
+            "- no new setting",
+            "",
+            "<!-- sent with the comment, invisible once rendered -->",
+            "Open question: should a bot's comment count as a move? We propose it does not.",
+        ].joined(separator: "\n")
+        let summary = "在 GitHub 上评论 example-org/example-repo#12「Rows show a picture」：\n\n\(body)\n\n谁会看到：example-org/example-repo 仓库能看到的所有人（公开仓库是所有人）" // i18n-ignore
+        let payload: [String: Any] = [
+            "id": "sample-md", "machine_id": key.machineID, "session_id": key.sessionID, "kind": "permission",
+            "tool_name": "github_comment", "format": "markdown", "outward_write": true, "summary": summary,
+            "tool_input": ["repo": "example-org/example-repo", "number": 12, "body": body],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        return try? JSON.decoder.decode(Interaction.self, from: data)
+    }
+
+    /// A terminal waiting on something no dialog was read off: forty lines of output, its prompt last, for screenshots.
+    static func sampleRawScreen(_ key: SessionKey) -> Interaction? {
+        let lines = (1...38).map { "[\(String(format: "%02d", $0))] syncing part-\($0) to backup.example:/srv/site … ok" }
+            + ["", "Overwrite /srv/site/index.html on backup.example? [y/N/a] "]
+        let payload: [String: Any] = [
+            "id": "sample-raw", "machine_id": key.machineID, "session_id": key.sessionID, "kind": "screen",
+            "screen": lines.joined(separator: "\n"),
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
         return try? JSON.decoder.decode(Interaction.self, from: data)
@@ -2418,33 +2465,24 @@ struct BUIQuestionForm: View {
                     send(answers)
                 }
             }
-            if interaction.format == "markdown" {
-                ApprovalCard(questions: zip(questions, picks).map { Self.card($0, picks: $1, localOnly: localOnly ? interaction : nil, markdown: true,
-                                                                              custom: actions.writeOther != nil) },
-                             startAt: startAt, answers: kept,
-                             skipLabel: nil,
-                             continueLabel: String(localized: "Next [Interaction Views f82c68]"), sendLabel: isSending ? String(localized: "Sending…") : String(localized: "Submit"),
-                             customPlaceholder: String(localized: "Other answer…"),
-                             sentMessage: isSending ? String(localized: "Sending…") : String(localized: "Sent"),
-                             options: cardOptions,
-                             onSubmit: submit) { qIndex in
-                    if questions.indices.contains(qIndex) {
-                        InteractionMarkdown(text: questions[qIndex].question)
-                    }
+            let markdown = interaction.format == "markdown"
+            ApprovalCard(questions: zip(questions, picks).map { Self.card($0, picks: $1, localOnly: localOnly ? interaction : nil,
+                                                                          markdown: markdown, custom: actions.writeOther != nil) },
+                         startAt: startAt, answers: kept,
+                         skipLabel: !markdown && canSkip ? String(localized: "Skip [Question Card]") : nil,
+                         continueLabel: String(localized: "Next [Interaction Views f82c68]"), sendLabel: isSending ? String(localized: "Sending…") : String(localized: "Submit"),
+                         customPlaceholder: String(localized: "Other answer…"),
+                         sentMessage: isSending ? String(localized: "Sending…") : String(localized: "Sent"),
+                         options: cardOptions,
+                         onSkip: markdown ? nil : skipCard, onSubmit: submit) { qIndex in
+                if markdown, questions.indices.contains(qIndex) {
+                    InteractionMarkdown(text: questions[qIndex].question)
                 }
-                .id(round)
-            } else {
-                ApprovalCard(questions: zip(questions, picks).map { Self.card($0, picks: $1, localOnly: localOnly ? interaction : nil,
-                                                                              custom: actions.writeOther != nil) },
-                             startAt: startAt, answers: kept,
-                             skipLabel: canSkip ? String(localized: "Skip [Question Card]") : nil,
-                             continueLabel: String(localized: "Next [Interaction Views f82c68]"), sendLabel: isSending ? String(localized: "Sending…") : String(localized: "Submit"),
-                             customPlaceholder: String(localized: "Other answer…"),
-                             sentMessage: isSending ? String(localized: "Sending…") : String(localized: "Sent"),
-                             options: cardOptions,
-                             onSkip: skipCard, onSubmit: submit)
-                .id(round)
+                if let context = interaction.contextView {
+                    QuestionContextEvidence(context: context).id(interaction.uid)
+                }
             }
+            .id(round)
         }
     }
 
@@ -2659,7 +2697,7 @@ struct BUIPermissionForm: View {
     /// A script ask's Markdown question, or the command/path with its tool's icon in a code box as before (#10857).
     @ViewBuilder private var subject: some View {
         if interaction.format == "markdown" {
-            InteractionMarkdown(text: interaction.permissionSubject ?? "")
+            CardMarkdown(text: interaction.permissionSubject ?? "", title: interaction.toolDisplayName ?? String(localized: "Tool"))
         } else {
             HStack(alignment: .top, spacing: Theme.Space.s) {
                 ThemedIcon(ToolPresentation.symbol(interaction.toolName ?? "")).foregroundStyle(Theme.accent)

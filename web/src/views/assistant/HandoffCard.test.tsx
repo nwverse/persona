@@ -66,6 +66,19 @@ afterEach(() => {
 const draw = (node: React.ReactNode) => act(() => root.render(node));
 
 describe("the hand-off card", () => {
+  it("distinguishes same-title handoffs and collapses repeated copies of one item", () => {
+    const first = open({ where: "Release operations" });
+    const second = open({ id: "lark:f2:100", where: "CLI support" });
+    box.items = [first, { ...first }, second];
+    box.history = [{ ...second }];
+    draw(<WrapUpChips conversation="m1" />);
+    const chips = [...host.querySelectorAll('[data-testid="wrap-up-chip"]')];
+    expect(chips).toHaveLength(2);
+    expect(chips[0].textContent).toContain("#1 · Release operations");
+    expect(chips[1].textContent).toContain("#2 · CLI support");
+    expect(chips[0].parentElement?.classList.contains("px-1")).toBe(true);
+  });
+
   it("recovers the card and wrap-up chip by id if an older hub omits a folded hand-off", () => {
     const view = (key: string) => <div key={key}><HandoffCard item={feed} /><WrapUpChips conversation="m1" /></div>;
     draw(view("loading"));
@@ -86,8 +99,15 @@ describe("the hand-off card", () => {
   it("shows the summary and an editable reply while the item waits for it, and Send confirms the item's suggestion with the edit", async () => {
     box.items = [open()];
     draw(<HandoffCard item={feed} />);
+    // the shell (card audit P1): what it waits for, the item on a line of its own, the question; the summary in Details
+    expect(host.querySelector("[data-card-head]")?.textContent).toContain("等你确认发回");
+    expect(host.querySelector("[data-card-head]")?.textContent).toContain("示例客户");
+    expect(host.textContent).toContain("把这段发回去？");
+    // who it goes out as stays on the words that go out (P1: "it still says which identity sends")
+    expect(host.querySelector("[data-card-block]")?.textContent).toContain("以你的名义回复「示例客户」");
+    expect(host.textContent).not.toContain("示例客户要报价，已定周五");
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="handoff-card-recap"] button')!.click());
     expect(host.textContent).toContain("示例客户要报价，已定周五");
-    expect(host.textContent).toContain("以你的名义回复「示例客户」");
     const area = host.querySelector("textarea")!;
     expect(area.value).toBe("周五上午给你");
     const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;

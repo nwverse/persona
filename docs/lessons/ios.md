@@ -3495,3 +3495,33 @@ opening animation it is swallowed (4 of 4 failed at one hold time, the same trie
 menu (a row high on the screen opens its menu below it) slides over the menu's items, as any iOS menu does: drag away
 from the menu. To see what a drag did, record it (`simctl io recordVideo` from a marker file the test writes, frames
 with ffmpeg) or export the failing test's screen recording from its `.xcresult`.
+
+## A `TimelineView(.explicit)` starts at its first date, not at now (#18249)
+
+The expired prompt cache line over an Agent's composer was drawn in `TimelineView(.explicit([expiry])) { context in
+if context.date >= expiry { … } }`, and showed right after a reply although the cache had an hour left. The first
+`context.date` an explicit schedule hands its content is the schedule's first date, even one an hour ahead, so the
+comparison was true from the first frame. Comparing the real clock instead (`Date() >= expiry`), or putting
+`Date.distantPast` first in the schedule, drew nothing at first, but in a hosted probe on the iOS 26.0 simulator neither
+was drawn again at the expiry, so the line never came. A `.task(id: expiry)` that sleeps until the expiry and then sets
+state (as the web's timer does) shows it on time, and a later expiry restarts the task; `PersonaTests/PromptCacheNoteTests`
+hosts the note in a window and checks all three. A view that must change at a moment in time: sleep to it in a task
+keyed by that moment, and test the hosted view, since a check of the expiry logic alone passed throughout.
+
+## Room for a bar drawn on the window: the page's own frame, not padding around it (2026-12-07, #24480)
+
+The Tab Bar layout draws the bar on the shell (`ShellView`, an overlay on `AssistantDrawerLayout`) and the pages give it
+room. Two ways to give that room both failed, and the test that was meant to catch it looked for the wrong element:
+
+- `safeAreaInset(edge: .bottom)` on the page added the room inside a box that already reaches past the screen's foot, so
+  the room landed off screen and the composer went with it.
+- `.padding(.bottom, …)` around the page did the same from outside: the strip hands each page a frame of exactly its own
+  size (`.frame(width: g.size.width, height: g.size.height)`), and padding around a fixed frame makes the whole thing
+  taller than the room it is laid out in instead of making the page shorter — the page was pushed down past the screen
+  (measured: bar 754…840, composer at 860, screen 874). Take the room out of that frame's own height.
+- A bar drawn on the shell must not ask for the home indicator again: the shell's foot already stands clear of it, so a
+  `window.safeAreaInsets.bottom` padding inside the bar left its symbols a whole indicator's height too high, with a
+  dead strip under them. That padding belongs only to a bar whose own box reaches past the screen.
+- The UI test held `app.textViews.firstMatch` for the composer, which matched nothing, so its "the bar clears the
+  composer" check never ran while the bar stood over it. Hold a control by its own id (`shell-composer-field`), and
+  assert the geometry (`XCTAssertGreaterThanOrEqual(bar.frame.minY, input.frame.maxY - 1)`), not just that both exist.

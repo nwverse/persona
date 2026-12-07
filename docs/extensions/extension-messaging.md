@@ -27,6 +27,21 @@ The plan and phases are in #2138.
 **Not in this protocol**: settings pages use the existing declarative UI (`ui`'s `extension_page`, pointed to by the source's `settings_ui`); Inbox items stay with connectors (an item carries the conversation's location, see "9");
 assistant tools and knowledge-base archiving stay with connectors / `assistant`.
 
+**The first-party `collab` source**: multi-agent group collaboration (`server/internal/collab`, RFC #18605) is one source
+served by the manager itself instead of an extension program (`server/internal/extmgr/collab_host.go`). It is off by
+default; `PUT /api/v1/settings/collab` with `{"enabled": true}` turns it on, after which `GET /api/v1/messaging` lists it
+and a `messaging` push with `settings_changed` tells the apps. It answers the same routes, schema checks and
+own-device write gate as an extension's source; an extension that declares a source with the id `collab` keeps it.
+Group management (creating a group, its members and runs) lives under `/api/v1/collab/`. Its state is one snapshot in
+the settings table, saved on every change and rolled back in memory when a save fails.
+When the engine issues a turn (only ever for an explicit @), the manager's member executor hands the member a context
+pack built from the group's own log (`server/internal/prompts/agents/collab_turn.md`; never anyone's 1:1 chats) and
+files its one answer under the same turn permit: Persona conversations through `conversation_send`, coding Agents over
+A2A. Personal Agents without structured replies and non-impersonating sends get an owner-forwarded relay draft
+instead. A group budget (hops and tokens over a rolling day, tokens per run, a per-turn time limit) stops a run before
+it overspends. The owner's pause, takeover and end bump the group's epoch and cancel the member's work; an answer that
+still arrives is filed as `returned_after_takeover` and wakes nobody.
+
 ## 2. Manifest
 
 ```json
