@@ -44,8 +44,8 @@ FAKE_GOFMT = ('#!/bin/sh\nprintf "%s|%s\\n" "${PERSONA_HEAVY_SLOT_HELD:-}" "$*" 
 # The package lists of check-fast's two repo-wide guard calls: whole packages, and the named guard and contract tests
 # (-run) of packages whose other tests are slow or need Postgres (#12842).
 GUARD_PACKAGES = "./internal/lazyre ./internal/archguard ./internal/tzguard ./plugins ./internal/i18n ./internal/prompts"
-GUARD_RUN_PACKAGES = ("./internal/hub ./internal/assistant ./internal/update ./cmd/persona-hub ./cmd/persona-manager "
-                      "./cmd/persona-node")
+GUARD_RUN_PACKAGES = ("./internal/hub ./internal/assistant ./internal/assistant/models ./internal/update "
+                      "./cmd/persona-hub ./cmd/persona-manager ./cmd/persona-node")
 
 
 @unittest.skipUnless(shutil.which("timeout") or shutil.which("gtimeout"), "check-fast.sh needs GNU timeout")
