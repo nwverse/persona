@@ -44,7 +44,7 @@
 | [file-archive-preview](#file-archive-preview) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [home-terminal-space](#home-terminal-space) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [withdrawn-messages](#withdrawn-messages) | `P1` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
-| [card-reply-plan-b](#card-reply-plan-b) | `P2` | `feature` | `n/a` | `shipped` | `gap` | `shipped` | `gap` |
+| [card-reply-plan-b](#card-reply-plan-b) | `P2` | `feature` | `n/a` | `shipped` | `shipped` | `shipped` | `gap` |
 | [sent-quote-bar](#sent-quote-bar) | `P2` | `feature` | `n/a` | `shipped` | `shipped` | `shipped` | `gap` |
 | [machine-remove](#machine-remove) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [assistant-conversation-delete](#assistant-conversation-delete) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
@@ -145,7 +145,7 @@
 4. **Client status**:
    - **Server** (`experiment`): Core Tasks contracts, Personal To-dos, and modular task workspace routes are gated behind assistant-scoped `tasks_kernel` (default off) and roster capability flags. Task Workspace returns Core summaries for immediate relatives and offers an opt-in board read for the direction tree.
    - **Web** (`experiment`): Labs toggle `tasks_kernel` (default off) activates `/tasks` (`TasksBasicPage`) and split Personal To-dos views via `tasks_contracts_v1` capability discovery.
-   - **iOS** (`experiment`): `apple/Packages/TasksKernel` (`TasksKernel` and `PersonalTodos`), `apple/project.yml`, `TasksKernelTransport.swift`, `TasksKernelSession.swift`, `TasksKernelPlaceView.swift`, `CoreTasksListView.swift`, `CoreTaskDetailView.swift`, `PersonalTodosView.swift`, `PersonalTodosCalendar.swift` (the to-dos calendar, `TodoCalendarView`, over the module's calendar, #24892), and `TasksKernelLabSection.swift` wire manager-scoped `TasksDiscovery`, assistant-scoped `tasks_kernel` Labs toggle, server-ordered `/api/v1/tasks` cursor/ETag/revision split views, isolated Personal To-dos CRUD/calendar/delegation to Core `TaskAddress`, and smooth fallback to `TodosView` when `tasks_contracts_v1` is absent.
+   - **iOS** (`experiment`): `apple/Packages/TasksKernel` (`TasksKernel` and `PersonalTodos`), `apple/project.yml`, `TasksKernelTransport.swift`, `TasksKernelSession.swift`, `TasksKernelPlaceView.swift`, `CoreTasksListView.swift`, `CoreTaskDetailView.swift`, `PersonalTodosView.swift`, `PersonalTodosCalendar.swift` (the to-dos calendar, `TodoCalendarView`, over the module's calendar, #24892), `TodosSplit.swift` and `PersonalTodosStartingView.swift` (To-dos split into Personal To-dos and Tasks as soon as the Task Kernel is on, Personal To-dos' page while its module is not up, #24893), and `TasksKernelLabSection.swift` wire manager-scoped `TasksDiscovery`, assistant-scoped `tasks_kernel` Labs toggle, server-ordered `/api/v1/tasks` cursor/ETag/revision split views, isolated Personal To-dos CRUD/calendar/delegation to Core `TaskAddress`, and smooth fallback to `TodosView` when `tasks_contracts_v1` is absent.
    - **Android** (`gap`): No Core Tasks `/tasks` view or `tasks_kernel` capability routing; remains on the existing To-dos surface.
    - **Harmony** (`experiment`): `LabsSettings.ts`, `LabsSettingsPage.ets`, `TasksKernel.ts`, `CoreTasksView.ets`, `ClientModel.ets`, and `TodoWorkspacePage.ets` wire the assistant-scoped `tasks_kernel` Labs toggle (default off with `expected_tasks_kernel` optimistic locking), `tasks_contracts_v1` capability discovery, `/api/v1/tasks` cursor/ETag/revision split views, and Personal vs Work To-dos scope filtering (`TodoScopeFilter.ts`), keeping the `/todos` workflow intact when off.
 5. **Exit bar**: All mobile clients support `tasks_kernel` capability discovery and Core Tasks vs Personal To-dos routes matching Server contracts, enabling Stage 2 graduation evaluation.
@@ -577,13 +577,13 @@
 4. **Client status**:
    - **Server** (`n/a`): No change; the hub keeps writing the card's answer with its trailing `<persona-action>` tag.
    - **Web** (`shipped`): `lib/card-reply-place.ts` places each answer against its card; `views/chat/CardReplyNote.tsx` draws the line or the receipt.
-   - **iOS** (`gap`): Draws a card's answer as a user bubble with "From a card".
+   - **iOS** (`shipped`): `CardReplyPlace.swift` places each answer against its card; `CardReplyNote.swift` and `UserBubble` draw the quiet line or one-line receipt.
    - **Android** (`shipped`): `CardReplyNote.kt` places and draws the answer the same way on Glass, Brief and Board.
    - **Harmony** (`gap`): Draws a card's answer as an ordinary user bubble.
 5. **Exit bar**: Every client draws a card's answer as one line under its card or a one-line receipt, keeps outbox states and attachments, and leaves ordinary messages unchanged.
 6. **Evidence**:
-   - Issues: [#24844](https://github.com/nwverse/persona/issues/24844)
-   - Paths: `web/src/lib/card-reply-place.ts`, `web/src/views/chat/CardReplyNote.tsx`, `android/feature/chat/src/main/kotlin/persona/feature/chat/CardReplyNote.kt`, `docs/assistant/assistant-views.md`
+   - Issues: [#24844](https://github.com/nwverse/persona/issues/24844), [#24998](https://github.com/nwverse/persona/issues/24998)
+   - Paths: `web/src/lib/card-reply-place.ts`, `web/src/views/chat/CardReplyNote.tsx`, `apple/Persona/Views/Chat/CardReplyPlace.swift`, `apple/Persona/Views/Chat/CardReplyNote.swift`, `android/feature/chat/src/main/kotlin/persona/feature/chat/CardReplyNote.kt`, `docs/assistant/assistant-views.md`
 
 ### sent-quote-bar
 
