@@ -2,6 +2,8 @@ package assistant
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -71,8 +73,15 @@ func TestTerminalReclaimAfterOrdinaryArchive(t *testing.T) {
 	})
 	q := assistantwire.TerminalReclaimQuery{SessionID: row.SessionID, GraceSeconds: 600}
 	ctx := t.Context()
-	archived, err := ft.s.setAgentArchive(ctx, "mac", row.SessionID, true)
-	if err != nil || archived.ArchiveChangedAt == nil {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/mac/"+row.SessionID+"/archive", nil).WithContext(ctx)
+	req.Header.Set(RoleHeader, roleFull)
+	res := httptest.NewRecorder()
+	ft.s.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("archive failed: %d %s", res.Code, res.Body)
+	}
+	archived, found, err := ft.s.archivedRow(ctx, "mac", row.SessionID)
+	if err != nil || !found || !archived.Archived || archived.ArchiveChangedAt == nil {
 		t.Fatalf("archive did not record its time: %v", err)
 	}
 	if ft.s.terminalReclaimAllowed(ctx, "mac", q, archived.ArchiveChangedAt.Add(time.Minute)) {
