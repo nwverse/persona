@@ -87,12 +87,11 @@ func TestPiRuntimeProvidesModelsWithoutOwningStart(t *testing.T) {
 	withShellLaunchers(t, "pi")
 	launcherCache.Lock()
 	launcherCache.list[0].Agent = piAgent
-	launcherCache.list[0].RuntimeFallback = true
 	launcherCache.Unlock()
 
 	n, _ := runtimeNode(t)
 	runtime := dialRuntime(t, n, map[string]any{
-		"runtime": "pi-4242", "agent": "pi", "name": "pi", "models_launcher": "pi",
+		"runtime": "pi-4242", "agent": "pi", "name": "pi",
 		"caps": map[string]any{"models": true, "model": true, "modes": true},
 	})
 	runtime.answer = func(method string, _ json.RawMessage) (any, error) {
@@ -124,16 +123,15 @@ func TestPiRuntimeProvidesModelsWithoutOwningStart(t *testing.T) {
 	}
 }
 
-func TestPiWebRuntimeServesPiCatalogSeparatelyFromItsStartLauncher(t *testing.T) {
+func TestPiWebRuntimeServesPiCatalogWithoutChangingThePiStartRoute(t *testing.T) {
 	withShellLaunchers(t, "pi")
 	launcherCache.Lock()
 	launcherCache.list[0].Agent = piAgent
-	launcherCache.list[0].RuntimeFallback = true
 	launcherCache.Unlock()
 
 	n, _ := runtimeNode(t)
 	runtime := dialRuntime(t, n, map[string]any{
-		"runtime": "pi-web", "agent": "pi", "name": "Pi Web", "launcher": "pi-web", "models_launcher": "pi",
+		"runtime": "pi-web", "agent": "pi", "name": "Pi Web", "launcher": "pi-web",
 		"caps": map[string]any{"start": true, "models": true, "model": true, "modes": true},
 	})
 	runtime.answer = func(method string, _ json.RawMessage) (any, error) {
@@ -156,6 +154,63 @@ func TestPiWebRuntimeServesPiCatalogSeparatelyFromItsStartLauncher(t *testing.T)
 	}
 	if _, _, _, started := n.runtimeStart(context.Background(), runtimeStartParams{Launcher: "pi"}); started {
 		t.Fatal("the pi catalog launcher took ownership of session.start")
+	}
+}
+
+func TestPiTerminalKeepsShellStartBesidePaseoProviderAndUsesLivePiCatalog(t *testing.T) {
+	withShellLaunchers(t, "pi")
+	launcherCache.Lock()
+	launcherCache.list[0].Agent = piAgent
+	launcherCache.Unlock()
+
+	n, _ := runtimeNode(t)
+	paseo := dialRuntime(t, n, map[string]any{
+		"runtime": "paseo", "agent": "paseo", "name": "Paseo", "launcher": "paseo",
+		"launchers": []map[string]any{{"name": "pi", "agent": "pi", "models": []map[string]any{{"id": "paseo/model"}}}},
+		"caps":      map[string]any{"start": true, "models": true},
+	})
+	livePi := dialRuntime(t, n, map[string]any{
+		"runtime": "pi-4242", "agent": "pi", "name": "pi", "caps": map[string]any{"models": true},
+	})
+	livePi.answer = func(method string, _ json.RawMessage) (any, error) {
+		if method != "launchers.models" {
+			return nil, errors.New("unexpected live Pi call " + method)
+		}
+		return proto.LauncherModels{Agent: "pi", Models: []proto.AgentModel{{ID: "live-pi/model"}}}, nil
+	}
+
+	raw, err := nodeCall(t, n, "launchers.models", map[string]any{"name": "pi", "refresh": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var catalog proto.LauncherModels
+	if err := json.Unmarshal(raw, &catalog); err != nil || catalog.Agent != "pi" || len(catalog.Models) != 1 || catalog.Models[0].ID != "live-pi/model" {
+		t.Fatalf("pi catalog = %s (%v)", raw, err)
+	}
+	if len(livePi.got("launchers.models")) != 1 || len(paseo.got("launchers.models")) != 0 {
+		t.Fatalf("models calls: live pi=%d paseo=%d", len(livePi.got("launchers.models")), len(paseo.got("launchers.models")))
+	}
+	if n.runtimeOf("pi") != nil {
+		t.Fatal("the terminal host's shell start was claimed by Paseo")
+	}
+	if _, _, _, started := n.runtimeStart(context.Background(), runtimeStartParams{Launcher: "pi"}); started {
+		t.Fatal("a pi session.start was routed to a runtime instead of the shell")
+	}
+
+	listing, err := nodeCall(t, n, "launchers.list", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Launchers []proto.Launcher `json:"launchers"`
+	}
+	if err := json.Unmarshal(listing, &result); err != nil {
+		t.Fatal(err)
+	}
+	for _, launcher := range result.Launchers {
+		if launcher.Name == "pi" && launcher.Source == "paseo" {
+			t.Fatalf("Paseo replaced the terminal Pi launcher: %+v", launcher)
+		}
 	}
 }
 

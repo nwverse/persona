@@ -139,8 +139,7 @@ test('a pi process lists its running sessions to the node as one runtime', async
   await n.ready
   assert.equal(n.hello.runtime, 'pi-4242')
   assert.equal(n.hello.agent, 'pi')
-  assert.equal(n.hello.launcher, undefined, 'a terminal pi still does not advertise a session.start launcher')
-  assert.equal(n.hello.models_launcher, 'pi')
+  assert.equal(n.hello.launcher, undefined, 'a terminal pi does not advertise a session.start launcher')
   assert.equal(n.hello.caps.models, true)
   assert.equal(n.hello.caps.model, true)
   assert.equal(n.hello.caps.modes, true)
@@ -162,7 +161,8 @@ test('lists live pi models and changes a session model and thinking effort', asy
   const current = { provider: 'anthropic', id: 'sonnet-old', name: 'Sonnet Old', reasoning: true, thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high' } }
   const next = { provider: 'anthropic', id: 'sonnet-new', name: 'Sonnet New', reasoning: true,
     thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: null, minimal: 'minimal', off: null } }
-  const a = piSession('s-models', '/w/app', [], 'rpc', { model: current, models: [current, next], thinkingLevel: 'medium' })
+  const plain = { provider: 'test', id: 'plain', name: 'Plain', reasoning: false }
+  const a = piSession('s-models', '/w/app', [], 'rpc', { model: current, models: [current, next, plain], thinkingLevel: 'medium' })
   host.register(a.pi)
   await a.fire('session_start')
   await n.ready
@@ -171,9 +171,10 @@ test('lists live pi models and changes a session model and thinking effort', asy
   assert.deepEqual(catalog.models, [
     { id: 'anthropic/sonnet-old', name: 'Sonnet Old', default: true, efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
     { id: 'anthropic/sonnet-new', name: 'Sonnet New', default: false, efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'test/plain', name: 'Plain', default: false },
   ])
 
-  await n.peer.call('session.modes', { session_id: 's-models', model: 'anthropic/sonnet-new', effort: 'high' })
+  await n.peer.call('session.modes', { session_id: 's-models', model: 'anthropic/sonnet-new', effort: 'high', permission_mode: '' })
   assert.deepEqual(a.registry.findCalls, [['anthropic', 'sonnet-new']])
   assert.deepEqual(a.pi.modelCalls, [next])
   assert.deepEqual(a.pi.thinkingCalls, ['high'])
@@ -190,6 +191,11 @@ test('lists live pi models and changes a session model and thinking effort', asy
   a.ctx.thinkingLevel = 'medium'
   await a.fire('thinking_level_select')
   await until('native thinking selection listed', () => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === 's-models')?.effort === 'medium')
+  await n.peer.call('session.modes', { session_id: 's-models', model: 'test/plain', permission_mode: '' })
+  await until('non-reasoning model listed', () => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === 's-models')?.model === 'plain')
+  const plainRow = n.last('runtime.sessions').sessions.find((session) => session.session_id === 's-models')
+  assert.equal(Object.hasOwn(plainRow, 'effort'), false)
+  assert.equal(Object.hasOwn(plainRow, 'efforts'), false)
   await a.fire('session_shutdown')
   const empty = await n.peer.call('launchers.models', { launcher: 'pi' })
   assert.deepEqual(empty.models, [])
@@ -204,7 +210,6 @@ test('a live pi-web runtime declares its pi catalog separately from its Assistan
   assert.equal(n.hello.runtime, 'pi-web')
   assert.equal(n.hello.caps.start, true)
   assert.equal(n.hello.launcher, undefined)
-  assert.equal(n.hello.models_launcher, 'pi')
   const catalog = await n.peer.call('launchers.models', { launcher: 'pi' })
   assert.deepEqual(catalog.models, [{ id: 'test/model-x', name: 'Model X', default: true }])
 })
@@ -217,7 +222,6 @@ test('pi-web keeps its default-only model catalog', async (t) => {
   await n.ready
   assert.equal(n.hello.runtime, 'pi-files')
   assert.equal(n.hello.launcher, 'pi-web')
-  assert.equal(n.hello.models_launcher, undefined, 'the disk companion has no live model context')
   assert.equal(n.hello.caps.models ?? false, false)
   assert.equal(n.hello.caps.model ?? false, false)
   assert.equal(n.hello.caps.modes ?? false, false)
@@ -235,6 +239,27 @@ test('rejects an unsupported effort before changing the model or thinking level'
     (error) => error.code === 'bad_request' && error.message.includes('Nothing was changed'))
   assert.deepEqual(a.pi.modelCalls, [])
   assert.deepEqual(a.pi.thinkingCalls, [])
+})
+
+test('a supplied provider is matched exactly and setModel false leaves the session unchanged', async (t) => {
+  const { n, host } = await setup(t)
+  const original = { provider: 'known', id: 'shared', name: 'Known Shared', reasoning: true, thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high' } }
+  const alternate = { provider: 'known', id: 'other', name: 'Known Other', reasoning: false }
+  const a = piSession('s-provider-exact', '/w/app', [], 'rpc', { model: original, models: [original, alternate], thinkingLevel: 'medium' })
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  await assert.rejects(n.peer.call('session.modes', { session_id: 's-provider-exact', model: 'unknown/shared', permission_mode: '' }),
+    (error) => error.code === 'bad_request' && error.message.includes('Nothing was changed'))
+  assert.equal(a.ctx.model, original)
+  assert.equal(a.ctx.thinkingLevel, 'medium')
+  assert.deepEqual(a.pi.modelCalls, [])
+
+  a.pi.setModelResult = false
+  await assert.rejects(n.peer.call('session.modes', { session_id: 's-provider-exact', model: 'known/other', permission_mode: '' }),
+    (error) => error.code === 'bad_request' && error.message.includes('Nothing was changed'))
+  assert.equal(a.ctx.model, original)
+  assert.equal(a.ctx.thinkingLevel, 'medium')
 })
 
 test('pi-web Assistant modes retain only default and bypassPermissions', async (t) => {
@@ -265,6 +290,11 @@ test('session mode changes reject running sessions and plan permission mode', as
     (error) => error.code === 'busy' && error.data?.delivered === 'none' && error.message.includes('Nothing was changed'))
   assert.deepEqual(a.pi.thinkingCalls, [])
   await a.fire('agent_settled')
+  host.live.get('s-busy-model').asking = { answer() {}, withdraw() {} }
+  await assert.rejects(n.peer.call('session.modes', { session_id: 's-busy-model', effort: 'high', permission_mode: '' }),
+    (error) => error.code === 'busy' && error.data?.delivered === 'none' && error.message.includes('Nothing was changed'))
+  assert.deepEqual(a.pi.thinkingCalls, [])
+  host.live.get('s-busy-model').asking = undefined
   await assert.rejects(n.peer.call('session.modes', { session_id: 's-busy-model', permission_mode: 'plan' }),
     (error) => error.code === 'unsupported' && error.message.includes('Nothing was changed'))
 })

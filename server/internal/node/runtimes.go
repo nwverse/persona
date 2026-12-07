@@ -67,10 +67,8 @@ type runtimeHello struct {
 	CompanionSource  string `json:"companion_source,omitempty"`
 	CompanionHash    string `json:"companion_hash,omitempty"`
 	CompanionVersion string `json:"companion_version,omitempty"`
-	// Launcher is offered in the new-session form when caps.start is set; with models only it names the runtime's model catalog.
+	// Launcher, when set, is offered in the new-session form; session.start with it goes to this runtime.
 	Launcher string `json:"launcher,omitempty"`
-	// ModelsLauncher names a live catalog the runtime serves independently from the launcher used by session.start.
-	ModelsLauncher string `json:"models_launcher,omitempty"`
 	// LauncherModel is what the form shows next to the launcher (e.g. the runtime's default model).
 	LauncherModel string `json:"launcher_model,omitempty"`
 	// Launchers are more entries for the form, each with the agent it starts and its models: a runtime running
@@ -247,10 +245,10 @@ type runtimeConn struct {
 	// and completion of the runtime.hello reply write (rpc.AfterReply), ensuring runtime.hub events
 	// never precede the hello reply on the wire even across duplicate or concurrent hellos.
 	hubHolders       int
-	hubNotifying     bool     // true while this connection's drainHubNotifications goroutine is active
-	hubStateInit     bool     // true once hello reply or a runtime.hub push recorded hubLastConnected/hubLastEpoch
-	hubLastConnected bool     // last connected state delivered to this runtime (hello reply or runtime.hub)
-	hubLastEpoch     uint64   // RuntimeHost.hubEpoch of that last delivered state
+	hubNotifying     bool   // true while this connection's drainHubNotifications goroutine is active
+	hubStateInit     bool   // true once hello reply or a runtime.hub push recorded hubLastConnected/hubLastEpoch
+	hubLastConnected bool   // last connected state delivered to this runtime (hello reply or runtime.hub)
+	hubLastEpoch     uint64 // RuntimeHost.hubEpoch of that last delivered state
 	hubTargetSeq     uint64   // highest RuntimeHost.hubSeq applied to this connection
 	hubTargetEpoch   uint64   // RuntimeHost.hubEpoch of hubTargetSeq
 	hubTargetConn    bool     // RuntimeHost connected state of hubTargetSeq

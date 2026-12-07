@@ -145,7 +145,6 @@ export function createPiHost(deps, options = {}) {
       // pi keeps its own model: the display label is not a model argument, so no model/effort is sent.
       launchers: [{ name: 'pi-web', agent, model: agent, models: [{ id: 'default', name: agent, default: true }], permission_modes: ['default', 'bypassPermissions'] }],
     } : {}),
-    ...(agent === 'pi' && !listDisk ? { modelsLauncher: 'pi' } : {}),
     modelSwitch: agent === 'pi' && !listDisk,
     socketPath: options.socketPath,
     answerFirst: options.answerFirst ?? 'auto',
@@ -235,11 +234,12 @@ export function createPiHost(deps, options = {}) {
     const ctx = s.ctx
     const assistant = assistantState(ctx.sessionManager)
     const permissionMode = params.permission_mode
-    if (permissionMode !== undefined && permissionMode !== 'default' && !(permissionMode === 'bypassPermissions' && assistant)) {
+    const hasPermissionChange = permissionMode !== undefined && permissionMode !== ''
+    if (hasPermissionChange && permissionMode !== 'default' && !(permissionMode === 'bypassPermissions' && assistant)) {
       throw new RpcError(`pi does not support permission mode ${String(permissionMode)} here. Nothing was changed.`, 'unsupported')
     }
     if (s.running || s.asking) throw new RpcError('This pi session is busy. Nothing was changed.', 'busy', { delivered: 'none' })
-    if (permissionMode !== undefined && assistant && typeof ctx.sessionManager.appendCustomEntry !== 'function') {
+    if (hasPermissionChange && assistant && typeof ctx.sessionManager.appendCustomEntry !== 'function') {
       throw new RpcError('This pi version cannot update Assistant permissions. Nothing was changed.', 'unsupported')
     }
 
@@ -252,7 +252,12 @@ export function createPiHost(deps, options = {}) {
       if (provider && bareID) {
         try { selectedModel = ctx.modelRegistry?.find?.(provider, bareID) } catch {}
       }
-      if (!selectedModel) selectedModel = availableModels(ctx).find(({ model }) => model.id === bareID)?.model
+      if (!selectedModel) {
+        const candidates = availableModels(ctx)
+        selectedModel = provider
+          ? candidates.find(({ model }) => model.provider === provider && model.id === bareID)?.model
+          : candidates.find(({ model }) => model.id === bareID)?.model
+      }
       if (!selectedModel) throw new RpcError(`pi does not offer model ${params.model}. Nothing was changed.`, 'bad_request')
     }
 
@@ -285,7 +290,7 @@ export function createPiHost(deps, options = {}) {
         await s.pi.setThinkingLevel(effort)
         if (s.pi.getThinkingLevel() !== effort) throw new RpcError('pi did not apply the thinking effort. Nothing was changed.', 'bad_request')
       }
-      if (permissionMode !== undefined && assistant) {
+      if (hasPermissionChange && assistant) {
         recordAssistant(ctx.sessionManager, { assistant: true, permission_mode: permissionMode }, assistant)
       }
     } catch (error) {

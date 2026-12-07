@@ -2523,10 +2523,10 @@ func (b *runtimeRegistry) launcherOwners() map[string]*runtimeConn {
 	return owners
 }
 
-// modelCatalogLauncher is a runtime that serves a catalog without necessarily owning session.start: either a
-// models-only runtime advertising its launcher, or a start-capable runtime with an independent models_launcher.
-func (b *runtimeRegistry) modelCatalogLauncher(name string) *runtimeConn {
-	if b == nil || name == "" {
+// piModelCatalog is the live Pi runtime that can answer for the `pi` launcher models query. Its agent/caps are enough
+// to supply the directory; only launcherOwners (which requires caps.start) can claim session.start.
+func (b *runtimeRegistry) piModelCatalog() *runtimeConn {
+	if b == nil {
 		return nil
 	}
 	b.mu.Lock()
@@ -2538,15 +2538,10 @@ func (b *runtimeRegistry) modelCatalogLauncher(name string) *runtimeConn {
 	sort.Slice(conns, func(i, j int) bool { return conns[i].serial < conns[j].serial })
 	for _, h := range conns {
 		h.mu.Lock()
-		runtime, available := h.hello.Runtime, h.ready && h.hello.Caps.Models
-		modelLauncher := h.hello.ModelsLauncher
-		start := h.hello.Caps.Start
+		agent, available := h.hello.Agent, h.ready && h.hello.Caps.Models
+		runtime := h.hello.Runtime
 		h.mu.Unlock()
-		if !available || b.hostOff != nil && b.hostOff(runtime) {
-			continue
-		}
-		_, startLauncher := h.launcherNamed(name)
-		if modelLauncher == name || !start && startLauncher {
+		if available && agent == piAgent && (b.hostOff == nil || !b.hostOff(runtime)) {
 			return h
 		}
 	}

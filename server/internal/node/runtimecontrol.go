@@ -154,20 +154,19 @@ func (n *Node) runtimeLauncherModels(name string) (proto.LauncherModels, bool) {
 	return launcherModelsOf(n.modelCatalogRuntime(name), name)
 }
 
-// modelCatalogRuntime is a runtime that can answer for launcher's models. A models-only runtime may supply the catalog of a
-// discovered shell fallback without taking ownership of session.start; a start-capable runtime can name an independent
-// catalog with models_launcher.
+// modelCatalogRuntime is the runtime that can answer for a live pi model catalog. It is deliberately separate from
+// runtimeOf: a terminal pi runtime supplies models but never owns the shell's session.start route.
 func (n *Node) modelCatalogRuntime(name string) *runtimeConn {
 	if h := n.runtimeOf(name); h != nil {
 		return h
 	}
-	if shellLauncherNames()[name] {
+	if name != piAgent {
 		return nil
 	}
 	if _, managed := n.managedLauncher(name); managed {
 		return nil
 	}
-	return n.runtimes.modelCatalogLauncher(name)
+	return n.runtimes.piModelCatalog()
 }
 
 // agyRuntimeModels is the Antigravity companion's advertised catalog for settings.
