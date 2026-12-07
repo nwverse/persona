@@ -1213,3 +1213,33 @@ export function shortenedFileLinkLabel(
   const suffix = splitFilePathSuffix(trimmed).suffix || splitFilePathSuffix(node.url).suffix;
   return shortened + suffix;
 }
+
+/** Host (plus non-default port) for http/https links, else raw destination (#24195). */
+export function outwardPlace(href: string | undefined): string {
+  if (!href) return '';
+  const raw = href.trim();
+  if (!raw) return '';
+  const match = /^(https?):\/\/([^/?#]+)/i.exec(raw);
+  if (!match) return raw;
+  const authority = match[2];
+  const atIdx = authority.lastIndexOf('@');
+  return atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+}
+
+/** Returns ` (host)` suffix for outward Markdown links unless visible label already names it. */
+export function outwardLinkHostSuffix(label: string, href: string | undefined): string {
+  if (!href) return '';
+  const place = outwardPlace(href);
+  if (!place) return '';
+  const cleanLabel = (label || '').trim();
+  if (cleanLabel === href.trim() || cleanLabel === place) return '';
+  return ` (${place})`;
+}
+
+/** Label for an outward Markdown image that must never be fetched automatically (#24195). */
+export function outwardImageLabel(baseText: string, alt: string, href: string | undefined): string {
+  const host = outwardPlace(href);
+  const head = baseText.replace('{host}', host);
+  const cleanAlt = (alt || '').trim();
+  return cleanAlt ? `${head} · ${cleanAlt}` : head;
+}
