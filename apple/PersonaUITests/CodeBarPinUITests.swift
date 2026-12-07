@@ -60,9 +60,9 @@ final class CodeBarPinUITests: XCTestCase {
                               "\(scheme): the bar did not leave with the block's bottom edge (code \(code.frame), bar \(gone), header \(header))")
             XCTAssertGreaterThan(gone.maxY, header, "\(scheme): the bar left before the block's bottom edge (bar \(gone))")
 
-            // The short block, at rest: its bar on its own top.
+            // The short block, at rest: its bar on its own top. Back past the whole long block: more drags.
             let short = text("pip install -r requirements.txt")
-            drag(short, to: window.midY) { $0.midY }
+            drag(short, to: window.midY, steps: 20) { $0.midY }
             save("short-\(scheme)")
             app.terminate()
         }
@@ -95,11 +95,13 @@ final class CodeBarPinUITests: XCTestCase {
     }
 
     /// Drags the chat until `edge` of `element` is at `y`, a few steps at most, each held so the list does not glide on.
-    @MainActor private func drag(_ element: XCUIElement, to y: CGFloat, edge: (CGRect) -> CGFloat) {
+    /// The answer is drawn in lazy parts: an element of a part far off screen is not there yet, its frame empty, and
+    /// the drags go on toward older lines until it is.
+    @MainActor private func drag(_ element: XCUIElement, to y: CGFloat, steps: Int = 8, edge: (CGRect) -> CGFloat) {
         let window = app.windows.firstMatch
         let height = window.frame.height
-        for _ in 0..<8 {
-            let off = edge(element.frame) - y
+        for _ in 0..<steps {
+            let off = element.exists && !element.frame.isEmpty ? edge(element.frame) - y : -height
             if abs(off) < 6 { break }
             let step = max(-height * 0.4, min(height * 0.4, off))
             let from = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: step > 0 ? 0.7 : 0.3))
