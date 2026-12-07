@@ -1135,6 +1135,57 @@ One App for iPhone and iPad (`TARGETED_DEVICE_FAMILY` 1,2). Previously only 1, g
   switching between Lark chats shows the new chat's own messages and draft on the right, switching back preserves the draft). XCUITest's own landscape screenshots are rotated;
   inspect landscape by holding with `TEST_RUNNER_PERSONA_HOLD=<seconds>` and capturing with `simctl io screenshot`.
 
+## Tab Bar layout (#24480)
+
+The iPhone's places lie along the foot: **Agents**, **Assistant**, the pages the owner pinned there (at most two) and
+**More** (the owner's order, 2026-12-06). Settings › Appearance › Sidebar offers it beside Merged and Separate, and
+with nothing picked it is what a phone gets (`NavigationLayout.effective`); regular width (the iPad, the open Duo) is
+Merged as before, and the folded Duo keeps the side rail it was given (#4231).
+
+- **The bar** (`ShellTabBar`, `apple/Persona/DesignSystem/ShellTabBar.swift`): symbols only, flat along the foot with
+  no capsule and no box around the chosen one (the owner, 2026-12-06: a box around it looked odd, and the places should simply lie
+  along the foot). The chosen place is in the text
+  color and the others in the quiet one; chosen Assistant shows the persona's face, as the Duo's bar does. A page's
+  count rests at its symbol's corner (`TabBarCount`), and More carries a dot while something under it waits on the
+  owner. It is a bar of fixed items (`DESIGN_SYSTEM.md` 6.2): the default text size at every size, each name shown
+  large on a long press, one container VoiceOver reads as a tab bar. The page fades out under it, so a row scrolled
+  behind never meets the symbols.
+- **Its room**: the bar is drawn on the shell, whose foot is the screen's, and the strip's pages stand `tabBarHeight`
+  shorter so the composer, the lists and More's search end above it. The room comes out of the frame the strip gives
+  each page, not from padding or a safe-area inset around it, and the bar does not ask for the home indicator a second
+  time (`docs/lessons/ios.md` "Room for a bar drawn on the window").
+- **Where it shows**: each place's own root only, and never while the keyboard is up, so the composer keeps its room.
+  A page pushed over a place (an Agent's chat, an Inbox item) has its own way back and no bar. A card of More opens
+  inside More's own stack and keeps the bar, except **Health**, whose home is not a route of its own but the Assistant
+  page's (`AssistantView.healthPage`): More steps aside and Health is pushed over that page, with its Back and no bar. Tapping a place switches
+  to it; the places do not page sideways (a system tab bar does not, and the drawer keeps the rightward drag).
+- **The top bars** lose the Assistant | Agents switch: the conversation keeps the drawer row (the face opens the
+  drawer, the name holds its menu, New Chat on the right, `AssistantTopBar.drawerRow`), and the Agents page keeps the
+  drawer button with its options menu and New Session.
+- **More** (`MoreTab`, `MorePage`): every page of the owner's navigation as two columns of cards, in their saved order
+  (`SidebarNavigationCatalog`), each its name over its page's symbol in the web's sidebar color
+  (`DESIGN_SYSTEM.md` "Sidebar icon colors"); a page this app does not have is passed over, and the pages put away on
+  the web come last under **Put Away**, so none is lost on the phone. Search sits over the bar and Settings at the top
+  right. It keeps a stack of its own: a page opened from the cards comes back with Back, and choosing More again while
+  one is open goes back to the cards.
+- **The drawer** in this layout (the owner picked it on 2026-12-06 from two drafts): the bar's own places over the
+  chats, in the bar's order and from the bar's own list (`ShellTabBar.Item.places`), so the two never drift; the place
+  in front is shaded. No Main Chat row — Assistant is the way back to that conversation — and no pages, which are
+  More's cards; the drawer is the assistant's chats. **All** sits at the trailing end of their heading
+  (`sidebar-all-chats`, the same full list as the row it replaces) instead of in a row under them. The bar is not
+  drawn while the drawer is out, since the drawer is the navigation then, but the page keeps the bar's room
+  throughout, so nothing moves under the drawer as it slides (`ShellView.barRoom`).
+- **The first screen says where the navigation went** (`TabBarNotice`): one notice over the composer with **Switch
+  Back**, for the phones that never picked a layout, since the places moved under them (`PRINCIPLES.md`, principle 3).
+  Its ✕, and switching back, put it away on that device for good; a phone whose owner picked a layout keeps it and is
+  never told. Switching back leaves the phone on Separate and offers Undo in a toast. The choice is the device's
+  (`app.navigation`), so no other device changes.
+- The pages pinned to the bar are the owner's, kept on the hub (`navigation`'s `tabs`,
+  `docs/protocol/protocol.md` "Navigation", #24479); pinning them is #24480's own change.
+- Tests: `PersonaUITests/TabBarLayoutTests` (the order, each place opening, a page from More keeping the bar, the
+  notice switching back), `PersonaTests/SidebarLayoutRoutingTests` (which layout a width and a pick give).
+  DEBUG: `-app.navigation tabs` launches in it, `-shell.tabs.noticeSeen NO` brings the notice back.
+
 ## Sidebar layout (#6332)
 
 Settings › Appearance › Sidebar chooses how the app lays out Persona and the Agents (`NavigationLayout`, this device's
@@ -2522,8 +2573,10 @@ built in stages behind the hub's `todo_view`; this section grows with it.
   merged into another: `TodosV1.forget`) loses its own, since the app's stored pick, written only when the owner picks
   a hub, can still name that group at the next launch. The gate turns on at the first hello that lists `todo_view`, also in the
   middle of a run: holding that change while To-dos is on screen, so a visible page never swaps, is the page's job
-  (`TodosPlacePage`, below); the gate stays a plain value. It is off in every Release build until the switch-on
-  (`TodosV1.released`), and on the iPhone and iPad only (`TodosV1.platform`): visionOS keeps today's To-dos. The data
+  (`TodosPlacePage`, below); the gate stays a plain value. It stays off in Release builds (`TodosV1.released = false`):
+  iOS intentionally skips graduating the transitional `todos_v2` / `todo_view` surface and moves directly to
+  `tasks-kernel` (Core Tasks `/tasks` + Personal To-dos `/todos`, #19908). On DEBUG/non-Release builds it remains
+  iPhone and iPad only (`TodosV1.platform`): visionOS keeps today's To-dos. The data
   and model files under `apple/Persona/Features/Todos/` compile on every platform, since `TodoStore` (shared with
   visionOS) names them; the V1 views are iOS only (`List/`). The socket reads the hub's `todo_send_state` marker
   ("Send receipts", below).
