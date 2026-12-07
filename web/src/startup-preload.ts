@@ -780,12 +780,16 @@ export function placeholderLocalNames(code: string): string {
     ts.forEachChild(node, visit);
   };
   visit(source);
-  let out = code;
-  for (let i = replacements.length - 1; i >= 0; i--) {
-    const r = replacements[i];
-    out = out.slice(0, r.start) + LOCAL_NAME_PLACEHOLDER + out.slice(r.end);
+  // One forward pass (the visit finds them in source order): splicing the whole file once per name took minutes on
+  // one large chunk (#24981).
+  const parts: string[] = [];
+  let at = 0;
+  for (const r of replacements) {
+    parts.push(code.slice(at, r.start), LOCAL_NAME_PLACEHOLDER);
+    at = r.end;
   }
-  return out;
+  parts.push(code.slice(at));
+  return parts.join("");
 }
 
 /** The hashes in the build's file names (`names`); a name without one (sw.js, index.html) has none. */
@@ -934,7 +938,23 @@ export function firstScreenOverBudget(bytes: [string, number][], budget = FIRST_
 // copy live strictly in intent-loaded AssistantPlanCard/PlanEdit and lazy assistant-tasks locales), while lazy chunk
 // updates shifted shared chunk hashes imported by idle chunks, measuring 46,415 B (normal) and 46,565 B (core-only);
 // 31 B of room on top of the measured 46,565 B.
-export const IDLE_TIER_BUDGET = 46_596;
+// And +426 B of Windows-hosted minify/gzip drift (#24868): at the identical source a51c291197 with Node v24.22.3 and
+// the same 4,720 transformed modules, the Linux build measures 46,463 B (133 B room, rc 0) and the ubuntu full-CI
+// build at the pre-#24853 commit 4bffca94ab measured 46,508 B, while the windows-latest desktop release run 47728108382
+// measures 46,991 B and fails the old 46,596 ceiling; 742 of 804 shared chunk base names carry different content
+// hashes across the two platforms, so the excess is platform output drift, not idle-tier growth (#24853's CardReplyNote
+// lives in the first-screen/intent chat closure and the Linux idle count did not rise). Raise to the measured Windows
+// maximum plus the standard 31 B room: 46,991 + 31 = 47,022.
+// And +43 B of recurring Windows chunk-hash gzip drift (#25001): between the
+// #24873 merge (583c20f) and the v0.11.0-beta.1 source fef5ada the idle closure
+// sources (Palette, the extensions ViewBody/ViewSections/ExtensionChart,
+// ImageViewer/ImageEditor, this file, vite.config, lazy-page) had zero commits
+// and no new idle sites, yet the windows-latest beta.1 run 47753890678 measures
+// 47,034 B and fails 47,022 by 12 B as shared chunk hashes shifted across the
+// ~37 intervening main commits. Raise to the measured Windows maximum plus the
+// standard 31 B room: 47,034 + 31 = 47,065. The repeated same-day Windows-only
+// trips are tracked for a platform-aware budget in #25001.
+export const IDLE_TIER_BUDGET = 47_065;
 
 const gzip = promisify(gzipCompress);
 

@@ -25,6 +25,11 @@ interface AssistantManagement {
     // Where the assistant runs (Settings › Assistant). Defaults keep transports and fakes written before the page compiling.
     suspend fun config(): AssistantConfig = throw UnsupportedOperationException("Assistant settings unavailable")
     suspend fun updateConfig(update: AssistantConfigUpdate): AssistantConfig = throw UnsupportedOperationException("Assistant settings unavailable")
+    /** `GET /api/v1/assistant/settings/model-led-bundle`: recommended companion settings & bound dirs; null on 404. */
+    suspend fun modelLedBundlePreview(): ModelLedBundlePreview? = null
+    /** `POST /api/v1/assistant/settings/model-led-bundle`: switches to model_led and applies selected companion settings/trust dirs. */
+    suspend fun applyModelLedBundle(request: ModelLedBundleApplyRequest): ModelLedBundleApplyResult =
+        throw UnsupportedOperationException("Model-led enablement bundle unavailable")
     /** The launchers a machine offers (GET /api/v1/machines/{id}/launchers). */
     suspend fun launchers(machineId: String): List<AgentLauncher> = throw UnsupportedOperationException("Assistant settings unavailable")
     /** Only launchers the hub accepts for a Persona conversation; New Agent keeps using [launchers]. */
@@ -82,6 +87,13 @@ interface AssistantManagement {
     suspend fun archiveConversation(session: SessionKey): Unit = throw UnsupportedOperationException("Archive unavailable")
     /** Brings an archived conversation back into the list (POST /api/v1/assistant/conversations/{id}/unarchive). */
     suspend fun unarchiveConversation(session: SessionKey): Unit = throw UnsupportedOperationException("Unarchive unavailable")
+    /**
+     * Permanently deletes a non-main assistant conversation (`DELETE /api/v1/assistant/conversations/{id}` with
+     * `{"machine_id"}`, hub feature `assistant_conversation_delete`). Idempotent on `conversation_deleted`; refuses
+     * protected or busy conversations with [AssistantRefused].
+     */
+    suspend fun deleteConversation(session: SessionKey): Unit =
+        throw UnsupportedOperationException("Delete conversation unavailable")
     /** Replaces a conversation's user-defined labels in one write; an empty list clears them. */
     suspend fun setConversationTags(session: SessionKey, tags: List<String>): Unit =
         throw UnsupportedOperationException("Conversation tags unavailable")

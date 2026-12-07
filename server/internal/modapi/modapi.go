@@ -138,6 +138,8 @@ type Host interface {
 	OwnerUtterances() OwnerUtterancePort
 	// SecondOpinion serves plan and decision second opinions (second_opinion.go).
 	SecondOpinion() SecondOpinionPort
+	// WebPublish serves static web page drafting and confirmation (web_publish.go).
+	WebPublish() WebPublishPort
 }
 
 // FullDeviceRequest reports whether the hub relayed a request with full device credentials. An omitted role is
@@ -247,7 +249,7 @@ func WithImpliedOff(off []string) []string {
 // "default": "off" (kept in sync by internal/modules/all and scripts/test/test_module_schema.py), and stays listed
 // here so core-only builds still know the opt-in ids. Only the host adds to this list.
 func OptInModules() []string {
-	return []string{"execution-pools", "personal-todos", "task-workspace"}
+	return []string{"cache-monitor", "execution-pools", "personal-todos", "task-workspace"}
 }
 
 // TasksExperimentModules lists the opt-in modules that require the Tasks Kernel setting at manager startup.

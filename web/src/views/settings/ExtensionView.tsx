@@ -23,12 +23,14 @@ import { navigate } from "../../lib/router";
 import { isResumed } from "../../lib/reconnect";
 import { appSocketReady, onAppSocket, onHubEvent } from "../../lib/store";
 import { wideView } from "../../lib/code-view";
-import { INERT, ViewSections, type ViewHandlers } from "../extensions/ViewBody";
+import { applySetAction, evalBindableBoolean } from "../../lib/view-expr";
+import { INERT, sectionVisible, ViewSections, type ViewHandlers } from "../extensions/ViewBody";
 import { Button, cx, Dialog, Loading, Spinner, toast } from "../../ui/atoms";
 import { NATIVE, NativeTabs } from "../../ui/ExtensionNative";
 import { keepLoaded, patchView } from "../../lib/code-review";
 import { KeysHelp, ReviewBar, ReviewKeys, ReviewProvider, ReviewToolbar, reviewing } from "../extensions/DiffReview";
 import { Icon } from "../../ui/icons";
+import { Tabs as SharedTabs } from "../../ui/Tabs";
 import { getState, useStore } from "../../lib/store";
 import { canTryUIStream } from "../../lib/extension-ui-stream-gate";
 import { lazyPage } from "../../lib/lazy-page";
@@ -325,6 +327,11 @@ function ExtensionView({ remember, target, partition, ...props }: ExtensionUIPro
   );
 }
 
+function firstVisibleItem(view: UIView | null, model = view?.model) {
+  return view?.sections.find((section) => sectionVisible(section, model))
+    ?.items.find((item) => evalBindableBoolean(item.visible, model ?? {}, true));
+}
+
 /** The page's last view while its extension draws it again (docs/web/web.md "Extension pages on reload"): as it was, as
  *  wide, with its View-level tabs, search and filter intact, but nothing in it can be pressed or focused, and a quiet
  *  "Updating" in the page's top margin, so nothing moves when the drawing replaces it. `native`: drawn over the socket,
@@ -335,7 +342,7 @@ function KeptView({ view, native, compact, bare, title, onWide, onTitle }: { vie
   useEffect(() => onWide?.(wide), [wide, onWide]);
   useEffect(() => onTitle?.(view.title), [view.title, onTitle]);
   const values = useMemo(() => fieldValues(view), [view]);
-  const first = view.sections[0]?.items[0];
+  const first = firstVisibleItem(view);
   const titled = view.title || title;
   const heading = first?.type === "header" && first.title === titled ? undefined : titled;
   const filterValue = view.filter ? view.filter.value ?? view.filter.choices[0]?.value ?? "" : "";
@@ -476,6 +483,17 @@ export function LegacyExtensionUI({
   const [shownView, setShownView] = useState<{ key: string; view: UIView; manager?: string } | null>(null);
   const shown = shownView?.key === targetKey ? shownView : null;
   const view = shown?.view ?? null;
+  const [localModel, setLocalModel] = useState<{ source: NonNullable<UIView["model"]>; current: NonNullable<UIView["model"]> }>();
+  const sourceModel = view?.model;
+  const liveModel = localModel && localModel.source === sourceModel ? localModel.current : sourceModel;
+  const changeModel: ViewHandlers["onModelChange"] = sourceModel && ((key, value) => {
+    if (!Object.prototype.hasOwnProperty.call(sourceModel, key)) return;
+    setLocalModel((previous) => {
+      const before = previous?.source === sourceModel ? previous.current : sourceModel;
+      const next = applySetAction(before, { [key]: value });
+      return next.ok ? { source: sourceModel, current: next.model } : previous;
+    });
+  });
   const viewManager = shown ? shown.manager : manager;
   const linkManager = linkOwner ?? viewManager;
   const patchItems = (items: UIItem[]) => {
@@ -1022,13 +1040,15 @@ export function LegacyExtensionUI({
   }
 
   // a page that opens with a header (UI version 4) of the same title has its big title there: not said twice
-  const first = view?.sections[0]?.items[0];
+  const first = firstVisibleItem(view, liveModel);
   const titled = view?.title || top.title || (depth === 1 ? title : undefined);
   const heading = first?.type === "header" && first.title === titled ? undefined : titled;
   const light = embedded || compact;
   const drawSections = (currentView: UIView) => {
     const sectionProps: ExtensionSectionsProps = {
       view: currentView,
+      model: currentView === view ? liveModel : currentView.model,
+      onModelChange: currentView === view ? changeModel : undefined,
       embedded,
       compact,
       values,
@@ -1207,33 +1227,27 @@ function SearchFilterBar({
   );
 }
 
-/** A view's tabs (UI version 4): a row of them under the title, the chosen one underlined; scrolls sideways when narrow. */
+/** A view's tabs (UI version 4): the shared in-page tab bar (ui/Tabs.tsx, #24539) under the title. Choosing one runs the
+ *  view's action, so the others wait while it runs, the chosen one with a spinner. */
 function Tabs({ tabs, value, busy, onChoose }: { tabs: UITabs; value: string; busy: string; onChoose: (v: string) => void }) {
   return (
-    <div role="tablist" aria-label={tabs.name} className="-mb-2 flex items-end gap-1 overflow-x-auto border-b border-line px-1">
-      {tabs.items.map((it) => {
+    <SharedTabs
+      label={tabs.name}
+      value={value}
+      onChange={onChoose}
+      items={tabs.items.map((it) => {
         const on = it.value === value;
-        return (
-          <button
-            key={it.value}
-            type="button"
-            role="tab"
-            aria-selected={on}
-            disabled={!!busy && !on}
-            onClick={() => onChoose(it.value)}
-            className={cx(
-              "relative flex h-9 shrink-0 items-center gap-1.5 px-3 text-meta whitespace-nowrap transition-colors",
-              on ? "font-semibold text-ink" : "text-ink-3 enabled:hover:text-ink",
-            )}
-          >
-            {it.title || it.value}
+        return {
+          id: it.value,
+          label: it.title || it.value,
+          disabled: !!busy && !on,
+          trailing: <>
             {it.badge && <span className="rounded-full bg-field px-1.5 text-[length:var(--extension-meta-size)] leading-[18px] font-medium text-ink-2 tabular-nums">{it.badge}</span>}
             {busy === tabs.action.id && on && <Spinner size={10} />}
-            {on && <span className="absolute inset-x-2 -bottom-px h-[2px] rounded-full bg-accent" />}
-          </button>
-        );
+          </>,
+        };
       })}
-    </div>
+    />
   );
 }
 

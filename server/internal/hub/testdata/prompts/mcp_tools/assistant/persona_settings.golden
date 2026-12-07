@@ -1,6 +1,6 @@
 {
   "name": "persona_settings",
-  "description": "Read and change Persona's settings: inbox sorting and task links, 关于我, default launcher, mail accounts, machine Claude Code exclusions and extensions. List keys and inputs; get reads one. set/add/remove show before → after on the phone and wait for approval; secrets are entered there, never requested in chat. Change only what was asked.\n\nModel groups `model_config.kb`, `model_config.inbox.triage`, `model_config.agent.delegate` and `model_config.translate`: `get` returns their effective binding, revision and compatible `purpose.provider_ids`. `set` and `test` take one listed provider ID as value. Changing provider clears the old model, effort and permission mode. `test` only checks the connection (no approval, not saved); an unverified or offline provider may still be saved.\n\n`assistant.standing_authorizations`: only the main conversation may replace the list at its current revision with the user’s phone approval. Each grant names `machine_id`, absolute `directory`, `actions` (merge, push, deploy-test, deploy-production, send, delete, spend), `conditions`, exact user `quote`, `source` and `reversible`. Keep unchanged grants by ID; replace one by removing it and adding it without an ID. Never invent a quote or expand scope. Only independently verifiable conditions may permit automatic answers. Revoke in Settings. Tool permissions are never auto-approved.",
+  "description": "读取或更改 Persona 设置。用 `list` 按 `category` 或 `query` 查找，再用 `get` 读取。只更改用户要求的设置，变更须经所有者确认，密钥在手机上填写。设备设置用 `list` 和 `scope: \"device\"` 查找，将选定的 `target` 用于 `get`、`set` 或 `reset`。遇到 `unconfirmed` 先读取当前值再重试。批量修改、模型和长期授权参见 `persona-settings` 技能。",
   "input_schema": {
     "type": "object",
     "properties": {
@@ -12,13 +12,34 @@
           "set",
           "test",
           "add",
-          "remove"
+          "remove",
+          "batch",
+          "reset"
         ],
         "description": "default list"
       },
       "key": {
         "type": "string",
-        "description": "from list (inbox.rules, mail.accounts, extension.\u003cid\u003e…)"
+        "description": "key from list"
+      },
+      "scope": {
+        "type": "string",
+        "enum": [
+          "device"
+        ],
+        "description": "浏览器或桌面应用的本地设置。"
+      },
+      "target": {
+        "type": "string",
+        "description": "从设备设置列表中选定的目标 ID。"
+      },
+      "category": {
+        "type": "string",
+        "description": "仅用于 list：使用列表中显示的分类名。省略时搜索所有分类。"
+      },
+      "query": {
+        "type": "string",
+        "description": "仅用于 list：按设置的键、名称或说明搜索。结果过多时可增加关键词。"
       },
       "value": {
         "type": [
@@ -30,18 +51,58 @@
           "array",
           "null"
         ],
-        "description": "set: new value; test: provider ID; add: item (see its list entry)"
+        "description": "new value, provider ID, or item"
       },
       "id": {
         "type": "string",
-        "description": "remove: item ID (from get)"
+        "description": "remove item ID"
+      },
+      "changes": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "required": [
+            "action",
+            "key"
+          ],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "set",
+                "add",
+                "remove"
+              ]
+            },
+            "key": {
+              "type": "string"
+            },
+            "value": {
+              "type": [
+                "string",
+                "number",
+                "integer",
+                "boolean",
+                "object",
+                "array",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "description": "atomic batch changes in one card"
       },
       "reason": {
         "type": "string"
       },
       "user_quote": {
         "type": "string",
-        "description": "owner's exact words; never invent"
+        "description": "exact owner words; never invent"
       }
     },
     "additionalProperties": false
